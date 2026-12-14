@@ -7,6 +7,13 @@ use leptos::task::spawn_local;
 
 use crate::api;
 use crate::format::{LINE_PAGE_SIZE, breadcrumbs, format_bytes};
+use crate::sim_view::SimView;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActiveTab {
+    Files,
+    Sim,
+}
 
 #[derive(Clone)]
 enum DirState {
@@ -25,6 +32,9 @@ enum FileState {
 
 #[component]
 pub fn App() -> impl IntoView {
+    let active_tab = RwSignal::new(ActiveTab::Files);
+    let sim_root = RwSignal::new(String::new());
+
     let home_dir = RwSignal::new(None::<String>);
     let current_dir = RwSignal::new(String::new());
     let path_input = RwSignal::new(String::new());
@@ -111,6 +121,7 @@ pub fn App() -> impl IntoView {
     spawn_local(async move {
         match api::fetch_context().await {
             Ok(ctx) => {
+                sim_root.set(ctx.initial_dir.clone());
                 home_dir.set(ctx.home_dir);
                 open_dir(ctx.initial_dir, show_hidden.get_untracked());
             }
@@ -118,6 +129,11 @@ pub fn App() -> impl IntoView {
                 dir_state.set(DirState::Error(message));
             }
         }
+    });
+
+    let on_open_raw_file = Callback::new(move |file_path: String| {
+        active_tab.set(ActiveTab::Files);
+        open_file(file_path, None, None);
     });
 
     let up_target = move || match dir_state.get() {
@@ -150,68 +166,103 @@ pub fn App() -> impl IntoView {
                     <span class="brand-mark">"droska"</span>
                 </div>
 
-                <div class="nav-actions">
+                <div class="mode-tabs" role="tablist" aria-label="Workspace mode">
                     <button
                         type="button"
-                        class="nav-btn"
-                        title="Parent directory"
-                        disabled=move || up_target().is_none()
-                        on:click=move |_| {
-                            if let Some(target) = up_target() {
-                                open_dir(target, show_hidden.get_untracked());
+                        role="tab"
+                        class=move || {
+                            if active_tab.get() == ActiveTab::Files {
+                                "mode-tab active"
+                            } else {
+                                "mode-tab"
                             }
                         }
+                        on:click=move |_| active_tab.set(ActiveTab::Files)
                     >
-                        "Up"
+                        "Files"
                     </button>
                     <button
                         type="button"
-                        class="nav-btn"
-                        title="Home directory"
-                        disabled=move || home_dir.get().is_none()
-                        on:click=move |_| {
-                            if let Some(home) = home_dir.get_untracked() {
-                                open_dir(home, show_hidden.get_untracked());
+                        role="tab"
+                        class=move || {
+                            if active_tab.get() == ActiveTab::Sim {
+                                "mode-tab active"
+                            } else {
+                                "mode-tab"
                             }
                         }
+                        on:click=move |_| active_tab.set(ActiveTab::Sim)
                     >
-                        "Home"
-                    </button>
-                    <button
-                        type="button"
-                        class="nav-btn"
-                        title="Filesystem root /"
-                        on:click=move |_| {
-                            open_dir("/".to_owned(), show_hidden.get_untracked());
-                        }
-                    >
-                        "Root"
+                        "SIM"
                     </button>
                 </div>
 
-                <form class="path-form" on:submit=on_path_submit>
-                    <input
-                        type="text"
-                        class="path-input"
-                        placeholder="/path/to/directory"
-                        spellcheck="false"
-                        prop:value=move || path_input.get()
-                        on:input=move |ev| path_input.set(event_target_value(&ev))
-                    />
-                    <button type="submit" class="nav-btn go-btn">"Open"</button>
-                </form>
+                <Show when=move || active_tab.get() == ActiveTab::Files>
+                    <div class="nav-actions">
+                        <button
+                            type="button"
+                            class="nav-btn"
+                            title="Parent directory"
+                            disabled=move || up_target().is_none()
+                            on:click=move |_| {
+                                if let Some(target) = up_target() {
+                                    open_dir(target, show_hidden.get_untracked());
+                                }
+                            }
+                        >
+                            "Up"
+                        </button>
+                        <button
+                            type="button"
+                            class="nav-btn"
+                            title="Home directory"
+                            disabled=move || home_dir.get().is_none()
+                            on:click=move |_| {
+                                if let Some(home) = home_dir.get_untracked() {
+                                    open_dir(home, show_hidden.get_untracked());
+                                }
+                            }
+                        >
+                            "Home"
+                        </button>
+                        <button
+                            type="button"
+                            class="nav-btn"
+                            title="Filesystem root /"
+                            on:click=move |_| {
+                                open_dir("/".to_owned(), show_hidden.get_untracked());
+                            }
+                        >
+                            "Root"
+                        </button>
+                    </div>
 
-                <button
-                    type="button"
-                    class=move || if show_hidden.get() { "nav-btn toggle-btn active" } else { "nav-btn toggle-btn" }
-                    aria-pressed=move || show_hidden.get().to_string()
-                    on:click=on_toggle_hidden
-                >
-                    "Hidden"
-                </button>
+                    <form class="path-form" on:submit=on_path_submit>
+                        <input
+                            type="text"
+                            class="path-input"
+                            placeholder="/path/to/directory"
+                            spellcheck="false"
+                            prop:value=move || path_input.get()
+                            on:input=move |ev| path_input.set(event_target_value(&ev))
+                        />
+                        <button type="submit" class="nav-btn go-btn">"Open"</button>
+                    </form>
+                </Show>
             </header>
 
-            <nav class="breadcrumbs" aria-label="Current directory path">
+            {move || match active_tab.get() {
+                ActiveTab::Sim => view! {
+                    <SimView
+                        sim_root=sim_root
+                        browsed_dir=current_dir
+                        on_open_raw_file=on_open_raw_file
+                    />
+                }
+                .into_any(),
+                ActiveTab::Files => view! {
+                    <>
+                        <nav class="breadcrumbs" aria-label="Current directory path">
                 {move || {
                     let crumbs = breadcrumbs(&current_dir.get());
                     if crumbs.is_empty() {
@@ -257,6 +308,34 @@ pub fn App() -> impl IntoView {
                             prop:value=move || filter_query.get()
                             on:input=move |ev| filter_query.set(event_target_value(&ev))
                         />
+                        <button
+                            type="button"
+                            class=move || {
+                                if show_hidden.get() {
+                                    "nav-btn icon-toggle-btn active"
+                                } else {
+                                    "nav-btn icon-toggle-btn"
+                                }
+                            }
+                            title=move || {
+                                if show_hidden.get() {
+                                    "Hide hidden files"
+                                } else {
+                                    "Show hidden files"
+                                }
+                            }
+                            aria-label=move || {
+                                if show_hidden.get() {
+                                    "Hide hidden files"
+                                } else {
+                                    "Show hidden files"
+                                }
+                            }
+                            aria-pressed=move || show_hidden.get().to_string()
+                            on:click=on_toggle_hidden
+                        >
+                            {move || eye_icon(show_hidden.get())}
+                        </button>
                     </div>
 
                     <div class="entry-list">
@@ -517,6 +596,10 @@ pub fn App() -> impl IntoView {
                     }}
                 </section>
             </main>
+                    </>
+                }
+                .into_any(),
+            }}
         </div>
     }
 }
@@ -572,4 +655,146 @@ fn other_icon() -> AnyView {
         </svg>
     }
     .into_any()
+}
+
+fn eye_icon(visible: bool) -> AnyView {
+    view! {
+        <svg
+            class="icon icon-eye"
+            viewBox="0 0 16 16"
+            width="16"
+            height="16"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.35"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+        >
+            <path d="M1.25 8s2.5-4.25 6.75-4.25S14.75 8 14.75 8s-2.5 4.25-6.75 4.25S1.25 8 1.25 8Z" />
+            <circle cx="8" cy="8" r="2" />
+            {(!visible).then(|| view! { <path d="M2.25 13.75 13.75 2.25" /> })}
+        </svg>
+    }
+    .into_any()
+}
+
+#[cfg(test)]
+mod tests {
+    use any_spawner::{CustomExecutor, Executor, PinnedFuture, PinnedLocalFuture};
+
+    use super::*;
+
+    struct NoopExecutor;
+
+    impl CustomExecutor for NoopExecutor {
+        fn spawn(&self, _fut: PinnedFuture<()>) {}
+        fn spawn_local(&self, _fut: PinnedLocalFuture<()>) {}
+        fn poll_local(&self) {}
+    }
+
+    fn render_app_html() -> String {
+        let _ = Executor::init_custom_executor(NoopExecutor);
+        let owner = Owner::new();
+        owner.with(|| untrack(|| view! { <App /> }.to_html()))
+    }
+
+    fn extract_element<'a>(
+        html: &'a str,
+        open_prefix: &str,
+        close_tag: &str,
+    ) -> Option<&'a str> {
+        let start = html.find(open_prefix)?;
+        let rest = &html[start..];
+        let tag_end = rest.find('>')?;
+        let tag_name = open_prefix.split_whitespace().next()?;
+        let mut depth = 1usize;
+        let mut cursor = tag_end + 1;
+
+        while cursor < rest.len() {
+            let next_open = rest[cursor..].find(tag_name);
+            let next_close = rest[cursor..].find(close_tag);
+
+            match (next_open, next_close) {
+                (Some(open_rel), Some(close_rel)) if open_rel < close_rel => {
+                    let after = cursor + open_rel + tag_name.len();
+                    let next_ch = rest[after..].chars().next();
+                    if matches!(next_ch, Some(' ' | '>' | '\n' | '\t' | '/')) {
+                        depth += 1;
+                    }
+                    cursor = after;
+                }
+                (_, Some(close_rel)) => {
+                    depth -= 1;
+                    let end = cursor + close_rel + close_tag.len();
+                    if depth == 0 {
+                        return Some(&rest[..end]);
+                    }
+                    cursor = end;
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn strip_tags(html: &str) -> String {
+        let mut out = String::new();
+        let mut in_tag = false;
+        for ch in html.chars() {
+            match ch {
+                '<' => in_tag = true,
+                '>' => in_tag = false,
+                _ if !in_tag => out.push(ch),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn hidden_files_toggle_is_eye_button_next_to_filter() {
+        let html = render_app_html();
+        let topbar = extract_element(&html, "<header class=\"topbar\"", "</header>")
+            .expect("topbar should render");
+        let filter_bar = extract_element(&html, "<div class=\"filter-bar\"", "</div>")
+            .expect("filter-bar should render");
+
+        let mut failures = Vec::new();
+
+        if topbar.contains("aria-pressed=") || topbar.contains("toggle-btn") {
+            failures.push("hidden-files toggle button is still in .topbar next to the file path");
+        }
+
+        assert!(
+            filter_bar.contains("filter-input"),
+            "filter-bar should contain .filter-input"
+        );
+
+        match extract_element(filter_bar, "<button", "</button>") {
+            None => failures
+                .push("missing hidden-files toggle <button> inside .filter-bar next to the file filter"),
+            Some(btn) => {
+                if !btn.contains("aria-pressed=") {
+                    failures.push("button in .filter-bar is missing aria-pressed toggle attribute");
+                }
+                if strip_tags(btn).contains("Hidden") {
+                    failures.push(
+                        "button in .filter-bar must use an eye symbol instead of 'Hidden' text",
+                    );
+                }
+                if !(btn.contains("<svg") && btn.contains("icon-eye")) {
+                    failures.push(
+                        "button in .filter-bar must render an eye SVG icon (class icon-eye)",
+                    );
+                }
+            }
+        }
+
+        assert!(
+            failures.is_empty(),
+            "hidden-files toggle check failed:\n- {}",
+            failures.join("\n- ")
+        );
+    }
 }

@@ -8,3 +8,9 @@ console_error_panic_hook = { workspace = true }
 droska-protocol = { workspace = true }
 gloo-net = { workspace = true }
 leptos = { workspace = true }
+
+[dev-dependencies]
+any_spawner = "0.3"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+tachys = { version = "0.2", features = ["ssr"] }

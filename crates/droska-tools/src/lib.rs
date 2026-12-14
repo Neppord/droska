@@ -1,18 +1,23 @@
 mod list_dir;
 mod read_file;
+mod sim;
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use droska_protocol::{ToolCall, ToolError, ToolErrorCode, ToolOutput};
+use droska_protocol::{Actor, ToolCall, ToolError, ToolErrorCode, ToolOutput};
 
 pub use read_file::{DEFAULT_MAX_LINES, MAX_OUTPUT_BYTES};
 
 /// Dispatches a canonical tool call to its Rust implementation.
-pub fn invoke(call: &ToolCall) -> Result<ToolOutput, ToolError> {
+pub fn invoke(actor: Actor, call: &ToolCall) -> Result<ToolOutput, ToolError> {
     match call {
         ToolCall::ListDir(args) => list_dir::list_dir(args).map(ToolOutput::ListDir),
         ToolCall::ReadFile(args) => read_file::read_file(args).map(ToolOutput::ReadFile),
+        ToolCall::SimOpen(args) => sim::sim_open(actor, args).map(ToolOutput::SimOpen),
+        ToolCall::SimClose(args) => sim::sim_close(args).map(ToolOutput::SimClose),
+        ToolCall::SimGet(args) => sim::sim_get(args).map(ToolOutput::SimGet),
+        ToolCall::SimList(args) => sim::sim_list(args).map(ToolOutput::SimList),
     }
 }
 
