@@ -1,0 +1,16 @@
+[package]
+name = "droska-server"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+axum = { workspace = true }
+droska-protocol = { workspace = true }
+droska-tools = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tower-http = { workspace = true }
+
+[dev-dependencies]
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }

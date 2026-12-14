@@ -1,0 +1,10 @@
+[package]
+name = "droska-web"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+console_error_panic_hook = { workspace = true }
+droska-protocol = { workspace = true }
+gloo-net = { workspace = true }
+leptos = { workspace = true }

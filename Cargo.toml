@@ -1,0 +1,29 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/droska-protocol",
+    "crates/droska-tools",
+    "crates/droska-server",
+    "crates/droska-web",
+]
+default-members = [
+    "crates/droska-protocol",
+    "crates/droska-tools",
+    "crates/droska-server",
+]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+
+[workspace.dependencies]
+droska-protocol = { path = "crates/droska-protocol" }
+droska-tools = { path = "crates/droska-tools" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+axum = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
+tower-http = { version = "0.7", features = ["fs"] }
+leptos = { version = "0.8", features = ["csr"] }
+gloo-net = { version = "0.8", features = ["http", "json"] }
+console_error_panic_hook = "0.1"
