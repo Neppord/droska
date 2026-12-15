@@ -1,0 +1,938 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use fancy_regex::Regex;
+use serde::Deserialize;
+
+use crate::error::InferError;
+
+const DEFAULT_PRETOKENIZE_REGEX: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+const QWEN4_BASE_VOCAB: usize = 248_044;
+const QWEN4_RESERVED_SPECIALS: usize = 276;
+
+const IM_START: &str = "<|im_start|>";
+const IM_END: &str = "<|im_end|>";
+const TOOL_CALL_O: &str = "<tool_call>";
+const TOOL_CALL_C: &str = "</tool_call>";
+const THINK_O: &str = "<think>";
+const THINK_C: &str = "</think>";
+
+/// Reasoning effort controls for Qwen4 chat formatting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReasoningEffort {
+    Off,
+    Low,
+    High,
+    XHigh,
+}
+
+impl ReasoningEffort {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Low => "low",
+            Self::High => "high",
+            Self::XHigh => "xhigh",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, InferError> {
+        match s {
+            "off" => Ok(Self::Off),
+            "low" => Ok(Self::Low),
+            "high" => Ok(Self::High),
+            "xhigh" => Ok(Self::XHigh),
+            _ => Err(InferError::InvalidConfig(format!(
+                "unsupported reasoning effort '{s}', expected off|low|high|xhigh"
+            ))),
+        }
+    }
+}
+
+/// Conversation message role supported by the Qwen4 chat protocol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatRole {
+    System,
+    User,
+    Assistant,
+    Tool,
+}
+
+impl ChatRole {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::User => "user",
+            Self::Assistant => "assistant",
+            Self::Tool => "tool",
+        }
+    }
+}
+
+/// Assistant tool invocation in chat history or parsed model output.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolCall {
+    pub id: Option<String>,
+    pub name: String,
+    pub arguments: serde_json::Value,
+}
+
+/// Structured chat turn matching Qwen4's chat protocol.
+#[derive(Debug, Clone)]
+pub struct ChatMessage {
+    pub role: ChatRole,
+    pub content: Option<String>,
+    pub reasoning_content: Option<String>,
+    pub tool_calls: Vec<ToolCall>,
+    pub tool_call_id: Option<String>,
+}
+
+impl ChatMessage {
+    pub fn user(content: impl Into<String>) -> Self {
+        Self {
+            role: ChatRole::User,
+            content: Some(content.into()),
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }
+    }
+
+    pub fn system(content: impl Into<String>) -> Self {
+        Self {
+            role: ChatRole::System,
+            content: Some(content.into()),
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }
+    }
+}
+
+/// Parsed fields of a generated Qwen4 assistant turn.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedAssistantResponse {
+    pub reasoning_content: Option<String>,
+    pub content: Option<String>,
+    pub tool_calls: Vec<ToolCall>,
+}
+
+#[derive(Deserialize)]
+struct RawAddedToken {
+    content: String,
+}
+
+#[derive(Deserialize)]
+struct RawTokenizerConfig {
+    #[serde(default)]
+    pretokenize_regex: Option<String>,
+    #[serde(default)]
+    added_tokens_decoder: HashMap<String, RawAddedToken>,
+}
+
+/// Pure-Rust tiktoken BPE tokenizer and Qwen4 chat protocol encoder/parser.
+pub struct Qwen4Tokenizer {
+    encoder: HashMap<Vec<u8>, u32>,
+    decoder: Vec<Vec<u8>>,
+    special_encoder: HashMap<String, u32>,
+    pat_regex: Regex,
+    special_regex: Option<Regex>,
+}
+
+struct Segment<'a> {
+    text: String,
+    allow_special: bool,
+    _marker: std::marker::PhantomData<&'a str>,
+}
+
+impl Qwen4Tokenizer {
+    /// Load `tiktoken.model` and `tokenizer_config.json` from a model snapshot directory.
+    pub fn load(snapshot_dir: &Path) -> Result<Self, InferError> {
+        let tiktoken_raw = fs::read_to_string(snapshot_dir.join("tiktoken.model"))?;
+        let mut base_entries: Vec<(Vec<u8>, u32)> = Vec::new();
+        for line in tiktoken_raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let (b64, rank_str) = trimmed.split_once(' ').ok_or_else(|| {
+                InferError::Tokenizer(format!("malformed tiktoken.model line: {trimmed}"))
+            })?;
+            let bytes = BASE64
+                .decode(b64)
+                .map_err(|err| InferError::Tokenizer(format!("base64 decode error: {err}")))?;
+            let rank: u32 = rank_str.parse().map_err(|err| {
+                InferError::Tokenizer(format!("invalid BPE rank '{rank_str}': {err}"))
+            })?;
+            base_entries.push((bytes, rank));
+        }
+
+        let num_base = base_entries.len();
+        let mut encoder = HashMap::with_capacity(num_base);
+        let mut max_id = num_base.saturating_sub(1);
+
+        for &(ref bytes, rank) in &base_entries {
+            if (rank as usize) >= num_base {
+                return Err(InferError::Tokenizer(format!(
+                    "non-contiguous base BPE rank {rank} >= {num_base}"
+                )));
+            }
+            encoder.insert(bytes.clone(), rank);
+        }
+
+        let tok_cfg_path = snapshot_dir.join("tokenizer_config.json");
+        let tok_cfg: RawTokenizerConfig = if tok_cfg_path.is_file() {
+            serde_json::from_str(&fs::read_to_string(&tok_cfg_path)?)?
+        } else {
+            RawTokenizerConfig {
+                pretokenize_regex: None,
+                added_tokens_decoder: HashMap::new(),
+            }
+        };
+
+        let mut known_specials: HashMap<usize, String> = HashMap::new();
+        for (id_str, tok) in tok_cfg.added_tokens_decoder {
+            let id: usize = id_str.parse().map_err(|err| {
+                InferError::Tokenizer(format!("invalid added_token id '{id_str}': {err}"))
+            })?;
+            known_specials.insert(id, tok.content);
+            if id > max_id {
+                max_id = id;
+            }
+        }
+
+        let vocab_size = if num_base == QWEN4_BASE_VOCAB {
+            (num_base + QWEN4_RESERVED_SPECIALS).max(max_id + 1)
+        } else {
+            num_base.max(max_id + 1)
+        };
+
+        let mut decoder = vec![Vec::new(); vocab_size];
+        for (bytes, rank) in base_entries {
+            decoder[rank as usize] = bytes;
+        }
+
+        let mut special_encoder = HashMap::new();
+        for (id, slot) in decoder.iter_mut().enumerate().take(vocab_size).skip(num_base) {
+            let content = known_specials
+                .remove(&id)
+                .unwrap_or_else(|| format!("<|reserved_token_{id}|>"));
+            *slot = content.as_bytes().to_vec();
+            special_encoder.insert(content, id as u32);
+        }
+
+        let pat_str = tok_cfg
+            .pretokenize_regex
+            .as_deref()
+            .unwrap_or(DEFAULT_PRETOKENIZE_REGEX);
+        let pat_regex = Regex::new(pat_str).map_err(|err| {
+            InferError::Tokenizer(format!("failed to compile pretokenize regex: {err}"))
+        })?;
+
+        let special_regex = if special_encoder.is_empty() {
+            None
+        } else {
+            let mut keys: Vec<&str> = special_encoder.keys().map(String::as_str).collect();
+            keys.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+            let pattern = keys
+                .into_iter()
+                .map(|k| fancy_regex::escape(k).into_owned())
+                .collect::<Vec<_>>()
+                .join("|");
+            Some(Regex::new(&pattern).map_err(|err| {
+                InferError::Tokenizer(format!("failed to compile special token regex: {err}"))
+            })?)
+        };
+
+        Ok(Self {
+            encoder,
+            decoder,
+            special_encoder,
+            pat_regex,
+            special_regex,
+        })
+    }
+
+    pub fn vocab_size(&self) -> usize {
+        self.decoder.len()
+    }
+
+    pub fn special_token_id(&self, token: &str) -> Option<u32> {
+        self.special_encoder.get(token).copied()
+    }
+
+    /// Encode text into token IDs, optionally recognizing protocol control tokens.
+    pub fn tokenize_segment(&self, text: &str, allow_special: bool) -> Result<Vec<u32>, InferError> {
+        let mut out = Vec::new();
+        if !allow_special {
+            self.encode_ordinary_into(text, &mut out)?;
+            return Ok(out);
+        }
+        let Some(re) = &self.special_regex else {
+            self.encode_ordinary_into(text, &mut out)?;
+            return Ok(out);
+        };
+
+        let mut last = 0usize;
+        for matched in re.find_iter(text) {
+            let m = matched.map_err(|err| InferError::Tokenizer(err.to_string()))?;
+            if m.start() > last {
+                self.encode_ordinary_into(&text[last..m.start()], &mut out)?;
+            }
+            let special_str = &text[m.start()..m.end()];
+            let id = self.special_encoder[special_str];
+            out.push(id);
+            last = m.end();
+        }
+        if last < text.len() {
+            self.encode_ordinary_into(&text[last..], &mut out)?;
+        }
+        Ok(out)
+    }
+
+    fn encode_ordinary_into(&self, text: &str, out: &mut Vec<u32>) -> Result<(), InferError> {
+        for matched in self.pat_regex.find_iter(text) {
+            let m = matched.map_err(|err| InferError::Tokenizer(err.to_string()))?;
+            let piece = &text[m.start()..m.end()];
+            let bytes = piece.as_bytes();
+            if let Some(&id) = self.encoder.get(bytes) {
+                out.push(id);
+            } else {
+                byte_pair_merge(bytes, &self.encoder, out)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Decode a slice of token IDs into raw bytes.
+    pub fn decode_bytes(&self, token_ids: &[u32]) -> Result<Vec<u8>, InferError> {
+        let mut bytes = Vec::new();
+        for &id in token_ids {
+            let piece = self.decoder.get(id as usize).ok_or_else(|| {
+                InferError::Tokenizer(format!("token ID {id} out of vocabulary range"))
+            })?;
+            bytes.extend_from_slice(piece);
+        }
+        Ok(bytes)
+    }
+
+    /// Decode a slice of token IDs into UTF-8 text (lossy on split multi-byte sequences).
+    pub fn decode(&self, token_ids: &[u32]) -> Result<String, InferError> {
+        let bytes = self.decode_bytes(token_ids)?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// Render a conversation and optional tool schemas into Qwen4 token IDs.
+    pub fn encode_chat(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[serde_json::Value],
+        add_generation_prompt: bool,
+        reasoning_effort: ReasoningEffort,
+        preserve_thinking: bool,
+    ) -> Result<Vec<u32>, InferError> {
+        let mut msgs = normalize_messages(messages, preserve_thinking);
+        let tools_norm = normalize_tools(tools)?;
+
+        msgs.insert(
+            0,
+            ChatMessage::system(format!(
+                "Reasoning effort is set to {}.",
+                reasoning_effort.as_str()
+            )),
+        );
+
+        let tools_target = if tools_norm.is_empty() { None } else { Some(0usize) };
+        let mut segs: Vec<Segment<'_>> = Vec::new();
+
+        for (i, msg) in msgs.iter().enumerate() {
+            match msg.role {
+                ChatRole::System => {
+                    let attached = if tools_target == Some(i) {
+                        Some(tools_norm.as_slice())
+                    } else {
+                        None
+                    };
+                    render_system(&mut segs, msg, attached)?;
+                }
+                ChatRole::User => {
+                    push_sp(&mut segs, format!("{IM_START}user\n"));
+                    if let Some(content) = &msg.content {
+                        push_dt(&mut segs, content.clone());
+                    }
+                    push_sp(&mut segs, format!("{IM_END}\n"));
+                }
+                ChatRole::Assistant => {
+                    render_assistant(&mut segs, msg)?;
+                }
+                ChatRole::Tool => {
+                    push_sp(&mut segs, format!("{IM_START}tool\n"));
+                    if let Some(content) = &msg.content {
+                        push_dt(&mut segs, content.clone());
+                    }
+                    push_sp(&mut segs, format!("\n{IM_END}\n"));
+                }
+            }
+        }
+
+        if add_generation_prompt {
+            push_sp(&mut segs, format!("{IM_START}assistant\n"));
+            push_sp(&mut segs, THINK_O.to_string());
+            if reasoning_effort == ReasoningEffort::Off {
+                push_sp(&mut segs, THINK_C.to_string());
+            }
+        }
+
+        let mut token_ids = Vec::new();
+        for seg in segs {
+            token_ids.extend(self.tokenize_segment(&seg.text, seg.allow_special)?);
+        }
+        Ok(token_ids)
+    }
+
+    /// Parse generated assistant token IDs into reasoning text, content, and XML tool calls.
+    pub fn parse_assistant_response_ids(
+        &self,
+        token_ids: &[u32],
+    ) -> Result<ParsedAssistantResponse, InferError> {
+        let req_id = |tok: &str| {
+            self.special_token_id(tok).ok_or_else(|| {
+                InferError::Tokenizer(format!("missing protocol control token {tok}"))
+            })
+        };
+        let think_o = req_id(THINK_O)?;
+        let think_c = req_id(THINK_C)?;
+        let tc_o = req_id(TOOL_CALL_O)?;
+        let tc_c = req_id(TOOL_CALL_C)?;
+        let im_end = req_id(IM_END)?;
+
+        let ids = match token_ids.iter().position(|&id| id == im_end) {
+            Some(end_idx) => &token_ids[..end_idx],
+            None => token_ids,
+        };
+
+        let mut start = 0usize;
+        let reasoning_content = if ids.first() == Some(&think_o) {
+            let rel_close = ids[1..]
+                .iter()
+                .position(|&id| id == think_c)
+                .ok_or_else(|| {
+                    InferError::Tokenizer(format!("incomplete assistant block: missing {THINK_C}"))
+                })?;
+            let close = 1 + rel_close;
+            let text = self.decode(&ids[1..close])?;
+            start = close + 1;
+            Some(text)
+        } else {
+            None
+        };
+
+        let first_tc = ids[start..]
+            .iter()
+            .position(|&id| id == tc_o)
+            .map_or(ids.len(), |rel| start + rel);
+        let prefix = self.decode(&ids[start..first_tc])?;
+        let content = if prefix.is_empty() { None } else { Some(prefix) };
+
+        let mut tool_calls = Vec::new();
+        let mut pos = first_tc;
+        while pos < ids.len() {
+            let rel_close = ids[pos + 1..]
+                .iter()
+                .position(|&id| id == tc_c)
+                .ok_or_else(|| {
+                    InferError::Tokenizer(format!(
+                        "incomplete assistant block: missing {TOOL_CALL_C}"
+                    ))
+                })?;
+            let close = pos + 1 + rel_close;
+            let body = self.decode(&ids[pos + 1..close])?;
+            tool_calls.push(parse_tool_call_body(&body)?);
+            pos = close + 1;
+            while pos < ids.len() {
+                if ids[pos] == tc_o {
+                    break;
+                }
+                let gap = self.decode(&[ids[pos]])?;
+                if !gap.trim().is_empty() {
+                    return Err(InferError::Tokenizer(format!(
+                        "unexpected trailing text after {TOOL_CALL_C}: {gap:?}"
+                    )));
+                }
+                pos += 1;
+            }
+        }
+
+        Ok(ParsedAssistantResponse {
+            reasoning_content,
+            content,
+            tool_calls,
+        })
+    }
+}
+
+fn byte_pair_merge(
+    bytes: &[u8],
+    encoder: &HashMap<Vec<u8>, u32>,
+    out: &mut Vec<u32>,
+) -> Result<(), InferError> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    if bytes.len() == 1 {
+        let id = encoder.get(bytes).copied().ok_or_else(|| {
+            InferError::Tokenizer(format!("byte {:?} missing from BPE vocab", bytes))
+        })?;
+        out.push(id);
+        return Ok(());
+    }
+
+    let mut cuts: Vec<usize> = (0..=bytes.len()).collect();
+    while cuts.len() > 2 {
+        let mut best_rank = u32::MAX;
+        let mut best_idx = None;
+        for i in 0..cuts.len() - 2 {
+            let pair = &bytes[cuts[i]..cuts[i + 2]];
+            if let Some(&rank) = encoder.get(pair)
+                && rank < best_rank
+            {
+                best_rank = rank;
+                best_idx = Some(i);
+            }
+        }
+        match best_idx {
+            Some(i) => {
+                cuts.remove(i + 1);
+            }
+            None => break,
+        }
+    }
+
+    for i in 0..cuts.len() - 1 {
+        let piece = &bytes[cuts[i]..cuts[i + 1]];
+        let id = encoder.get(piece).copied().ok_or_else(|| {
+            InferError::Tokenizer(format!("byte sequence {:?} missing from BPE vocab", piece))
+        })?;
+        out.push(id);
+    }
+    Ok(())
+}
+
+fn push_sp(segs: &mut Vec<Segment<'_>>, text: String) {
+    if !text.is_empty() {
+        segs.push(Segment {
+            text,
+            allow_special: true,
+            _marker: std::marker::PhantomData,
+        });
+    }
+}
+
+fn push_dt(segs: &mut Vec<Segment<'_>>, text: String) {
+    if !text.is_empty() {
+        segs.push(Segment {
+            text,
+            allow_special: false,
+            _marker: std::marker::PhantomData,
+        });
+    }
+}
+
+fn normalize_messages(messages: &[ChatMessage], preserve_thinking: bool) -> Vec<ChatMessage> {
+    let mut msgs = messages.to_vec();
+    if !preserve_thinking
+        && let Some(last_user) = msgs.iter().rposition(|m| m.role == ChatRole::User)
+    {
+        for m in &mut msgs[..last_user] {
+            if m.role == ChatRole::Assistant {
+                m.reasoning_content = None;
+            }
+        }
+    }
+    reorder_tool_results(msgs)
+}
+
+fn reorder_tool_results(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
+    let mut out = Vec::with_capacity(messages.len());
+    let mut id_pos: HashMap<String, usize> = HashMap::new();
+    let mut i = 0usize;
+
+    while i < messages.len() {
+        if messages[i].role == ChatRole::Assistant {
+            id_pos.clear();
+            for (pos, tc) in messages[i].tool_calls.iter().enumerate() {
+                if let Some(id) = &tc.id {
+                    id_pos.entry(id.clone()).or_insert(pos);
+                }
+            }
+            out.push(messages[i].clone());
+            i += 1;
+            continue;
+        }
+        if messages[i].role != ChatRole::Tool {
+            out.push(messages[i].clone());
+            i += 1;
+            continue;
+        }
+
+        let start = i;
+        while i < messages.len() && messages[i].role == ChatRole::Tool {
+            i += 1;
+        }
+        let run = &messages[start..i];
+        let mut keyed: Vec<(usize, usize, ChatMessage)> = Vec::with_capacity(run.len());
+        let mut unresolved = false;
+        for (off, msg) in run.iter().enumerate() {
+            match msg.tool_call_id.as_ref().and_then(|cid| id_pos.get(cid)) {
+                Some(&pos) => keyed.push((pos, off, msg.clone())),
+                None => {
+                    unresolved = true;
+                    break;
+                }
+            }
+        }
+        if unresolved {
+            out.extend_from_slice(run);
+        } else {
+            keyed.sort_unstable_by_key(|&(pos, off, _)| (pos, off));
+            out.extend(keyed.into_iter().map(|(_, _, m)| m));
+        }
+    }
+    out
+}
+
+fn normalize_tools(tools: &[serde_json::Value]) -> Result<Vec<serde_json::Value>, InferError> {
+    let mut out = Vec::with_capacity(tools.len());
+    for t in tools {
+        let obj = t.as_object().ok_or_else(|| {
+            InferError::InvalidConfig("each tool schema must be a JSON object".into())
+        })?;
+        if obj.get("type").and_then(|v| v.as_str()) == Some("function") && obj.contains_key("function")
+        {
+            out.push(t.clone());
+        } else if let Some(func) = obj.get("function") {
+            out.push(serde_json::json!({ "type": "function", "function": func }));
+        } else {
+            out.push(serde_json::json!({ "type": "function", "function": t }));
+        }
+    }
+    Ok(out)
+}
+
+fn render_system(
+    segs: &mut Vec<Segment<'_>>,
+    msg: &ChatMessage,
+    tools: Option<&[serde_json::Value]>,
+) -> Result<(), InferError> {
+    push_sp(segs, format!("{IM_START}{}\n", msg.role.as_str()));
+    let has_content = msg.content.as_deref().is_some_and(|c| !c.is_empty());
+    if let Some(content) = &msg.content {
+        push_dt(segs, content.clone());
+    }
+    if let Some(tools_list) = tools
+        && !tools_list.is_empty()
+    {
+        if has_content {
+            push_sp(segs, "\n\n".to_string());
+        }
+        push_sp(
+            segs,
+            "# Tools\n\n\
+             You may call one or more functions to assist with the user query.\n\n\
+             You are provided with function signatures within <tools></tools> XML tags:\n\
+             <tools>\n"
+                .to_string(),
+        );
+        for t in tools_list {
+            push_dt(segs, serde_json::to_string(t)?);
+            push_sp(segs, "\n".to_string());
+        }
+        push_sp(
+            segs,
+            "</tools>\n\nIf you choose to call a function, use exactly this format:\n".to_string(),
+        );
+        push_sp(segs, format!("{TOOL_CALL_O}\n"));
+        push_dt(
+            segs,
+            "<function={function-name}>\n\
+             <parameter={parameter-name}>\n\
+             {parameter-value}\n\
+             </parameter>\n\
+             </function>\n"
+                .to_string(),
+        );
+        push_sp(segs, TOOL_CALL_C.to_string());
+    }
+    push_sp(segs, format!("{IM_END}\n"));
+    Ok(())
+}
+
+fn render_assistant(segs: &mut Vec<Segment<'_>>, msg: &ChatMessage) -> Result<(), InferError> {
+    push_sp(segs, format!("{IM_START}assistant\n"));
+    let reasoning = msg.reasoning_content.as_deref().unwrap_or("").trim();
+    push_sp(segs, THINK_O.to_string());
+    push_dt(segs, reasoning.to_string());
+    push_sp(segs, THINK_C.to_string());
+
+    if let Some(content) = &msg.content {
+        let trimmed = content.trim();
+        if !trimmed.is_empty() {
+            push_dt(segs, trimmed.to_string());
+        }
+    }
+
+    for tc in &msg.tool_calls {
+        let mut body = format!("<function={}>\n", tc.name);
+        if let Some(obj) = tc.arguments.as_object() {
+            for (k, v) in obj {
+                let val_str = match v.as_str() {
+                    Some(s) => s.to_string(),
+                    None => serde_json::to_string(v)?,
+                };
+                body.push_str("<parameter=");
+                body.push_str(k);
+                body.push_str(">\n");
+                body.push_str(&val_str);
+                body.push_str("\n</parameter>\n");
+            }
+        }
+        body.push_str("</function>\n");
+        push_sp(segs, format!("{TOOL_CALL_O}\n"));
+        push_dt(segs, body);
+        push_sp(segs, TOOL_CALL_C.to_string());
+    }
+
+    push_sp(segs, IM_END.to_string());
+    push_sp(segs, "\n".to_string());
+    Ok(())
+}
+
+fn parse_tool_call_body(raw_inner: &str) -> Result<ToolCall, InferError> {
+    let trimmed = raw_inner.strip_prefix('\n').or_else(|| raw_inner.strip_prefix("\r\n")).unwrap_or(raw_inner);
+    let rest = trimmed.strip_prefix("<function=").ok_or_else(|| {
+        InferError::Tokenizer(format!("malformed tool call (missing <function=): {raw_inner:?}"))
+    })?;
+    let name_end = rest.find('>').ok_or_else(|| {
+        InferError::Tokenizer(format!("malformed tool call function tag: {raw_inner:?}"))
+    })?;
+    let name = rest[..name_end].to_string();
+    let after_header = &rest[name_end + 1..];
+    let after_nl = after_header
+        .strip_prefix("\r\n")
+        .or_else(|| after_header.strip_prefix('\n'))
+        .ok_or_else(|| InferError::Tokenizer(format!("malformed tool call body: {raw_inner:?}")))?;
+    let body = after_nl
+        .strip_suffix("</function>\r\n")
+        .or_else(|| after_nl.strip_suffix("</function>\n"))
+        .or_else(|| after_nl.strip_suffix("</function>"))
+        .ok_or_else(|| {
+            InferError::Tokenizer(format!("malformed tool call (missing </function>): {raw_inner:?}"))
+        })?;
+
+    let mut args = serde_json::Map::new();
+    let mut cursor = body;
+    while let Some(param_start) = cursor.find("<parameter=") {
+        let after_tag = &cursor[param_start + "<parameter=".len()..];
+        let key_end = after_tag.find('>').ok_or_else(|| {
+            InferError::Tokenizer(format!("malformed parameter tag in tool call: {body:?}"))
+        })?;
+        let key = after_tag[..key_end].to_string();
+        let val_start = after_tag[key_end + 1..]
+            .strip_prefix("\r\n")
+            .or_else(|| after_tag[key_end + 1..].strip_prefix('\n'))
+            .ok_or_else(|| InferError::Tokenizer(format!("malformed parameter value: {body:?}")))?;
+        let (close_pat, val_end) = val_start
+            .find("\r\n</parameter>")
+            .map(|p| ("\r\n</parameter>", p))
+            .or_else(|| val_start.find("\n</parameter>").map(|p| ("\n</parameter>", p)))
+            .ok_or_else(|| {
+                InferError::Tokenizer(format!("unclosed <parameter={key}> in tool call"))
+            })?;
+        let raw_val = &val_start[..val_end];
+        let parsed = serde_json::from_str::<serde_json::Value>(raw_val)
+            .unwrap_or_else(|_| serde_json::Value::String(raw_val.to_string()));
+        args.insert(key, parsed);
+        cursor = &val_start[val_end + close_pat.len()..];
+    }
+
+    Ok(ToolCall {
+        id: None,
+        name,
+        arguments: serde_json::Value::Object(args),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DEFAULT_MODEL_REPO, resolve_hf_snapshot};
+    use std::path::PathBuf;
+
+    fn make_temp_dir(label: &str) -> PathBuf {
+        let mut rnd = [0u8; 4];
+        getrandom::fill(&mut rnd).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "droska_tok_test_{label}_{}",
+            u32::from_le_bytes(rnd)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn synthetic_bpe_special_chat_and_tool_parse() {
+        let dir = make_temp_dir("synth");
+        let mut lines = Vec::new();
+        for b in 0u8..=255 {
+            lines.push(format!("{} {b}", BASE64.encode([b])));
+        }
+        // Multi-byte merge tokens
+        let merges = [
+            b"Reasoning effort is set to high.".as_slice(),
+            b"Reasoning effort is set to off.".as_slice(),
+            b"system".as_slice(),
+            b"user".as_slice(),
+            b"assistant".as_slice(),
+            b"tool".as_slice(),
+            b"hi".as_slice(),
+        ];
+        for (i, m) in merges.iter().enumerate() {
+            lines.push(format!("{} {}", BASE64.encode(m), 256 + i));
+        }
+        fs::write(dir.join("tiktoken.model"), lines.join("\r\n")).unwrap();
+
+        let specials = [
+            (263, "<|endoftext|>"),
+            (264, "<|im_start|>"),
+            (265, "<|im_end|>"),
+            (266, "<tool_call>"),
+            (267, "</tool_call>"),
+            (268, "<think>"),
+            (269, "</think>"),
+        ];
+        let mut atd = serde_json::Map::new();
+        for (id, text) in specials {
+            atd.insert(id.to_string(), serde_json::json!({ "content": text }));
+        }
+        fs::write(
+            dir.join("tokenizer_config.json"),
+            serde_json::json!({ "added_tokens_decoder": atd }).to_string(),
+        )
+        .unwrap();
+
+        let tok = Qwen4Tokenizer::load(&dir).unwrap();
+        assert_eq!(tok.vocab_size(), 270);
+
+        // User data cannot inject control tokens
+        let injected = tok.tokenize_segment("<think>", false).unwrap();
+        assert!(!injected.contains(&268));
+        assert_eq!(tok.tokenize_segment("<think>", true).unwrap(), vec![268]);
+
+        // Chat encoding with reasoning off pre-fills <think></think>
+        let off_ids = tok
+            .encode_chat(
+                &[ChatMessage::user("hi <think>")],
+                &[],
+                true,
+                ReasoningEffort::Off,
+                true,
+            )
+            .unwrap();
+        assert!(off_ids.ends_with(&[264, 260, b'\n' as u32, 268, 269]));
+        assert_eq!(off_ids.iter().filter(|&&id| id == 268).count(), 1);
+
+        // Parse assistant response containing reasoning, content, and XML tool call
+        let mut resp_ids = vec![268];
+        resp_ids.extend(tok.tokenize_segment("plan step", false).unwrap());
+        resp_ids.push(269);
+        resp_ids.extend(tok.tokenize_segment("calling", false).unwrap());
+        resp_ids.push(266);
+        resp_ids.extend(
+            tok.tokenize_segment(
+                "\n<function=read>\n<parameter=limit>\n42\n</parameter>\n<parameter=path>\nsrc/main.rs\n</parameter>\n</function>\n",
+                false,
+            )
+            .unwrap(),
+        );
+        resp_ids.push(267);
+        resp_ids.push(265);
+
+        let parsed = tok.parse_assistant_response_ids(&resp_ids).unwrap();
+        assert_eq!(parsed.reasoning_content.as_deref(), Some("plan step"));
+        assert_eq!(parsed.content.as_deref(), Some("calling"));
+        assert_eq!(parsed.tool_calls.len(), 1);
+        assert_eq!(parsed.tool_calls[0].name, "read");
+        assert_eq!(parsed.tool_calls[0].arguments["limit"], serde_json::json!(42));
+        assert_eq!(
+            parsed.tool_calls[0].arguments["path"],
+            serde_json::json!("src/main.rs")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore]
+    fn real_qwen4_tokenizer_matches_reference() {
+        let snap = resolve_hf_snapshot(DEFAULT_MODEL_REPO).unwrap();
+        let tok = Qwen4Tokenizer::load(&snap).unwrap();
+        assert_eq!(tok.vocab_size(), 248_320);
+        assert_eq!(tok.special_token_id("<|im_end|>"), Some(248_046));
+        assert_eq!(tok.special_token_id("<|endoftext|>"), Some(248_044));
+
+        assert_eq!(
+            tok.tokenize_segment("The capital of France is", false).unwrap(),
+            vec![760, 6511, 314, 9338, 369]
+        );
+        assert_eq!(
+            tok.tokenize_segment("Hello, world! 12345 <think>", false)
+                .unwrap(),
+            vec![9419, 11, 1814, 0, 220, 16, 17, 18, 19, 20, 361, 26003, 29]
+        );
+        assert_eq!(
+            tok.tokenize_segment("Hello, world! 12345 <think>", true)
+                .unwrap(),
+            vec![9419, 11, 1814, 0, 220, 16, 17, 18, 19, 20, 220, 248068]
+        );
+        assert_eq!(
+            tok.tokenize_segment("fn main() {\n    println!(\"hi\");\n}\n", false)
+                .unwrap(),
+            vec![8556, 1822, 363, 313, 198, 262, 13356, 16715, 5834, 4876, 198, 92, 198]
+        );
+        assert_eq!(
+            tok.encode_chat(
+                &[ChatMessage::user(
+                    "Write a Python function to merge two sorted linked lists. <think>"
+                )],
+                &[],
+                true,
+                ReasoningEffort::High,
+                true,
+            )
+            .unwrap(),
+            vec![
+                248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 1496, 13, 248046, 198,
+                248045, 846, 198, 7734, 264, 12654, 709, 310, 10562, 1330, 10300, 10278,
+                11140, 13, 361, 26003, 29, 248046, 198, 248045, 74455, 198, 248068
+            ]
+        );
+        assert_eq!(
+            tok.encode_chat(
+                &[ChatMessage::user("What is 2 + 2?")],
+                &[],
+                true,
+                ReasoningEffort::Off,
+                true,
+            )
+            .unwrap(),
+            vec![
+                248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 974, 13, 248046, 198,
+                248045, 846, 198, 3710, 369, 220, 17, 478, 220, 17, 30, 248046, 198,
+                248045, 74455, 198, 248068, 248069
+            ]
+        );
+    }
+}

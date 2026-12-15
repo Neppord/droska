@@ -1,0 +1,1117 @@
+use std::path::Path;
+
+use rayon::prelude::*;
+
+use crate::config::{GenerationConfig, LayerType, Qwen4Config};
+use crate::error::InferError;
+use crate::ops::{
+    apply_partial_rope_in_place, compute_rope_cos_sin, compute_rope_inv_freq, decode_bf16_slice,
+    dot_bf16_f32, l2norm_in_place, matvec_bf16, matvec_bf16_bytes, rmsnorm_gated_in_place,
+    rmsnorm_one_centered, sigmoid, silu, softmax_in_place, softplus,
+};
+use crate::safetensors::{Bf16Tensor, SafetensorsStore};
+
+struct HyperConnectionWeights {
+    hc_norm: Vec<f32>,
+    down: Bf16Tensor,
+    up: Bf16Tensor,
+    inject: Option<Bf16Tensor>,
+}
+
+struct PleWeights {
+    key_proj: Bf16Tensor,
+    value_proj: Bf16Tensor,
+    norm_key: Vec<f32>,
+    norm_query: Vec<f32>,
+    norm_conv: Vec<f32>,
+    conv1d: Vec<f32>,
+    layer_multipliers: Vec<i64>,
+    ngram_heads_offsets: Vec<i64>,
+    ngram_heads_vocab_sizes: Vec<i64>,
+    ngram_shards: Vec<Bf16Tensor>,
+    rows_per_shard: usize,
+    head_dim: usize,
+}
+
+struct GatedDeltaNetWeights {
+    in_proj_qkv: Bf16Tensor,
+    in_proj_z: Bf16Tensor,
+    in_proj_b: Bf16Tensor,
+    in_proj_a: Bf16Tensor,
+    conv1d: Vec<f32>,
+    a_log: Vec<f32>,
+    dt_bias: Vec<f32>,
+    norm: Vec<f32>,
+    out_proj: Bf16Tensor,
+}
+
+struct QsaWeights {
+    q_proj: Bf16Tensor,
+    k_proj: Bf16Tensor,
+    v_proj: Bf16Tensor,
+    o_proj: Bf16Tensor,
+    q_norm: Vec<f32>,
+    k_norm: Vec<f32>,
+    index_qk_proj: Bf16Tensor,
+    index_q_norm: Vec<f32>,
+    index_k_norm: Vec<f32>,
+}
+
+struct MoeWeights {
+    gate: Bf16Tensor,
+    experts_gate_up: Bf16Tensor,
+    experts_down: Bf16Tensor,
+    shared_gate: Bf16Tensor,
+    shared_up: Bf16Tensor,
+    shared_down: Bf16Tensor,
+    shared_expert_gate: Bf16Tensor,
+}
+
+enum LayerAttn {
+    Linear(GatedDeltaNetWeights),
+    Full(QsaWeights),
+}
+
+struct DecoderLayerWeights {
+    ple: Option<PleWeights>,
+    attn_hc: HyperConnectionWeights,
+    attn: LayerAttn,
+    mlp_hc: HyperConnectionWeights,
+    mlp: MoeWeights,
+}
+
+/// CPU inference model for Qwen4-MoE with zero-copy mmap weights.
+pub struct Qwen4Model {
+    pub config: Qwen4Config,
+    pub gen_config: GenerationConfig,
+    embed_tokens: Bf16Tensor,
+    layers: Vec<DecoderLayerWeights>,
+    final_hc: HyperConnectionWeights,
+    lm_head: Bf16Tensor,
+    rope_inv_freq: Vec<f32>,
+}
+
+struct PleState {
+    hist: Vec<u32>,
+    hist_len: usize,
+    conv_state: Vec<f32>,
+}
+
+enum AttnState {
+    Linear {
+        conv_state: Vec<f32>,
+        recurrent_state: Vec<f32>,
+    },
+    Full {
+        k_cache: Vec<f32>,
+        v_cache: Vec<f32>,
+        compressed_k: Vec<f32>,
+        tail_k: Vec<f32>,
+        tail_len: usize,
+        tail_start_pos: usize,
+    },
+}
+
+struct Scratch {
+    h_buf: Vec<f32>,
+    h_next_buf: Vec<f32>,
+    hc_norm_buf: Vec<f32>,
+    hc_down_buf: Vec<f32>,
+    hc_up_buf: Vec<f32>,
+    hc_inject_buf: Vec<f32>,
+    mixed_buf: Vec<f32>,
+    sub_out_buf: Vec<f32>,
+    cos_buf: Vec<f32>,
+    sin_buf: Vec<f32>,
+    cos_g_buf: Vec<f32>,
+    sin_g_buf: Vec<f32>,
+    ple_emb_buf: Vec<f32>,
+    ple_key_raw_buf: Vec<f32>,
+    ple_key_norm_buf: Vec<f32>,
+    ple_query_norm_buf: Vec<f32>,
+    ple_val_buf: Vec<f32>,
+    ple_gated_buf: Vec<f32>,
+    ple_conv_in_buf: Vec<f32>,
+    ple_conv_out_buf: Vec<f32>,
+    gdn_qkv_buf: Vec<f32>,
+    gdn_z_buf: Vec<f32>,
+    gdn_b_buf: Vec<f32>,
+    gdn_a_buf: Vec<f32>,
+    gdn_heads_out_buf: Vec<f32>,
+    qsa_qg_buf: Vec<f32>,
+    qsa_q_buf: Vec<f32>,
+    qsa_gate_buf: Vec<f32>,
+    qsa_k_buf: Vec<f32>,
+    qsa_v_buf: Vec<f32>,
+    qsa_iqk_buf: Vec<f32>,
+    qsa_iq_buf: Vec<f32>,
+    qsa_k_mean_buf: Vec<f32>,
+    qsa_k_comp_buf: Vec<f32>,
+    qsa_scores_buf: Vec<(f32, usize)>,
+    qsa_sel_pos_buf: Vec<usize>,
+    qsa_attn_scores_buf: Vec<f32>,
+    qsa_attn_out_buf: Vec<f32>,
+    moe_router_buf: Vec<f32>,
+    moe_topk_buf: Vec<(usize, f32)>,
+    moe_sh_gate_buf: Vec<f32>,
+    moe_sh_up_buf: Vec<f32>,
+    moe_sh_out_buf: Vec<f32>,
+    moe_exp_gu_buf: Vec<f32>,
+    moe_exp_out_buf: Vec<f32>,
+}
+
+/// Incremental decode cache and reusable per-step scratch buffers.
+pub struct DecodeCache {
+    pos: usize,
+    ple_states: Vec<Option<PleState>>,
+    attn_states: Vec<AttnState>,
+    scratch: Scratch,
+}
+
+impl DecodeCache {
+    pub fn seq_len(&self) -> usize {
+        self.pos
+    }
+}
+
+fn load_hc_weights(
+    store: &SafetensorsStore,
+    prefix: &str,
+    cfg: &Qwen4Config,
+    use_combine: bool,
+) -> Result<HyperConnectionWeights, InferError> {
+    let hc_hidden = cfg.hc_count * cfg.hidden_size;
+    let hc_norm = store
+        .bf16_tensor(&format!("{prefix}.hc_norm.weight"), &[hc_hidden])?
+        .to_f32_vec();
+    let down = store.bf16_tensor(
+        &format!("{prefix}.input_mix_weight_down.weight"),
+        &[cfg.hc_lowrank, hc_hidden],
+    )?;
+    let up = store.bf16_tensor(
+        &format!("{prefix}.input_mix_weight_up.weight"),
+        &[hc_hidden, cfg.hc_lowrank],
+    )?;
+    let inject = if use_combine {
+        Some(store.bf16_tensor(
+            &format!("{prefix}.block_inject_weight.weight"),
+            &[cfg.hc_count, hc_hidden],
+        )?)
+    } else {
+        None
+    };
+    Ok(HyperConnectionWeights {
+        hc_norm,
+        down,
+        up,
+        inject,
+    })
+}
+
+fn load_ple_weights(
+    store: &SafetensorsStore,
+    layer_prefix: &str,
+    cfg: &Qwen4Config,
+) -> Result<PleWeights, InferError> {
+    let hc_hidden = cfg.hc_count * cfg.hidden_size;
+    let ngram_heads = (cfg.ngram_size - 1) * cfg.heads_per_ngram;
+    if ngram_heads == 0 || !cfg.ple_embed_dim.is_multiple_of(ngram_heads) {
+        return Err(InferError::InvalidConfig(format!(
+            "ple_embed_dim {} must be divisible by ngram_heads {ngram_heads}",
+            cfg.ple_embed_dim
+        )));
+    }
+    let head_dim = cfg.ple_embed_dim / ngram_heads;
+    let p = format!("{layer_prefix}.ple");
+    let key_proj = store.bf16_tensor(&format!("{p}.key_proj.weight"), &[hc_hidden, cfg.ple_embed_dim])?;
+    let value_proj = store.bf16_tensor(&format!("{p}.value_proj.weight"), &[cfg.hidden_size, cfg.ple_embed_dim])?;
+    let norm_key = store.bf16_tensor(&format!("{p}.norm_key.weight"), &[hc_hidden])?.to_f32_vec();
+    let norm_query = store.bf16_tensor(&format!("{p}.norm_query.weight"), &[hc_hidden])?.to_f32_vec();
+    let norm_conv = store.bf16_tensor(&format!("{p}.norm_conv.weight"), &[hc_hidden])?.to_f32_vec();
+    let conv1d = store
+        .bf16_tensor(&format!("{p}.conv1d.weight"), &[hc_hidden, 1, cfg.ple_conv_kernel_size])?
+        .to_f32_vec();
+
+    let ep = format!("{p}.ple_embedding");
+    let layer_multipliers = store.i64_vec(&format!("{ep}.layer_multipliers"), cfg.ngram_size)?;
+    let ngram_heads_offsets = store.i64_vec(&format!("{ep}.ngram_heads_offsets"), ngram_heads)?;
+    let ngram_heads_vocab_sizes = store.i64_vec(&format!("{ep}.ngram_heads_vocab_sizes"), ngram_heads)?;
+
+    let mut ngram_shards = Vec::with_capacity(cfg.split_ngram_parts);
+    let mut rows_per_shard = 0usize;
+    for s_idx in 0..cfg.split_ngram_parts {
+        let name = format!("{ep}.ngram_embedding.shard_{s_idx}.weight");
+        let (shard, rows) = store.bf16_matrix_cols(&name, head_dim)?;
+        if s_idx == 0 {
+            rows_per_shard = rows;
+        } else if rows != rows_per_shard {
+            return Err(InferError::ShapeMismatch(format!(
+                "shard {s_idx} rows {rows} != expected {rows_per_shard}"
+            )));
+        }
+        ngram_shards.push(shard);
+    }
+
+    let total_rows = rows_per_shard * cfg.split_ngram_parts;
+    for (h_idx, (&off, &vocab)) in ngram_heads_offsets
+        .iter()
+        .zip(&ngram_heads_vocab_sizes)
+        .enumerate()
+    {
+        if off < 0 || vocab <= 0 || (off as usize) + (vocab as usize) > total_rows {
+            return Err(InferError::ShapeMismatch(format!(
+                "PLE head {h_idx} range [{off}, +{}) exceeds total shard rows {total_rows}",
+                vocab
+            )));
+        }
+    }
+
+    Ok(PleWeights {
+        key_proj,
+        value_proj,
+        norm_key,
+        norm_query,
+        norm_conv,
+        conv1d,
+        layer_multipliers,
+        ngram_heads_offsets,
+        ngram_heads_vocab_sizes,
+        ngram_shards,
+        rows_per_shard,
+        head_dim,
+    })
+}
+
+fn load_gdn_weights(
+    store: &SafetensorsStore,
+    layer_prefix: &str,
+    cfg: &Qwen4Config,
+) -> Result<GatedDeltaNetWeights, InferError> {
+    let key_dim = cfg.linear_num_key_heads * cfg.linear_key_head_dim;
+    let val_dim = cfg.linear_num_value_heads * cfg.linear_value_head_dim;
+    let conv_dim = key_dim * 2 + val_dim;
+    let p = format!("{layer_prefix}.linear_attn");
+
+    Ok(GatedDeltaNetWeights {
+        in_proj_qkv: store.bf16_tensor(&format!("{p}.in_proj_qkv.weight"), &[conv_dim, cfg.hidden_size])?,
+        in_proj_z: store.bf16_tensor(&format!("{p}.in_proj_z.weight"), &[val_dim, cfg.hidden_size])?,
+        in_proj_b: store.bf16_tensor(&format!("{p}.in_proj_b.weight"), &[cfg.linear_num_value_heads, cfg.hidden_size])?,
+        in_proj_a: store.bf16_tensor(&format!("{p}.in_proj_a.weight"), &[cfg.linear_num_value_heads, cfg.hidden_size])?,
+        conv1d: store
+            .bf16_tensor(&format!("{p}.conv1d.weight"), &[conv_dim, 1, cfg.linear_conv_kernel_dim])?
+            .to_f32_vec(),
+        a_log: store.bf16_tensor(&format!("{p}.A_log"), &[cfg.linear_num_value_heads])?.to_f32_vec(),
+        dt_bias: store.bf16_tensor(&format!("{p}.dt_bias"), &[cfg.linear_num_value_heads])?.to_f32_vec(),
+        norm: store.bf16_tensor(&format!("{p}.norm.weight"), &[cfg.linear_value_head_dim])?.to_f32_vec(),
+        out_proj: store.bf16_tensor(&format!("{p}.out_proj.weight"), &[cfg.hidden_size, val_dim])?,
+    })
+}
+
+fn load_qsa_weights(
+    store: &SafetensorsStore,
+    layer_prefix: &str,
+    cfg: &Qwen4Config,
+) -> Result<QsaWeights, InferError> {
+    let p = format!("{layer_prefix}.self_attn");
+    let q_out = cfg.num_attention_heads * cfg.head_dim * 2;
+    let kv_out = cfg.num_key_value_heads * cfg.head_dim;
+    let o_in = cfg.num_attention_heads * cfg.head_dim;
+    let i_qk_out = (cfg.indexer_n_heads + cfg.indexer_kv_heads) * cfg.indexer_head_dim;
+
+    Ok(QsaWeights {
+        q_proj: store.bf16_tensor(&format!("{p}.q_proj.weight"), &[q_out, cfg.hidden_size])?,
+        k_proj: store.bf16_tensor(&format!("{p}.k_proj.weight"), &[kv_out, cfg.hidden_size])?,
+        v_proj: store.bf16_tensor(&format!("{p}.v_proj.weight"), &[kv_out, cfg.hidden_size])?,
+        o_proj: store.bf16_tensor(&format!("{p}.o_proj.weight"), &[cfg.hidden_size, o_in])?,
+        q_norm: store.bf16_tensor(&format!("{p}.q_norm.weight"), &[cfg.head_dim])?.to_f32_vec(),
+        k_norm: store.bf16_tensor(&format!("{p}.k_norm.weight"), &[cfg.head_dim])?.to_f32_vec(),
+        index_qk_proj: store.bf16_tensor(
+            &format!("{p}.indexer.index_qk_proj.weight"),
+            &[i_qk_out, cfg.hidden_size],
+        )?,
+        index_q_norm: store
+            .bf16_tensor(&format!("{p}.indexer.q_layernorm.weight"), &[cfg.indexer_head_dim])?
+            .to_f32_vec(),
+        index_k_norm: store
+            .bf16_tensor(&format!("{p}.indexer.k_layernorm.weight"), &[cfg.indexer_head_dim])?
+            .to_f32_vec(),
+    })
+}
+
+fn load_moe_weights(
+    store: &SafetensorsStore,
+    layer_prefix: &str,
+    cfg: &Qwen4Config,
+) -> Result<MoeWeights, InferError> {
+    let p = format!("{layer_prefix}.mlp");
+    let h = cfg.hidden_size;
+    let e = cfg.num_experts;
+    let i_moe = cfg.moe_intermediate_size;
+    let i_sh = cfg.shared_expert_intermediate_size;
+
+    Ok(MoeWeights {
+        gate: store.bf16_tensor(&format!("{p}.gate.weight"), &[e, h])?,
+        experts_gate_up: store.bf16_tensor(&format!("{p}.experts.gate_up_proj"), &[e, 2 * i_moe, h])?,
+        experts_down: store.bf16_tensor(&format!("{p}.experts.down_proj"), &[e, h, i_moe])?,
+        shared_gate: store.bf16_tensor(&format!("{p}.shared_expert.gate_proj.weight"), &[i_sh, h])?,
+        shared_up: store.bf16_tensor(&format!("{p}.shared_expert.up_proj.weight"), &[i_sh, h])?,
+        shared_down: store.bf16_tensor(&format!("{p}.shared_expert.down_proj.weight"), &[h, i_sh])?,
+        shared_expert_gate: store.bf16_tensor(&format!("{p}.shared_expert_gate.weight"), &[1, h])?,
+    })
+}
+
+impl Qwen4Model {
+    /// Load Qwen4-MoE configuration and memory-mapped BF16 weights from a snapshot directory.
+    pub fn load(snapshot_dir: &Path) -> Result<Self, InferError> {
+        let config = Qwen4Config::from_dir(snapshot_dir)?;
+        let gen_config = GenerationConfig::from_dir(snapshot_dir, &config)?;
+        let store = SafetensorsStore::open(snapshot_dir, |name| {
+            name == "lm_head.weight" || name.starts_with("model.language_model.")
+        })?;
+
+        let embed_tokens = store.bf16_tensor(
+            "model.language_model.embed_tokens.weight",
+            &[config.vocab_size, config.hidden_size],
+        )?;
+        let lm_head = store.bf16_tensor("lm_head.weight", &[config.vocab_size, config.hidden_size])?;
+        let final_hc = load_hc_weights(
+            &store,
+            "model.language_model.hyper_connection_mixer",
+            &config,
+            false,
+        )?;
+
+        let mut layers = Vec::with_capacity(config.num_hidden_layers);
+        for l_idx in 0..config.num_hidden_layers {
+            let prefix = format!("model.language_model.layers.{l_idx}");
+            let ple = if config.has_ple(l_idx) {
+                Some(load_ple_weights(&store, &prefix, &config)?)
+            } else {
+                None
+            };
+            let attn_hc = load_hc_weights(&store, &format!("{prefix}.attn_hyper_connection"), &config, true)?;
+            let attn = match config.layer_types[l_idx] {
+                LayerType::LinearAttention => LayerAttn::Linear(load_gdn_weights(&store, &prefix, &config)?),
+                LayerType::FullAttention => LayerAttn::Full(load_qsa_weights(&store, &prefix, &config)?),
+            };
+            let mlp_hc = load_hc_weights(&store, &format!("{prefix}.mlp_hyper_connection"), &config, true)?;
+            let mlp = load_moe_weights(&store, &prefix, &config)?;
+            layers.push(DecoderLayerWeights {
+                ple,
+                attn_hc,
+                attn,
+                mlp_hc,
+                mlp,
+            });
+        }
+
+        let rope_inv_freq = compute_rope_inv_freq(config.rotary_dim(), config.rope_theta);
+
+        Ok(Self {
+            config,
+            gen_config,
+            embed_tokens,
+            layers,
+            final_hc,
+            lm_head,
+            rope_inv_freq,
+        })
+    }
+
+    /// Allocate a fresh incremental decode cache and scratch buffers for this model.
+    pub fn new_cache(&self) -> DecodeCache {
+        let cfg = &self.config;
+        let hc_hidden = cfg.hc_count * cfg.hidden_size;
+        let gdn_key_dim = cfg.linear_num_key_heads * cfg.linear_key_head_dim;
+        let gdn_val_dim = cfg.linear_num_value_heads * cfg.linear_value_head_dim;
+        let gdn_conv_dim = gdn_key_dim * 2 + gdn_val_dim;
+        let rope_half = self.rope_inv_freq.len();
+
+        let ple_conv_state_len = (cfg.ple_conv_kernel_size - 1) * cfg.ngram_size;
+        let ple_states = self
+            .layers
+            .iter()
+            .map(|layer| {
+                layer.ple.as_ref().map(|_| PleState {
+                    hist: vec![cfg.eos_token_id; cfg.ngram_size - 1],
+                    hist_len: 0,
+                    conv_state: vec![0.0; hc_hidden * ple_conv_state_len],
+                })
+            })
+            .collect();
+
+        let gdn_state_len = cfg.linear_conv_kernel_dim - 1;
+        let gdn_rec_len = cfg.linear_num_value_heads * cfg.linear_key_head_dim * cfg.linear_value_head_dim;
+        let attn_states = cfg
+            .layer_types
+            .iter()
+            .map(|&lt| match lt {
+                LayerType::LinearAttention => AttnState::Linear {
+                    conv_state: vec![0.0; gdn_conv_dim * gdn_state_len],
+                    recurrent_state: vec![0.0; gdn_rec_len],
+                },
+                LayerType::FullAttention => AttnState::Full {
+                    k_cache: Vec::new(),
+                    v_cache: Vec::new(),
+                    compressed_k: Vec::new(),
+                    tail_k: vec![0.0; cfg.indexer_compress_ratio * cfg.indexer_head_dim],
+                    tail_len: 0,
+                    tail_start_pos: 0,
+                },
+            })
+            .collect();
+
+        DecodeCache {
+            pos: 0,
+            ple_states,
+            attn_states,
+            scratch: Scratch {
+                h_buf: vec![0.0; hc_hidden],
+                h_next_buf: vec![0.0; hc_hidden],
+                hc_norm_buf: vec![0.0; hc_hidden],
+                hc_down_buf: vec![0.0; cfg.hc_lowrank],
+                hc_up_buf: vec![0.0; hc_hidden],
+                hc_inject_buf: vec![0.0; cfg.hc_count],
+                mixed_buf: vec![0.0; cfg.hidden_size],
+                sub_out_buf: vec![0.0; cfg.hidden_size],
+                cos_buf: vec![0.0; rope_half],
+                sin_buf: vec![0.0; rope_half],
+                cos_g_buf: vec![0.0; rope_half],
+                sin_g_buf: vec![0.0; rope_half],
+                ple_emb_buf: vec![0.0; cfg.ple_embed_dim],
+                ple_key_raw_buf: vec![0.0; hc_hidden],
+                ple_key_norm_buf: vec![0.0; hc_hidden],
+                ple_query_norm_buf: vec![0.0; hc_hidden],
+                ple_val_buf: vec![0.0; cfg.hidden_size],
+                ple_gated_buf: vec![0.0; hc_hidden],
+                ple_conv_in_buf: vec![0.0; hc_hidden],
+                ple_conv_out_buf: vec![0.0; hc_hidden],
+                gdn_qkv_buf: vec![0.0; gdn_conv_dim],
+                gdn_z_buf: vec![0.0; gdn_val_dim],
+                gdn_b_buf: vec![0.0; cfg.linear_num_value_heads],
+                gdn_a_buf: vec![0.0; cfg.linear_num_value_heads],
+                gdn_heads_out_buf: vec![0.0; gdn_val_dim],
+                qsa_qg_buf: vec![0.0; cfg.num_attention_heads * cfg.head_dim * 2],
+                qsa_q_buf: vec![0.0; cfg.num_attention_heads * cfg.head_dim],
+                qsa_gate_buf: vec![0.0; cfg.num_attention_heads * cfg.head_dim],
+                qsa_k_buf: vec![0.0; cfg.num_key_value_heads * cfg.head_dim],
+                qsa_v_buf: vec![0.0; cfg.num_key_value_heads * cfg.head_dim],
+                qsa_iqk_buf: vec![0.0; (cfg.indexer_n_heads + cfg.indexer_kv_heads) * cfg.indexer_head_dim],
+                qsa_iq_buf: vec![0.0; cfg.indexer_n_heads * cfg.indexer_head_dim],
+                qsa_k_mean_buf: vec![0.0; cfg.indexer_head_dim],
+                qsa_k_comp_buf: vec![0.0; cfg.indexer_head_dim],
+                qsa_scores_buf: Vec::new(),
+                qsa_sel_pos_buf: Vec::new(),
+                qsa_attn_scores_buf: Vec::new(),
+                qsa_attn_out_buf: vec![0.0; cfg.num_attention_heads * cfg.head_dim],
+                moe_router_buf: vec![0.0; cfg.num_experts],
+                moe_topk_buf: Vec::with_capacity(cfg.num_experts_per_tok),
+                moe_sh_gate_buf: vec![0.0; cfg.shared_expert_intermediate_size],
+                moe_sh_up_buf: vec![0.0; cfg.shared_expert_intermediate_size],
+                moe_sh_out_buf: vec![0.0; cfg.hidden_size],
+                moe_exp_gu_buf: vec![0.0; 2 * cfg.moe_intermediate_size],
+                moe_exp_out_buf: vec![0.0; cfg.hidden_size],
+            },
+        }
+    }
+
+    /// Run a single-token decode step returning the final unprojected hidden state `[hidden_size]`.
+    pub fn forward_hidden(&self, cache: &mut DecodeCache, token_id: u32) -> Vec<f32> {
+        self.forward_hidden_traced(cache, token_id, |_, _| {})
+    }
+
+    /// Run a single-token decode step invoking `on_layer(layer_idx, h_hyper)` after each layer.
+    pub fn forward_hidden_traced(
+        &self,
+        cache: &mut DecodeCache,
+        token_id: u32,
+        mut on_layer: impl FnMut(usize, &[f32]),
+    ) -> Vec<f32> {
+        let cfg = &self.config;
+        let hidden = cfg.hidden_size;
+        assert!((token_id as usize) < cfg.vocab_size, "token_id {token_id} out of vocab");
+
+        let s = &mut cache.scratch;
+        let emb_row = self.embed_tokens.row_bytes(token_id as usize, hidden);
+        decode_bf16_slice(emb_row, &mut s.mixed_buf);
+        for c in 0..cfg.hc_count {
+            s.h_buf[c * hidden..(c + 1) * hidden].copy_from_slice(&s.mixed_buf);
+        }
+
+        compute_rope_cos_sin(cache.pos, &self.rope_inv_freq, &mut s.cos_buf, &mut s.sin_buf);
+
+        for (l_idx, layer) in self.layers.iter().enumerate() {
+            if let Some(ple) = &layer.ple {
+                let ple_state = cache.ple_states[l_idx].as_mut().unwrap();
+                step_ple(cfg, ple, ple_state, token_id, s);
+            }
+
+            hc_mix_only(
+                cfg,
+                &layer.attn_hc,
+                &s.h_buf,
+                &mut s.hc_norm_buf,
+                &mut s.hc_down_buf,
+                &mut s.hc_up_buf,
+                &mut s.mixed_buf,
+                Some(&mut s.hc_inject_buf),
+            );
+
+            match (&layer.attn, &mut cache.attn_states[l_idx]) {
+                (LayerAttn::Linear(gdn), AttnState::Linear { conv_state, recurrent_state }) => {
+                    step_gdn(cfg, gdn, conv_state, recurrent_state, s);
+                }
+                (LayerAttn::Full(qsa), state @ AttnState::Full { .. }) => {
+                    step_qsa(cfg, &self.rope_inv_freq, qsa, cache.pos, state, s);
+                }
+                _ => unreachable!("layer type mismatch between model and cache"),
+            }
+
+            hc_inject(&s.h_buf, &s.sub_out_buf, &s.hc_inject_buf, &mut s.h_next_buf, cfg);
+            std::mem::swap(&mut s.h_buf, &mut s.h_next_buf);
+
+            hc_mix_only(
+                cfg,
+                &layer.mlp_hc,
+                &s.h_buf,
+                &mut s.hc_norm_buf,
+                &mut s.hc_down_buf,
+                &mut s.hc_up_buf,
+                &mut s.mixed_buf,
+                Some(&mut s.hc_inject_buf),
+            );
+
+            step_moe(cfg, &layer.mlp, s);
+
+            hc_inject(&s.h_buf, &s.sub_out_buf, &s.hc_inject_buf, &mut s.h_next_buf, cfg);
+            std::mem::swap(&mut s.h_buf, &mut s.h_next_buf);
+
+            on_layer(l_idx, &s.h_buf);
+        }
+
+        cache.pos += 1;
+
+        hc_mix_only(
+            cfg,
+            &self.final_hc,
+            &s.h_buf,
+            &mut s.hc_norm_buf,
+            &mut s.hc_down_buf,
+            &mut s.hc_up_buf,
+            &mut s.mixed_buf,
+            None,
+        );
+        s.mixed_buf.clone()
+    }
+
+    /// Project a hidden state `[hidden_size]` through `lm_head` to vocabulary logits `[vocab_size]`.
+    pub fn logits(&self, hidden: &[f32]) -> Vec<f32> {
+        let mut logits = vec![0.0_f32; self.config.vocab_size];
+        matvec_bf16(&self.lm_head, hidden, &mut logits);
+        logits
+    }
+
+    /// Run a single-token forward pass and return vocabulary logits `[vocab_size]`.
+    pub fn forward_logits(&self, cache: &mut DecodeCache, token_id: u32) -> Vec<f32> {
+        let hidden = self.forward_hidden(cache, token_id);
+        self.logits(&hidden)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hc_mix_only(
+    cfg: &Qwen4Config,
+    hc: &HyperConnectionWeights,
+    hyper_input: &[f32],
+    norm_buf: &mut [f32],
+    down_buf: &mut [f32],
+    up_buf: &mut [f32],
+    mixed_out: &mut [f32],
+    inject_out: Option<&mut Vec<f32>>,
+) {
+    let hc_count = cfg.hc_count;
+    let hidden = cfg.hidden_size;
+    let inv_hc = 1.0 / (hc_count as f32);
+
+    rmsnorm_one_centered(hyper_input, &hc.hc_norm, Some(hidden), cfg.rms_norm_eps, norm_buf);
+    matvec_bf16(&hc.down, norm_buf, down_buf);
+    for v in down_buf.iter_mut() {
+        *v = silu(*v * inv_hc);
+    }
+    matvec_bf16(&hc.up, down_buf, up_buf);
+    for v in up_buf.iter_mut() {
+        *v = sigmoid(*v);
+    }
+
+    mixed_out.fill(0.0);
+    for c in 0..hc_count {
+        let off = c * hidden;
+        let u = &up_buf[off..off + hidden];
+        let x = &norm_buf[off..off + hidden];
+        for d in 0..hidden {
+            mixed_out[d] += u[d] * x[d];
+        }
+    }
+    for v in mixed_out.iter_mut() {
+        *v *= inv_hc;
+    }
+
+    if let (Some(inj_w), Some(inj_out)) = (&hc.inject, inject_out) {
+        matvec_bf16(inj_w, norm_buf, inj_out);
+        for v in inj_out.iter_mut() {
+            *v = 2.0 * sigmoid(*v * inv_hc);
+        }
+    }
+}
+
+fn hc_inject(
+    hyper_input: &[f32],
+    sub_out: &[f32],
+    inject_w: &[f32],
+    out: &mut [f32],
+    cfg: &Qwen4Config,
+) {
+    let hidden = cfg.hidden_size;
+    for (c, &w) in inject_w.iter().enumerate().take(cfg.hc_count) {
+        let off = c * hidden;
+        for d in 0..hidden {
+            out[off + d] = hyper_input[off + d] + sub_out[d] * w;
+        }
+    }
+}
+
+fn step_ple(
+    cfg: &Qwen4Config,
+    ple: &PleWeights,
+    state: &mut PleState,
+    token_id: u32,
+    s: &mut Scratch,
+) {
+    let eos = cfg.eos_token_id;
+    let ctx_len = cfg.ngram_size - 1;
+    let mut shifted = [0_i64; 8];
+    assert!(cfg.ngram_size <= shifted.len());
+    shifted[0] = token_id as i64;
+    for k in 1..cfg.ngram_size {
+        shifted[k] = if k <= state.hist_len {
+            state.hist[state.hist_len - k] as i64
+        } else {
+            eos as i64
+        };
+    }
+
+    if token_id == eos {
+        state.hist_len = 0;
+    } else if state.hist_len < ctx_len {
+        state.hist[state.hist_len] = token_id;
+        state.hist_len += 1;
+    } else {
+        state.hist.copy_within(1..ctx_len, 0);
+        state.hist[ctx_len - 1] = token_id;
+    }
+
+    for ngram in 2..=cfg.ngram_size {
+        let mut mixed = shifted[0].wrapping_mul(ple.layer_multipliers[0]);
+        for pos in 1..ngram {
+            mixed ^= shifted[pos].wrapping_mul(ple.layer_multipliers[pos]);
+        }
+        let start_h = (ngram - 2) * cfg.heads_per_ngram;
+        let end_h = start_h + cfg.heads_per_ngram;
+        for h_idx in start_h..end_h {
+            let vocab = ple.ngram_heads_vocab_sizes[h_idx];
+            let offset = ple.ngram_heads_offsets[h_idx];
+            let row = (offset + mixed.rem_euclid(vocab)) as usize;
+            let shard_idx = row / ple.rows_per_shard;
+            let local_row = row % ple.rows_per_shard;
+            let row_bytes = ple.ngram_shards[shard_idx].row_bytes(local_row, ple.head_dim);
+            let dst = &mut s.ple_emb_buf[h_idx * ple.head_dim..(h_idx + 1) * ple.head_dim];
+            decode_bf16_slice(row_bytes, dst);
+        }
+    }
+
+    let hidden = cfg.hidden_size;
+    let hc_count = cfg.hc_count;
+    let hc_hidden = hc_count * hidden;
+    let inv_sqrt_hidden = (hidden as f32).sqrt().recip();
+
+    matvec_bf16(&ple.key_proj, &s.ple_emb_buf, &mut s.ple_key_raw_buf);
+    rmsnorm_one_centered(
+        &s.ple_key_raw_buf,
+        &ple.norm_key,
+        Some(hidden),
+        cfg.rms_norm_eps,
+        &mut s.ple_key_norm_buf,
+    );
+    matvec_bf16(&ple.value_proj, &s.ple_emb_buf, &mut s.ple_val_buf);
+    rmsnorm_one_centered(
+        &s.h_buf,
+        &ple.norm_query,
+        Some(hidden),
+        cfg.rms_norm_eps,
+        &mut s.ple_query_norm_buf,
+    );
+
+    for c in 0..hc_count {
+        let off = c * hidden;
+        let k_c = &s.ple_key_norm_buf[off..off + hidden];
+        let q_c = &s.ple_query_norm_buf[off..off + hidden];
+        let raw_gate: f32 = k_c.iter().zip(q_c).map(|(&kv, &qv)| kv * qv).sum::<f32>() * inv_sqrt_hidden;
+        let sign = if raw_gate > 0.0 {
+            1.0_f32
+        } else if raw_gate < 0.0 {
+            -1.0_f32
+        } else {
+            0.0_f32
+        };
+        let shaped_gate = sigmoid(raw_gate.abs().max(1e-6).sqrt() * sign);
+        for d in 0..hidden {
+            s.ple_gated_buf[off + d] = shaped_gate * s.ple_val_buf[d];
+        }
+    }
+
+    rmsnorm_one_centered(
+        &s.ple_gated_buf,
+        &ple.norm_conv,
+        Some(hidden),
+        cfg.rms_norm_eps,
+        &mut s.ple_conv_in_buf,
+    );
+
+    let k_size = cfg.ple_conv_kernel_size;
+    let dilation = cfg.ngram_size;
+    let state_len = (k_size - 1) * dilation;
+    for ch in 0..hc_hidden {
+        let w = &ple.conv1d[ch * k_size..(ch + 1) * k_size];
+        let st = &mut state.conv_state[ch * state_len..(ch + 1) * state_len];
+        let x_cur = s.ple_conv_in_buf[ch];
+        let mut acc = w[k_size - 1] * x_cur;
+        for j in 0..(k_size - 1) {
+            acc += w[j] * st[j * dilation];
+        }
+        s.ple_conv_out_buf[ch] = silu(acc);
+        st.copy_within(1..state_len, 0);
+        st[state_len - 1] = x_cur;
+    }
+
+    for i in 0..hc_hidden {
+        s.h_buf[i] += s.ple_gated_buf[i] + s.ple_conv_out_buf[i];
+    }
+}
+
+fn step_gdn(
+    cfg: &Qwen4Config,
+    gdn: &GatedDeltaNetWeights,
+    conv_state: &mut [f32],
+    recurrent_state: &mut [f32],
+    s: &mut Scratch,
+) {
+    let x = &s.mixed_buf;
+    matvec_bf16(&gdn.in_proj_qkv, x, &mut s.gdn_qkv_buf);
+    matvec_bf16(&gdn.in_proj_z, x, &mut s.gdn_z_buf);
+    matvec_bf16(&gdn.in_proj_b, x, &mut s.gdn_b_buf);
+    matvec_bf16(&gdn.in_proj_a, x, &mut s.gdn_a_buf);
+
+    let key_dim = cfg.linear_num_key_heads * cfg.linear_key_head_dim;
+    let val_dim = cfg.linear_num_value_heads * cfg.linear_value_head_dim;
+    let conv_dim = key_dim * 2 + val_dim;
+    let k_size = cfg.linear_conv_kernel_dim;
+    let state_len = k_size - 1;
+
+    for ch in 0..conv_dim {
+        let w = &gdn.conv1d[ch * k_size..(ch + 1) * k_size];
+        let st = &mut conv_state[ch * state_len..(ch + 1) * state_len];
+        let x_cur = s.gdn_qkv_buf[ch];
+        let mut acc = w[k_size - 1] * x_cur;
+        for j in 0..state_len {
+            acc += w[j] * st[j];
+        }
+        st.copy_within(1..state_len, 0);
+        st[state_len - 1] = x_cur;
+        s.gdn_qkv_buf[ch] = silu(acc);
+    }
+
+    let (q_all, rest) = s.gdn_qkv_buf.split_at_mut(key_dim);
+    let (k_all, v_all) = rest.split_at_mut(key_dim);
+    let k_head_dim = cfg.linear_key_head_dim;
+    let v_head_dim = cfg.linear_value_head_dim;
+    let q_scale = (k_head_dim as f32).sqrt().recip();
+
+    for kh in 0..cfg.linear_num_key_heads {
+        let qh = &mut q_all[kh * k_head_dim..(kh + 1) * k_head_dim];
+        l2norm_in_place(qh, 1e-6);
+        for v in qh.iter_mut() {
+            *v *= q_scale;
+        }
+        let kh_vec = &mut k_all[kh * k_head_dim..(kh + 1) * k_head_dim];
+        l2norm_in_place(kh_vec, 1e-6);
+    }
+
+    let v_per_k = cfg.linear_num_value_heads / cfg.linear_num_key_heads;
+    let gdn_b = &s.gdn_b_buf;
+    let gdn_a = &s.gdn_a_buf;
+    let gdn_z = &s.gdn_z_buf;
+    let eps = cfg.rms_norm_eps;
+    let gate_act = cfg.output_gate_act;
+
+    recurrent_state
+        .par_chunks_mut(k_head_dim * v_head_dim)
+        .zip(s.gdn_heads_out_buf.par_chunks_mut(v_head_dim))
+        .enumerate()
+        .for_each(|(vh, (s_mat, out_head))| {
+            let kh = vh / v_per_k;
+            let q_vec = &q_all[kh * k_head_dim..(kh + 1) * k_head_dim];
+            let k_vec = &k_all[kh * k_head_dim..(kh + 1) * k_head_dim];
+            let v_vec = &v_all[vh * v_head_dim..(vh + 1) * v_head_dim];
+
+            let beta = sigmoid(gdn_b[vh]);
+            let decay = (-gdn.a_log[vh].exp() * softplus(gdn_a[vh] + gdn.dt_bias[vh])).exp();
+
+            let mut kv_mem = [0.0_f32; 256];
+            let kv_mem = &mut kv_mem[..v_head_dim];
+
+            for k_i in 0..k_head_dim {
+                let row = &mut s_mat[k_i * v_head_dim..(k_i + 1) * v_head_dim];
+                let k_val = k_vec[k_i];
+                for v_j in 0..v_head_dim {
+                    let decayed = row[v_j] * decay;
+                    row[v_j] = decayed;
+                    kv_mem[v_j] += decayed * k_val;
+                }
+            }
+
+            let mut delta = [0.0_f32; 256];
+            let delta = &mut delta[..v_head_dim];
+            for v_j in 0..v_head_dim {
+                delta[v_j] = (v_vec[v_j] - kv_mem[v_j]) * beta;
+            }
+
+            out_head.fill(0.0);
+            for k_i in 0..k_head_dim {
+                let row = &mut s_mat[k_i * v_head_dim..(k_i + 1) * v_head_dim];
+                let k_val = k_vec[k_i];
+                let q_val = q_vec[k_i];
+                for v_j in 0..v_head_dim {
+                    let updated = row[v_j] + k_val * delta[v_j];
+                    row[v_j] = updated;
+                    out_head[v_j] += updated * q_val;
+                }
+            }
+
+            rmsnorm_gated_in_place(
+                out_head,
+                &gdn_z[vh * v_head_dim..(vh + 1) * v_head_dim],
+                &gdn.norm,
+                eps,
+                gate_act,
+            );
+        });
+
+    matvec_bf16(&gdn.out_proj, &s.gdn_heads_out_buf, &mut s.sub_out_buf);
+}
+
+fn step_qsa(
+    cfg: &Qwen4Config,
+    rope_inv_freq: &[f32],
+    qsa: &QsaWeights,
+    pos: usize,
+    state: &mut AttnState,
+    s: &mut Scratch,
+) {
+    let AttnState::Full {
+        k_cache,
+        v_cache,
+        compressed_k,
+        tail_k,
+        tail_len,
+        tail_start_pos,
+    } = state
+    else {
+        unreachable!();
+    };
+
+    let x = &s.mixed_buf;
+    let hd = cfg.head_dim;
+    let n_q = cfg.num_attention_heads;
+    let n_kv = cfg.num_key_value_heads;
+    let eps = cfg.rms_norm_eps;
+
+    matvec_bf16(&qsa.q_proj, x, &mut s.qsa_qg_buf);
+    matvec_bf16(&qsa.k_proj, x, &mut s.qsa_k_buf);
+    matvec_bf16(&qsa.v_proj, x, &mut s.qsa_v_buf);
+
+    for h in 0..n_q {
+        let qg_off = h * hd * 2;
+        let q_dst = &mut s.qsa_q_buf[h * hd..(h + 1) * hd];
+        rmsnorm_one_centered(&s.qsa_qg_buf[qg_off..qg_off + hd], &qsa.q_norm, None, eps, q_dst);
+        apply_partial_rope_in_place(q_dst, &s.cos_buf, &s.sin_buf);
+        s.qsa_gate_buf[h * hd..(h + 1) * hd]
+            .copy_from_slice(&s.qsa_qg_buf[qg_off + hd..qg_off + hd * 2]);
+    }
+
+    let k_stride = n_kv * hd;
+    let k_write_start = k_cache.len();
+    k_cache.resize(k_write_start + k_stride, 0.0);
+    for kh in 0..n_kv {
+        let k_dst = &mut k_cache[k_write_start + kh * hd..k_write_start + (kh + 1) * hd];
+        rmsnorm_one_centered(&s.qsa_k_buf[kh * hd..(kh + 1) * hd], &qsa.k_norm, None, eps, k_dst);
+        apply_partial_rope_in_place(k_dst, &s.cos_buf, &s.sin_buf);
+    }
+    v_cache.extend_from_slice(&s.qsa_v_buf);
+
+    let kv_len = pos + 1;
+    let i_hd = cfg.indexer_head_dim;
+    let i_nq = cfg.indexer_n_heads;
+    let compress_ratio = cfg.indexer_compress_ratio;
+
+    matvec_bf16(&qsa.index_qk_proj, x, &mut s.qsa_iqk_buf);
+    for h in 0..i_nq {
+        let iq_dst = &mut s.qsa_iq_buf[h * i_hd..(h + 1) * i_hd];
+        rmsnorm_one_centered(&s.qsa_iqk_buf[h * i_hd..(h + 1) * i_hd], &qsa.index_q_norm, None, eps, iq_dst);
+        apply_partial_rope_in_place(iq_dst, &s.cos_buf, &s.sin_buf);
+    }
+    let ik = &s.qsa_iqk_buf[i_nq * i_hd..(i_nq + 1) * i_hd];
+
+    if *tail_len == 0 {
+        *tail_start_pos = pos;
+    }
+    tail_k[*tail_len * i_hd..(*tail_len + 1) * i_hd].copy_from_slice(ik);
+    *tail_len += 1;
+
+    if *tail_len == compress_ratio {
+        s.qsa_k_mean_buf.fill(0.0);
+        for r in 0..compress_ratio {
+            let src = &tail_k[r * i_hd..(r + 1) * i_hd];
+            for d in 0..i_hd {
+                s.qsa_k_mean_buf[d] += src[d];
+            }
+        }
+        let inv_r = 1.0 / (compress_ratio as f32);
+        for v in s.qsa_k_mean_buf.iter_mut().take(i_hd) {
+            *v *= inv_r;
+        }
+        rmsnorm_one_centered(&s.qsa_k_mean_buf, &qsa.index_k_norm, None, eps, &mut s.qsa_k_comp_buf);
+        compute_rope_cos_sin(*tail_start_pos, rope_inv_freq, &mut s.cos_g_buf, &mut s.sin_g_buf);
+        apply_partial_rope_in_place(&mut s.qsa_k_comp_buf, &s.cos_g_buf, &s.sin_g_buf);
+        compressed_k.extend_from_slice(&s.qsa_k_comp_buf);
+        *tail_len = 0;
+    }
+
+    let complete_groups = kv_len / compress_ratio;
+    let group_budget = cfg.indexer_budget / compress_ratio;
+    s.qsa_sel_pos_buf.clear();
+    if complete_groups <= group_budget {
+        s.qsa_sel_pos_buf.extend(0..kv_len);
+    } else {
+        let inv_sqrt_ihd = (i_hd as f32).sqrt().recip();
+        s.qsa_scores_buf.clear();
+        for g in 0..complete_groups {
+            let gk = &compressed_k[g * i_hd..(g + 1) * i_hd];
+            let mut sum = 0.0_f32;
+            for h in 0..i_nq {
+                let iq_h = &s.qsa_iq_buf[h * i_hd..(h + 1) * i_hd];
+                let dot: f32 = iq_h.iter().zip(gk).map(|(&qv, &kv)| qv * kv).sum();
+                sum += dot.max(0.0);
+            }
+            s.qsa_scores_buf.push((sum * inv_sqrt_ihd, g));
+        }
+        s.qsa_scores_buf
+            .sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        for &(_, g) in s.qsa_scores_buf.iter().take(group_budget) {
+            let base = g * compress_ratio;
+            s.qsa_sel_pos_buf.extend(base..base + compress_ratio);
+        }
+        s.qsa_sel_pos_buf.extend(complete_groups * compress_ratio..kv_len);
+    }
+
+    let scale = (hd as f32).sqrt().recip();
+    let kv_groups = n_q / n_kv;
+    let sel = &s.qsa_sel_pos_buf;
+    s.qsa_attn_scores_buf.resize(sel.len(), 0.0);
+
+    for qh in 0..n_q {
+        let kvh = qh / kv_groups;
+        let q_vec = &s.qsa_q_buf[qh * hd..(qh + 1) * hd];
+        let g_vec = &s.qsa_gate_buf[qh * hd..(qh + 1) * hd];
+        for (idx, &t) in sel.iter().enumerate() {
+            let k_vec = &k_cache[t * k_stride + kvh * hd..t * k_stride + (kvh + 1) * hd];
+            let dot: f32 = q_vec.iter().zip(k_vec).map(|(&qv, &kv)| qv * kv).sum();
+            s.qsa_attn_scores_buf[idx] = dot * scale;
+        }
+        softmax_in_place(&mut s.qsa_attn_scores_buf);
+
+        let out_h = &mut s.qsa_attn_out_buf[qh * hd..(qh + 1) * hd];
+        out_h.fill(0.0);
+        for (&w, &t) in s.qsa_attn_scores_buf.iter().zip(sel.iter()) {
+            let v_vec = &v_cache[t * k_stride + kvh * hd..t * k_stride + (kvh + 1) * hd];
+            for d in 0..hd {
+                out_h[d] += w * v_vec[d];
+            }
+        }
+        for d in 0..hd {
+            out_h[d] *= sigmoid(g_vec[d]);
+        }
+    }
+
+    matvec_bf16(&qsa.o_proj, &s.qsa_attn_out_buf, &mut s.sub_out_buf);
+}
+
+fn step_moe(cfg: &Qwen4Config, moe: &MoeWeights, s: &mut Scratch) {
+    let x = &s.mixed_buf;
+    let h = cfg.hidden_size;
+    let i_sh = cfg.shared_expert_intermediate_size;
+    let i_moe = cfg.moe_intermediate_size;
+
+    matvec_bf16(&moe.shared_gate, x, &mut s.moe_sh_gate_buf);
+    matvec_bf16(&moe.shared_up, x, &mut s.moe_sh_up_buf);
+    for i in 0..i_sh {
+        s.moe_sh_gate_buf[i] = silu(s.moe_sh_gate_buf[i]) * s.moe_sh_up_buf[i];
+    }
+    matvec_bf16(&moe.shared_down, &s.moe_sh_gate_buf, &mut s.moe_sh_out_buf);
+    let sh_scale = sigmoid(dot_bf16_f32(moe.shared_expert_gate.bytes(), x));
+    for d in 0..h {
+        s.sub_out_buf[d] = s.moe_sh_out_buf[d] * sh_scale;
+    }
+
+    matvec_bf16(&moe.gate, x, &mut s.moe_router_buf);
+    softmax_in_place(&mut s.moe_router_buf);
+
+    s.moe_topk_buf.clear();
+    for (idx, &prob) in s.moe_router_buf.iter().enumerate() {
+        if s.moe_topk_buf.len() < cfg.num_experts_per_tok {
+            s.moe_topk_buf.push((idx, prob));
+            if s.moe_topk_buf.len() == cfg.num_experts_per_tok {
+                s.moe_topk_buf
+                    .sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            }
+        } else if let Some(&last) = s.moe_topk_buf.last()
+            && (prob > last.1 || (prob == last.1 && idx < last.0))
+        {
+            s.moe_topk_buf[cfg.num_experts_per_tok - 1] = (idx, prob);
+            s.moe_topk_buf
+                .sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        }
+    }
+
+    if cfg.norm_topk_prob {
+        let sum: f32 = s.moe_topk_buf.iter().map(|&(_, w)| w).sum();
+        let inv = sum.recip();
+        for &mut (_, ref mut w) in &mut s.moe_topk_buf {
+            *w *= inv;
+        }
+    }
+
+    for &(exp_idx, weight) in &s.moe_topk_buf {
+        let gu_bytes = moe
+            .experts_gate_up
+            .slice_bytes(exp_idx * 2 * i_moe * h, 2 * i_moe * h);
+        matvec_bf16_bytes(gu_bytes, 2 * i_moe, h, x, &mut s.moe_exp_gu_buf);
+        for i in 0..i_moe {
+            s.moe_exp_gu_buf[i] = silu(s.moe_exp_gu_buf[i]) * s.moe_exp_gu_buf[i_moe + i];
+        }
+        let dn_bytes = moe.experts_down.slice_bytes(exp_idx * h * i_moe, h * i_moe);
+        matvec_bf16_bytes(dn_bytes, h, i_moe, &s.moe_exp_gu_buf[..i_moe], &mut s.moe_exp_out_buf);
+        for d in 0..h {
+            s.sub_out_buf[d] += weight * s.moe_exp_out_buf[d];
+        }
+    }
+}

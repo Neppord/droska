@@ -1,0 +1,405 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use droska_infer::generate::{SamplingConfig, generate};
+use droska_infer::model::Qwen4Model;
+use droska_infer::ops::f32_to_bf16;
+use droska_infer::tokenizer::Qwen4Tokenizer;
+use droska_infer::{DEFAULT_MODEL_REPO, resolve_hf_snapshot};
+
+fn b64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b0 = bytes[i] as u32;
+        let b1 = if i + 1 < bytes.len() { bytes[i + 1] as u32 } else { 0 };
+        let b2 = if i + 2 < bytes.len() { bytes[i + 2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if i + 1 < bytes.len() { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if i + 2 < bytes.len() { TABLE[(n & 63) as usize] as char } else { '=' });
+        i += 3;
+    }
+    out
+}
+
+fn make_temp_dir(label: &str) -> PathBuf {
+    let mut rnd = [0u8; 4];
+    getrandom::fill(&mut rnd).unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "droska_q4_synth_{label}_{}",
+        u32::from_le_bytes(rnd)
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+struct TensorBuilder {
+    tensors: BTreeMap<String, (&'static str, Vec<usize>, Vec<u8>)>,
+}
+
+impl TensorBuilder {
+    fn new() -> Self {
+        Self {
+            tensors: BTreeMap::new(),
+        }
+    }
+
+    fn add_bf16(&mut self, name: impl Into<String>, shape: Vec<usize>, seed: u64) {
+        let numel: usize = shape.iter().product();
+        let mut bytes = Vec::with_capacity(numel * 2);
+        let mut s = seed ^ 0x9E37_79B9_7F4A_7C15;
+        for _ in 0..numel {
+            s ^= s >> 12;
+            s ^= s << 25;
+            s ^= s >> 27;
+            let raw = s.wrapping_mul(0x2545_F491_4F6C_DD1D);
+            let f = (((raw & 0xFFFF) as f32) / 65535.0 - 0.5) * 0.25;
+            bytes.extend_from_slice(&f32_to_bf16(f).to_le_bytes());
+        }
+        self.tensors.insert(name.into(), ("BF16", shape, bytes));
+    }
+
+    fn add_i64(&mut self, name: impl Into<String>, data: &[i64]) {
+        let mut bytes = Vec::with_capacity(data.len() * 8);
+        for &v in data {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        self.tensors
+            .insert(name.into(), ("I64", vec![data.len()], bytes));
+    }
+
+    fn write(self, path: &Path) {
+        let mut header = serde_json::Map::new();
+        let mut offset = 0usize;
+        let mut blobs = Vec::new();
+        for (name, (dtype, shape, data)) in self.tensors {
+            let end = offset + data.len();
+            header.insert(
+                name,
+                serde_json::json!({
+                    "dtype": dtype,
+                    "shape": shape,
+                    "data_offsets": [offset, end],
+                }),
+            );
+            offset = end;
+            blobs.extend_from_slice(&data);
+        }
+        let mut hdr_bytes = serde_json::to_vec(&header).unwrap();
+        while !hdr_bytes.len().is_multiple_of(8) {
+            hdr_bytes.push(b' ');
+        }
+        let hlen = (hdr_bytes.len() as u64).to_le_bytes();
+        let mut file_bytes = Vec::with_capacity(8 + hdr_bytes.len() + blobs.len());
+        file_bytes.extend_from_slice(&hlen);
+        file_bytes.extend_from_slice(&hdr_bytes);
+        file_bytes.extend_from_slice(&blobs);
+        fs::write(path, file_bytes).unwrap();
+    }
+}
+
+fn build_synthetic_checkpoint(dir: &Path) {
+    let vocab = 32usize;
+    let hidden = 8usize;
+    let hc_count = 2usize;
+    let hc_hidden = hc_count * hidden;
+    let hc_lowrank = 4usize;
+    let n_layers = 4usize;
+
+    let l_conv_k = 4usize;
+    let l_nk = 2usize;
+    let l_nv = 4usize;
+    let l_dk = 4usize;
+    let l_dv = 4usize;
+    let conv_dim = l_nk * l_dk * 2 + l_nv * l_dv;
+    let val_dim = l_nv * l_dv;
+
+    let n_q = 4usize;
+    let n_kv = 2usize;
+    let hd = 8usize;
+    let i_nq = 2usize;
+    let i_kv = 1usize;
+    let i_hd = 4usize;
+    let i_budget = 8usize;
+    let i_comp = 4usize;
+
+    let n_exp = 4usize;
+    let k_exp = 2usize;
+    let i_moe = 6usize;
+    let i_sh = 6usize;
+
+    let cfg = serde_json::json!({
+        "architectures": ["Qwen4MoeForConditionalGeneration"],
+        "text_config": {
+            "vocab_size": vocab,
+            "hidden_size": hidden,
+            "num_hidden_layers": n_layers,
+            "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+            "rms_norm_eps": 1e-6,
+            "hc_count": hc_count,
+            "hc_lowrank": hc_lowrank,
+            "ple_layer_ids": [2],
+            "ple_embed_dim": 8,
+            "ple_conv_kernel_size": 4,
+            "ngram_size": 3,
+            "heads_per_ngram": 2,
+            "split_ngram_parts": 2,
+            "eos_token_id": 31,
+            "linear_conv_kernel_dim": l_conv_k,
+            "linear_key_head_dim": l_dk,
+            "linear_value_head_dim": l_dv,
+            "linear_num_key_heads": l_nk,
+            "linear_num_value_heads": l_nv,
+            "output_gate_type": "sigmoid",
+            "num_attention_heads": n_q,
+            "num_key_value_heads": n_kv,
+            "head_dim": hd,
+            "partial_rotary_factor": 0.5,
+            "rope_parameters": { "rope_theta": 10000.0, "partial_rotary_factor": 0.5 },
+            "indexer_n_heads": i_nq,
+            "indexer_kv_heads": i_kv,
+            "indexer_head_dim": i_hd,
+            "indexer_budget": i_budget,
+            "indexer_compress_ratio": i_comp,
+            "num_experts": n_exp,
+            "num_experts_per_tok": k_exp,
+            "moe_intermediate_size": i_moe,
+            "shared_expert_intermediate_size": i_sh,
+        }
+    });
+    fs::write(dir.join("config.json"), cfg.to_string()).unwrap();
+    fs::write(
+        dir.join("generation_config.json"),
+        serde_json::json!({ "eos_token_id": [30, 31] }).to_string(),
+    )
+    .unwrap();
+
+    let mut tb = TensorBuilder::new();
+    let mut seed = 1u64;
+    let mut next_seed = || {
+        seed += 1;
+        seed
+    };
+
+    tb.add_bf16("model.language_model.embed_tokens.weight", vec![vocab, hidden], next_seed());
+    tb.add_bf16("lm_head.weight", vec![vocab, hidden], next_seed());
+
+    // Final HC mixer
+    tb.add_bf16("model.language_model.hyper_connection_mixer.hc_norm.weight", vec![hc_hidden], next_seed());
+    tb.add_bf16("model.language_model.hyper_connection_mixer.input_mix_weight_down.weight", vec![hc_lowrank, hc_hidden], next_seed());
+    tb.add_bf16("model.language_model.hyper_connection_mixer.input_mix_weight_up.weight", vec![hc_hidden, hc_lowrank], next_seed());
+
+    for l in 0..n_layers {
+        let lp = format!("model.language_model.layers.{l}");
+        for hc in ["attn_hyper_connection", "mlp_hyper_connection"] {
+            tb.add_bf16(format!("{lp}.{hc}.hc_norm.weight"), vec![hc_hidden], next_seed());
+            tb.add_bf16(format!("{lp}.{hc}.input_mix_weight_down.weight"), vec![hc_lowrank, hc_hidden], next_seed());
+            tb.add_bf16(format!("{lp}.{hc}.input_mix_weight_up.weight"), vec![hc_hidden, hc_lowrank], next_seed());
+            tb.add_bf16(format!("{lp}.{hc}.block_inject_weight.weight"), vec![hc_count, hc_hidden], next_seed());
+        }
+
+        if l == 1 {
+            tb.add_bf16(format!("{lp}.ple.key_proj.weight"), vec![hc_hidden, 8], next_seed());
+            tb.add_bf16(format!("{lp}.ple.value_proj.weight"), vec![hidden, 8], next_seed());
+            tb.add_bf16(format!("{lp}.ple.norm_key.weight"), vec![hc_hidden], next_seed());
+            tb.add_bf16(format!("{lp}.ple.norm_query.weight"), vec![hc_hidden], next_seed());
+            tb.add_bf16(format!("{lp}.ple.norm_conv.weight"), vec![hc_hidden], next_seed());
+            tb.add_bf16(format!("{lp}.ple.conv1d.weight"), vec![hc_hidden, 1, 4], next_seed());
+            tb.add_i64(format!("{lp}.ple.ple_embedding.layer_multipliers"), &[101, 203, 307]);
+            let vocabs = [7_i64, 11, 13, 17];
+            let offsets = [0_i64, 7, 18, 31];
+            tb.add_i64(format!("{lp}.ple.ple_embedding.ngram_heads_vocab_sizes"), &vocabs);
+            tb.add_i64(format!("{lp}.ple.ple_embedding.ngram_heads_offsets"), &offsets);
+            // Total 48 rows split across 2 shards of [24, 2]
+            tb.add_bf16(format!("{lp}.ple.ple_embedding.ngram_embedding.shard_0.weight"), vec![24, 2], next_seed());
+            tb.add_bf16(format!("{lp}.ple.ple_embedding.ngram_embedding.shard_1.weight"), vec![24, 2], next_seed());
+        }
+
+        if l < 3 {
+            tb.add_bf16(format!("{lp}.linear_attn.in_proj_qkv.weight"), vec![conv_dim, hidden], next_seed());
+            tb.add_bf16(format!("{lp}.linear_attn.in_proj_z.weight"), vec![val_dim, hidden], next_seed());
+            tb.add_bf16(format!("{lp}.linear_attn.in_proj_b.weight"), vec![l_nv, hidden], next_seed());
+            tb.add_bf16(format!("{lp}.linear_attn.in_proj_a.weight"), vec![l_nv, hidden], next_seed());
+            tb.add_bf16(format!("{lp}.linear_attn.conv1d.weight"), vec![conv_dim, 1, l_conv_k], next_seed());
+            tb.add_bf16(format!("{lp}.linear_attn.A_log"), vec![l_nv], next_seed());
+            tb.add_bf16(format!("{lp}.linear_attn.dt_bias"), vec![l_nv], next_seed());
+            tb.add_bf16(format!("{lp}.linear_attn.norm.weight"), vec![l_dv], next_seed());
+            tb.add_bf16(format!("{lp}.linear_attn.out_proj.weight"), vec![hidden, val_dim], next_seed());
+        } else {
+            tb.add_bf16(format!("{lp}.self_attn.q_proj.weight"), vec![n_q * hd * 2, hidden], next_seed());
+            tb.add_bf16(format!("{lp}.self_attn.k_proj.weight"), vec![n_kv * hd, hidden], next_seed());
+            tb.add_bf16(format!("{lp}.self_attn.v_proj.weight"), vec![n_kv * hd, hidden], next_seed());
+            tb.add_bf16(format!("{lp}.self_attn.o_proj.weight"), vec![hidden, n_q * hd], next_seed());
+            tb.add_bf16(format!("{lp}.self_attn.q_norm.weight"), vec![hd], next_seed());
+            tb.add_bf16(format!("{lp}.self_attn.k_norm.weight"), vec![hd], next_seed());
+            tb.add_bf16(format!("{lp}.self_attn.indexer.index_qk_proj.weight"), vec![(i_nq + i_kv) * i_hd, hidden], next_seed());
+            tb.add_bf16(format!("{lp}.self_attn.indexer.q_layernorm.weight"), vec![i_hd], next_seed());
+            tb.add_bf16(format!("{lp}.self_attn.indexer.k_layernorm.weight"), vec![i_hd], next_seed());
+        }
+
+        tb.add_bf16(format!("{lp}.mlp.gate.weight"), vec![n_exp, hidden], next_seed());
+        tb.add_bf16(format!("{lp}.mlp.experts.gate_up_proj"), vec![n_exp, 2 * i_moe, hidden], next_seed());
+        tb.add_bf16(format!("{lp}.mlp.experts.down_proj"), vec![n_exp, hidden, i_moe], next_seed());
+        tb.add_bf16(format!("{lp}.mlp.shared_expert.gate_proj.weight"), vec![i_sh, hidden], next_seed());
+        tb.add_bf16(format!("{lp}.mlp.shared_expert.up_proj.weight"), vec![i_sh, hidden], next_seed());
+        tb.add_bf16(format!("{lp}.mlp.shared_expert.down_proj.weight"), vec![hidden, i_sh], next_seed());
+        tb.add_bf16(format!("{lp}.mlp.shared_expert_gate.weight"), vec![1, hidden], next_seed());
+    }
+
+    tb.write(&dir.join("model.safetensors"));
+}
+
+#[test]
+fn synthetic_qwen4_forward_and_qsa_budget_crossing() {
+    let dir = make_temp_dir("model");
+    build_synthetic_checkpoint(&dir);
+
+    let model = Qwen4Model::load(&dir).unwrap();
+    let mut cache_a = model.new_cache();
+    let mut cache_b = model.new_cache();
+
+    // Step across 12 tokens (including EOS=31 in the middle and crossing indexer_budget=8)
+    let prompt = [1u32, 5, 12, 31, 7, 9, 2, 18, 22, 4, 15, 29];
+    for &tok in &prompt {
+        let mut trace_a = Vec::new();
+        let mut trace_b = Vec::new();
+        let ha = model.forward_hidden_traced(&mut cache_a, tok, |l, h| {
+            assert_eq!(h.len(), 16);
+            assert!(h.iter().all(|v| v.is_finite()), "non-finite layer {l} state");
+            trace_a.push(h.to_vec());
+        });
+        let hb = model.forward_hidden_traced(&mut cache_b, tok, |_, h| {
+            trace_b.push(h.to_vec());
+        });
+        assert_eq!(ha, hb);
+        assert_eq!(trace_a, trace_b);
+
+        let logits = model.logits(&ha);
+        assert_eq!(logits.len(), 32);
+        assert!(logits.iter().all(|v| v.is_finite()));
+    }
+    assert_eq!(cache_a.seq_len(), 12);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn synthetic_qwen4_generate_and_utf8_streaming() {
+    let dir = make_temp_dir("gen");
+    build_synthetic_checkpoint(&dir);
+
+    // Build a 32-token BPE vocab where tokens 0..29 cover ASCII + UTF-8 bytes
+    let mut vocab_bytes: Vec<&[u8]> = vec![
+        b" ", b"a", b"b", b"c", b"d", b"e", b"f", b"g", b"h", b"i", b"j", b"k", b"l", b"m",
+        b"n", b"o", b"p", b"q", b"r", b"s", b"t", b"u", b"v", b"w", b"x", b"y", b"z",
+        b"\xe2\x82", b"\xac", b"!",
+    ];
+    while vocab_bytes.len() < 30 {
+        vocab_bytes.push(b"?");
+    }
+    let lines: Vec<String> = vocab_bytes
+        .iter()
+        .enumerate()
+        .map(|(i, b)| format!("{} {i}", b64_encode(b)))
+        .collect();
+    fs::write(dir.join("tiktoken.model"), lines.join("\n")).unwrap();
+    fs::write(
+        dir.join("tokenizer_config.json"),
+        serde_json::json!({
+            "added_tokens_decoder": {
+                "30": { "content": "<|im_end|>" },
+                "31": { "content": "<|endoftext|>" }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let model = Qwen4Model::load(&dir).unwrap();
+    let tok = Qwen4Tokenizer::load(&dir).unwrap();
+
+    // Verify greedy determinism and streaming callback matches concatenated output
+    let mut cache1 = model.new_cache();
+    let mut cache2 = model.new_cache();
+    let prompt_ids = tok.tokenize_segment("ab", false).unwrap();
+    let mut streamed1 = String::new();
+    let stats1 = generate(
+        &model,
+        &tok,
+        &mut cache1,
+        &prompt_ids,
+        6,
+        &SamplingConfig::greedy(),
+        |chunk| streamed1.push_str(chunk),
+    )
+    .unwrap();
+    let mut streamed2 = String::new();
+    let stats2 = generate(
+        &model,
+        &tok,
+        &mut cache2,
+        &prompt_ids,
+        6,
+        &SamplingConfig::greedy(),
+        |chunk| streamed2.push_str(chunk),
+    )
+    .unwrap();
+    assert_eq!(streamed1, stats1.text);
+    assert_eq!(stats1.generated_ids, stats2.generated_ids);
+    assert!(stats1.generated_tokens <= 6);
+
+    // Verify seeded top-k/top-p sampling repeatability
+    let sampled_cfg = SamplingConfig {
+        temperature: 0.8,
+        top_k: 8,
+        top_p: 0.9,
+        seed: Some(12345),
+    };
+    let mut sc1 = model.new_cache();
+    let mut sc2 = model.new_cache();
+    let s1 = generate(&model, &tok, &mut sc1, &prompt_ids, 4, &sampled_cfg, |_| {}).unwrap();
+    let s2 = generate(&model, &tok, &mut sc2, &prompt_ids, 4, &sampled_cfg, |_| {}).unwrap();
+    assert_eq!(s1.generated_ids, s2.generated_ids);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore]
+fn real_qwen4_forward_matches_pytorch_reference() {
+    let snap = resolve_hf_snapshot(DEFAULT_MODEL_REPO).unwrap();
+    let tok = Qwen4Tokenizer::load(&snap).unwrap();
+    let model = Qwen4Model::load(&snap).unwrap();
+    let mut cache = model.new_cache();
+
+    let input_ids = [760u32, 6511, 314, 9338, 369]; // "The capital of France is"
+    for &id in &input_ids[..input_ids.len() - 1] {
+        let _ = model.forward_hidden(&mut cache, id);
+    }
+
+    let watched = [0usize, 1, 2, 3, 19, 39];
+    let final_h = model.forward_hidden_traced(&mut cache, input_ids[input_ids.len() - 1], |l, h| {
+        if watched.contains(&l) {
+            let l2: f32 = h.iter().map(|&v| v * v).sum::<f32>().sqrt();
+            eprintln!("Layer {:2}: l2={:.6}, first5={:?}", l, l2, &h[..5]);
+        }
+    });
+    let final_l2: f32 = final_h.iter().map(|&v| v * v).sum::<f32>().sqrt();
+    eprintln!("Final hidden: l2={:.6}, first5={:?}", final_l2, &final_h[..5]);
+
+    let logits = model.logits(&final_h);
+    let mut indexed: Vec<(usize, f32)> = logits.into_iter().enumerate().collect();
+    indexed.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+    for &(id, logit) in indexed.iter().take(5) {
+        let piece = tok.decode(&[id as u32]).unwrap();
+        eprintln!("Top token: id={id} logit={logit:.5} piece={piece:?}");
+    }
+
+    assert_eq!(indexed[0].0, 11751);
+    let rel_err = (final_l2 - 133.864_44_f32).abs() / 133.864_44_f32;
+    assert!(rel_err < 0.02, "final_l2={final_l2} rel_err={rel_err}");
+}

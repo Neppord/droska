@@ -5,11 +5,13 @@ members = [
     "crates/droska-tools",
     "crates/droska-server",
     "crates/droska-web",
+    "crates/droska-infer",
 ]
 default-members = [
     "crates/droska-protocol",
     "crates/droska-tools",
     "crates/droska-server",
+    "crates/droska-infer",
 ]
 
 [workspace.package]
@@ -30,3 +32,7 @@ tower-http = { version = "0.7", features = ["fs"] }
 leptos = { version = "0.8", features = ["csr"] }
 gloo-net = { version = "0.8", features = ["http", "json"] }
 console_error_panic_hook = "0.1"
+memmap2 = "0.9"
+rayon = "1"
+fancy-regex = "0.21"
+base64 = "0.23"
