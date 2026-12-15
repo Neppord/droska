@@ -141,9 +141,12 @@ async fn invoke_tool(
     let args = req.call.args;
     let tool_name = tool.clone();
     let registry = Arc::clone(&state.registry);
-    let outcome = tokio::task::spawn_blocking(move || registry.invoke_json(role, &tool, args))
-        .await
-        .expect("tool invocation task panicked");
+    let initial_dir = state.initial_dir.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        registry.invoke_json_in(role, &tool, args, Some(&initial_dir))
+    })
+    .await
+    .expect("tool invocation task panicked");
 
     let result = match outcome {
         Ok(value) => serde_json::json!({
@@ -883,18 +886,24 @@ mod tests {
         let all_bytes = all_resp.into_body().collect().await.unwrap().to_bytes();
         let all_catalog: ToolCatalog = serde_json::from_slice(&all_bytes).unwrap();
         let all_names: Vec<String> = all_catalog.tools.iter().map(|t| t.name.clone()).collect();
-        assert_eq!(
-            all_names,
-            vec![
-                "bash".to_owned(),
-                "delete_lines".to_owned(),
-                "grep".to_owned(),
-                "list_dir".to_owned(),
-                "read_file".to_owned(),
-                "recursive_grep".to_owned(),
-                "touch_file".to_owned(),
-            ]
-        );
+        let mut sorted_all = all_names.clone();
+        sorted_all.sort();
+        assert_eq!(all_names, sorted_all);
+        for core_builtin in [
+            "bash",
+            "create_wizard_tool",
+            "delete_lines",
+            "grep",
+            "list_dir",
+            "read_file",
+            "recursive_grep",
+            "touch_file",
+        ] {
+            assert!(
+                all_names.iter().any(|name| name == core_builtin),
+                "missing core built-in tool: {core_builtin}"
+            );
+        }
         assert!(!all_names.iter().any(|name| name.starts_with("sim_")));
 
         let grep_desc = all_catalog.tools.iter().find(|t| t.name == "grep").unwrap();
@@ -910,6 +919,15 @@ mod tests {
         assert_eq!(rec_desc.backend, ToolBackendKind::Rust);
         assert_eq!(rec_desc.tags, vec![ToolTag::Read]);
         assert!(!rec_desc.requires_sim_ticket);
+
+        let create_wiz_desc = all_catalog
+            .tools
+            .iter()
+            .find(|t| t.name == "create_wizard_tool")
+            .unwrap();
+        assert_eq!(create_wiz_desc.backend, ToolBackendKind::Rust);
+        assert_eq!(create_wiz_desc.tags, vec![ToolTag::Read, ToolTag::Write]);
+        assert!(create_wiz_desc.requires_sim_ticket);
 
         let touch_desc = all_catalog
             .tools
@@ -946,16 +964,14 @@ mod tests {
         assert_eq!(req_resp.status(), StatusCode::OK);
         let req_bytes = req_resp.into_body().collect().await.unwrap().to_bytes();
         let req_catalog: ToolCatalog = serde_json::from_slice(&req_bytes).unwrap();
+        assert!(req_catalog.tools.iter().all(|t| t.is_read_only()));
         let req_names: Vec<String> = req_catalog.tools.iter().map(|t| t.name.clone()).collect();
-        assert_eq!(
-            req_names,
-            vec![
-                "grep".to_owned(),
-                "list_dir".to_owned(),
-                "read_file".to_owned(),
-                "recursive_grep".to_owned(),
-            ]
-        );
+        for core_ro in ["grep", "list_dir", "read_file", "recursive_grep"] {
+            assert!(
+                req_names.iter().any(|name| name == core_ro),
+                "missing requester tool: {core_ro}"
+            );
+        }
 
         let ver_resp = app
             .clone()
@@ -970,17 +986,25 @@ mod tests {
         assert_eq!(ver_resp.status(), StatusCode::OK);
         let ver_bytes = ver_resp.into_body().collect().await.unwrap().to_bytes();
         let ver_catalog: ToolCatalog = serde_json::from_slice(&ver_bytes).unwrap();
-        let ver_names: Vec<String> = ver_catalog.tools.iter().map(|t| t.name.clone()).collect();
-        assert_eq!(
-            ver_names,
-            vec![
-                "bash".to_owned(),
-                "grep".to_owned(),
-                "list_dir".to_owned(),
-                "read_file".to_owned(),
-                "recursive_grep".to_owned(),
-            ]
+        assert!(
+            ver_catalog
+                .tools
+                .iter()
+                .all(|t| t.is_read_only() || t.name == "bash")
         );
+        let ver_names: Vec<String> = ver_catalog.tools.iter().map(|t| t.name.clone()).collect();
+        for expected in ["bash", "grep", "list_dir", "read_file", "recursive_grep"] {
+            assert!(
+                ver_names.iter().any(|name| name == expected),
+                "missing verifier tool: {expected}"
+            );
+        }
+        for denied in ["create_wizard_tool", "touch_file", "delete_lines"] {
+            assert!(
+                !ver_names.iter().any(|name| name == denied),
+                "unexpected write tool for verifier: {denied}"
+            );
+        }
 
         let woot_resp = app
             .clone()
@@ -995,15 +1019,14 @@ mod tests {
         assert_eq!(woot_resp.status(), StatusCode::OK);
         let woot_bytes = woot_resp.into_body().collect().await.unwrap().to_bytes();
         let woot_catalog: ToolCatalog = serde_json::from_slice(&woot_bytes).unwrap();
+        assert!(woot_catalog.tools.iter().all(|t| t.is_write()));
         let woot_names: Vec<String> = woot_catalog.tools.iter().map(|t| t.name.clone()).collect();
-        assert_eq!(
-            woot_names,
-            vec![
-                "bash".to_owned(),
-                "delete_lines".to_owned(),
-                "touch_file".to_owned(),
-            ]
-        );
+        for expected_write in ["bash", "create_wizard_tool", "delete_lines", "touch_file"] {
+            assert!(
+                woot_names.iter().any(|name| name == expected_write),
+                "missing woot_wizard write tool: {expected_write}"
+            );
+        }
 
         let sim_tool_req = serde_json::json!({
             "role": "human",
@@ -1865,5 +1888,145 @@ mod tests {
                 label: "Revert".to_owned(),
             }
         );
+    }
+
+    #[test]
+    fn sim_event_loop_executes_and_reverts_create_wizard_tool() {
+        use crate::event_loop::LoopTick;
+
+        let dir = TempDir::new_git("wizard-create-revert");
+        let wizards_dir = dir.path.join("crates/droska-tools/src/wizards");
+        fs::create_dir_all(&wizards_dir).unwrap();
+        let mod_path = wizards_dir.join("mod.rs");
+        let initial_mod = concat!(
+            "use droska_protocol::ToolError;\n\n",
+            "use crate::ToolRegistry;\n\n",
+            "/// Register all generated Wizard-backed tools compiled into `droska-tools`.\n",
+            "pub fn register_all(_registry: &mut ToolRegistry) -> Result<(), ToolError> {\n",
+            "    Ok(())\n",
+            "}\n",
+        );
+        fs::write(&mod_path, initial_mod).unwrap();
+
+        for git_args in [
+            vec!["add", "crates/droska-tools/src/wizards/mod.rs"],
+            vec!["commit", "-q", "-m", "add wizards mod.rs"],
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&dir.path)
+                    .args(git_args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+
+        let root = dir.path.to_string_lossy().into_owned();
+        let reg = Arc::new(ToolRegistry::with_builtin_tools(None));
+        let loop_ctl = SimEventLoop::new(dir.path.clone(), reg, None);
+
+        let opened = match droska_tools::sim::dispatch(
+            Role::Human,
+            &SimAction::Open(SimOpenArgs {
+                root: root.clone(),
+                subject: "Create rename_file wizard tool".to_owned(),
+                rationale: "Generate rename_file wizard module via create_wizard_tool.".to_owned(),
+                tool_call: Some(droska_protocol::SimToolCall {
+                    tool: "create_wizard_tool".to_owned(),
+                    args: serde_json::json!({
+                        "name": "rename_file",
+                        "description": "Rename or move an existing file.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "from": { "type": "string" },
+                                "to": { "type": "string" }
+                            },
+                            "required": ["from", "to"]
+                        },
+                        "allowed_tools": ["bash"],
+                        "instructions": "Move `from` to `to` using mv."
+                    }),
+                }),
+                predicted_outcome: "rename_file.rs is created and registered in mod.rs".to_owned(),
+                parents: None,
+                model: None,
+            }),
+        )
+        .unwrap()
+        {
+            SimOutput::Open(t) => t,
+            other => panic!("expected Open, got {other:?}"),
+        };
+
+        assert_eq!(
+            loop_ctl.step_once(),
+            LoopTick::Processed {
+                ticket_id: opened.id.clone(),
+                phase: SimWorkPhase::ExecutingTool,
+            }
+        );
+
+        let rename_path = wizards_dir.join("rename_file.rs");
+        assert!(rename_path.is_file());
+        let rename_src = fs::read_to_string(&rename_path).unwrap();
+        assert!(rename_src.contains("registry.register_wizard(\n        \"rename_file\","));
+
+        let updated_mod = fs::read_to_string(&mod_path).unwrap();
+        assert!(updated_mod.contains("mod rename_file;"));
+        assert!(updated_mod.contains("    rename_file::register(registry)?;"));
+
+        let awaiting = match droska_tools::sim::dispatch(
+            Role::Human,
+            &SimAction::Get(SimGetArgs {
+                root: root.clone(),
+                id: opened.id.clone(),
+            }),
+        )
+        .unwrap()
+        {
+            SimOutput::Get(t) => t,
+            other => panic!("expected Get, got {other:?}"),
+        };
+        assert_eq!(awaiting.status, SimStatus::AwaitingVerification);
+        assert_eq!(droska_tools::sim::worktree_status(&dir.path).unwrap(), "");
+
+        droska_tools::sim::dispatch(
+            Role::Human,
+            &SimAction::RequestRevert(SimRequestRevertArgs {
+                root: root.clone(),
+                id: opened.id.clone(),
+                observed_outcome: "Reverting generated wizard tool test".to_owned(),
+                failure_hypothesis: "Testing clean SIM revert of create_wizard_tool".to_owned(),
+            }),
+        )
+        .unwrap();
+
+        assert_eq!(
+            loop_ctl.step_once(),
+            LoopTick::Processed {
+                ticket_id: opened.id.clone(),
+                phase: SimWorkPhase::Reverting,
+            }
+        );
+
+        assert!(!rename_path.exists());
+        assert_eq!(fs::read_to_string(&mod_path).unwrap(), initial_mod);
+
+        let reverted = match droska_tools::sim::dispatch(
+            Role::Human,
+            &SimAction::Get(SimGetArgs {
+                root,
+                id: opened.id,
+            }),
+        )
+        .unwrap()
+        {
+            SimOutput::Get(t) => t,
+            other => panic!("expected Get, got {other:?}"),
+        };
+        assert_eq!(reverted.status, SimStatus::Reverted);
     }
 }

@@ -1,10 +1,12 @@
 mod bash;
+mod create_wizard_tool;
 mod grep;
 mod list_dir;
 mod read_file;
 mod registry;
 pub mod sim;
 mod sim_git;
+mod wizards;
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -16,8 +18,8 @@ pub use bash::{DEFAULT_BASH_TIMEOUT_MS, MAX_BASH_STREAM_BYTES};
 pub use grep::{DEFAULT_MAX_MATCHES, MAX_GREP_LINE_BYTES, MAX_GREP_MATCHES, MAX_GREP_OUTPUT_BYTES};
 pub use read_file::{DEFAULT_MAX_LINES, MAX_OUTPUT_BYTES};
 pub use registry::{
-    RustToolHandler, ToolImplementation, ToolRegistry, WizardExecutor, WizardToolRequest,
-    WizardToolSpec,
+    RustToolContext, RustToolHandler, ToolImplementation, ToolRegistry, WizardExecutor,
+    WizardToolRequest, WizardToolSpec,
 };
 
 fn builtin_registry() -> &'static ToolRegistry {
@@ -27,7 +29,12 @@ fn builtin_registry() -> &'static ToolRegistry {
 
 /// Dispatches a canonical tool call to its Rust implementation after enforcing role policy.
 pub fn invoke(role: Role, call: &ToolCall) -> Result<ToolOutput, ToolError> {
-    builtin_registry().invoke(role, call)
+    invoke_in(role, call, None)
+}
+
+/// Dispatches a canonical tool call with an optional working directory override.
+pub fn invoke_in(role: Role, call: &ToolCall, cwd: Option<&Path>) -> Result<ToolOutput, ToolError> {
+    builtin_registry().invoke_in(role, call, cwd)
 }
 
 pub(crate) fn expand_tilde(path: &str) -> PathBuf {
@@ -120,6 +127,8 @@ mod tests {
         assert_eq!(verifier_bash.stdout, "hi\n");
         assert!(builtin_registry().is_allowed(Role::Verifier, "bash"));
         assert!(!builtin_registry().is_allowed(Role::Verifier, "touch_file"));
+        assert!(!builtin_registry().is_allowed(Role::Verifier, "create_wizard_tool"));
+        assert!(!builtin_registry().is_allowed(Role::Requester, "create_wizard_tool"));
 
         // WootWizard is denied ReadFile, ListDir, Grep, RecursiveGrep, and SIM open/keep/request_revert
         let read_call = ToolCall::ReadFile(ReadFileArgs {

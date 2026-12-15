@@ -3,13 +3,13 @@ use std::path::Path;
 use std::sync::Arc;
 
 use droska_protocol::{
-    BashArgs, GrepArgs, ListDirArgs, ReadFileArgs, Role, ToolBackendKind, ToolCall, ToolDescriptor,
-    ToolError, ToolErrorCode, ToolOutput, ToolTag,
+    BashArgs, CreateWizardToolArgs, GrepArgs, ListDirArgs, ReadFileArgs, Role, ToolBackendKind,
+    ToolCall, ToolDescriptor, ToolError, ToolErrorCode, ToolOutput, ToolTag,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::{bash, grep, list_dir, read_file};
+use crate::{bash, create_wizard_tool, grep, list_dir, read_file};
 
 /// Invocation request delivered to a configured [`WizardExecutor`] for Wizard-backed tools.
 #[derive(Debug, Clone, Copy)]
@@ -26,9 +26,20 @@ pub trait WizardExecutor: Send + Sync {
     fn execute_wizard_tool(&self, req: &WizardToolRequest<'_>) -> Result<serde_json::Value, ToolError>;
 }
 
+/// Invocation context delivered to a native Rust tool handler.
+#[derive(Clone, Copy)]
+pub struct RustToolContext<'a> {
+    pub role: Role,
+    pub cwd: Option<&'a Path>,
+    pub registry: &'a ToolRegistry,
+}
+
 /// Native Rust tool handler operating on typed JSON arguments and results.
-pub type RustToolHandler =
-    Arc<dyn Fn(Role, serde_json::Value) -> Result<serde_json::Value, ToolError> + Send + Sync>;
+pub type RustToolHandler = Arc<
+    dyn Fn(RustToolContext<'_>, serde_json::Value) -> Result<serde_json::Value, ToolError>
+        + Send
+        + Sync,
+>;
 
 /// Specification stored for a Wizard-backed tool.
 #[derive(Debug, Clone)]
@@ -288,7 +299,14 @@ impl ToolRegistry {
         }
 
         match &registered.implementation {
-            ToolImplementation::Rust(handler) => handler(role, args),
+            ToolImplementation::Rust(handler) => handler(
+                RustToolContext {
+                    role,
+                    cwd,
+                    registry: self,
+                },
+                args,
+            ),
             ToolImplementation::Wizard(spec) => {
                 let executor = self.wizard.as_ref().ok_or_else(|| ToolError {
                     code: ToolErrorCode::InvalidData,
@@ -309,6 +327,16 @@ impl ToolRegistry {
 
     /// Invoke a strongly-typed [`ToolCall`] through the canonical registry path.
     pub fn invoke(&self, role: Role, call: &ToolCall) -> Result<ToolOutput, ToolError> {
+        self.invoke_in(role, call, None)
+    }
+
+    /// Invoke a strongly-typed [`ToolCall`] with an optional working directory override.
+    pub fn invoke_in(
+        &self,
+        role: Role,
+        call: &ToolCall,
+        cwd: Option<&Path>,
+    ) -> Result<ToolOutput, ToolError> {
         let name = call.name();
         let mut serialized = serde_json::to_value(call).map_err(|err| ToolError {
             code: ToolErrorCode::InvalidInput,
@@ -319,7 +347,7 @@ impl ToolRegistry {
             .and_then(|obj| obj.remove("args"))
             .unwrap_or(serde_json::Value::Null);
 
-        let result_value = self.invoke_json(role, name, args)?;
+        let result_value = self.invoke_json_in(role, name, args, cwd)?;
         serde_json::from_value(serde_json::json!({
             "tool": name,
             "result": result_value,
@@ -437,6 +465,44 @@ impl ToolRegistry {
             "Verify `path` is an existing regular file and `start_line <= end_line` (1-based, inclusive), then delete lines `start_line` through `end_line` inclusive from that file (e.g. `test -f <path> && sed -i '<start_line>,<end_line>d' -- <path>`). Do not modify, create, or delete any other files.",
         )?;
 
+        self.register_rust(
+            "create_wizard_tool",
+            "Create a new Wizard-backed tool as compiled Rust source under crates/droska-tools/src/wizards/.",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "ASCII snake_case identifier for the new Wizard tool."
+                    },
+                    "description": {
+                        "type": "string",
+                        "description": "Description of what the tool does."
+                    },
+                    "parameters": {
+                        "type": "object",
+                        "description": "JSON Schema object defining the tool's input arguments."
+                    },
+                    "allowed_tools": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Existing registered tools (e.g. [\"bash\"]) that the Wizard is allowed to invoke."
+                    },
+                    "instructions": {
+                        "type": "string",
+                        "description": "Prompt instructions telling the Wizard how to carry out the tool."
+                    }
+                },
+                "required": ["name", "description", "parameters", "allowed_tools", "instructions"]
+            }),
+            vec![ToolTag::Read, ToolTag::Write],
+            typed_ctx_handler(|ctx, args: CreateWizardToolArgs| {
+                create_wizard_tool::create_wizard_tool(ctx, &args)
+            }),
+        )?;
+
+        crate::wizards::register_all(self)?;
+
         Ok(())
     }
 }
@@ -447,12 +513,21 @@ where
     R: Serialize + 'static,
     F: Fn(Role, A) -> Result<R, ToolError> + Send + Sync + 'static,
 {
-    Arc::new(move |role, raw_args| {
+    typed_ctx_handler(move |ctx, args| f(ctx.role, args))
+}
+
+fn typed_ctx_handler<A, R, F>(f: F) -> RustToolHandler
+where
+    A: DeserializeOwned + 'static,
+    R: Serialize + 'static,
+    F: Fn(RustToolContext<'_>, A) -> Result<R, ToolError> + Send + Sync + 'static,
+{
+    Arc::new(move |ctx, raw_args| {
         let args: A = serde_json::from_value(raw_args).map_err(|err| ToolError {
             code: ToolErrorCode::InvalidInput,
             message: format!("invalid tool arguments: {err}"),
         })?;
-        let out = f(role, args)?;
+        let out = f(ctx, args)?;
         serde_json::to_value(out).map_err(|err| ToolError {
             code: ToolErrorCode::IoError,
             message: format!("failed to serialize tool output: {err}"),
@@ -562,6 +637,13 @@ mod tests {
         assert!(delete_desc.is_write());
         assert!(delete_desc.requires_sim_ticket);
 
+        let create_wiz_desc = reg.descriptor("create_wizard_tool").unwrap();
+        assert_eq!(create_wiz_desc.backend, ToolBackendKind::Rust);
+        assert_eq!(create_wiz_desc.tags, vec![ToolTag::Read, ToolTag::Write]);
+        assert!(!create_wiz_desc.is_read_only());
+        assert!(create_wiz_desc.is_write());
+        assert!(create_wiz_desc.requires_sim_ticket);
+
         let ro_list: Vec<String> = reg
             .read_only_descriptors()
             .into_iter()
@@ -574,6 +656,7 @@ mod tests {
         assert!(!ro_list.contains(&"custom_write_wizard".to_owned()));
         assert!(!ro_list.contains(&"touch_file".to_owned()));
         assert!(!ro_list.contains(&"delete_lines".to_owned()));
+        assert!(!ro_list.contains(&"create_wizard_tool".to_owned()));
 
         // Read-only Rust & Wizard tools automatically work for Human, Requester, Verifier without SIM ticket
         for role in [Role::Human, Role::Requester, Role::Verifier] {
@@ -606,6 +689,7 @@ mod tests {
         // Requester is denied all write tools (Rust and Wizard)
         for write_tool in [
             "bash",
+            "create_wizard_tool",
             "touch_file",
             "delete_lines",
             "custom_write_rust",
@@ -619,6 +703,7 @@ mod tests {
         // Verifier is allowed `bash` for verification, but denied other write tools
         assert!(reg.is_allowed(Role::Verifier, "bash"));
         for write_tool in [
+            "create_wizard_tool",
             "touch_file",
             "delete_lines",
             "custom_write_rust",
@@ -680,19 +765,30 @@ mod tests {
 
         let reg = ToolRegistry::with_builtin_tools(None);
         let names: Vec<String> = reg.descriptors().into_iter().map(|d| d.name).collect();
-        assert_eq!(
-            names,
-            vec![
-                "bash".to_owned(),
-                "delete_lines".to_owned(),
-                "grep".to_owned(),
-                "list_dir".to_owned(),
-                "read_file".to_owned(),
-                "recursive_grep".to_owned(),
-                "touch_file".to_owned(),
-            ]
-        );
+        let mut sorted_names = names.clone();
+        sorted_names.sort();
+        assert_eq!(names, sorted_names);
+        for core_builtin in [
+            "bash",
+            "create_wizard_tool",
+            "delete_lines",
+            "grep",
+            "list_dir",
+            "read_file",
+            "recursive_grep",
+            "touch_file",
+        ] {
+            assert!(
+                names.iter().any(|name| name == core_builtin),
+                "missing core built-in tool: {core_builtin}"
+            );
+        }
         assert!(!names.iter().any(|name| name.starts_with("sim_")));
+
+        let create_desc = reg.descriptor("create_wizard_tool").unwrap();
+        assert_eq!(create_desc.backend, ToolBackendKind::Rust);
+        assert_eq!(create_desc.tags, vec![ToolTag::Read, ToolTag::Write]);
+        assert!(create_desc.requires_sim_ticket);
 
         for name in ["grep", "recursive_grep"] {
             let desc = reg.descriptor(name).unwrap();

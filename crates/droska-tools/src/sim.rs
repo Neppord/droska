@@ -2300,4 +2300,87 @@ _(empty)_"
             Some("Used wrong replacement")
         );
     }
+
+    #[test]
+    fn interleaved_commits_between_open_and_action_diff_and_revert_cleanly() {
+        let dir = TempDir::new("interleaved-action");
+        fs::write(dir.path.join("tracked.txt"), "before\n").unwrap();
+        dir.commit_all("initial tracked");
+
+        let opened = sim_open(
+            Actor::Human,
+            &SimOpenArgs {
+                root: dir.root(),
+                subject: "Edit tracked after interleaved commit".to_owned(),
+                rationale: "Action diff and revert must preserve commits before action.".to_owned(),
+                tool_call: None,
+                predicted_outcome: "tracked.txt updated cleanly".to_owned(),
+                parents: None,
+                model: None,
+            },
+        )
+        .unwrap();
+
+        // Simulate an unrelated commit landing between ticket open and execution.
+        fs::write(dir.path.join("unrelated.txt"), "keep me\n").unwrap();
+        dir.commit_all("unrelated interleaved work");
+
+        fs::write(dir.path.join("tracked.txt"), "after\n").unwrap();
+        commit_action(&dir.path, &opened.id).unwrap();
+
+        sim_mark_executed(
+            Actor::Agent,
+            &SimMarkExecutedArgs {
+                root: dir.root(),
+                id: opened.id.clone(),
+                execution_summary: "Updated tracked.txt".to_owned(),
+            },
+        )
+        .unwrap();
+
+        let diff = action_diff(&dir.path, &opened.id).unwrap();
+        assert!(diff.diff_stat.contains("tracked.txt"));
+        assert!(!diff.diff_stat.contains("unrelated.txt"));
+        assert!(diff.revert_diff_stat.contains("tracked.txt"));
+        assert!(!diff.revert_diff_stat.contains("unrelated.txt"));
+
+        sim_request_revert(
+            Actor::Human,
+            &SimRequestRevertArgs {
+                root: dir.root(),
+                id: opened.id.clone(),
+                observed_outcome: "Reverting test edit".to_owned(),
+                failure_hypothesis: "Exercise interleaved revert".to_owned(),
+            },
+        )
+        .unwrap();
+
+        let reverted = sim_mark_reverted(
+            Actor::Agent,
+            &SimMarkRevertedArgs {
+                root: dir.root(),
+                id: opened.id.clone(),
+                revert_summary: diff.revert_diff_stat,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(reverted.status, SimStatus::Reverted);
+        assert_eq!(
+            fs::read_to_string(dir.path.join("tracked.txt")).unwrap(),
+            "before\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path.join("unrelated.txt")).unwrap(),
+            "keep me\n"
+        );
+        assert_eq!(worktree_status(&dir.path).unwrap(), "");
+
+        let reloaded = sim_get(&SimGetArgs {
+            root: dir.root(),
+            id: opened.id,
+        })
+        .unwrap();
+        assert_eq!(reloaded.status, SimStatus::Reverted);
+    }
 }

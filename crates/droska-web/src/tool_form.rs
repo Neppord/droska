@@ -152,6 +152,11 @@ pub fn initial_values(
                 let default_text = match (tool_name, field.name.as_str()) {
                     ("bash", "cwd") => repo_root.to_owned(),
                     ("bash", "timeout_ms") => "30000".to_owned(),
+                    ("create_wizard_tool", "allowed_tools") => "[\"bash\"]".to_owned(),
+                    ("create_wizard_tool", "parameters") => {
+                        "{\n  \"type\": \"object\",\n  \"properties\": {},\n  \"required\": []\n}"
+                            .to_owned()
+                    }
                     _ => String::new(),
                 };
                 FieldValue::Text(default_text)
@@ -395,5 +400,78 @@ mod tests {
 
         values.insert("start_line".to_owned(), FieldValue::Text("0".to_owned()));
         assert!(build_args_json(&fields, &values).is_err());
+    }
+
+    #[test]
+    fn parses_and_builds_create_wizard_tool_schema() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "name": { "type": "string", "description": "ASCII snake_case identifier for the new Wizard tool." },
+                "description": { "type": "string", "description": "Description of what the tool does." },
+                "parameters": { "type": "object", "description": "JSON Schema object defining the tool's input arguments." },
+                "allowed_tools": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Existing registered tools (e.g. [\"bash\"]) that the Wizard is allowed to invoke."
+                },
+                "instructions": { "type": "string", "description": "Prompt instructions telling the Wizard how to carry out the tool." }
+            },
+            "required": ["name", "description", "parameters", "allowed_tools", "instructions"]
+        });
+
+        let fields = parse_tool_params(&schema);
+        let names: Vec<&str> = fields.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "name",
+                "description",
+                "parameters",
+                "allowed_tools",
+                "instructions",
+            ]
+        );
+        assert_eq!(fields[2].kind, ParamKind::Json);
+        assert_eq!(fields[3].kind, ParamKind::Json);
+
+        let mut values = initial_values("create_wizard_tool", &fields, "/repo");
+        assert_eq!(
+            values.get("allowed_tools"),
+            Some(&FieldValue::Text("[\"bash\"]".to_owned()))
+        );
+        assert_eq!(
+            values.get("parameters"),
+            Some(&FieldValue::Text(
+                "{\n  \"type\": \"object\",\n  \"properties\": {},\n  \"required\": []\n}"
+                    .to_owned()
+            ))
+        );
+
+        values.insert("name".to_owned(), FieldValue::Text("rename_file".to_owned()));
+        values.insert(
+            "description".to_owned(),
+            FieldValue::Text("Rename or move a file.".to_owned()),
+        );
+        values.insert(
+            "instructions".to_owned(),
+            FieldValue::Text("Run mv on the requested files.".to_owned()),
+        );
+
+        let payload = build_args_json(&fields, &values).unwrap();
+        assert_eq!(
+            payload,
+            serde_json::json!({
+                "name": "rename_file",
+                "description": "Rename or move a file.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {},
+                    "required": []
+                },
+                "allowed_tools": ["bash"],
+                "instructions": "Run mv on the requested files."
+            })
+        );
     }
 }

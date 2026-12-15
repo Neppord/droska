@@ -700,8 +700,12 @@ fn handle_open(
         }
         ToolBackendKind::Rust => {
             require_clean_before_action(repo_root)?;
-            let output =
-                registry.invoke_json(Role::WootWizard, &sim_tc.tool, sim_tc.args.clone())?;
+            let output = registry.invoke_json_in(
+                Role::WootWizard,
+                &sim_tc.tool,
+                sim_tc.args.clone(),
+                Some(repo_root),
+            )?;
 
             let exit_code = output
                 .get("exit_code")

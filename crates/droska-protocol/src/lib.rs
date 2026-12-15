@@ -82,6 +82,7 @@ pub enum ToolCall {
     ReadFile(ReadFileArgs),
     Grep(GrepArgs),
     RecursiveGrep(GrepArgs),
+    CreateWizardTool(CreateWizardToolArgs),
 }
 
 impl ToolCall {
@@ -93,6 +94,7 @@ impl ToolCall {
             Self::ReadFile(_) => "read_file",
             Self::Grep(_) => "grep",
             Self::RecursiveGrep(_) => "recursive_grep",
+            Self::CreateWizardTool(_) => "create_wizard_tool",
         }
     }
 }
@@ -113,6 +115,7 @@ pub enum ToolOutput {
     ReadFile(ReadFileOutput),
     Grep(GrepOutput),
     RecursiveGrep(GrepOutput),
+    CreateWizardTool(CreateWizardToolOutput),
 }
 
 /// Structured error categories returned by tools.
@@ -263,6 +266,24 @@ pub struct GrepOutput {
     pub files_searched: usize,
     pub matches: Vec<GrepMatch>,
     pub truncated: bool,
+}
+
+/// Arguments for the `create_wizard_tool` tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateWizardToolArgs {
+    pub name: String,
+    pub description: String,
+    pub parameters: serde_json::Value,
+    pub allowed_tools: Vec<String>,
+    pub instructions: String,
+}
+
+/// Output produced by `create_wizard_tool`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateWizardToolOutput {
+    pub name: String,
+    pub tool_file: String,
+    pub mod_file: String,
 }
 
 /// Initial filesystem context returned by `GET /api/context`.
@@ -936,5 +957,50 @@ mod tests {
             let val = serde_json::to_value(&status).unwrap();
             assert_eq!(serde_json::from_value::<SimExecutionStatus>(val).unwrap(), status);
         }
+    }
+
+    #[test]
+    fn create_wizard_tool_request_and_response_roundtrip() {
+        let req = ToolRequest {
+            role: Role::Human,
+            call: ToolCall::CreateWizardTool(CreateWizardToolArgs {
+                name: "rename_file".to_owned(),
+                description: "Rename or move a file.".to_owned(),
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "from": { "type": "string" },
+                        "to": { "type": "string" }
+                    },
+                    "required": ["from", "to"]
+                }),
+                allowed_tools: vec!["bash".to_owned()],
+                instructions: "Move `from` to `to` using mv.".to_owned(),
+            }),
+        };
+        assert_eq!(req.call.name(), "create_wizard_tool");
+        let req_val = serde_json::to_value(&req).unwrap();
+        assert_eq!(req_val["call"]["tool"], "create_wizard_tool");
+        assert_eq!(
+            serde_json::from_value::<ToolRequest>(req_val).unwrap(),
+            req
+        );
+
+        let resp = ToolResponse {
+            role: Role::WootWizard,
+            result: ToolResult::Ok {
+                output: ToolOutput::CreateWizardTool(CreateWizardToolOutput {
+                    name: "rename_file".to_owned(),
+                    tool_file: "/repo/crates/droska-tools/src/wizards/rename_file.rs".to_owned(),
+                    mod_file: "/repo/crates/droska-tools/src/wizards/mod.rs".to_owned(),
+                }),
+            },
+        };
+        let resp_val = serde_json::to_value(&resp).unwrap();
+        assert_eq!(resp_val["result"]["output"]["tool"], "create_wizard_tool");
+        assert_eq!(
+            serde_json::from_value::<ToolResponse>(resp_val).unwrap(),
+            resp
+        );
     }
 }

@@ -64,6 +64,12 @@ fn head_sha(repo_root: &Path) -> Result<String, ToolError> {
     Ok(out.trim().to_owned())
 }
 
+fn commit_parent(repo_root: &Path, commit: &str) -> Result<String, ToolError> {
+    let parent_spec = format!("{commit}^");
+    let out = run_git(repo_root, &["rev-parse", &parent_spec], false)?;
+    Ok(out.trim().to_owned())
+}
+
 fn has_commits(repo_root: &Path) -> Result<bool, ToolError> {
     let out = run_git_status(repo_root, &["rev-parse", "--verify", "HEAD"], false)?;
     Ok(out.status.success())
@@ -285,9 +291,10 @@ pub fn commit_action(repo_root: &Path, ticket_id: &str) -> Result<ActionCommitIn
 
     run_git(repo_root, &["add", "-A", "--", ".", ":(exclude).sim"], false)?;
     let action_commit = commit_fixup(repo_root, &open_commit, ticket_id, "action", true, &[])?;
+    let base_commit = commit_parent(repo_root, &action_commit)?;
     let diff_stat = run_git(
         repo_root,
-        &["diff", "--stat", &open_commit, &action_commit],
+        &["diff", "--stat", &base_commit, &action_commit],
         false,
     )?
     .trim_end()
@@ -315,23 +322,24 @@ pub fn action_diff(repo_root: &Path, ticket_id: &str) -> Result<ActionDiff, Tool
             message: format!("no action commit found for SIM ticket {ticket_id}"),
         })?;
 
+    let base_commit = commit_parent(repo_root, &action_commit)?;
     let diff_stat = run_git(
         repo_root,
-        &["diff", "--stat", &open_commit, &action_commit],
+        &["diff", "--stat", &base_commit, &action_commit],
         false,
     )?
     .trim_end()
     .to_owned();
     let patch = run_git(
         repo_root,
-        &["diff", "--no-ext-diff", &open_commit, &action_commit],
+        &["diff", "--no-ext-diff", &base_commit, &action_commit],
         false,
     )?
     .trim_end()
     .to_owned();
     let revert_diff_stat = run_git(
         repo_root,
-        &["diff", "--stat", &action_commit, &open_commit],
+        &["diff", "--stat", &action_commit, &base_commit],
         false,
     )?
     .trim_end()
@@ -352,19 +360,26 @@ pub fn reset_to_open_commit(
     ticket_id: &str,
 ) -> Result<(), ToolError> {
     let commits = ticket_commits_since(repo_root, open_commit)?;
-    for commit in &commits {
+    let action_idx = commits.iter().rposition(|c| {
+        c.ticket_id.as_deref() == Some(ticket_id) && c.phase.as_deref() == Some("action")
+    });
+    let (commits_to_check, reset_target) = match action_idx {
+        Some(idx) => (&commits[idx..], commit_parent(repo_root, &commits[idx].sha)?),
+        None => (&commits[..], open_commit.to_owned()),
+    };
+    for commit in commits_to_check {
         if commit.ticket_id.as_deref() != Some(ticket_id) {
             return Err(ToolError {
                 code: ToolErrorCode::Conflict,
                 message: format!(
-                    "cannot revert SIM ticket {ticket_id}: commit {} since opening commit {open_commit} belongs to {:?}",
+                    "cannot revert SIM ticket {ticket_id}: commit {} since target {reset_target} belongs to {:?}",
                     commit.sha, commit.ticket_id
                 ),
             });
         }
     }
 
-    run_git(repo_root, &["reset", "--hard", open_commit], false)?;
+    run_git(repo_root, &["reset", "--hard", &reset_target], false)?;
     run_git(repo_root, &["clean", "-fd"], false)?;
     Ok(())
 }
