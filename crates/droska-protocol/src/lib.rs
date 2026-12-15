@@ -513,6 +513,221 @@ pub enum SimExecutionStatus {
     },
 }
 
+/// Lifecycle state of an individual node in the Mikado prerequisite graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MikadoNodeStatus {
+    Pending,
+    Active,
+    Experimenting,
+    NeedsPrerequisites,
+    Done,
+}
+
+/// Outer-loop Mikado engine state driving or waiting on inner SIM experiments.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum MikadoLoopState {
+    Idle,
+    Planning {
+        goal_id: String,
+        node_id: String,
+    },
+    Experimenting {
+        goal_id: String,
+        node_id: String,
+        sim_ticket_id: String,
+    },
+    DiscoveringPrerequisites {
+        goal_id: String,
+        node_id: String,
+        failed_sim_ticket_id: String,
+    },
+    Completed {
+        goal_id: String,
+    },
+}
+
+/// Full Mikado node metadata and description loaded from `.mikado/<id>.md`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MikadoNode {
+    pub id: String,
+    pub goal_id: String,
+    pub parent_id: Option<String>,
+    pub children: Vec<String>,
+    pub status: MikadoNodeStatus,
+    pub title: String,
+    pub description: String,
+    pub acceptance_criteria: String,
+    pub active_sim_ticket: Option<String>,
+    pub last_reverted_sim_ticket: Option<String>,
+    pub sim_tickets: Vec<String>,
+    pub is_ready_leaf: bool,
+    pub file_path: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub completed_at: Option<String>,
+}
+
+/// Complete Mikado goal tree and current outer-loop state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MikadoGoalGraph {
+    pub goal_id: String,
+    pub loop_state: MikadoLoopState,
+    pub nodes: Vec<MikadoNode>,
+}
+
+/// Summary row for one Mikado goal returned by `list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MikadoGoalSummary {
+    pub goal_id: String,
+    pub title: String,
+    pub loop_state: MikadoLoopState,
+    pub total_nodes: usize,
+    pub done_nodes: usize,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Catalog of Mikado goals plus overall engine state for a repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MikadoListOutput {
+    pub root: String,
+    pub engine_state: MikadoLoopState,
+    pub goals: Vec<MikadoGoalSummary>,
+}
+
+/// Specification for one prerequisite child node under a parent Mikado node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MikadoPrerequisiteSpec {
+    pub title: String,
+    pub description: String,
+    pub acceptance_criteria: String,
+}
+
+/// Arguments for creating a new top-level Mikado Goal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MikadoCreateGoalArgs {
+    pub root: String,
+    pub title: String,
+    pub description: String,
+    pub acceptance_criteria: String,
+}
+
+/// Arguments for launching an inner SIM experiment for the active Mikado leaf.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MikadoStartExperimentArgs {
+    pub root: String,
+    pub goal_id: String,
+    pub node_id: String,
+    pub subject: String,
+    pub rationale: String,
+    #[serde(default)]
+    pub tool_call: Option<SimToolCall>,
+    pub predicted_outcome: String,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+/// Arguments for adding child prerequisites under a Mikado node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MikadoAddPrerequisitesArgs {
+    pub root: String,
+    pub goal_id: String,
+    pub parent_node_id: String,
+    pub prerequisites: Vec<MikadoPrerequisiteSpec>,
+}
+
+/// Arguments for focusing a different ready leaf node during `Planning`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MikadoSelectNodeArgs {
+    pub root: String,
+    pub goal_id: String,
+    pub node_id: String,
+}
+
+/// Arguments for retrieving a full Mikado goal graph.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MikadoGetArgs {
+    pub root: String,
+    pub goal_id: String,
+}
+
+/// Arguments for listing Mikado goals and outer-loop engine state in a repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MikadoListArgs {
+    pub root: String,
+}
+
+/// Result returned when starting an inner SIM experiment from a Mikado leaf.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MikadoStartExperimentOutput {
+    pub graph: MikadoGoalGraph,
+    pub ticket: SimTicket,
+}
+
+/// Canonical Mikado outer-loop operation dispatched through `POST /api/mikado` (never a tool).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", content = "args", rename_all = "snake_case")]
+pub enum MikadoAction {
+    CreateGoal(MikadoCreateGoalArgs),
+    StartExperiment(MikadoStartExperimentArgs),
+    AddPrerequisites(MikadoAddPrerequisitesArgs),
+    SelectNode(MikadoSelectNodeArgs),
+    Get(MikadoGetArgs),
+    List(MikadoListArgs),
+}
+
+impl MikadoAction {
+    /// Canonical snake_case action name matching serde tag serialization.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::CreateGoal(_) => "create_goal",
+            Self::StartExperiment(_) => "start_experiment",
+            Self::AddPrerequisites(_) => "add_prerequisites",
+            Self::SelectNode(_) => "select_node",
+            Self::Get(_) => "get",
+            Self::List(_) => "list",
+        }
+    }
+}
+
+/// HTTP request envelope for `POST /api/mikado`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MikadoRequest {
+    pub role: Role,
+    pub action: MikadoAction,
+}
+
+/// Successful output returned by a Mikado engine transition or query.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", content = "result", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
+pub enum MikadoOutput {
+    CreateGoal(MikadoGoalGraph),
+    StartExperiment(MikadoStartExperimentOutput),
+    AddPrerequisites(MikadoGoalGraph),
+    SelectNode(MikadoGoalGraph),
+    Get(MikadoGoalGraph),
+    List(MikadoListOutput),
+}
+
+/// Tagged outcome of a Mikado engine operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
+pub enum MikadoResult {
+    Ok { output: MikadoOutput },
+    Err { error: ToolError },
+}
+
+/// HTTP response envelope returned by `POST /api/mikado`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MikadoResponse {
+    pub role: Role,
+    pub result: MikadoResult,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1001,6 +1216,182 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<ToolResponse>(resp_val).unwrap(),
             resp
+        );
+    }
+
+    #[test]
+    fn mikado_requests_and_responses_roundtrip() {
+        let create_req = MikadoRequest {
+            role: Role::Human,
+            action: MikadoAction::CreateGoal(MikadoCreateGoalArgs {
+                root: "/tmp/repo".to_owned(),
+                title: "Add user profiles".to_owned(),
+                description: "Expose user profile endpoint and UI.".to_owned(),
+                acceptance_criteria: "GET /api/profile returns 200.".to_owned(),
+            }),
+        };
+        assert_eq!(create_req.action.name(), "create_goal");
+        let create_val = serde_json::to_value(&create_req).unwrap();
+        assert_eq!(create_val["action"]["action"], "create_goal");
+        assert_eq!(
+            serde_json::from_value::<MikadoRequest>(create_val).unwrap(),
+            create_req
+        );
+
+        let start_req = MikadoRequest {
+            role: Role::Requester,
+            action: MikadoAction::StartExperiment(MikadoStartExperimentArgs {
+                root: "/tmp/repo".to_owned(),
+                goal_id: "20261215T183000Z-abcdef".to_owned(),
+                node_id: "20261215T183000Z-abcdef".to_owned(),
+                subject: "Try adding profile handler".to_owned(),
+                rationale: "Check if auth middleware blocks or permits it.".to_owned(),
+                tool_call: Some(SimToolCall {
+                    tool: "touch_file".to_owned(),
+                    args: serde_json::json!({ "path": "profile.rs" }),
+                }),
+                predicted_outcome: "Cargo tests pass".to_owned(),
+                model: None,
+            }),
+        };
+        assert_eq!(start_req.action.name(), "start_experiment");
+        let start_val = serde_json::to_value(&start_req).unwrap();
+        assert_eq!(start_val["action"]["action"], "start_experiment");
+        assert_eq!(
+            serde_json::from_value::<MikadoRequest>(start_val).unwrap(),
+            start_req
+        );
+
+        let add_prereqs_req = MikadoRequest {
+            role: Role::Human,
+            action: MikadoAction::AddPrerequisites(MikadoAddPrerequisitesArgs {
+                root: "/tmp/repo".to_owned(),
+                goal_id: "20261215T183000Z-abcdef".to_owned(),
+                parent_node_id: "20261215T183000Z-abcdef".to_owned(),
+                prerequisites: vec![MikadoPrerequisiteSpec {
+                    title: "Extract auth extractor".to_owned(),
+                    description: "Separate AuthUser from handler.".to_owned(),
+                    acceptance_criteria: "Existing routes compile with AuthUser.".to_owned(),
+                }],
+            }),
+        };
+        assert_eq!(add_prereqs_req.action.name(), "add_prerequisites");
+        let add_val = serde_json::to_value(&add_prereqs_req).unwrap();
+        assert_eq!(
+            serde_json::from_value::<MikadoRequest>(add_val).unwrap(),
+            add_prereqs_req
+        );
+
+        let select_req = MikadoRequest {
+            role: Role::Human,
+            action: MikadoAction::SelectNode(MikadoSelectNodeArgs {
+                root: "/tmp/repo".to_owned(),
+                goal_id: "20261215T183000Z-abcdef".to_owned(),
+                node_id: "20261215T183100Z-123456".to_owned(),
+            }),
+        };
+        assert_eq!(select_req.action.name(), "select_node");
+        assert_eq!(
+            serde_json::from_value::<MikadoRequest>(serde_json::to_value(&select_req).unwrap())
+                .unwrap(),
+            select_req
+        );
+
+        let get_req = MikadoRequest {
+            role: Role::Verifier,
+            action: MikadoAction::Get(MikadoGetArgs {
+                root: "/tmp/repo".to_owned(),
+                goal_id: "20261215T183000Z-abcdef".to_owned(),
+            }),
+        };
+        assert_eq!(get_req.action.name(), "get");
+        assert_eq!(
+            serde_json::from_value::<MikadoRequest>(serde_json::to_value(&get_req).unwrap())
+                .unwrap(),
+            get_req
+        );
+
+        let list_req = MikadoRequest {
+            role: Role::Human,
+            action: MikadoAction::List(MikadoListArgs {
+                root: "/tmp/repo".to_owned(),
+            }),
+        };
+        assert_eq!(list_req.action.name(), "list");
+        assert_eq!(
+            serde_json::from_value::<MikadoRequest>(serde_json::to_value(&list_req).unwrap())
+                .unwrap(),
+            list_req
+        );
+
+        let node = MikadoNode {
+            id: "20261215T183000Z-abcdef".to_owned(),
+            goal_id: "20261215T183000Z-abcdef".to_owned(),
+            parent_id: None,
+            children: vec!["20261215T183100Z-123456".to_owned()],
+            status: MikadoNodeStatus::NeedsPrerequisites,
+            title: "Add user profiles".to_owned(),
+            description: "Expose user profile endpoint and UI.".to_owned(),
+            acceptance_criteria: "GET /api/profile returns 200.".to_owned(),
+            active_sim_ticket: None,
+            last_reverted_sim_ticket: Some("20261215T183030Z-fedcba".to_owned()),
+            sim_tickets: vec!["20261215T183030Z-fedcba".to_owned()],
+            is_ready_leaf: false,
+            file_path: "/tmp/repo/.mikado/20261215T183000Z-abcdef.md".to_owned(),
+            created_at: "2026-12-15T18:30:00Z".to_owned(),
+            updated_at: "2026-12-15T18:31:00Z".to_owned(),
+            completed_at: None,
+        };
+        let graph = MikadoGoalGraph {
+            goal_id: node.goal_id.clone(),
+            loop_state: MikadoLoopState::DiscoveringPrerequisites {
+                goal_id: node.goal_id.clone(),
+                node_id: node.id.clone(),
+                failed_sim_ticket_id: "20261215T183030Z-fedcba".to_owned(),
+            },
+            nodes: vec![node],
+        };
+        let graph_resp = MikadoResponse {
+            role: Role::Human,
+            result: MikadoResult::Ok {
+                output: MikadoOutput::Get(graph),
+            },
+        };
+        let graph_val = serde_json::to_value(&graph_resp).unwrap();
+        assert_eq!(graph_val["result"]["output"]["action"], "get");
+        assert_eq!(
+            graph_val["result"]["output"]["result"]["loop_state"]["state"],
+            "discovering_prerequisites"
+        );
+        assert_eq!(
+            serde_json::from_value::<MikadoResponse>(graph_val).unwrap(),
+            graph_resp
+        );
+
+        let list_resp = MikadoResponse {
+            role: Role::Human,
+            result: MikadoResult::Ok {
+                output: MikadoOutput::List(MikadoListOutput {
+                    root: "/tmp/repo".to_owned(),
+                    engine_state: MikadoLoopState::Idle,
+                    goals: vec![MikadoGoalSummary {
+                        goal_id: "20261215T183000Z-abcdef".to_owned(),
+                        title: "Add user profiles".to_owned(),
+                        loop_state: MikadoLoopState::Completed {
+                            goal_id: "20261215T183000Z-abcdef".to_owned(),
+                        },
+                        total_nodes: 2,
+                        done_nodes: 2,
+                        created_at: "2026-12-15T18:30:00Z".to_owned(),
+                        updated_at: "2026-12-15T18:35:00Z".to_owned(),
+                    }],
+                }),
+            },
+        };
+        let list_val = serde_json::to_value(&list_resp).unwrap();
+        assert_eq!(
+            serde_json::from_value::<MikadoResponse>(list_val).unwrap(),
+            list_resp
         );
     }
 }

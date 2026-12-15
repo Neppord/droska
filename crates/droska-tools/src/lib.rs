@@ -2,6 +2,7 @@ mod bash;
 mod create_wizard_tool;
 mod grep;
 mod list_dir;
+pub mod mikado;
 mod read_file;
 mod registry;
 pub mod sim;

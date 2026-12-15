@@ -5,6 +5,9 @@ use droska_protocol::{ToolError, ToolErrorCode};
 
 const TRAILER_TICKET: &str = "Droska-Sim-Ticket:";
 const TRAILER_PHASE: &str = "Droska-Sim-Phase:";
+const TRAILER_MIKADO_GOAL: &str = "Droska-Mikado-Goal:";
+const TRAILER_MIKADO_NODE: &str = "Droska-Mikado-Node:";
+const TRAILER_MIKADO_PHASE: &str = "Droska-Mikado-Phase:";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActionCommitInfo {
@@ -27,6 +30,7 @@ pub struct TicketCommit {
     pub sha: String,
     pub ticket_id: Option<String>,
     pub phase: Option<String>,
+    pub is_mikado: bool,
 }
 
 fn run_git_status(repo_root: &Path, args: &[&str], no_editor: bool) -> Result<Output, ToolError> {
@@ -231,21 +235,64 @@ pub fn ticket_commits_since(
         };
         let mut ticket_id = None;
         let mut phase = None;
+        let mut has_mikado_trailer = false;
         for line in body.lines() {
             let line = line.trim();
             if let Some(val) = line.strip_prefix(TRAILER_TICKET) {
                 ticket_id = Some(val.trim().to_owned());
             } else if let Some(val) = line.strip_prefix(TRAILER_PHASE) {
                 phase = Some(val.trim().to_owned());
+            } else if line.starts_with(TRAILER_MIKADO_GOAL) {
+                has_mikado_trailer = true;
             }
         }
+        let is_mikado = has_mikado_trailer && ticket_id.is_none();
         commits.push(TicketCommit {
             sha: sha.trim().to_owned(),
             ticket_id,
             phase,
+            is_mikado,
         });
     }
     Ok(commits)
+}
+
+pub fn commit_mikado(
+    repo_root: &Path,
+    goal_id: &str,
+    node_id: &str,
+    phase: &str,
+    subject: &str,
+    body: &str,
+    rel_paths: &[&str],
+) -> Result<String, ToolError> {
+    for rel_path in rel_paths {
+        stage_path(repo_root, rel_path)?;
+    }
+
+    let first_line_subject = subject
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("Mikado state update");
+    let trimmed_body = body.trim();
+    let trailers = format!(
+        "{TRAILER_MIKADO_GOAL} {goal_id}\n{TRAILER_MIKADO_NODE} {node_id}\n{TRAILER_MIKADO_PHASE} {phase}"
+    );
+    let message = if trimmed_body.is_empty() {
+        format!("{first_line_subject}\n\n{trailers}")
+    } else {
+        format!("{first_line_subject}\n\n{trimmed_body}\n\n{trailers}")
+    };
+
+    let mut args = vec!["commit", "-m", &message];
+    if !rel_paths.is_empty() {
+        args.push("--");
+        args.extend_from_slice(rel_paths);
+    }
+
+    run_git(repo_root, &args, true)?;
+    head_sha(repo_root)
 }
 
 pub fn commit_fixup(
@@ -274,22 +321,33 @@ pub fn commit_fixup(
 
 pub fn commit_action(repo_root: &Path, ticket_id: &str) -> Result<ActionCommitInfo, ToolError> {
     let open_commit = find_open_commit(repo_root, ticket_id)?;
-    let sim_dirty = run_git(
+    let protected_dirty = run_git(
         repo_root,
-        &["status", "--porcelain=v1", "--untracked-files=all", "--", ".sim"],
+        &[
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=all",
+            "--",
+            ".sim",
+            ".mikado",
+        ],
         false,
     )?;
-    if !sim_dirty.trim().is_empty() {
+    if !protected_dirty.trim().is_empty() {
         return Err(ToolError {
             code: ToolErrorCode::Conflict,
             message: format!(
-                "action modified protected .sim/ directory:\n{}",
-                sim_dirty.trim_end()
+                "action modified protected .sim/ or .mikado/ directory:\n{}",
+                protected_dirty.trim_end()
             ),
         });
     }
 
-    run_git(repo_root, &["add", "-A", "--", ".", ":(exclude).sim"], false)?;
+    run_git(
+        repo_root,
+        &["add", "-A", "--", ".", ":(exclude).sim", ":(exclude).mikado"],
+        false,
+    )?;
     let action_commit = commit_fixup(repo_root, &open_commit, ticket_id, "action", true, &[])?;
     let base_commit = commit_parent(repo_root, &action_commit)?;
     let diff_stat = run_git(
@@ -365,7 +423,15 @@ pub fn reset_to_open_commit(
     });
     let (commits_to_check, reset_target) = match action_idx {
         Some(idx) => (&commits[idx..], commit_parent(repo_root, &commits[idx].sha)?),
-        None => (&commits[..], open_commit.to_owned()),
+        None => {
+            let prefix_len = commits.iter().take_while(|c| c.is_mikado).count();
+            let target = if prefix_len > 0 {
+                commits[prefix_len - 1].sha.clone()
+            } else {
+                open_commit.to_owned()
+            };
+            (&commits[prefix_len..], target)
+        }
     };
     for commit in commits_to_check {
         if commit.ticket_id.as_deref() != Some(ticket_id) {

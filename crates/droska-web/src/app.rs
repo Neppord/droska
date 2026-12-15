@@ -7,6 +7,7 @@ use leptos::task::spawn_local;
 
 use crate::api;
 use crate::format::{LINE_PAGE_SIZE, breadcrumbs, format_bytes};
+use crate::mikado_view::MikadoView;
 use crate::sim_view::SimView;
 use crate::tools_view::ToolsView;
 
@@ -14,6 +15,7 @@ use crate::tools_view::ToolsView;
 enum ActiveTab {
     Files,
     Tools,
+    Mikado,
     Sim,
 }
 
@@ -145,6 +147,10 @@ pub fn App() -> impl IntoView {
         open_file(file_path, Some(start), Some(end));
     });
 
+    let on_open_sim_tab = Callback::new(move |()| {
+        active_tab.set(ActiveTab::Sim);
+    });
+
     let up_target = move || match dir_state.get() {
         DirState::Loaded(output) => output.parent,
         DirState::Error(_) => {
@@ -203,6 +209,20 @@ pub fn App() -> impl IntoView {
                         on:click=move |_| active_tab.set(ActiveTab::Tools)
                     >
                         "Tools"
+                    </button>
+                    <button
+                        type="button"
+                        role="tab"
+                        class=move || {
+                            if active_tab.get() == ActiveTab::Mikado {
+                                "mode-tab active"
+                            } else {
+                                "mode-tab"
+                            }
+                        }
+                        on:click=move |_| active_tab.set(ActiveTab::Mikado)
+                    >
+                        "Mikado"
                     </button>
                     <button
                         type="button"
@@ -279,6 +299,15 @@ pub fn App() -> impl IntoView {
                     <ToolsView
                         browsed_dir=current_dir
                         on_open_match=on_open_match
+                    />
+                }
+                .into_any(),
+                ActiveTab::Mikado => view! {
+                    <MikadoView
+                        sim_root=sim_root
+                        browsed_dir=current_dir
+                        on_open_raw_file=on_open_raw_file
+                        on_open_sim_tab=on_open_sim_tab
                     />
                 }
                 .into_any(),
@@ -846,6 +875,7 @@ mod tests {
         let text = strip_tags(mode_tabs);
         assert!(text.contains("Files"), "missing Files tab: {text}");
         assert!(text.contains("Tools"), "missing Tools tab: {text}");
+        assert!(text.contains("Mikado"), "missing Mikado tab: {text}");
         assert!(text.contains("SIM"), "missing SIM tab: {text}");
     }
 }

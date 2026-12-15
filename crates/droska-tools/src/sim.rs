@@ -350,13 +350,13 @@ fn expect_status(ticket: &StoredTicket, expected: SimStatus, action: &str) -> Re
     Ok(())
 }
 
-fn now_utc() -> String {
+pub(crate) fn now_utc() -> String {
     jiff::Timestamp::now()
         .strftime("%Y-%m-%dT%H:%M:%SZ")
         .to_string()
 }
 
-fn write_rendered_atomic(
+pub(crate) fn write_rendered_atomic(
     sim_dir: &Path,
     id: &str,
     file_path: &Path,
@@ -637,7 +637,7 @@ pub fn sim_list(args: &SimListArgs) -> Result<SimListOutput, ToolError> {
     })
 }
 
-fn require_non_blank(field: &str, value: &str) -> Result<String, ToolError> {
+pub(crate) fn require_non_blank(field: &str, value: &str) -> Result<String, ToolError> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return Err(ToolError {
@@ -662,7 +662,7 @@ fn validate_ticket_id(id: &str) -> Result<(), ToolError> {
     Ok(())
 }
 
-fn resolve_repo_root(root: &str) -> Result<PathBuf, ToolError> {
+pub(crate) fn resolve_repo_root(root: &str) -> Result<PathBuf, ToolError> {
     let raw = resolve_non_empty_path(root)?;
     let meta = fs::metadata(&raw).map_err(|err| map_io_error(err, &raw))?;
     if !meta.is_dir() {
@@ -1096,7 +1096,7 @@ fn unwrap_json_code_fence(raw: &str) -> &str {
     trimmed
 }
 
-fn detect_fence_open(line: &str) -> Option<(char, usize)> {
+pub(crate) fn detect_fence_open(line: &str) -> Option<(char, usize)> {
     let trimmed = line.trim_start();
     if trimmed.starts_with("```") {
         let len = trimmed.bytes().take_while(|&b| b == b'`').count();
@@ -1110,13 +1110,13 @@ fn detect_fence_open(line: &str) -> Option<(char, usize)> {
     None
 }
 
-fn is_fence_close(line: &str, ch: char, min_len: usize) -> bool {
+pub(crate) fn is_fence_close(line: &str, ch: char, min_len: usize) -> bool {
     let trimmed = line.trim_start();
     let len = trimmed.bytes().take_while(|&b| b == ch as u8).count();
     len >= min_len && trimmed[len..].trim().is_empty()
 }
 
-fn trim_section_lines(lines: &[&str]) -> String {
+pub(crate) fn trim_section_lines(lines: &[&str]) -> String {
     let start = lines
         .iter()
         .position(|line| !line.trim().is_empty())

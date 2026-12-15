@@ -1,8 +1,26 @@
 use droska_protocol::{
-    AppContext, Role, SimAction, SimExecutionStatus, SimOutput, SimRequest, SimResponse,
-    SimResult, ToolCall, ToolCatalog, ToolOutput, ToolRequest, ToolResponse, ToolResult,
+    AppContext, MikadoAction, MikadoOutput, MikadoRequest, MikadoResponse, MikadoResult, Role,
+    SimAction, SimExecutionStatus, SimOutput, SimRequest, SimResponse, SimResult, ToolCall,
+    ToolCatalog, ToolOutput, ToolRequest, ToolResponse, ToolResult,
 };
 use gloo_net::http::Request;
+
+async fn send_post_json(
+    built: Result<gloo_net::http::Request, gloo_net::Error>,
+    label: &str,
+) -> Result<gloo_net::http::Response, String> {
+    let req = built.map_err(|err| format!("failed to encode {label} request: {err}"))?;
+    let resp = req
+        .send()
+        .await
+        .map_err(|err| format!("request failed: {err}"))?;
+
+    if !resp.ok() {
+        return Err(format!("HTTP {} {}", resp.status(), resp.status_text()));
+    }
+
+    Ok(resp)
+}
 
 pub async fn fetch_context() -> Result<AppContext, String> {
     let resp = Request::get("/api/context")
@@ -53,18 +71,7 @@ pub async fn invoke_tool(call: ToolCall) -> Result<ToolOutput, String> {
         role: Role::Human,
         call,
     };
-
-    let resp = Request::post("/api/tools/invoke")
-        .json(&req)
-        .map_err(|err| format!("failed to encode tool request: {err}"))?
-        .send()
-        .await
-        .map_err(|err| format!("request failed: {err}"))?;
-
-    if !resp.ok() {
-        return Err(format!("HTTP {} {}", resp.status(), resp.status_text()));
-    }
-
+    let resp = send_post_json(Request::post("/api/tools/invoke").json(&req), "tool").await?;
     let parsed = resp
         .json::<ToolResponse>()
         .await
@@ -81,18 +88,7 @@ pub async fn invoke_sim(action: SimAction) -> Result<SimOutput, String> {
         role: Role::Human,
         action,
     };
-
-    let resp = Request::post("/api/sim")
-        .json(&req)
-        .map_err(|err| format!("failed to encode SIM request: {err}"))?
-        .send()
-        .await
-        .map_err(|err| format!("request failed: {err}"))?;
-
-    if !resp.ok() {
-        return Err(format!("HTTP {} {}", resp.status(), resp.status_text()));
-    }
-
+    let resp = send_post_json(Request::post("/api/sim").json(&req), "SIM").await?;
     let parsed = resp
         .json::<SimResponse>()
         .await
@@ -101,6 +97,23 @@ pub async fn invoke_sim(action: SimAction) -> Result<SimOutput, String> {
     match parsed.result {
         SimResult::Ok { output } => Ok(output),
         SimResult::Err { error } => Err(error.message),
+    }
+}
+
+pub async fn invoke_mikado(action: MikadoAction) -> Result<MikadoOutput, String> {
+    let req = MikadoRequest {
+        role: Role::Human,
+        action,
+    };
+    let resp = send_post_json(Request::post("/api/mikado").json(&req), "Mikado").await?;
+    let parsed = resp
+        .json::<MikadoResponse>()
+        .await
+        .map_err(|err| format!("invalid Mikado response: {err}"))?;
+
+    match parsed.result {
+        MikadoResult::Ok { output } => Ok(output),
+        MikadoResult::Err { error } => Err(error.message),
     }
 }
 

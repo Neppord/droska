@@ -26,6 +26,10 @@ pub enum LoopTick {
         ticket_id: String,
         phase: SimWorkPhase,
     },
+    MikadoSynced {
+        goal_id: String,
+        node_id: String,
+    },
 }
 
 /// Autonomous SIM background event loop executing attached tools, reviews, and reverts.
@@ -135,6 +139,19 @@ impl SimEventLoop {
         };
         let root_str = root_candidate_str(&repo_root);
 
+        match droska_tools::mikado::sync_active_experiment(&repo_root) {
+            Ok(Some(outcome)) => {
+                return LoopTick::MikadoSynced {
+                    goal_id: outcome.goal_id,
+                    node_id: outcome.node_id,
+                };
+            }
+            Ok(None) => {}
+            Err(err) => {
+                eprintln!("[mikado-loop] sync failed: {}", err.message);
+            }
+        }
+
         let Ok(SimOutput::List(list_out)) = sim::dispatch(
             Role::Human,
             &SimAction::List(SimListArgs {
@@ -235,7 +252,10 @@ impl SimEventLoop {
                 let tick = tokio::task::spawn_blocking(move || this.step_once())
                     .await
                     .unwrap_or(LoopTick::Idle);
-                if matches!(tick, LoopTick::Processed { .. }) {
+                if matches!(
+                    tick,
+                    LoopTick::Processed { .. } | LoopTick::MikadoSynced { .. }
+                ) {
                     continue;
                 }
                 tokio::select! {

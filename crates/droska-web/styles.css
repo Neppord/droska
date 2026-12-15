@@ -1177,3 +1177,65 @@ body {
   border-color: var(--error-border);
   color: var(--error-text);
 }
+
+.mikado-sidebar-section {
+  display: flex;
+  flex-direction: column;
+  border-bottom: 1px solid var(--border-subtle);
+  max-height: 44%;
+  min-height: 0;
+}
+
+.mikado-goals-list {
+  overflow-y: auto;
+  min-height: 0;
+}
+
+.mikado-tree-section {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.mikado-tree-row {
+  padding-top: 6px;
+  padding-bottom: 6px;
+}
+
+.mikado-badge-pending {
+  color: var(--text-secondary);
+  background: rgba(154, 167, 184, 0.14);
+  border-color: rgba(154, 167, 184, 0.3);
+}
+
+.mikado-state-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.mikado-prereq-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px;
+  border-radius: 6px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+}
+
+.mikado-proactive-box {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.mikado-failed-sim {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-bottom: 12px;
+}

@@ -784,6 +784,7 @@ mod tests {
             );
         }
         assert!(!names.iter().any(|name| name.starts_with("sim_")));
+        assert!(!names.iter().any(|name| name.starts_with("mikado_")));
 
         let create_desc = reg.descriptor("create_wizard_tool").unwrap();
         assert_eq!(create_desc.backend, ToolBackendKind::Rust);

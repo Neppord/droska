@@ -8,8 +8,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use droska_agent::review::SimReviewer;
 use droska_protocol::{
-    AppContext, Role, SimAction, SimExecutionStatus, SimOutput, SimRequest, SimResponse,
-    SimResult, ToolCatalog,
+    AppContext, MikadoAction, MikadoOutput, MikadoRequest, MikadoResponse, MikadoResult, Role,
+    SimAction, SimExecutionStatus, SimOutput, SimRequest, SimResponse, SimResult, ToolCatalog,
 };
 use droska_tools::ToolRegistry;
 use serde::Deserialize;
@@ -89,6 +89,7 @@ fn build_router(dist_dir: PathBuf, state: AppState) -> Router {
         .route("/api/tools/invoke", post(invoke_tool))
         .route("/api/sim", post(handle_sim))
         .route("/api/sim/executions/{id}", get(get_sim_execution))
+        .route("/api/mikado", post(handle_mikado))
         .fallback_service(static_files)
         .with_state(state)
 }
@@ -214,6 +215,49 @@ async fn handle_sim(State(state): State<AppState>, Json(req): Json<SimRequest>) 
     };
 
     Json(SimResponse { role, result })
+}
+
+fn mikado_action_root(action: &MikadoAction) -> &str {
+    match action {
+        MikadoAction::CreateGoal(args) => &args.root,
+        MikadoAction::StartExperiment(args) => &args.root,
+        MikadoAction::AddPrerequisites(args) => &args.root,
+        MikadoAction::SelectNode(args) => &args.root,
+        MikadoAction::Get(args) => &args.root,
+        MikadoAction::List(args) => &args.root,
+    }
+}
+
+async fn handle_mikado(
+    State(state): State<AppState>,
+    Json(req): Json<MikadoRequest>,
+) -> Json<MikadoResponse> {
+    let role = req.role;
+    let action_root = PathBuf::from(mikado_action_root(&req.action));
+    let action = req.action;
+    let outcome =
+        tokio::task::spawn_blocking(move || droska_tools::mikado::dispatch(role, &action))
+            .await
+            .expect("Mikado task panicked");
+
+    if let Ok(ref out) = outcome {
+        let mutated_sim_id = match out {
+            MikadoOutput::StartExperiment(exp) => Some(exp.ticket.id.as_str()),
+            MikadoOutput::CreateGoal(_)
+            | MikadoOutput::AddPrerequisites(_)
+            | MikadoOutput::SelectNode(_)
+            | MikadoOutput::Get(_)
+            | MikadoOutput::List(_) => None,
+        };
+        state.sim_loop.notify_repo(&action_root, mutated_sim_id);
+    }
+
+    let result = match outcome {
+        Ok(output) => MikadoResult::Ok { output },
+        Err(error) => MikadoResult::Err { error },
+    };
+
+    Json(MikadoResponse { role, result })
 }
 
 #[cfg(test)]
@@ -905,6 +949,7 @@ mod tests {
             );
         }
         assert!(!all_names.iter().any(|name| name.starts_with("sim_")));
+        assert!(!all_names.iter().any(|name| name.starts_with("mikado_")));
 
         let grep_desc = all_catalog.tools.iter().find(|t| t.name == "grep").unwrap();
         assert_eq!(grep_desc.backend, ToolBackendKind::Rust);
@@ -2028,5 +2073,325 @@ mod tests {
             other => panic!("expected Get, got {other:?}"),
         };
         assert_eq!(reverted.status, SimStatus::Reverted);
+    }
+
+    async fn post_mikado(app: &Router, req: &MikadoRequest) -> MikadoResponse {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/mikado")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(req).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    async fn wait_for_mikado_state<F>(
+        app: &Router,
+        root: &str,
+        goal_id: &str,
+        pred: F,
+    ) -> droska_protocol::MikadoGoalGraph
+    where
+        F: Fn(&droska_protocol::MikadoLoopState) -> bool,
+    {
+        for _ in 0..300 {
+            let resp = post_mikado(
+                app,
+                &MikadoRequest {
+                    role: Role::Human,
+                    action: MikadoAction::Get(droska_protocol::MikadoGetArgs {
+                        root: root.to_owned(),
+                        goal_id: goal_id.to_owned(),
+                    }),
+                },
+            )
+            .await;
+            if let MikadoResult::Ok {
+                output: MikadoOutput::Get(graph),
+            } = resp.result
+                && pred(&graph.loop_state)
+            {
+                return graph;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("timed out waiting for Mikado goal {goal_id} state");
+    }
+
+    #[tokio::test]
+    async fn mikado_outer_loop_drives_sim_experiment_keep_and_revert_via_http() {
+        use std::sync::atomic::AtomicUsize;
+
+        use droska_agent::review::ReviewOutcome;
+        use droska_protocol::{
+            MikadoAddPrerequisitesArgs, MikadoCreateGoalArgs, MikadoLoopState,
+            MikadoNodeStatus, MikadoPrerequisiteSpec, MikadoStartExperimentArgs,
+        };
+
+        struct RevertFirstThenKeepReviewer {
+            calls: AtomicUsize,
+        }
+
+        impl SimReviewer for RevertFirstThenKeepReviewer {
+            fn review_ticket(
+                &self,
+                root: &std::path::Path,
+                ticket_id: &str,
+            ) -> Result<ReviewOutcome, droska_agent::error::AgentError> {
+                let n = self.calls.fetch_add(1, Ordering::Relaxed);
+                let root_str = root.to_string_lossy().into_owned();
+                if n == 0 {
+                    let ticket = match droska_tools::sim::dispatch(
+                        Role::Verifier,
+                        &SimAction::RequestRevert(SimRequestRevertArgs {
+                            root: root_str,
+                            id: ticket_id.to_owned(),
+                            observed_outcome: "Prerequisite file missing".to_owned(),
+                            failure_hypothesis: "Must create prereq.txt first".to_owned(),
+                        }),
+                    )? {
+                        SimOutput::RequestRevert(t) => t,
+                        other => unreachable!("unexpected RequestRevert output: {other:?}"),
+                    };
+                    Ok(ReviewOutcome::Reverted {
+                        ticket,
+                        revert_summary: "Requested revert for missing prerequisite".to_owned(),
+                        turns: 1,
+                    })
+                } else {
+                    let ticket = match droska_tools::sim::dispatch(
+                        Role::Verifier,
+                        &SimAction::Keep(SimKeepArgs {
+                            root: root_str,
+                            id: ticket_id.to_owned(),
+                            observed_outcome: "Verified change succeeded".to_owned(),
+                        }),
+                    )? {
+                        SimOutput::Keep(t) => t,
+                        other => unreachable!("unexpected Keep output: {other:?}"),
+                    };
+                    Ok(ReviewOutcome::Kept { ticket, turns: 1 })
+                }
+            }
+        }
+
+        let dir = TempDir::new_git("mikado-loop-http");
+        let root = dir.path.to_string_lossy().into_owned();
+        let reg = Arc::new(ToolRegistry::with_builtin_tools(None));
+        let (app, handle) = router_with_event_loop(
+            dir.path.join("dist"),
+            dir.path.clone(),
+            None,
+            reg,
+            Some(Arc::new(RevertFirstThenKeepReviewer {
+                calls: AtomicUsize::new(0),
+            })),
+        );
+
+        let create_resp = post_mikado(
+            &app,
+            &MikadoRequest {
+                role: Role::Human,
+                action: MikadoAction::CreateGoal(MikadoCreateGoalArgs {
+                    root: root.clone(),
+                    title: "Ship goal.txt".to_owned(),
+                    description: "Create goal.txt once prerequisites exist.".to_owned(),
+                    acceptance_criteria: "goal.txt exists cleanly.".to_owned(),
+                }),
+            },
+        )
+        .await;
+        let created_graph = match create_resp.result {
+            MikadoResult::Ok {
+                output: MikadoOutput::CreateGoal(g),
+            } => g,
+            other => panic!("unexpected CreateGoal: {other:?}"),
+        };
+        let goal_id = created_graph.goal_id.clone();
+        assert_eq!(
+            created_graph.loop_state,
+            MikadoLoopState::Planning {
+                goal_id: goal_id.clone(),
+                node_id: goal_id.clone(),
+            }
+        );
+
+        // First experiment is reverted by Reviewer -> SimEventLoop reverts & reconciles to DiscoveringPrerequisites
+        let exp0 = post_mikado(
+            &app,
+            &MikadoRequest {
+                role: Role::Human,
+                action: MikadoAction::StartExperiment(MikadoStartExperimentArgs {
+                    root: root.clone(),
+                    goal_id: goal_id.clone(),
+                    node_id: goal_id.clone(),
+                    subject: "Attempt direct goal.txt creation".to_owned(),
+                    rationale: "Try creating goal.txt before prerequisites.".to_owned(),
+                    tool_call: Some(droska_protocol::SimToolCall {
+                        tool: "bash".to_owned(),
+                        args: serde_json::json!({
+                            "command": "printf 'early\\n' > goal.txt",
+                            "cwd": root,
+                            "timeout_ms": 5000
+                        }),
+                    }),
+                    predicted_outcome: "goal.txt exists cleanly".to_owned(),
+                    model: None,
+                }),
+            },
+        )
+        .await;
+        let exp0_ticket_id = match exp0.result {
+            MikadoResult::Ok {
+                output: MikadoOutput::StartExperiment(out),
+            } => out.ticket.id,
+            other => panic!("unexpected StartExperiment: {other:?}"),
+        };
+
+        let discovering = wait_for_mikado_state(&app, &root, &goal_id, |state| {
+            matches!(state, MikadoLoopState::DiscoveringPrerequisites { .. })
+        })
+        .await;
+        assert_eq!(
+            discovering.loop_state,
+            MikadoLoopState::DiscoveringPrerequisites {
+                goal_id: goal_id.clone(),
+                node_id: goal_id.clone(),
+                failed_sim_ticket_id: exp0_ticket_id,
+            }
+        );
+        assert!(!dir.path.join("goal.txt").exists());
+
+        // Add 1 prerequisite -> Planning focuses prerequisite node
+        let added = post_mikado(
+            &app,
+            &MikadoRequest {
+                role: Role::Human,
+                action: MikadoAction::AddPrerequisites(MikadoAddPrerequisitesArgs {
+                    root: root.clone(),
+                    goal_id: goal_id.clone(),
+                    parent_node_id: goal_id.clone(),
+                    prerequisites: vec![MikadoPrerequisiteSpec {
+                        title: "Create prereq.txt".to_owned(),
+                        description: "Write prereq.txt first.".to_owned(),
+                        acceptance_criteria: "prereq.txt exists.".to_owned(),
+                    }],
+                }),
+            },
+        )
+        .await;
+        let prereq_graph = match added.result {
+            MikadoResult::Ok {
+                output: MikadoOutput::AddPrerequisites(g),
+            } => g,
+            other => panic!("unexpected AddPrerequisites: {other:?}"),
+        };
+        let prereq_id = match &prereq_graph.loop_state {
+            MikadoLoopState::Planning { node_id, .. } => node_id.clone(),
+            other => panic!("expected Planning on prerequisite, got {other:?}"),
+        };
+        assert_ne!(prereq_id, goal_id);
+
+        // Execute prerequisite experiment -> Kept -> Mikado activates root goal again
+        let exp1 = post_mikado(
+            &app,
+            &MikadoRequest {
+                role: Role::Human,
+                action: MikadoAction::StartExperiment(MikadoStartExperimentArgs {
+                    root: root.clone(),
+                    goal_id: goal_id.clone(),
+                    node_id: prereq_id.clone(),
+                    subject: "Write prereq.txt".to_owned(),
+                    rationale: "Create prerequisite file.".to_owned(),
+                    tool_call: Some(droska_protocol::SimToolCall {
+                        tool: "bash".to_owned(),
+                        args: serde_json::json!({
+                            "command": "printf 'prereq\\n' > prereq.txt",
+                            "cwd": root,
+                            "timeout_ms": 5000
+                        }),
+                    }),
+                    predicted_outcome: "prereq.txt exists".to_owned(),
+                    model: None,
+                }),
+            },
+        )
+        .await;
+        assert!(matches!(
+            exp1.result,
+            MikadoResult::Ok {
+                output: MikadoOutput::StartExperiment(_)
+            }
+        ));
+
+        let root_ready = wait_for_mikado_state(&app, &root, &goal_id, |state| {
+            matches!(state, MikadoLoopState::Planning { node_id, .. } if node_id == &goal_id)
+        })
+        .await;
+        let prereq_node = root_ready
+            .nodes
+            .iter()
+            .find(|n| n.id == prereq_id)
+            .unwrap();
+        assert_eq!(prereq_node.status, MikadoNodeStatus::Done);
+        assert_eq!(
+            fs::read_to_string(dir.path.join("prereq.txt")).unwrap(),
+            "prereq\n"
+        );
+
+        // Execute root Goal experiment -> Kept -> Completed
+        let exp2 = post_mikado(
+            &app,
+            &MikadoRequest {
+                role: Role::Human,
+                action: MikadoAction::StartExperiment(MikadoStartExperimentArgs {
+                    root: root.clone(),
+                    goal_id: goal_id.clone(),
+                    node_id: goal_id.clone(),
+                    subject: "Write goal.txt".to_owned(),
+                    rationale: "Finish goal now that prereq.txt exists.".to_owned(),
+                    tool_call: Some(droska_protocol::SimToolCall {
+                        tool: "bash".to_owned(),
+                        args: serde_json::json!({
+                            "command": "printf 'done\\n' > goal.txt",
+                            "cwd": root,
+                            "timeout_ms": 5000
+                        }),
+                    }),
+                    predicted_outcome: "goal.txt exists".to_owned(),
+                    model: None,
+                }),
+            },
+        )
+        .await;
+        assert!(matches!(
+            exp2.result,
+            MikadoResult::Ok {
+                output: MikadoOutput::StartExperiment(_)
+            }
+        ));
+
+        let completed = wait_for_mikado_state(&app, &root, &goal_id, |state| {
+            matches!(state, MikadoLoopState::Completed { .. })
+        })
+        .await;
+        handle.abort();
+
+        assert_eq!(
+            completed.loop_state,
+            MikadoLoopState::Completed { goal_id }
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path.join("goal.txt")).unwrap(),
+            "done\n"
+        );
     }
 }
