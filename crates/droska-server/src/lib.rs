@@ -6,8 +6,11 @@ use std::sync::Arc;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use droska_agent::requester::SimRequester;
-use droska_agent::review::SimReviewer;
+use droska_agent::requester::{Qwen4RequesterRunner, SimRequester};
+use droska_agent::review::{Qwen4ReviewRunner, SimReviewer};
+use droska_agent::shared_model::SharedQwen4;
+use droska_agent::woot::Qwen4WizardExecutor;
+use droska_infer::tokenizer::ReasoningEffort;
 use droska_protocol::{
     AppContext, MikadoAction, MikadoExecutionStatus, MikadoOutput, MikadoRequest, MikadoResponse,
     MikadoResult, Role, SimAction, SimExecutionStatus, SimOutput, SimRequest, SimResponse,
@@ -25,6 +28,48 @@ struct AppState {
     home_dir: Option<PathBuf>,
     registry: Arc<ToolRegistry>,
     sim_loop: Arc<SimEventLoop>,
+}
+
+/// Shared local-Qwen4 tool registry, reviewer, and requester runtime.
+pub struct Qwen4Runtime {
+    pub registry: Arc<ToolRegistry>,
+    pub reviewer: Arc<dyn SimReviewer>,
+    pub requester: Arc<dyn SimRequester>,
+}
+
+/// Build the shared local-Qwen4 runtime backed by a single lazy-loaded [`SharedQwen4`].
+pub fn build_qwen4_runtime(initial_dir: PathBuf) -> Qwen4Runtime {
+    const DEFAULT_REASONING_EFFORT: ReasoningEffort = ReasoningEffort::Low;
+    const DEFAULT_MAX_TOKENS: usize = 512;
+    const DEFAULT_TEMPERATURE: f32 = 0.0;
+
+    let shared_model = Arc::new(SharedQwen4::new(None));
+    let wizard = Arc::new(Qwen4WizardExecutor::with_shared_model(
+        initial_dir,
+        Arc::clone(&shared_model),
+        DEFAULT_REASONING_EFFORT,
+        DEFAULT_MAX_TOKENS,
+        DEFAULT_TEMPERATURE,
+    ));
+    let reviewer: Arc<dyn SimReviewer> = Arc::new(Qwen4ReviewRunner::new(
+        Arc::clone(&shared_model),
+        DEFAULT_REASONING_EFFORT,
+        DEFAULT_MAX_TOKENS,
+        DEFAULT_TEMPERATURE,
+    ));
+    let registry = Arc::new(ToolRegistry::with_builtin_tools(Some(wizard)));
+    let requester: Arc<dyn SimRequester> = Arc::new(Qwen4RequesterRunner::new(
+        shared_model,
+        Arc::clone(&registry),
+        DEFAULT_REASONING_EFFORT,
+        DEFAULT_MAX_TOKENS,
+        DEFAULT_TEMPERATURE,
+    ));
+    Qwen4Runtime {
+        registry,
+        reviewer,
+        requester,
+    }
 }
 
 /// Builds the Axum router with built-in Rust tools serving the API and compiled WASM frontend.
@@ -2226,9 +2271,7 @@ mod tests {
                 role: Role::Human,
                 action: MikadoAction::CreateGoal(MikadoCreateGoalArgs {
                     root: root.clone(),
-                    title: "Ship goal.txt".to_owned(),
                     description: "Create goal.txt once prerequisites exist.".to_owned(),
-                    acceptance_criteria: "goal.txt exists cleanly.".to_owned(),
                 }),
             },
         )
@@ -2304,9 +2347,7 @@ mod tests {
                     goal_id: goal_id.clone(),
                     parent_node_id: goal_id.clone(),
                     prerequisites: vec![MikadoPrerequisiteSpec {
-                        title: "Create prereq.txt".to_owned(),
                         description: "Write prereq.txt first.".to_owned(),
-                        acceptance_criteria: "prereq.txt exists.".to_owned(),
                     }],
                 }),
             },
@@ -2589,9 +2630,7 @@ mod tests {
                 role: Role::Human,
                 action: MikadoAction::CreateGoal(MikadoCreateGoalArgs {
                     root: root.clone(),
-                    title: "Add AGENTS.md".to_owned(),
                     description: "Create empty AGENTS.md in repository root.".to_owned(),
-                    acceptance_criteria: "AGENTS.md exists and is empty.".to_owned(),
                 }),
             },
         )
@@ -2701,7 +2740,7 @@ mod tests {
                     other => unreachable!("unexpected Get: {other:?}"),
                 };
                 let node = graph.nodes.iter().find(|n| n.id == node_id).unwrap();
-                let target_file = match node.title.as_str() {
+                let target_file = match node.description.as_str() {
                     "Create prereq1.txt" => "prereq1.txt",
                     "Create prereq2.txt" => "prereq2.txt",
                     _ => "goal.txt",
@@ -2745,16 +2784,8 @@ mod tests {
                         "add_prerequisites",
                         serde_json::json!({
                             "prerequisites": [
-                                {
-                                    "title": "Create prereq1.txt",
-                                    "description": "Create prerequisite file 1 before retrying goal.",
-                                    "acceptance_criteria": "prereq1.txt exists."
-                                },
-                                {
-                                    "title": "Create prereq2.txt",
-                                    "description": "Create prerequisite file 2 before retrying goal.",
-                                    "acceptance_criteria": "prereq2.txt exists."
-                                }
+                                { "description": "Create prereq1.txt" },
+                                { "description": "Create prereq2.txt" }
                             ]
                         }),
                     ),
@@ -2896,10 +2927,7 @@ mod tests {
                 role: Role::Human,
                 action: MikadoAction::CreateGoal(MikadoCreateGoalArgs {
                     root: root.clone(),
-                    title: "Create goal.txt cleanly".to_owned(),
                     description: "Create goal.txt only after required prerequisite files exist."
-                        .to_owned(),
-                    acceptance_criteria: "prereq1.txt, prereq2.txt, and goal.txt exist cleanly."
                         .to_owned(),
                 }),
             },

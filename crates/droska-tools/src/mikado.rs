@@ -12,15 +12,11 @@ use droska_protocol::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::sim::{
-    detect_fence_open, is_fence_close, now_utc, require_non_blank, resolve_repo_root,
-    trim_section_lines, write_rendered_atomic,
-};
+use crate::sim::{now_utc, require_non_blank, resolve_repo_root, trim_section_lines, write_rendered_atomic};
 use crate::{map_io_error, sim, sim_git};
 
 const MIKADO_DIR_NAME: &str = ".mikado";
 const HEADING_DESCRIPTION: &str = "## Description";
-const HEADING_ACCEPTANCE: &str = "## Acceptance Criteria";
 const MAX_ID_ATTEMPTS: usize = 8;
 
 /// Result returned when reconciling an active Mikado experiment against its SIM ticket.
@@ -39,7 +35,6 @@ struct MikadoFrontmatter {
     #[serde(default)]
     parent_id: Option<String>,
     status: MikadoNodeStatus,
-    title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     active_sim_ticket: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -57,7 +52,14 @@ struct StoredNode {
     file_path: PathBuf,
     frontmatter: MikadoFrontmatter,
     description: String,
-    acceptance_criteria: String,
+}
+
+fn commit_summary(description: &str) -> &str {
+    description
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("")
 }
 
 impl StoredNode {
@@ -80,9 +82,7 @@ impl StoredNode {
             parent_id: self.frontmatter.parent_id.clone(),
             children,
             status: self.frontmatter.status,
-            title: self.frontmatter.title.clone(),
             description: self.description.clone(),
-            acceptance_criteria: self.acceptance_criteria.clone(),
             active_sim_ticket: self.frontmatter.active_sim_ticket.clone(),
             last_reverted_sim_ticket: self.frontmatter.last_reverted_sim_ticket.clone(),
             sim_tickets: self.frontmatter.sim_tickets.clone(),
@@ -194,13 +194,13 @@ pub fn sync_active_experiment(repo_root: &Path) -> Result<Option<MikadoSyncOutco
 
             let rel_paths = write_nodes_and_collect_rel(&mikado_dir, &nodes, &touched_indices)?;
             let rel_refs: Vec<&str> = rel_paths.iter().map(String::as_str).collect();
-            let title = nodes[exp_idx].frontmatter.title.clone();
+            let summary = commit_summary(&nodes[exp_idx].description).to_owned();
             sim_git::commit_mikado(
                 repo_root,
                 &goal_id,
                 &node_id,
                 "advance_on_kept",
-                &format!("Mikado done: {title}"),
+                &format!("Mikado done: {summary}"),
                 &format!("SIM ticket {sim_ticket_id} kept."),
                 &rel_refs,
             )?;
@@ -226,13 +226,13 @@ pub fn sync_active_experiment(repo_root: &Path) -> Result<Option<MikadoSyncOutco
 
             let rel_paths = write_nodes_and_collect_rel(&mikado_dir, &nodes, &[exp_idx])?;
             let rel_refs: Vec<&str> = rel_paths.iter().map(String::as_str).collect();
-            let title = nodes[exp_idx].frontmatter.title.clone();
+            let summary = commit_summary(&nodes[exp_idx].description).to_owned();
             sim_git::commit_mikado(
                 repo_root,
                 &goal_id,
                 &node_id,
                 "needs_prerequisites",
-                &format!("Mikado needs prerequisites: {title}"),
+                &format!("Mikado needs prerequisites: {summary}"),
                 &format!("SIM ticket {sim_ticket_id} reverted."),
                 &rel_refs,
             )?;
@@ -249,9 +249,7 @@ pub fn sync_active_experiment(repo_root: &Path) -> Result<Option<MikadoSyncOutco
 }
 
 fn create_goal(args: &MikadoCreateGoalArgs) -> Result<MikadoGoalGraph, ToolError> {
-    let title = require_non_blank("title", &args.title)?;
     let description = require_non_blank("description", &args.description)?;
-    let acceptance_criteria = require_non_blank("acceptance_criteria", &args.acceptance_criteria)?;
 
     let requested_root = resolve_repo_root(&args.root)?;
     let repo_root = sim_git::resolve_git_root(&requested_root)?;
@@ -284,7 +282,6 @@ fn create_goal(args: &MikadoCreateGoalArgs) -> Result<MikadoGoalGraph, ToolError
             goal_id: goal_id.clone(),
             parent_id: None,
             status: MikadoNodeStatus::Active,
-            title: title.clone(),
             active_sim_ticket: None,
             last_reverted_sim_ticket: None,
             sim_tickets: Vec::new(),
@@ -292,8 +289,7 @@ fn create_goal(args: &MikadoCreateGoalArgs) -> Result<MikadoGoalGraph, ToolError
             updated_at: now,
             completed_at: None,
         },
-        description,
-        acceptance_criteria,
+        description: description.clone(),
     };
 
     let rendered = render_node_markdown(&node)?;
@@ -301,12 +297,13 @@ fn create_goal(args: &MikadoCreateGoalArgs) -> Result<MikadoGoalGraph, ToolError
         .map_err(|err| map_io_error(err, &node.file_path))?;
 
     let rel_path = format!("{MIKADO_DIR_NAME}/{goal_id}.md");
+    let summary = commit_summary(&description);
     sim_git::commit_mikado(
         &repo_root,
         &goal_id,
         &goal_id,
         "create_goal",
-        &format!("Mikado goal: {title}"),
+        &format!("Mikado goal: {summary}"),
         "",
         &[&rel_path],
     )?;
@@ -404,13 +401,13 @@ fn start_experiment(
 
     let rel_paths = write_nodes_and_collect_rel(&mikado_dir, &nodes, &[node_idx])?;
     let rel_refs: Vec<&str> = rel_paths.iter().map(String::as_str).collect();
-    let title = nodes[node_idx].frontmatter.title.clone();
+    let summary = commit_summary(&nodes[node_idx].description).to_owned();
     sim_git::commit_mikado(
         &repo_root,
         &goal_id,
         &node_id,
         "start_experiment",
-        &format!("Mikado experiment: {title}"),
+        &format!("Mikado experiment: {summary}"),
         &format!("Opened SIM ticket {}.", ticket.id),
         &rel_refs,
     )?;
@@ -435,18 +432,13 @@ fn add_prerequisites(args: &MikadoAddPrerequisitesArgs) -> Result<MikadoGoalGrap
         });
     }
 
-    let mut validated_specs = Vec::with_capacity(args.prerequisites.len());
+    let mut descriptions = Vec::with_capacity(args.prerequisites.len());
     for (idx, spec) in args.prerequisites.iter().enumerate() {
-        let title = require_non_blank(&format!("prerequisites[{idx}].title"), &spec.title)?;
         let description = require_non_blank(
             &format!("prerequisites[{idx}].description"),
             &spec.description,
         )?;
-        let acceptance_criteria = require_non_blank(
-            &format!("prerequisites[{idx}].acceptance_criteria"),
-            &spec.acceptance_criteria,
-        )?;
-        validated_specs.push((title, description, acceptance_criteria));
+        descriptions.push(description);
     }
 
     let requested_root = resolve_repo_root(&args.root)?;
@@ -502,10 +494,9 @@ fn add_prerequisites(args: &MikadoAddPrerequisitesArgs) -> Result<MikadoGoalGrap
 
     let now = now_utc();
     let mut used_ids: HashSet<String> = nodes.iter().map(|n| n.frontmatter.id.clone()).collect();
-    let mut staged_children = Vec::with_capacity(validated_specs.len());
+    let mut staged_children = Vec::with_capacity(descriptions.len());
 
-    for (idx, (title, description, acceptance_criteria)) in validated_specs.into_iter().enumerate()
-    {
+    for (idx, description) in descriptions.into_iter().enumerate() {
         let child_id = allocate_unique_id(&mikado_dir, &mut used_ids)?;
         let child = StoredNode {
             file_path: mikado_dir.join(format!("{child_id}.md")),
@@ -518,7 +509,6 @@ fn add_prerequisites(args: &MikadoAddPrerequisitesArgs) -> Result<MikadoGoalGrap
                 } else {
                     MikadoNodeStatus::Pending
                 },
-                title,
                 active_sim_ticket: None,
                 last_reverted_sim_ticket: None,
                 sim_tickets: Vec::new(),
@@ -527,7 +517,6 @@ fn add_prerequisites(args: &MikadoAddPrerequisitesArgs) -> Result<MikadoGoalGrap
                 completed_at: None,
             },
             description,
-            acceptance_criteria,
         };
         let rendered = render_node_markdown(&child)?;
         staged_children.push((child, rendered));
@@ -556,13 +545,13 @@ fn add_prerequisites(args: &MikadoAddPrerequisitesArgs) -> Result<MikadoGoalGrap
     }
 
     let rel_refs: Vec<&str> = rel_paths.iter().map(String::as_str).collect();
-    let parent_title = nodes[parent_idx].frontmatter.title.clone();
+    let parent_summary = commit_summary(&nodes[parent_idx].description).to_owned();
     sim_git::commit_mikado(
         &repo_root,
         &goal_id,
         &parent_node_id,
         "add_prerequisites",
-        &format!("Mikado prerequisites for: {parent_title}"),
+        &format!("Mikado prerequisites for: {parent_summary}"),
         &format!(
             "Added {} prerequisite(s).",
             rel_paths.len().saturating_sub(touched_indices.len())
@@ -634,17 +623,17 @@ fn select_node(args: &MikadoSelectNodeArgs) -> Result<MikadoGoalGraph, ToolError
 
     let rel_paths = write_nodes_and_collect_rel(&mikado_dir, &nodes, &touched_indices)?;
     let rel_refs: Vec<&str> = rel_paths.iter().map(String::as_str).collect();
-    let target_title = nodes
+    let target_summary = nodes
         .iter()
         .find(|n| n.frontmatter.id == node_id)
-        .map(|n| n.frontmatter.title.clone())
+        .map(|n| commit_summary(&n.description).to_owned())
         .unwrap_or_else(|| node_id.clone());
     sim_git::commit_mikado(
         &repo_root,
         &goal_id,
         &node_id,
         "select_node",
-        &format!("Mikado focus: {target_title}"),
+        &format!("Mikado focus: {target_summary}"),
         "",
         &rel_refs,
     )?;
@@ -711,7 +700,7 @@ fn list_goals(args: &MikadoListArgs) -> Result<MikadoListOutput, ToolError> {
 
         goals.push(MikadoGoalSummary {
             goal_id,
-            title: root_node.title.clone(),
+            description: root_node.description.clone(),
             loop_state: graph.loop_state,
             total_nodes,
             done_nodes,
@@ -1063,11 +1052,6 @@ fn render_node_markdown(node: &StoredNode) -> Result<String, ToolError> {
     out.push_str("\n\n");
     out.push_str(node.description.trim());
     out.push('\n');
-    out.push('\n');
-    out.push_str(HEADING_ACCEPTANCE);
-    out.push_str("\n\n");
-    out.push_str(node.acceptance_criteria.trim());
-    out.push('\n');
 
     Ok(out)
 }
@@ -1127,69 +1111,39 @@ fn parse_node_markdown(
         validate_node_id(parent_id)?;
     }
 
-    #[derive(Clone, Copy)]
-    enum Section {
-        Description,
-        Acceptance,
-    }
-
-    let mut current: Option<Section> = None;
-    let mut saw_description = false;
-    let mut saw_acceptance = false;
-    let mut desc_lines = Vec::new();
-    let mut acceptance_lines = Vec::new();
-    let mut open_fence: Option<(char, usize)> = None;
-
-    for &line in &lines[(close_idx + 1)..] {
-        if let Some((ch, min_len)) = open_fence {
-            if is_fence_close(line, ch, min_len) {
-                open_fence = None;
-            }
-        } else if line == HEADING_DESCRIPTION {
-            current = Some(Section::Description);
-            saw_description = true;
-            continue;
-        } else if line == HEADING_ACCEPTANCE {
-            current = Some(Section::Acceptance);
-            saw_acceptance = true;
-            continue;
-        } else {
-            open_fence = detect_fence_open(line);
+    let mut desc_idx = None;
+    for (idx, &line) in lines[(close_idx + 1)..].iter().enumerate() {
+        if line == HEADING_DESCRIPTION {
+            desc_idx = Some(close_idx + 1 + idx);
+            break;
         }
-
-        match current {
-            Some(Section::Description) => desc_lines.push(line),
-            Some(Section::Acceptance) => acceptance_lines.push(line),
-            None if !line.trim().is_empty() => {
-                return Err(ToolError {
-                    code: ToolErrorCode::InvalidData,
-                    message: format!(
-                        "{}: unexpected content before Mikado headings",
-                        file_path.display()
-                    ),
-                });
-            }
-            None => {}
+        if !line.trim().is_empty() {
+            return Err(ToolError {
+                code: ToolErrorCode::InvalidData,
+                message: format!(
+                    "{}: unexpected content before Mikado headings",
+                    file_path.display()
+                ),
+            });
         }
     }
 
-    if !saw_description || !saw_acceptance {
+    let Some(heading_idx) = desc_idx else {
         return Err(ToolError {
             code: ToolErrorCode::InvalidData,
             message: format!(
-                "{}: Mikado node must contain Description and Acceptance Criteria sections",
+                "{}: Mikado node must contain a Description section",
                 file_path.display()
             ),
         });
-    }
+    };
 
-    let description = trim_section_lines(&desc_lines);
-    let acceptance_criteria = trim_section_lines(&acceptance_lines);
-    if description.is_empty() || acceptance_criteria.is_empty() {
+    let description = trim_section_lines(&lines[(heading_idx + 1)..]);
+    if description.is_empty() {
         return Err(ToolError {
             code: ToolErrorCode::InvalidData,
             message: format!(
-                "{}: Mikado node Description and Acceptance Criteria must be non-empty",
+                "{}: Mikado node Description must be non-empty",
                 file_path.display()
             ),
         });
@@ -1199,7 +1153,6 @@ fn parse_node_markdown(
         file_path: file_path.to_path_buf(),
         frontmatter,
         description,
-        acceptance_criteria,
     })
 }
 
@@ -1307,9 +1260,8 @@ mod tests {
             Role::Human,
             &MikadoAction::CreateGoal(MikadoCreateGoalArgs {
                 root: repo.root(),
-                title: "Refactor API to v2".to_owned(),
-                description: "Upgrade handler and callers to v2.".to_owned(),
-                acceptance_criteria: "app.rs returns 2.".to_owned(),
+                description: "Refactor API to v2: upgrade handler and callers so app.rs returns 2."
+                    .to_owned(),
             }),
         )
         .unwrap()
@@ -1414,14 +1366,10 @@ mod tests {
                 parent_node_id: goal_id.clone(),
                 prerequisites: vec![
                     MikadoPrerequisiteSpec {
-                        title: "Add helper A".to_owned(),
-                        description: "Create helper_a.txt".to_owned(),
-                        acceptance_criteria: "helper_a.txt exists".to_owned(),
+                        description: "Add helper A: create helper_a.txt".to_owned(),
                     },
                     MikadoPrerequisiteSpec {
-                        title: "Add helper B".to_owned(),
-                        description: "Create helper_b.txt".to_owned(),
-                        acceptance_criteria: "helper_b.txt exists".to_owned(),
+                        description: "Add helper B: create helper_b.txt".to_owned(),
                     },
                 ],
             }),
@@ -1554,9 +1502,7 @@ mod tests {
             Role::Human,
             &MikadoAction::CreateGoal(MikadoCreateGoalArgs {
                 root: repo.root(),
-                title: "Second goal".to_owned(),
-                description: "Start a fresh goal after completion.".to_owned(),
-                acceptance_criteria: "Second goal active.".to_owned(),
+                description: "Second goal: start a fresh goal after completion.".to_owned(),
             }),
         )
         .unwrap();
@@ -1575,9 +1521,7 @@ mod tests {
         );
         let create_action = MikadoAction::CreateGoal(MikadoCreateGoalArgs {
             root: repo.root(),
-            title: "Goal 1".to_owned(),
             description: "Goal 1 description".to_owned(),
-            acceptance_criteria: "Goal 1 criteria".to_owned(),
         });
         assert_eq!(
             dispatch(Role::Requester, &create_action).unwrap_err().code,
@@ -1600,9 +1544,7 @@ mod tests {
                 Role::Human,
                 &MikadoAction::CreateGoal(MikadoCreateGoalArgs {
                     root: repo.root(),
-                    title: "Goal 2".to_owned(),
-                    description: "Should be blocked".to_owned(),
-                    acceptance_criteria: "Blocked".to_owned(),
+                    description: "Goal 2 should be blocked".to_owned(),
                 }),
             )
             .unwrap_err()
@@ -1619,14 +1561,10 @@ mod tests {
                 parent_node_id: goal_id.clone(),
                 prerequisites: vec![
                     MikadoPrerequisiteSpec {
-                        title: "Leaf A".to_owned(),
-                        description: "Do A".to_owned(),
-                        acceptance_criteria: "A done".to_owned(),
+                        description: "Leaf A: do A".to_owned(),
                     },
                     MikadoPrerequisiteSpec {
-                        title: "Leaf B".to_owned(),
-                        description: "Do B".to_owned(),
-                        acceptance_criteria: "B done".to_owned(),
+                        description: "Leaf B: do B".to_owned(),
                     },
                 ],
             }),

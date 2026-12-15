@@ -556,9 +556,7 @@ pub struct MikadoNode {
     pub parent_id: Option<String>,
     pub children: Vec<String>,
     pub status: MikadoNodeStatus,
-    pub title: String,
     pub description: String,
-    pub acceptance_criteria: String,
     pub active_sim_ticket: Option<String>,
     pub last_reverted_sim_ticket: Option<String>,
     pub sim_tickets: Vec<String>,
@@ -581,7 +579,7 @@ pub struct MikadoGoalGraph {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MikadoGoalSummary {
     pub goal_id: String,
-    pub title: String,
+    pub description: String,
     pub loop_state: MikadoLoopState,
     pub total_nodes: usize,
     pub done_nodes: usize,
@@ -600,18 +598,14 @@ pub struct MikadoListOutput {
 /// Specification for one prerequisite child node under a parent Mikado node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MikadoPrerequisiteSpec {
-    pub title: String,
     pub description: String,
-    pub acceptance_criteria: String,
 }
 
 /// Arguments for creating a new top-level Mikado Goal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MikadoCreateGoalArgs {
     pub root: String,
-    pub title: String,
     pub description: String,
-    pub acceptance_criteria: String,
 }
 
 /// Arguments for launching an inner SIM experiment for the active Mikado leaf.
@@ -1260,9 +1254,8 @@ mod tests {
             role: Role::Human,
             action: MikadoAction::CreateGoal(MikadoCreateGoalArgs {
                 root: "/tmp/repo".to_owned(),
-                title: "Add user profiles".to_owned(),
-                description: "Expose user profile endpoint and UI.".to_owned(),
-                acceptance_criteria: "GET /api/profile returns 200.".to_owned(),
+                description: "Add user profiles endpoint and UI so GET /api/profile returns 200."
+                    .to_owned(),
             }),
         };
         assert_eq!(create_req.action.name(), "create_goal");
@@ -1304,9 +1297,8 @@ mod tests {
                 goal_id: "20261215T183000Z-abcdef".to_owned(),
                 parent_node_id: "20261215T183000Z-abcdef".to_owned(),
                 prerequisites: vec![MikadoPrerequisiteSpec {
-                    title: "Extract auth extractor".to_owned(),
-                    description: "Separate AuthUser from handler.".to_owned(),
-                    acceptance_criteria: "Existing routes compile with AuthUser.".to_owned(),
+                    description: "Separate AuthUser extractor from handler so existing routes compile."
+                        .to_owned(),
                 }],
             }),
         };
@@ -1365,9 +1357,8 @@ mod tests {
             parent_id: None,
             children: vec!["20261215T183100Z-123456".to_owned()],
             status: MikadoNodeStatus::NeedsPrerequisites,
-            title: "Add user profiles".to_owned(),
-            description: "Expose user profile endpoint and UI.".to_owned(),
-            acceptance_criteria: "GET /api/profile returns 200.".to_owned(),
+            description: "Expose user profile endpoint and UI so GET /api/profile returns 200."
+                .to_owned(),
             active_sim_ticket: None,
             last_reverted_sim_ticket: Some("20261215T183030Z-fedcba".to_owned()),
             sim_tickets: vec!["20261215T183030Z-fedcba".to_owned()],
@@ -1411,7 +1402,7 @@ mod tests {
                     engine_state: MikadoLoopState::Idle,
                     goals: vec![MikadoGoalSummary {
                         goal_id: "20261215T183000Z-abcdef".to_owned(),
-                        title: "Add user profiles".to_owned(),
+                        description: "Add user profiles".to_owned(),
                         loop_state: MikadoLoopState::Completed {
                             goal_id: "20261215T183000Z-abcdef".to_owned(),
                         },

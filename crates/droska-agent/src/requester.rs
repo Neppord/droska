@@ -26,7 +26,7 @@ Never mix workspace tool calls and `open_sim_ticket` in the same turn.";
 pub const PREREQUISITE_DISCOVERY_SYSTEM_PROMPT: &str = "\
 You are the `Requester` for a droska Mikado node whose direct SIM experiment failed and was reverted. \
 Inspect the reverted SIM ticket (especially Observed Outcome and Failure Hypothesis) and investigate the repository using read-only workspace tools (`list_dir`, `read_file`, `grep`, `recursive_grep`). \
-Then emit strictly ONE `add_prerequisites` tool call containing one or more smaller, concrete prerequisite child nodes (`title`, `description`, `acceptance_criteria`) that unblock this node when solved in order. \
+Then emit strictly ONE `add_prerequisites` tool call containing one or more smaller, concrete prerequisite child nodes (each with a non-empty `description`) that unblock this node when solved in order. \
 Do not repeat already-completed prerequisites, and never mix workspace tool calls and `add_prerequisites` in the same turn.";
 
 /// Result returned when the Requester discovers and adds Mikado prerequisites.
@@ -135,20 +135,12 @@ pub fn prerequisite_discovery_tool_schemas(registry: &ToolRegistry) -> Vec<serde
                         "items": {
                             "type": "object",
                             "properties": {
-                                "title": {
-                                    "type": "string",
-                                    "description": "Short imperative prerequisite title."
-                                },
                                 "description": {
                                     "type": "string",
-                                    "description": "Scope and concrete implementation detail needed for this prerequisite."
-                                },
-                                "acceptance_criteria": {
-                                    "type": "string",
-                                    "description": "Verifiable condition proving this prerequisite is complete."
+                                    "description": "Concrete description of this prerequisite step that unblocks the parent node."
                                 }
                             },
-                            "required": ["title", "description", "acceptance_criteria"]
+                            "required": ["description"]
                         }
                     }
                 },
@@ -159,24 +151,32 @@ pub fn prerequisite_discovery_tool_schemas(registry: &ToolRegistry) -> Vec<serde
     tools
 }
 
+fn node_summary(description: &str) -> &str {
+    description
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or(description)
+}
+
 fn format_goal_lineage(graph: &MikadoGoalGraph, node: &MikadoNode) -> String {
-    let goal_title = graph
+    let goal_summary = graph
         .nodes
         .iter()
         .find(|n| n.id == graph.goal_id)
-        .map(|n| n.title.as_str())
-        .unwrap_or(node.title.as_str());
+        .map(|n| node_summary(&n.description))
+        .unwrap_or_else(|| node_summary(&node.description));
 
     if let Some(parent_id) = &node.parent_id {
-        let parent_title = graph
+        let parent_summary = graph
             .nodes
             .iter()
             .find(|n| &n.id == parent_id)
-            .map(|n| n.title.as_str())
+            .map(|n| node_summary(&n.description))
             .unwrap_or(parent_id.as_str());
-        format!("\nGoal: {goal_title}\nParent Prerequisite: {parent_title} ({parent_id})")
+        format!("\nGoal: {goal_summary}\nParent Prerequisite: {parent_summary} ({parent_id})")
     } else {
-        format!("\nGoal: {goal_title} (root node)")
+        format!("\nGoal: {goal_summary} (root node)")
     }
 }
 
@@ -203,7 +203,7 @@ pub fn build_requester_user_prompt(
         .nodes
         .iter()
         .filter(|n| n.id != node.id && n.status == MikadoNodeStatus::Done)
-        .map(|n| format!("- {} ({})", n.title, n.id))
+        .map(|n| format!("- {} ({})", node_summary(&n.description), n.id))
         .collect();
     let done_block = if done_prereqs.is_empty() {
         String::new()
@@ -225,14 +225,10 @@ pub fn build_requester_user_prompt(
 
     format!(
         "Working directory: {root}{lineage}\n\
-         Active Node: {} ({})\n\n\
-         Description:\n{}\n\n\
-         Acceptance Criteria:\n{}{done_block}\n\n\
+         Active Node ({}):\n{}{done_block}\n\n\
          Allowed Non-Bash Write Tools for `open_sim_ticket`:\n\n{}",
-        node.title,
         node.id,
         node.description,
-        node.acceptance_criteria,
         tools_block.join("\n\n")
     )
 }
@@ -260,7 +256,7 @@ pub fn build_prerequisite_discovery_user_prompt(
             format!(
                 "- [{}] {} ({}){child_tag}",
                 node_status_word(n.status),
-                n.title,
+                node_summary(&n.description),
                 n.id
             )
         })
@@ -310,15 +306,11 @@ pub fn build_prerequisite_discovery_user_prompt(
 
     format!(
         "Working directory: {root}{lineage}\n\
-         Blocked Node: {} ({})\n\n\
-         Description:\n{}\n\n\
-         Acceptance Criteria:\n{}{existing_block}\n\n\
+         Blocked Node ({}):\n{}{existing_block}\n\n\
          Reverted SIM Experiment Details:\n{}\n\n\
          Available Non-Bash Write Tools for Future Leaf SIM Tickets (note: `create_wizard_tool` can define missing tools):\n{}",
-        node.title,
         node.id,
         node.description,
-        node.acceptance_criteria,
         ticket_details.join("\n"),
         write_tools_summary.join("\n")
     )
@@ -357,15 +349,8 @@ fn parse_and_validate_prerequisites(
         let item_obj = item
             .as_object()
             .ok_or_else(|| format!("{context} must be a JSON object"))?;
-        let title = require_non_blank_field(item_obj, &context, "title")?;
         let description = require_non_blank_field(item_obj, &context, "description")?;
-        let acceptance_criteria =
-            require_non_blank_field(item_obj, &context, "acceptance_criteria")?;
-        specs.push(MikadoPrerequisiteSpec {
-            title,
-            description,
-            acceptance_criteria,
-        });
+        specs.push(MikadoPrerequisiteSpec { description });
     }
 
     Ok(specs)
@@ -1057,9 +1042,7 @@ mod tests {
             Role::Human,
             &MikadoAction::CreateGoal(MikadoCreateGoalArgs {
                 root: root.clone(),
-                title: "Add AGENTS.md".to_owned(),
                 description: "Create an empty AGENTS.md file in repo root.".to_owned(),
-                acceptance_criteria: "AGENTS.md exists and is empty.".to_owned(),
             }),
         )
         .unwrap()
@@ -1124,9 +1107,8 @@ mod tests {
             Role::Human,
             &MikadoAction::CreateGoal(MikadoCreateGoalArgs {
                 root,
-                title: "Remove line 2 from notes.txt".to_owned(),
-                description: "Delete line 2 cleanly.".to_owned(),
-                acceptance_criteria: "notes.txt has line1 and line3 only.".to_owned(),
+                description: "Remove line 2 cleanly from notes.txt so line1 and line3 remain."
+                    .to_owned(),
             }),
         )
         .unwrap()
@@ -1184,9 +1166,7 @@ mod tests {
             Role::Human,
             &MikadoAction::CreateGoal(MikadoCreateGoalArgs {
                 root: root.clone(),
-                title: "Delete line 1".to_owned(),
                 description: "Delete first line of notes.txt.".to_owned(),
-                acceptance_criteria: "line1 gone.".to_owned(),
             }),
         )
         .unwrap()
@@ -1252,9 +1232,8 @@ mod tests {
             Role::Human,
             &MikadoAction::CreateGoal(MikadoCreateGoalArgs {
                 root: root.clone(),
-                title: "Build goal.txt from prerequisites".to_owned(),
-                description: "Needs prerequisite files before writing goal.txt.".to_owned(),
-                acceptance_criteria: "goal.txt exists cleanly.".to_owned(),
+                description: "Build goal.txt after creating required prerequisite files."
+                    .to_owned(),
             }),
         )
         .unwrap()
@@ -1382,16 +1361,8 @@ mod tests {
                 "add_prerequisites",
                 serde_json::json!({
                     "prerequisites": [
-                        {
-                            "title": "Create prereq_a.txt",
-                            "description": "Create prerequisite file A.",
-                            "acceptance_criteria": "prereq_a.txt exists."
-                        },
-                        {
-                            "title": "Create prereq_b.txt",
-                            "description": "Create prerequisite file B.",
-                            "acceptance_criteria": "prereq_b.txt exists."
-                        }
+                        { "description": "Create prereq_a.txt" },
+                        { "description": "Create prereq_b.txt" }
                     ]
                 }),
             ),
@@ -1432,13 +1403,13 @@ mod tests {
             .graph
             .nodes
             .iter()
-            .find(|n| n.title == "Create prereq_a.txt")
+            .find(|n| n.description == "Create prereq_a.txt")
             .unwrap();
         let child_b = out
             .graph
             .nodes
             .iter()
-            .find(|n| n.title == "Create prereq_b.txt")
+            .find(|n| n.description == "Create prereq_b.txt")
             .unwrap();
         assert!(root_node.children.contains(&child_a.id));
         assert!(root_node.children.contains(&child_b.id));
@@ -1471,11 +1442,7 @@ mod tests {
                 "add_prerequisites",
                 serde_json::json!({
                     "prerequisites": [
-                        {
-                            "title": "Create prereq_a.txt",
-                            "description": "Create prerequisite file A.",
-                            "acceptance_criteria": "prereq_a.txt exists."
-                        }
+                        { "description": "Create prereq_a.txt" }
                     ]
                 }),
             ),
@@ -1507,9 +1474,7 @@ mod tests {
             Role::Human,
             &MikadoAction::CreateGoal(MikadoCreateGoalArgs {
                 root,
-                title: "Already planning".to_owned(),
                 description: "Goal is still Planning, not DiscoveringPrerequisites.".to_owned(),
-                acceptance_criteria: "Rejected.".to_owned(),
             }),
         )
         .unwrap()

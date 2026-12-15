@@ -2,6 +2,7 @@
 name = "droska-server"
 edition.workspace = true
 version.workspace = true
+default-run = "droska-server"
 
 [dependencies]
 axum = { workspace = true }

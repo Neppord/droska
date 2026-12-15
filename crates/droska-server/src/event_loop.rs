@@ -442,29 +442,84 @@ impl SimEventLoop {
         LoopTick::Idle
     }
 
-    /// Run the SIM event loop continuously in a background Tokio task until aborted.
-    pub fn spawn(self: Arc<Self>) -> tokio::task::JoinHandle<()> {
-        tokio::spawn(async move {
-            loop {
-                let this = Arc::clone(&self);
-                let tick = tokio::task::spawn_blocking(move || this.step_once())
-                    .await
-                    .unwrap_or(LoopTick::Idle);
-                if matches!(
-                    tick,
-                    LoopTick::Processed { .. }
-                        | LoopTick::MikadoSynced { .. }
-                        | LoopTick::MikadoTicketCreated { .. }
-                        | LoopTick::MikadoPrerequisitesAdded { .. }
-                ) {
-                    continue;
-                }
+    /// Run the SIM & Mikado event loop continuously until `shutdown` resolves.
+    pub async fn run_until_shutdown<F>(self: Arc<Self>, shutdown: F)
+    where
+        F: std::future::Future<Output = ()>,
+    {
+        tokio::pin!(shutdown);
+        loop {
+            let this = Arc::clone(&self);
+            let tick = tokio::task::spawn_blocking(move || this.step_once())
+                .await
+                .unwrap_or(LoopTick::Idle);
+            log_tick(&tick);
+
+            if matches!(
+                tick,
+                LoopTick::Processed { .. }
+                    | LoopTick::MikadoSynced { .. }
+                    | LoopTick::MikadoTicketCreated { .. }
+                    | LoopTick::MikadoPrerequisitesAdded { .. }
+            ) {
                 tokio::select! {
-                    _ = self.notify.notified() => {}
-                    _ = tokio::time::sleep(DEFAULT_POLL_INTERVAL) => {}
+                    biased;
+                    _ = &mut shutdown => break,
+                    _ = tokio::task::yield_now() => continue,
                 }
             }
-        })
+
+            tokio::select! {
+                _ = &mut shutdown => break,
+                _ = self.notify.notified() => {}
+                _ = tokio::time::sleep(DEFAULT_POLL_INTERVAL) => {}
+            }
+        }
+    }
+
+    /// Run the SIM event loop continuously in a background Tokio task until aborted.
+    pub fn spawn(self: Arc<Self>) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(self.run_until_shutdown(std::future::pending()))
+    }
+}
+
+fn log_tick(tick: &LoopTick) {
+    match tick {
+        LoopTick::Idle => {}
+        LoopTick::Processed { ticket_id, phase } => {
+            println!("[droska] processed SIM ticket {ticket_id} ({phase:?})");
+        }
+        LoopTick::Failed { ticket_id, phase } => {
+            eprintln!("[droska] SIM ticket {ticket_id} failed during {phase:?}");
+        }
+        LoopTick::MikadoSynced { goal_id, node_id } => {
+            println!("[droska] synced Mikado goal {goal_id} node {node_id}");
+        }
+        LoopTick::MikadoTicketCreated {
+            goal_id,
+            node_id,
+            sim_ticket_id,
+        } => {
+            println!(
+                "[droska] created SIM ticket {sim_ticket_id} for Mikado {goal_id}/{node_id}"
+            );
+        }
+        LoopTick::MikadoPrerequisitesAdded {
+            goal_id,
+            node_id,
+            prerequisite_count,
+        } => {
+            println!(
+                "[droska] added {prerequisite_count} prerequisite(s) for Mikado {goal_id}/{node_id}"
+            );
+        }
+        LoopTick::MikadoFailed {
+            goal_id,
+            node_id,
+            phase,
+        } => {
+            eprintln!("[droska] Mikado {goal_id}/{node_id} failed during {phase:?}");
+        }
     }
 }
 
@@ -635,9 +690,7 @@ mod tests {
             Role::Human,
             &MikadoAction::CreateGoal(MikadoCreateGoalArgs {
                 root,
-                title: "Complex goal".to_owned(),
-                description: "Needs a tool that fails once".to_owned(),
-                acceptance_criteria: "Tests latching".to_owned(),
+                description: "Complex goal needing a tool that fails once".to_owned(),
             }),
         )
         .unwrap()
@@ -757,9 +810,7 @@ mod tests {
             Role::Human,
             &MikadoAction::CreateGoal(MikadoCreateGoalArgs {
                 root: root.clone(),
-                title: "Blocked goal".to_owned(),
-                description: "Needs prerequisites after revert".to_owned(),
-                acceptance_criteria: "Tests discovery latching".to_owned(),
+                description: "Blocked goal needing prerequisites after revert".to_owned(),
             }),
         )
         .unwrap()
@@ -868,6 +919,177 @@ mod tests {
             }
         );
         assert_eq!(requester.discovery_calls.load(Ordering::Relaxed), 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn headless_loop_runs_mikado_goal_to_completion_and_shuts_down() {
+        use std::sync::atomic::AtomicBool;
+
+        use droska_agent::error::AgentError;
+        use droska_agent::requester::PrerequisiteDiscoveryOutput;
+        use droska_agent::review::ReviewOutcome;
+        use droska_protocol::{
+            MikadoCreateGoalArgs, MikadoGetArgs, MikadoStartExperimentArgs,
+            MikadoStartExperimentOutput, SimKeepArgs,
+        };
+        use droska_tools::mikado;
+
+        struct HeadlessRequester {
+            created: AtomicBool,
+        }
+
+        impl SimRequester for HeadlessRequester {
+            fn create_experiment_ticket(
+                &self,
+                root: &Path,
+                goal_id: &str,
+                node_id: &str,
+            ) -> Result<MikadoStartExperimentOutput, AgentError> {
+                self.created.store(true, Ordering::Relaxed);
+                let out = match mikado::dispatch(
+                    Role::Requester,
+                    &MikadoAction::StartExperiment(MikadoStartExperimentArgs {
+                        root: root.to_string_lossy().into_owned(),
+                        goal_id: goal_id.to_owned(),
+                        node_id: node_id.to_owned(),
+                        subject: "Write marker.txt".to_owned(),
+                        rationale: "Headless smoke test ticket.".to_owned(),
+                        tool_call: Some(SimToolCall {
+                            tool: "bash".to_owned(),
+                            args: serde_json::json!({
+                                "command": "printf 'ok\\n' > marker.txt",
+                                "cwd": root.to_string_lossy(),
+                                "timeout_ms": 5000
+                            }),
+                        }),
+                        predicted_outcome: "marker.txt exists cleanly.".to_owned(),
+                        model: None,
+                    }),
+                )? {
+                    MikadoOutput::StartExperiment(o) => o,
+                    other => unreachable!("unexpected StartExperiment: {other:?}"),
+                };
+                Ok(out)
+            }
+
+            fn discover_prerequisites(
+                &self,
+                _: &Path,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<PrerequisiteDiscoveryOutput, AgentError> {
+                unreachable!("unexpected discover_prerequisites in direct-keep headless test")
+            }
+        }
+
+        struct KeepReviewer;
+        impl SimReviewer for KeepReviewer {
+            fn review_ticket(
+                &self,
+                root: &Path,
+                ticket_id: &str,
+            ) -> Result<ReviewOutcome, AgentError> {
+                let ticket = match sim::dispatch(
+                    Role::Verifier,
+                    &SimAction::Keep(SimKeepArgs {
+                        root: root.to_string_lossy().into_owned(),
+                        id: ticket_id.to_owned(),
+                        observed_outcome: "Verified cleanly".to_owned(),
+                    }),
+                )? {
+                    SimOutput::Keep(t) => t,
+                    other => unreachable!("unexpected Keep: {other:?}"),
+                };
+                Ok(ReviewOutcome::Kept { ticket, turns: 1 })
+            }
+        }
+
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "droska-headless-loop-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for git_args in [
+            vec!["init", "-q"],
+            vec!["config", "user.name", "Droska Headless Test"],
+            vec!["config", "user.email", "headless@droska.local"],
+            vec!["commit", "-q", "--allow-empty", "-m", "init"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(&dir)
+                    .args(git_args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+
+        let root = dir.to_string_lossy().into_owned();
+        let goal = match mikado::dispatch(
+            Role::Human,
+            &MikadoAction::CreateGoal(MikadoCreateGoalArgs {
+                root: root.clone(),
+                description: "Verify headless loop completes a goal cleanly".to_owned(),
+            }),
+        )
+        .unwrap()
+        {
+            MikadoOutput::CreateGoal(g) => g,
+            other => unreachable!("unexpected CreateGoal: {other:?}"),
+        };
+
+        let requester = Arc::new(HeadlessRequester {
+            created: AtomicBool::new(false),
+        });
+        let reg = Arc::new(ToolRegistry::with_builtin_tools(None));
+        let loop_ctl = Arc::new(SimEventLoop::new(
+            dir.clone(),
+            reg,
+            Some(Arc::new(KeepReviewer)),
+            Some(requester.clone()),
+        ));
+
+        let shutdown = Arc::new(Notify::new());
+        let shutdown_wait = Arc::clone(&shutdown);
+        let loop_handle = tokio::spawn(Arc::clone(&loop_ctl).run_until_shutdown(async move {
+            shutdown_wait.notified().await;
+        }));
+
+        let mut completed = false;
+        for _ in 0..200 {
+            let graph = match mikado::dispatch(
+                Role::Human,
+                &MikadoAction::Get(MikadoGetArgs {
+                    root: root.clone(),
+                    goal_id: goal.goal_id.clone(),
+                }),
+            )
+            .unwrap()
+            {
+                MikadoOutput::Get(g) => g,
+                other => unreachable!("unexpected Get: {other:?}"),
+            };
+            if matches!(graph.loop_state, MikadoLoopState::Completed { .. }) {
+                completed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(completed, "headless loop did not complete Mikado goal");
+        assert!(requester.created.load(Ordering::Relaxed));
+
+        shutdown.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), loop_handle)
+            .await
+            .expect("headless loop did not shut down cleanly")
+            .unwrap();
 
         let _ = fs::remove_dir_all(&dir);
     }

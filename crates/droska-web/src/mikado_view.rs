@@ -19,9 +19,7 @@ use crate::tool_form::{
 #[derive(Clone, Copy)]
 struct PrereqRow {
     id: u64,
-    title: RwSignal<String>,
     description: RwSignal<String>,
-    acceptance_criteria: RwSignal<String>,
 }
 
 #[derive(Clone)]
@@ -138,10 +136,19 @@ struct PollCtx {
     list_state: RwSignal<MikadoListState>,
 }
 
+fn first_line_summary(description: &str) -> &str {
+    description
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or(description)
+}
+
 fn prefill_experiment_for_node(node: &MikadoNode, ctx: PollCtx) {
-    ctx.exp_subject.set(node.title.clone());
+    ctx.exp_subject
+        .set(first_line_summary(&node.description).to_owned());
     ctx.exp_rationale.set(node.description.clone());
-    ctx.exp_predicted.set(node.acceptance_criteria.clone());
+    ctx.exp_predicted.set(String::new());
 }
 
 fn spawn_failed_ticket_fetch(root: String, ticket_id: String, failed_ticket: RwSignal<Option<SimTicket>>) {
@@ -634,9 +641,7 @@ pub fn MikadoView(
     let tools_error = RwSignal::new(None::<String>);
 
     // New goal form fields
-    let new_goal_title = RwSignal::new(String::new());
     let new_goal_desc = RwSignal::new(String::new());
-    let new_goal_criteria = RwSignal::new(String::new());
     let new_goal_error = RwSignal::new(None::<String>);
     let new_goal_submitting = RwSignal::new(false);
 
@@ -656,9 +661,7 @@ pub fn MikadoView(
         let _ = next_prereq_row_id.try_set(id + 1);
         PrereqRow {
             id,
-            title: RwSignal::new(String::new()),
             description: RwSignal::new(String::new()),
-            acceptance_criteria: RwSignal::new(String::new()),
         }
     };
     let prereq_rows = RwSignal::new(vec![new_prereq_row()]);
@@ -910,9 +913,7 @@ pub fn MikadoView(
             return;
         }
         let root = sim_root.get_untracked();
-        let title = new_goal_title.get_untracked();
         let description = new_goal_desc.get_untracked();
-        let acceptance_criteria = new_goal_criteria.get_untracked();
 
         new_goal_error.set(None);
         new_goal_submitting.set(true);
@@ -920,18 +921,14 @@ pub fn MikadoView(
         spawn_local(async move {
             let res = api::invoke_mikado(MikadoAction::CreateGoal(MikadoCreateGoalArgs {
                 root: root.clone(),
-                title,
                 description,
-                acceptance_criteria,
             }))
             .await;
 
             let _ = new_goal_submitting.try_set(false);
             match res {
                 Ok(MikadoOutput::CreateGoal(graph)) => {
-                    let _ = new_goal_title.try_set(String::new());
                     let _ = new_goal_desc.try_set(String::new());
-                    let _ = new_goal_criteria.try_set(String::new());
                     apply_loaded_graph(root.clone(), graph);
                     refresh_goal_list(root, list_state);
                 }
@@ -1060,7 +1057,7 @@ pub fn MikadoView(
                                                     >
                                                         <div class="ticket-row-top">
                                                             <span class=badge_cls>{badge_txt}</span>
-                                                            <span class="ticket-cause">{goal.title}</span>
+                                                            <span class="ticket-cause">{first_line_summary(&goal.description).to_owned()}</span>
                                                         </div>
                                                         <div class="ticket-row-sub">{progress}</div>
                                                     </button>
@@ -1115,7 +1112,7 @@ pub fn MikadoView(
                                         >
                                             <div class="ticket-row-top">
                                                 <span class=badge_cls>{badge_txt}</span>
-                                                <span class="ticket-cause">{node.title.clone()}</span>
+                                                <span class="ticket-cause">{first_line_summary(&node.description).to_owned()}</span>
                                                 {ready_mark.then(|| view! {
                                                     <span class="tip-badge">"leaf"</span>
                                                 })}
@@ -1181,33 +1178,13 @@ pub fn MikadoView(
 
                                 <form class="sim-form" on:submit=on_create_goal>
                                     <label class="sim-field">
-                                        <span class="sim-field-label">"Goal Title"</span>
-                                        <input
-                                            type="text"
-                                            class="path-input"
-                                            placeholder="Short objective for the change"
-                                            prop:value=move || new_goal_title.get()
-                                            on:input=move |ev| new_goal_title.set(event_target_value(&ev))
-                                        />
-                                    </label>
-                                    <label class="sim-field">
-                                        <span class="sim-field-label">"Description"</span>
+                                        <span class="sim-field-label">"Goal Description"</span>
                                         <textarea
                                             class="sim-textarea"
                                             rows="4"
-                                            placeholder="Context and scope of the Mikado Goal"
+                                            placeholder="Describe what the Mikado Goal should achieve"
                                             prop:value=move || new_goal_desc.get()
                                             on:input=move |ev| new_goal_desc.set(event_target_value(&ev))
-                                        ></textarea>
-                                    </label>
-                                    <label class="sim-field">
-                                        <span class="sim-field-label">"Acceptance Criteria"</span>
-                                        <textarea
-                                            class="sim-textarea"
-                                            rows="3"
-                                            placeholder="Verifiable condition when this Goal is complete"
-                                            prop:value=move || new_goal_criteria.get()
-                                            on:input=move |ev| new_goal_criteria.set(event_target_value(&ev))
                                         ></textarea>
                                     </label>
                                     {move || new_goal_error.get().map(|err| view! {
@@ -1359,26 +1336,12 @@ pub fn MikadoView(
                                                                 </button>
                                                             })}
                                                         </div>
-                                                        <input
-                                                            type="text"
-                                                            class="path-input"
-                                                            placeholder="Prerequisite title"
-                                                            prop:value=move || row.title.get()
-                                                            on:input=move |ev| row.title.set(event_target_value(&ev))
-                                                        />
                                                         <textarea
                                                             class="sim-textarea"
-                                                            rows="2"
-                                                            placeholder="Description"
+                                                            rows="3"
+                                                            placeholder="Prerequisite description"
                                                             prop:value=move || row.description.get()
                                                             on:input=move |ev| row.description.set(event_target_value(&ev))
-                                                        ></textarea>
-                                                        <textarea
-                                                            class="sim-textarea"
-                                                            rows="2"
-                                                            placeholder="Acceptance criteria"
-                                                            prop:value=move || row.acceptance_criteria.get()
-                                                            on:input=move |ev| row.acceptance_criteria.set(event_target_value(&ev))
                                                         ></textarea>
                                                     </div>
                                                 }
@@ -1408,9 +1371,7 @@ pub fn MikadoView(
                                                         .get_untracked()
                                                         .into_iter()
                                                         .map(|r| MikadoPrerequisiteSpec {
-                                                            title: r.title.get_untracked(),
                                                             description: r.description.get_untracked(),
-                                                            acceptance_criteria: r.acceptance_criteria.get_untracked(),
                                                         })
                                                         .collect();
                                                     let root = sim_root.get_untracked();
@@ -1476,7 +1437,7 @@ pub fn MikadoView(
                                     <div class="viewer-header">
                                         <div class="viewer-title">
                                             <span class=node_badge_cls>{node_badge_txt}</span>
-                                            <span class="viewer-path">{node.title}</span>
+                                            <span class="viewer-path">{first_line_summary(&node.description).to_owned()}</span>
                                         </div>
                                         <div class="viewer-meta">
                                             {parent_btn.map(|pid| view! {
@@ -1503,11 +1464,6 @@ pub fn MikadoView(
                                     <div class="sim-section">
                                         <h3 class="sim-section-title">"Description"</h3>
                                         <pre class="sim-prose">{node.description}</pre>
-                                    </div>
-
-                                    <div class="sim-section">
-                                        <h3 class="sim-section-title">"Acceptance Criteria"</h3>
-                                        <pre class="sim-prose">{node.acceptance_criteria}</pre>
                                     </div>
 
                                     {(!node.sim_tickets.is_empty()).then(|| view! {
@@ -1890,16 +1846,19 @@ pub fn MikadoView(
 mod tests {
     use super::*;
 
-    fn mk_node(id: &str, parent_id: Option<&str>, children: &[&str], title: &str) -> MikadoNode {
+    fn mk_node(
+        id: &str,
+        parent_id: Option<&str>,
+        children: &[&str],
+        description: &str,
+    ) -> MikadoNode {
         MikadoNode {
             id: id.to_owned(),
             goal_id: "goal".to_owned(),
             parent_id: parent_id.map(str::to_owned),
             children: children.iter().map(|s| (*s).to_owned()).collect(),
             status: MikadoNodeStatus::Pending,
-            title: title.to_owned(),
-            description: "desc".to_owned(),
-            acceptance_criteria: "crit".to_owned(),
+            description: description.to_owned(),
             active_sim_ticket: None,
             last_reverted_sim_ticket: None,
             sim_tickets: vec![],
