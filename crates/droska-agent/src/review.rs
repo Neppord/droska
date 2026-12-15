@@ -1,11 +1,11 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use droska_infer::generate::{ChatSession, SamplingConfig};
 use droska_infer::model::Qwen4Model;
 use droska_infer::tokenizer::{
     ChatMessage, ParsedAssistantResponse, Qwen4Tokenizer, ReasoningEffort,
 };
-use droska_infer::{DEFAULT_MODEL_REPO, resolve_hf_snapshot};
 use droska_protocol::{
     Actor, Role, SimAction, SimGetArgs, SimKeepArgs, SimListArgs, SimOutput,
     SimRequestRevertArgs, SimStatus, SimTicket,
@@ -14,6 +14,7 @@ use droska_tools::sim::{self, ActionDiff};
 use droska_tools::{DEFAULT_BASH_TIMEOUT_MS, ToolRegistry};
 
 use crate::error::AgentError;
+use crate::shared_model::SharedQwen4;
 use crate::woot::finalize_revert;
 
 pub const DEFAULT_REVIEW_MAX_TURNS: usize = 8;
@@ -649,6 +650,81 @@ pub fn run_review_with_backend(
     Ok(outcome)
 }
 
+/// Runtime reviewer interface invoked by the server event loop for `awaiting_verification` tickets.
+pub trait SimReviewer: Send + Sync {
+    fn review_ticket(&self, root: &Path, ticket_id: &str) -> Result<ReviewOutcome, AgentError>;
+}
+
+/// Reviewer runner sharing a lazy-loaded [`SharedQwen4`] instance.
+pub struct Qwen4ReviewRunner {
+    model: Arc<SharedQwen4>,
+    reasoning_effort: ReasoningEffort,
+    max_tokens: usize,
+    temperature: f32,
+}
+
+impl Qwen4ReviewRunner {
+    pub fn new(
+        model: Arc<SharedQwen4>,
+        reasoning_effort: ReasoningEffort,
+        max_tokens: usize,
+        temperature: f32,
+    ) -> Self {
+        Self {
+            model,
+            reasoning_effort,
+            max_tokens,
+            temperature,
+        }
+    }
+}
+
+impl SimReviewer for Qwen4ReviewRunner {
+    fn review_ticket(&self, root: &Path, ticket_id: &str) -> Result<ReviewOutcome, AgentError> {
+        let (repo_root, root_str, ticket, diff) = prepare_review_inputs(root, Some(ticket_id))?;
+        eprintln!("[review] reviewing ticket {} in {}", ticket.id, root_str);
+
+        let (tokenizer, model) = self.model.get_or_load()?;
+        let mut backend = Qwen4ReviewBackend::new(
+            model,
+            tokenizer,
+            self.reasoning_effort,
+            self.max_tokens,
+            self.temperature,
+        )?;
+
+        let outcome = drive_review_with_prepared(
+            &repo_root,
+            &root_str,
+            &ticket,
+            &diff,
+            &mut backend,
+            &mut |chunk| {
+                use std::io::Write;
+                let mut err = std::io::stderr().lock();
+                let _ = err.write_all(chunk.as_bytes());
+                let _ = err.flush();
+            },
+        )?;
+        eprintln!();
+        match &outcome {
+            ReviewOutcome::Kept { turns, .. } => {
+                eprintln!("[review] kept {} after {turns} turn(s)", ticket.id)
+            }
+            ReviewOutcome::Reverted { turns, .. } => {
+                eprintln!("[review] reverted {} after {turns} turn(s)", ticket.id)
+            }
+            ReviewOutcome::InvalidatedAndReverted { turns, .. } => {
+                eprintln!(
+                    "[review] invalidated and reverted {} after {turns} turn(s)",
+                    ticket.id
+                )
+            }
+        }
+        Ok(outcome)
+    }
+}
+
 /// Drive a single Reviewer cycle, validating ticket and clean tree before loading local Qwen4.
 pub fn run_review(
     cfg: &ReviewConfig,
@@ -657,15 +733,11 @@ pub fn run_review(
     let (repo_root, root_str, ticket, diff) =
         prepare_review_inputs(&cfg.root, cfg.ticket_id.as_deref())?;
 
-    let model_dir = match &cfg.model_dir {
-        Some(dir) => dir.clone(),
-        None => resolve_hf_snapshot(DEFAULT_MODEL_REPO)?,
-    };
-    let tokenizer = Qwen4Tokenizer::load(&model_dir)?;
-    let model = Qwen4Model::load(&model_dir)?;
+    let shared = SharedQwen4::new(cfg.model_dir.clone());
+    let (tokenizer, model) = shared.get_or_load()?;
     let mut backend = Qwen4ReviewBackend::new(
-        &model,
-        &tokenizer,
+        model,
+        tokenizer,
         cfg.reasoning_effort,
         cfg.max_tokens,
         cfg.temperature,

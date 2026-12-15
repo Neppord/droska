@@ -1,25 +1,28 @@
-use std::collections::HashMap;
+pub mod event_loop;
+
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use droska_agent::review::SimReviewer;
 use droska_protocol::{
     AppContext, Role, SimAction, SimExecutionStatus, SimOutput, SimRequest, SimResponse,
-    SimResult, ToolBackendKind, ToolCatalog,
+    SimResult, ToolCatalog,
 };
 use droska_tools::ToolRegistry;
 use serde::Deserialize;
 use tower_http::services::{ServeDir, ServeFile};
+
+use crate::event_loop::SimEventLoop;
 
 #[derive(Clone)]
 struct AppState {
     initial_dir: PathBuf,
     home_dir: Option<PathBuf>,
     registry: Arc<ToolRegistry>,
-    executions: Arc<Mutex<HashMap<String, SimExecutionStatus>>>,
-    exec_lock: Arc<Mutex<()>>,
+    sim_loop: Arc<SimEventLoop>,
 }
 
 /// Builds the Axum router with built-in Rust tools serving the API and compiled WASM frontend.
@@ -39,13 +42,44 @@ pub fn router_with_registry(
     home_dir: Option<PathBuf>,
     registry: Arc<ToolRegistry>,
 ) -> Router {
+    let sim_loop = Arc::new(SimEventLoop::new(
+        initial_dir.clone(),
+        Arc::clone(&registry),
+        None,
+    ));
     let state = AppState {
         initial_dir,
         home_dir,
         registry,
-        executions: Arc::new(Mutex::new(HashMap::new())),
-        exec_lock: Arc::new(Mutex::new(())),
+        sim_loop,
     };
+    build_router(dist_dir, state)
+}
+
+/// Builds the Axum router and starts the autonomous [`SimEventLoop`] background task.
+pub fn router_with_event_loop(
+    dist_dir: PathBuf,
+    initial_dir: PathBuf,
+    home_dir: Option<PathBuf>,
+    registry: Arc<ToolRegistry>,
+    reviewer: Option<Arc<dyn SimReviewer>>,
+) -> (Router, tokio::task::JoinHandle<()>) {
+    let sim_loop = Arc::new(SimEventLoop::new(
+        initial_dir.clone(),
+        Arc::clone(&registry),
+        reviewer,
+    ));
+    let handle = Arc::clone(&sim_loop).spawn();
+    let state = AppState {
+        initial_dir,
+        home_dir,
+        registry,
+        sim_loop,
+    };
+    (build_router(dist_dir, state), handle)
+}
+
+fn build_router(dist_dir: PathBuf, state: AppState) -> Router {
     let static_files =
         ServeDir::new(&dist_dir).not_found_service(ServeFile::new(dist_dir.join("index.html")));
 
@@ -135,84 +169,40 @@ async fn get_sim_execution(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
 ) -> Json<SimExecutionStatus> {
-    let status = state
-        .executions
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&id)
-        .cloned()
-        .unwrap_or(SimExecutionStatus::Idle);
-    Json(status)
+    Json(state.sim_loop.execution_status(&id))
+}
+
+fn sim_action_root(action: &SimAction) -> &str {
+    match action {
+        SimAction::Open(args) => &args.root,
+        SimAction::MarkExecuted(args) => &args.root,
+        SimAction::Keep(args) => &args.root,
+        SimAction::RequestRevert(args) => &args.root,
+        SimAction::MarkReverted(args) => &args.root,
+        SimAction::Get(args) => &args.root,
+        SimAction::List(args) => &args.root,
+    }
 }
 
 async fn handle_sim(State(state): State<AppState>, Json(req): Json<SimRequest>) -> Json<SimResponse> {
     let role = req.role;
-    let open_root = match &req.action {
-        SimAction::Open(args) => Some(PathBuf::from(&args.root)),
-        _ => None,
-    };
+    let action_root = PathBuf::from(sim_action_root(&req.action));
     let action = req.action;
     let outcome =
         tokio::task::spawn_blocking(move || droska_tools::sim::dispatch(role, &action))
             .await
             .expect("SIM task panicked");
 
-    if let Ok(SimOutput::Open(ref ticket)) = outcome
-        && let Some(ref tc) = ticket.tool_call
-        && let Some(root_path) = open_root
-    {
-        let backend = state
-            .registry
-            .descriptor(&tc.tool)
-            .map(|d| d.backend)
-            .unwrap_or(ToolBackendKind::Rust);
-        let tool_name = tc.tool.clone();
-        let ticket_id = ticket.id.clone();
-
-        state
-            .executions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                ticket_id.clone(),
-                SimExecutionStatus::Running {
-                    tool: tool_name.clone(),
-                    backend,
-                },
-            );
-
-        let registry = Arc::clone(&state.registry);
-        let executions = Arc::clone(&state.executions);
-        let exec_lock = Arc::clone(&state.exec_lock);
-        let ticket_clone = ticket.clone();
-        drop(tokio::task::spawn_blocking(move || {
-            let _guard = exec_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let final_status = match droska_agent::woot::execute_sim_tool_call(
-                &registry,
-                &root_path,
-                &ticket_clone,
-            ) {
-                Ok(_) => SimExecutionStatus::Completed {
-                    tool: tool_name,
-                    backend,
-                },
-                Err(err) => {
-                    eprintln!(
-                        "[sim] auto-execution failed for ticket {} ({tool_name}): {err}",
-                        ticket_clone.id
-                    );
-                    SimExecutionStatus::Failed {
-                        tool: tool_name,
-                        backend,
-                        error: err.to_string(),
-                    }
-                }
-            };
-            executions
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(ticket_id, final_status);
-        }));
+    if let Ok(ref out) = outcome {
+        let mutated_id = match out {
+            SimOutput::Open(t)
+            | SimOutput::MarkExecuted(t)
+            | SimOutput::Keep(t)
+            | SimOutput::RequestRevert(t)
+            | SimOutput::MarkReverted(t) => Some(t.id.as_str()),
+            SimOutput::Get(_) | SimOutput::List(_) => None,
+        };
+        state.sim_loop.notify_repo(&action_root, mutated_id);
     }
 
     let result = match outcome {
@@ -234,8 +224,8 @@ mod tests {
     use droska_protocol::{
         Actor, BashArgs, GrepArgs, ListDirArgs, ReadFileArgs, Role, SimAction, SimGetArgs,
         SimKeepArgs, SimListArgs, SimMarkExecutedArgs, SimMarkRevertedArgs, SimOpenArgs,
-        SimOutput, SimRequestRevertArgs, SimStatus, ToolBackendKind, ToolCall, ToolErrorCode,
-        ToolOutput, ToolRequest, ToolResponse, ToolResult, ToolTag,
+        SimOutput, SimRequestRevertArgs, SimStatus, SimWorkPhase, ToolBackendKind, ToolCall,
+        ToolErrorCode, ToolOutput, ToolRequest, ToolResponse, ToolResult, ToolTag,
     };
     use droska_tools::{WizardExecutor, WizardToolRequest};
     use http_body_util::BodyExt;
@@ -1233,22 +1223,64 @@ mod tests {
         serde_json::from_slice(&bytes).unwrap()
     }
 
-    async fn wait_for_execution_done(app: &Router, id: &str) -> SimExecutionStatus {
-        for _ in 0..200 {
-            let status = get_execution_status(app, id).await;
-            if !matches!(status, SimExecutionStatus::Running { .. }) {
-                return status;
+    async fn wait_for_status(
+        app: &Router,
+        root: &str,
+        id: &str,
+        expected: SimStatus,
+    ) -> droska_protocol::SimTicket {
+        for _ in 0..300 {
+            let get_resp = post_sim(
+                app,
+                &SimRequest {
+                    role: Role::Human,
+                    action: SimAction::Get(SimGetArgs {
+                        root: root.to_owned(),
+                        id: id.to_owned(),
+                    }),
+                },
+            )
+            .await;
+            if let SimResult::Ok {
+                output: SimOutput::Get(ticket),
+            } = get_resp.result
+                && ticket.status == expected
+            {
+                return ticket;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        panic!("timed out waiting for execution completion for {id}");
+        panic!("timed out waiting for ticket {id} to reach {expected:?}");
+    }
+
+    async fn wait_for_execution_status(
+        app: &Router,
+        id: &str,
+        expected: &SimExecutionStatus,
+    ) -> SimExecutionStatus {
+        let mut last = SimExecutionStatus::Idle;
+        for _ in 0..300 {
+            last = get_execution_status(app, id).await;
+            if &last == expected {
+                return last;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("timed out waiting for execution status {expected:?} for {id}; last={last:?}");
     }
 
     #[tokio::test]
     async fn sim_open_with_rust_tool_auto_executes_and_marks_executed() {
         let dir = TempDir::new_git("auto-rust");
         let root = dir.path.to_string_lossy().into_owned();
-        let app = router(dir.path.join("dist"), dir.path.clone(), None);
+        let reg = Arc::new(ToolRegistry::with_builtin_tools(None));
+        let (app, handle) = router_with_event_loop(
+            dir.path.join("dist"),
+            dir.path.clone(),
+            None,
+            reg,
+            None,
+        );
 
         let open_resp = post_sim(
             &app,
@@ -1280,39 +1312,30 @@ mod tests {
             other => panic!("unexpected Open output: {other:?}"),
         };
 
-        let status = wait_for_execution_done(&app, &ticket.id).await;
+        let exec_status = wait_for_execution_status(
+            &app,
+            &ticket.id,
+            &SimExecutionStatus::Completed {
+                phase: SimWorkPhase::ExecutingTool,
+                label: "bash (rust)".to_owned(),
+            },
+        )
+        .await;
+        let reloaded = wait_for_status(&app, &root, &ticket.id, SimStatus::AwaitingVerification).await;
+        handle.abort();
+
         assert_eq!(
-            status,
+            exec_status,
             SimExecutionStatus::Completed {
-                tool: "bash".to_owned(),
-                backend: ToolBackendKind::Rust,
+                phase: SimWorkPhase::ExecutingTool,
+                label: "bash (rust)".to_owned(),
             }
         );
         assert_eq!(
             fs::read_to_string(dir.path.join("auto.txt")).unwrap(),
             "auto-rust\n"
         );
-
-        let get_resp = post_sim(
-            &app,
-            &SimRequest {
-                role: Role::Human,
-                action: SimAction::Get(SimGetArgs {
-                    root,
-                    id: ticket.id,
-                }),
-            },
-        )
-        .await;
-        match get_resp.result {
-            SimResult::Ok {
-                output: SimOutput::Get(reloaded),
-            } => {
-                assert_eq!(reloaded.status, SimStatus::AwaitingVerification);
-                assert!(reloaded.execution_summary.is_some());
-            }
-            other => panic!("unexpected Get output: {other:?}"),
-        }
+        assert!(reloaded.execution_summary.is_some());
     }
 
     #[tokio::test]
@@ -1372,9 +1395,16 @@ mod tests {
             );
         }
 
-        let reg = ToolRegistry::with_builtin_tools(Some(Arc::new(DeleteLinesMockWizard)));
-        let app =
-            router_with_registry(dir.path.join("dist"), dir.path.clone(), None, Arc::new(reg));
+        let reg = Arc::new(ToolRegistry::with_builtin_tools(Some(Arc::new(
+            DeleteLinesMockWizard,
+        ))));
+        let (app, handle) = router_with_event_loop(
+            dir.path.join("dist"),
+            dir.path.clone(),
+            None,
+            reg,
+            None,
+        );
         let root = dir.path.to_string_lossy().into_owned();
 
         let open_resp = post_sim(
@@ -1407,45 +1437,43 @@ mod tests {
             other => panic!("unexpected Open output: {other:?}"),
         };
 
-        let status = wait_for_execution_done(&app, &ticket.id).await;
-        assert_eq!(
-            status,
-            SimExecutionStatus::Completed {
-                tool: "delete_lines".to_owned(),
-                backend: ToolBackendKind::Wizard,
-            }
-        );
-        assert_eq!(fs::read_to_string(&target).unwrap(), "l1\nl4\n");
-
-        let get_resp = post_sim(
+        let exec_status = wait_for_execution_status(
             &app,
-            &SimRequest {
-                role: Role::Human,
-                action: SimAction::Get(SimGetArgs {
-                    root,
-                    id: ticket.id,
-                }),
+            &ticket.id,
+            &SimExecutionStatus::Completed {
+                phase: SimWorkPhase::ExecutingTool,
+                label: "delete_lines (wizard)".to_owned(),
             },
         )
         .await;
-        match get_resp.result {
-            SimResult::Ok {
-                output: SimOutput::Get(reloaded),
-            } => {
-                assert_eq!(reloaded.status, SimStatus::AwaitingVerification);
-                let summary = reloaded.execution_summary.as_deref().unwrap();
-                assert!(summary.contains("delete_lines"));
-                assert!(summary.contains("### Command"));
+        let reloaded = wait_for_status(&app, &root, &ticket.id, SimStatus::AwaitingVerification).await;
+        handle.abort();
+
+        assert_eq!(
+            exec_status,
+            SimExecutionStatus::Completed {
+                phase: SimWorkPhase::ExecutingTool,
+                label: "delete_lines (wizard)".to_owned(),
             }
-            other => panic!("unexpected Get output: {other:?}"),
-        }
+        );
+        assert_eq!(fs::read_to_string(&target).unwrap(), "l1\nl4\n");
+        let summary = reloaded.execution_summary.as_deref().unwrap();
+        assert!(summary.contains("delete_lines"));
+        assert!(summary.contains("### Command"));
     }
 
     #[tokio::test]
     async fn sim_open_without_tool_call_stays_open_and_idle() {
         let dir = TempDir::new_git("auto-none");
         let root = dir.path.to_string_lossy().into_owned();
-        let app = router(dir.path.join("dist"), dir.path.clone(), None);
+        let reg = Arc::new(ToolRegistry::with_builtin_tools(None));
+        let (app, handle) = router_with_event_loop(
+            dir.path.join("dist"),
+            dir.path.clone(),
+            None,
+            reg,
+            None,
+        );
 
         let open_resp = post_sim(
             &app,
@@ -1470,6 +1498,9 @@ mod tests {
             other => panic!("unexpected Open output: {other:?}"),
         };
 
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        handle.abort();
+
         assert_eq!(
             get_execution_status(&app, &ticket.id).await,
             SimExecutionStatus::Idle
@@ -1492,5 +1523,347 @@ mod tests {
             } => assert_eq!(reloaded.status, SimStatus::Open),
             other => panic!("unexpected Get output: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn event_loop_runs_full_wizard_and_reviewer_cycle() {
+        use droska_agent::review::ReviewOutcome;
+        use droska_agent::woot::{WootBackend, execute_wizard_tool_with_backend};
+        use droska_infer::tokenizer::{ParsedAssistantResponse, ToolCall as InferToolCall};
+
+        struct ScriptedBash(String);
+        impl WootBackend for ScriptedBash {
+            fn generate_bash_call(
+                &mut self,
+                _: &str,
+                _: &str,
+                _: &[serde_json::Value],
+                _: &mut dyn FnMut(&str),
+            ) -> Result<ParsedAssistantResponse, droska_agent::error::AgentError> {
+                Ok(ParsedAssistantResponse {
+                    reasoning_content: None,
+                    content: None,
+                    tool_calls: vec![InferToolCall {
+                        id: None,
+                        name: "bash".to_owned(),
+                        arguments: serde_json::json!({ "command": self.0 }),
+                    }],
+                })
+            }
+        }
+
+        struct DeleteLinesWizard;
+        impl WizardExecutor for DeleteLinesWizard {
+            fn execute_wizard_tool(
+                &self,
+                req: &WizardToolRequest<'_>,
+            ) -> Result<serde_json::Value, droska_protocol::ToolError> {
+                let mut backend =
+                    ScriptedBash("test -f lines.txt && sed -i '2,3d' -- lines.txt".to_owned());
+                execute_wizard_tool_with_backend(
+                    req.cwd.unwrap(),
+                    req,
+                    &mut backend,
+                    &mut |_| {},
+                )
+            }
+        }
+
+        struct KeepReviewer;
+        impl SimReviewer for KeepReviewer {
+            fn review_ticket(
+                &self,
+                root: &std::path::Path,
+                ticket_id: &str,
+            ) -> Result<ReviewOutcome, droska_agent::error::AgentError> {
+                let ticket = match droska_tools::sim::dispatch(
+                    Role::Verifier,
+                    &SimAction::Keep(SimKeepArgs {
+                        root: root.to_string_lossy().into_owned(),
+                        id: ticket_id.to_owned(),
+                        observed_outcome: "Verified lines 2..3 deleted cleanly".to_owned(),
+                    }),
+                )? {
+                    SimOutput::Keep(t) => t,
+                    other => unreachable!("unexpected Keep output: {other:?}"),
+                };
+                Ok(ReviewOutcome::Kept { ticket, turns: 1 })
+            }
+        }
+
+        let dir = TempDir::new_git("loop-full");
+        let target = dir.path.join("lines.txt");
+        fs::write(&target, "a\nb\nc\nd\n").unwrap();
+        for git_args in [
+            vec!["add", "lines.txt"],
+            vec!["commit", "-q", "-m", "add lines"],
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&dir.path)
+                    .args(git_args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+
+        let reg = Arc::new(ToolRegistry::with_builtin_tools(Some(Arc::new(
+            DeleteLinesWizard,
+        ))));
+        let (app, handle) = router_with_event_loop(
+            dir.path.join("dist"),
+            dir.path.clone(),
+            None,
+            reg,
+            Some(Arc::new(KeepReviewer)),
+        );
+        let root = dir.path.to_string_lossy().into_owned();
+
+        let open_resp = post_sim(
+            &app,
+            &SimRequest {
+                role: Role::Human,
+                action: SimAction::Open(SimOpenArgs {
+                    root: root.clone(),
+                    subject: "Delete lines b and c".to_owned(),
+                    rationale: "Full autonomous event loop test.".to_owned(),
+                    tool_call: Some(droska_protocol::SimToolCall {
+                        tool: "delete_lines".to_owned(),
+                        args: serde_json::json!({
+                            "path": "lines.txt",
+                            "start_line": 2,
+                            "end_line": 3
+                        }),
+                    }),
+                    predicted_outcome: "Only a and d remain".to_owned(),
+                    parents: None,
+                    model: None,
+                }),
+            },
+        )
+        .await;
+        let ticket = match open_resp.result {
+            SimResult::Ok {
+                output: SimOutput::Open(t),
+            } => t,
+            other => panic!("unexpected Open output: {other:?}"),
+        };
+
+        let exec_status = wait_for_execution_status(
+            &app,
+            &ticket.id,
+            &SimExecutionStatus::Completed {
+                phase: SimWorkPhase::Reviewing,
+                label: "Reviewer".to_owned(),
+            },
+        )
+        .await;
+        let kept = wait_for_status(&app, &root, &ticket.id, SimStatus::Kept).await;
+        handle.abort();
+
+        assert_eq!(fs::read_to_string(&target).unwrap(), "a\nd\n");
+        assert_eq!(
+            kept.observed_outcome.as_deref(),
+            Some("Verified lines 2..3 deleted cleanly")
+        );
+        assert_eq!(
+            exec_status,
+            SimExecutionStatus::Completed {
+                phase: SimWorkPhase::Reviewing,
+                label: "Reviewer".to_owned(),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn event_loop_picks_up_preexisting_open_ticket_without_http_call() {
+        use droska_agent::review::ReviewOutcome;
+
+        struct KeepReviewer;
+        impl SimReviewer for KeepReviewer {
+            fn review_ticket(
+                &self,
+                root: &std::path::Path,
+                ticket_id: &str,
+            ) -> Result<ReviewOutcome, droska_agent::error::AgentError> {
+                let ticket = match droska_tools::sim::dispatch(
+                    Role::Verifier,
+                    &SimAction::Keep(SimKeepArgs {
+                        root: root.to_string_lossy().into_owned(),
+                        id: ticket_id.to_owned(),
+                        observed_outcome: "Verified pre-existing ticket".to_owned(),
+                    }),
+                )? {
+                    SimOutput::Keep(t) => t,
+                    other => unreachable!("unexpected Keep output: {other:?}"),
+                };
+                Ok(ReviewOutcome::Kept { ticket, turns: 1 })
+            }
+        }
+
+        let dir = TempDir::new_git("loop-preexisting");
+        let root = dir.path.to_string_lossy().into_owned();
+        let opened = match droska_tools::sim::dispatch(
+            Role::Human,
+            &SimAction::Open(SimOpenArgs {
+                root: root.clone(),
+                subject: "Preexisting open ticket".to_owned(),
+                rationale: "Event loop must find tickets already committed before startup."
+                    .to_owned(),
+                tool_call: Some(droska_protocol::SimToolCall {
+                    tool: "bash".to_owned(),
+                    args: serde_json::json!({
+                        "command": "printf 'bootstrapped\\n' > boot.txt",
+                        "cwd": root,
+                        "timeout_ms": 5000
+                    }),
+                }),
+                predicted_outcome: "boot.txt exists".to_owned(),
+                parents: None,
+                model: None,
+            }),
+        )
+        .unwrap()
+        {
+            SimOutput::Open(t) => t,
+            other => panic!("unexpected Open output: {other:?}"),
+        };
+
+        let reg = Arc::new(ToolRegistry::with_builtin_tools(None));
+        let (app, handle) = router_with_event_loop(
+            dir.path.join("dist"),
+            dir.path.clone(),
+            None,
+            reg,
+            Some(Arc::new(KeepReviewer)),
+        );
+
+        wait_for_execution_status(
+            &app,
+            &opened.id,
+            &SimExecutionStatus::Completed {
+                phase: SimWorkPhase::Reviewing,
+                label: "Reviewer".to_owned(),
+            },
+        )
+        .await;
+        let kept = wait_for_status(&app, &root, &opened.id, SimStatus::Kept).await;
+        handle.abort();
+
+        assert_eq!(kept.status, SimStatus::Kept);
+        assert_eq!(
+            fs::read_to_string(dir.path.join("boot.txt")).unwrap(),
+            "bootstrapped\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn event_loop_processes_revert_requested_tickets_automatically() {
+        let dir = TempDir::new_git("loop-revert");
+        let tracked = dir.path.join("app.txt");
+        fs::write(&tracked, "before\n").unwrap();
+        for git_args in [
+            vec!["add", "app.txt"],
+            vec!["commit", "-q", "-m", "add app.txt"],
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&dir.path)
+                    .args(git_args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let root = dir.path.to_string_lossy().into_owned();
+        let reg = Arc::new(ToolRegistry::with_builtin_tools(None));
+        let (app, handle) = router_with_event_loop(
+            dir.path.join("dist"),
+            dir.path.clone(),
+            None,
+            reg,
+            None,
+        );
+
+        let open_resp = post_sim(
+            &app,
+            &SimRequest {
+                role: Role::Human,
+                action: SimAction::Open(SimOpenArgs {
+                    root: root.clone(),
+                    subject: "Overwrite app.txt then revert".to_owned(),
+                    rationale: "Event loop must revert automatically on RevertRequested.".to_owned(),
+                    tool_call: Some(droska_protocol::SimToolCall {
+                        tool: "bash".to_owned(),
+                        args: serde_json::json!({
+                            "command": "printf 'broken\\n' > app.txt",
+                            "cwd": root,
+                            "timeout_ms": 5000
+                        }),
+                    }),
+                    predicted_outcome: "Works".to_owned(),
+                    parents: None,
+                    model: None,
+                }),
+            },
+        )
+        .await;
+        let ticket = match open_resp.result {
+            SimResult::Ok {
+                output: SimOutput::Open(t),
+            } => t,
+            other => panic!("unexpected Open output: {other:?}"),
+        };
+
+        wait_for_execution_status(
+            &app,
+            &ticket.id,
+            &SimExecutionStatus::Completed {
+                phase: SimWorkPhase::ExecutingTool,
+                label: "bash (rust)".to_owned(),
+            },
+        )
+        .await;
+        let _ = wait_for_status(&app, &root, &ticket.id, SimStatus::AwaitingVerification).await;
+        assert_eq!(fs::read_to_string(&tracked).unwrap(), "broken\n");
+
+        post_sim(
+            &app,
+            &SimRequest {
+                role: Role::Human,
+                action: SimAction::RequestRevert(SimRequestRevertArgs {
+                    root: root.clone(),
+                    id: ticket.id.clone(),
+                    observed_outcome: "File became broken".to_owned(),
+                    failure_hypothesis: "Used wrong content".to_owned(),
+                }),
+            },
+        )
+        .await;
+
+        let exec_status = wait_for_execution_status(
+            &app,
+            &ticket.id,
+            &SimExecutionStatus::Completed {
+                phase: SimWorkPhase::Reverting,
+                label: "Revert".to_owned(),
+            },
+        )
+        .await;
+        let reverted = wait_for_status(&app, &root, &ticket.id, SimStatus::Reverted).await;
+        handle.abort();
+
+        assert_eq!(fs::read_to_string(&tracked).unwrap(), "before\n");
+        assert!(reverted.revert_summary.as_deref().unwrap().contains("app.txt"));
+        assert_eq!(
+            exec_status,
+            SimExecutionStatus::Completed {
+                phase: SimWorkPhase::Reverting,
+                label: "Revert".to_owned(),
+            }
+        );
     }
 }

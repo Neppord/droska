@@ -4,7 +4,8 @@ use std::time::Duration;
 use droska_protocol::{
     Actor, Role, SimAction, SimExecutionStatus, SimGetArgs, SimKeepArgs, SimListArgs,
     SimListOutput, SimMarkExecutedArgs, SimMarkRevertedArgs, SimOpenArgs, SimOutput,
-    SimRequestRevertArgs, SimStatus, SimTicket, SimToolCall, ToolBackendKind, ToolDescriptor,
+    SimRequestRevertArgs, SimStatus, SimTicket, SimToolCall, SimWorkPhase, ToolBackendKind,
+    ToolDescriptor,
 };
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -14,47 +15,99 @@ use crate::tool_form::{
     FieldValue, ParamKind, build_args_json, initial_values, parse_tool_params,
 };
 
+fn ticket_is_event_loop_active(ticket: &SimTicket) -> bool {
+    (ticket.status == SimStatus::Open && ticket.tool_call.is_some())
+        || matches!(
+            ticket.status,
+            SimStatus::AwaitingVerification | SimStatus::RevertRequested
+        )
+}
+
+#[derive(Clone, Copy)]
+struct ExecPollCtx {
+    exec_poll_gen: RwSignal<u64>,
+    exec_status: RwSignal<SimExecutionStatus>,
+    pane_mode: RwSignal<SimPaneMode>,
+    ticket_req_id: RwSignal<u64>,
+    on_refresh_list: Callback<String>,
+}
+
 fn spawn_execution_poll_step(
     poll_gen: u64,
     root: String,
     id: String,
-    exec_poll_gen: RwSignal<u64>,
-    exec_status: RwSignal<SimExecutionStatus>,
-    on_completed: Callback<(String, String)>,
+    idle_retries_left: u8,
+    ctx: ExecPollCtx,
 ) {
     spawn_local(async move {
-        if exec_poll_gen.get_untracked() != poll_gen {
+        if ctx.exec_poll_gen.get_untracked() != poll_gen {
             return;
         }
         if let Ok(status) = api::fetch_sim_execution(&id).await {
-            if exec_poll_gen.get_untracked() != poll_gen {
+            if ctx.exec_poll_gen.get_untracked() != poll_gen {
                 return;
             }
             match status {
                 SimExecutionStatus::Running { .. } => {
-                    exec_status.set(status);
+                    ctx.exec_status.set(status);
                     set_timeout(
                         move || {
-                            if exec_poll_gen.get_untracked() == poll_gen {
-                                spawn_execution_poll_step(
-                                    poll_gen,
-                                    root,
-                                    id,
-                                    exec_poll_gen,
-                                    exec_status,
-                                    on_completed,
-                                );
+                            if ctx.exec_poll_gen.get_untracked() == poll_gen {
+                                spawn_execution_poll_step(poll_gen, root, id, 0, ctx);
                             }
                         },
                         Duration::from_millis(1500),
                     );
                 }
                 SimExecutionStatus::Completed { .. } => {
-                    exec_status.set(status);
-                    on_completed.run((root, id));
+                    ctx.exec_status.set(status);
+                    ctx.on_refresh_list.run(root.clone());
+
+                    let req_id = ctx.ticket_req_id.get_untracked() + 1;
+                    ctx.ticket_req_id.set(req_id);
+                    if let Ok(SimOutput::Get(ticket)) = api::invoke_sim(SimAction::Get(
+                        SimGetArgs {
+                            root: root.clone(),
+                            id: id.clone(),
+                        },
+                    ))
+                    .await
+                        && ctx.exec_poll_gen.get_untracked() == poll_gen
+                        && ctx.ticket_req_id.get_untracked() == req_id
+                    {
+                        let still_active = ticket_is_event_loop_active(&ticket);
+                        ctx.pane_mode.set(SimPaneMode::Ticket(Box::new(ticket)));
+                        if still_active {
+                            set_timeout(
+                                move || {
+                                    if ctx.exec_poll_gen.get_untracked() == poll_gen {
+                                        spawn_execution_poll_step(poll_gen, root, id, 0, ctx);
+                                    }
+                                },
+                                Duration::from_millis(1500),
+                            );
+                        }
+                    }
+                }
+                SimExecutionStatus::Idle if idle_retries_left > 0 => {
+                    ctx.exec_status.set(status);
+                    set_timeout(
+                        move || {
+                            if ctx.exec_poll_gen.get_untracked() == poll_gen {
+                                spawn_execution_poll_step(
+                                    poll_gen,
+                                    root,
+                                    id,
+                                    idle_retries_left - 1,
+                                    ctx,
+                                );
+                            }
+                        },
+                        Duration::from_millis(400),
+                    );
                 }
                 SimExecutionStatus::Failed { .. } | SimExecutionStatus::Idle => {
-                    exec_status.set(status);
+                    ctx.exec_status.set(status);
                 }
             }
         }
@@ -202,32 +255,18 @@ pub fn SimView(
         });
     };
 
-    let refresh_ticket_after_exec = Callback::new(move |(root, id): (String, String)| {
-        let req_id = ticket_req_id.get_untracked() + 1;
-        ticket_req_id.set(req_id);
-        let list_root = root.clone();
-        spawn_local(async move {
-            if let Ok(SimOutput::Get(ticket)) =
-                api::invoke_sim(SimAction::Get(SimGetArgs { root, id })).await
-                && ticket_req_id.get_untracked() == req_id
-            {
-                pane_mode.set(SimPaneMode::Ticket(Box::new(ticket)));
-            }
-        });
-        load_list(list_root);
-    });
+    let poll_ctx = ExecPollCtx {
+        exec_poll_gen,
+        exec_status,
+        pane_mode,
+        ticket_req_id,
+        on_refresh_list: Callback::new(load_list),
+    };
 
-    let poll_execution = move |root: String, id: String| {
+    let poll_execution = move |root: String, id: String, idle_retries: u8| {
         let poll_gen = exec_poll_gen.get_untracked() + 1;
         exec_poll_gen.set(poll_gen);
-        spawn_execution_poll_step(
-            poll_gen,
-            root,
-            id,
-            exec_poll_gen,
-            exec_status,
-            refresh_ticket_after_exec,
-        );
+        spawn_execution_poll_step(poll_gen, root, id, idle_retries, poll_ctx);
     };
 
     let open_ticket = move |id: String| {
@@ -256,12 +295,11 @@ pub fn SimView(
 
             match result {
                 Ok(SimOutput::Get(ticket)) => {
-                    let should_poll =
-                        ticket.status == SimStatus::Open && ticket.tool_call.is_some();
+                    let should_poll = ticket_is_event_loop_active(&ticket);
                     let ticket_id = ticket.id.clone();
                     pane_mode.set(SimPaneMode::Ticket(Box::new(ticket)));
                     if should_poll {
-                        poll_execution(root, ticket_id);
+                        poll_execution(root, ticket_id, 0);
                     }
                 }
                 Ok(_) => {
@@ -399,12 +437,12 @@ pub fn SimView(
                     new_tool_values.set(BTreeMap::new());
                     new_predicted_outcome.set(String::new());
                     new_custom_parents.set(String::new());
-                    let should_poll = ticket.tool_call.is_some();
+                    let should_poll = ticket_is_event_loop_active(&ticket);
                     let ticket_id = ticket.id.clone();
                     pane_mode.set(SimPaneMode::Ticket(Box::new(ticket)));
                     load_list(root.clone());
                     if should_poll {
-                        poll_execution(root, ticket_id);
+                        poll_execution(root, ticket_id, 2);
                     }
                 }
                 Ok(_) => new_form_error.set(Some("unexpected SIM response".to_owned())),
@@ -1089,8 +1127,15 @@ pub fn SimView(
                                         | SimOutput::MarkReverted(updated),
                                     ) => {
                                         fields.reset();
+                                        exec_poll_gen.update(|g| *g += 1);
+                                        exec_status.set(SimExecutionStatus::Idle);
+                                        let should_poll = ticket_is_event_loop_active(&updated);
+                                        let updated_id = updated.id.clone();
                                         pane_mode.set(SimPaneMode::Ticket(Box::new(updated)));
-                                        load_list(root);
+                                        load_list(root.clone());
+                                        if should_poll {
+                                            poll_execution(root, updated_id, 2);
+                                        }
                                     }
                                     Ok(_) => fields
                                         .error
@@ -1227,38 +1272,48 @@ pub fn SimView(
                                 })}
 
                                 {move || {
-                                    if status != SimStatus::Open {
+                                    if matches!(status, SimStatus::Kept | SimStatus::Reverted) {
                                         return None;
                                     }
                                     match exec_status.get() {
-                                        SimExecutionStatus::Running { tool, backend } => {
-                                            let backend_label = match backend {
-                                                ToolBackendKind::Rust => "rust",
-                                                ToolBackendKind::Wizard => "wizard",
+                                        SimExecutionStatus::Running { phase, label } => {
+                                            let msg = match phase {
+                                                SimWorkPhase::ExecutingTool => {
+                                                    format!("Executing tool: {label}…")
+                                                }
+                                                SimWorkPhase::Reviewing => {
+                                                    format!("Reviewing: {label}…")
+                                                }
+                                                SimWorkPhase::Reverting => {
+                                                    format!("Reverting: {label}…")
+                                                }
                                             };
                                             Some(
                                                 view! {
-                                                    <div class="woot-banner">
-                                                        {format!("Executing tool `{tool}` ({backend_label}) automatically…")}
-                                                    </div>
+                                                    <div class="woot-banner">{msg}</div>
                                                 }
                                                 .into_any(),
                                             )
                                         }
                                         SimExecutionStatus::Failed {
-                                            tool,
-                                            backend,
+                                            phase,
+                                            label,
                                             error,
                                         } => {
-                                            let backend_label = match backend {
-                                                ToolBackendKind::Rust => "rust",
-                                                ToolBackendKind::Wizard => "wizard",
+                                            let msg = match phase {
+                                                SimWorkPhase::ExecutingTool => {
+                                                    format!("Tool execution failed ({label}): {error}")
+                                                }
+                                                SimWorkPhase::Reviewing => {
+                                                    format!("Review failed ({label}): {error}")
+                                                }
+                                                SimWorkPhase::Reverting => {
+                                                    format!("Revert failed ({label}): {error}")
+                                                }
                                             };
                                             Some(
                                                 view! {
-                                                    <div class="inline-error">
-                                                        {format!("Automatic execution of `{tool}` ({backend_label}) failed: {error}")}
-                                                    </div>
+                                                    <div class="inline-error">{msg}</div>
                                                 }
                                                 .into_any(),
                                             )

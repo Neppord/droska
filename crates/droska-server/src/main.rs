@@ -1,6 +1,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use droska_agent::review::Qwen4ReviewRunner;
+use droska_agent::shared_model::SharedQwen4;
 use droska_agent::woot::Qwen4WizardExecutor;
 use droska_infer::tokenizer::ReasoningEffort;
 use droska_tools::ToolRegistry;
@@ -14,15 +16,28 @@ async fn main() {
     let initial_dir = std::env::current_dir().expect("failed to get current directory");
     let home_dir = std::env::var("HOME").ok().map(PathBuf::from);
 
-    let wizard = Arc::new(Qwen4WizardExecutor::new(
+    let shared_model = Arc::new(SharedQwen4::new(None));
+    let wizard = Arc::new(Qwen4WizardExecutor::with_shared_model(
         initial_dir.clone(),
-        None,
+        Arc::clone(&shared_model),
+        ReasoningEffort::Low,
+        512,
+        0.0,
+    ));
+    let reviewer = Arc::new(Qwen4ReviewRunner::new(
+        shared_model,
         ReasoningEffort::Low,
         512,
         0.0,
     ));
     let registry = Arc::new(ToolRegistry::with_builtin_tools(Some(wizard)));
-    let app = droska_server::router_with_registry(dist_dir, initial_dir, home_dir, registry);
+    let (app, loop_handle) = droska_server::router_with_event_loop(
+        dist_dir,
+        initial_dir,
+        home_dir,
+        registry,
+        Some(reviewer),
+    );
     let listener = TcpListener::bind(BIND_ADDR)
         .await
         .expect("failed to bind TCP listener");
@@ -33,6 +48,7 @@ async fn main() {
         .with_graceful_shutdown(shutdown_signal())
         .await
         .expect("HTTP server error");
+    loop_handle.abort();
 }
 
 async fn shutdown_signal() {

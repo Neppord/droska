@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Arc;
 
 use droska_infer::generate::{SamplingConfig, generate};
 use droska_infer::model::Qwen4Model;
@@ -15,6 +15,7 @@ use droska_protocol::{
 use droska_tools::{DEFAULT_BASH_TIMEOUT_MS, ToolRegistry, WizardExecutor, WizardToolRequest, sim};
 
 use crate::error::AgentError;
+use crate::shared_model::SharedQwen4;
 
 const DEFAULT_TOP_K: usize = 20;
 const DEFAULT_TOP_P: f32 = 0.95;
@@ -271,12 +272,10 @@ pub fn execute_wizard_tool_with_backend(
 /// Lazy-loaded local Qwen4 executor implementing [`WizardExecutor`] for Wizard-backed tools.
 pub struct Qwen4WizardExecutor {
     root: PathBuf,
-    model_dir: Option<PathBuf>,
+    model: Arc<SharedQwen4>,
     reasoning_effort: ReasoningEffort,
     max_tokens: usize,
     temperature: f32,
-    init_lock: Mutex<()>,
-    loaded: OnceLock<(Qwen4Tokenizer, Qwen4Model)>,
 }
 
 impl Qwen4WizardExecutor {
@@ -287,42 +286,29 @@ impl Qwen4WizardExecutor {
         max_tokens: usize,
         temperature: f32,
     ) -> Self {
-        Self {
+        Self::with_shared_model(
             root,
-            model_dir,
+            Arc::new(SharedQwen4::new(model_dir)),
             reasoning_effort,
             max_tokens,
             temperature,
-            init_lock: Mutex::new(()),
-            loaded: OnceLock::new(),
-        }
+        )
     }
 
-    fn load_model(&self) -> Result<&(Qwen4Tokenizer, Qwen4Model), ToolError> {
-        if let Some(pair) = self.loaded.get() {
-            return Ok(pair);
+    pub fn with_shared_model(
+        root: PathBuf,
+        model: Arc<SharedQwen4>,
+        reasoning_effort: ReasoningEffort,
+        max_tokens: usize,
+        temperature: f32,
+    ) -> Self {
+        Self {
+            root,
+            model,
+            reasoning_effort,
+            max_tokens,
+            temperature,
         }
-        let _guard = self.init_lock.lock().map_err(|_| ToolError {
-            code: ToolErrorCode::IoError,
-            message: "wizard model init lock poisoned".to_owned(),
-        })?;
-        if let Some(pair) = self.loaded.get() {
-            return Ok(pair);
-        }
-        let resolved_dir = match &self.model_dir {
-            Some(dir) => dir.clone(),
-            None => resolve_hf_snapshot(DEFAULT_MODEL_REPO)
-                .map_err(|err| agent_err_to_tool_err(err.into()))?,
-        };
-        let tokenizer =
-            Qwen4Tokenizer::load(&resolved_dir).map_err(|err| agent_err_to_tool_err(err.into()))?;
-        let model =
-            Qwen4Model::load(&resolved_dir).map_err(|err| agent_err_to_tool_err(err.into()))?;
-        let _ = self.loaded.set((tokenizer, model));
-        Ok(self
-            .loaded
-            .get()
-            .expect("Qwen4 wizard model must be initialized"))
     }
 }
 
@@ -337,7 +323,7 @@ impl WizardExecutor for Qwen4WizardExecutor {
             req.descriptor.name,
             cwd.display()
         );
-        let (tokenizer, model) = self.load_model()?;
+        let (tokenizer, model) = self.model.get_or_load().map_err(agent_err_to_tool_err)?;
         let mut backend = Qwen4WootBackend::new(
             model,
             tokenizer,
@@ -577,7 +563,7 @@ pub(crate) fn compute_revert_summary(repo_root: &Path, ticket_id: &str) -> Resul
     }
 }
 
-pub(crate) fn finalize_revert(
+pub fn finalize_revert(
     repo_root: &Path,
     root_str: &str,
     ticket_id: &str,
@@ -843,6 +829,7 @@ pub fn run_woot(
 mod tests {
     use std::fs;
     use std::process::Command;
+    use std::sync::Mutex;
 
     use droska_protocol::{SimOpenArgs, SimRequestRevertArgs, SimToolCall};
 

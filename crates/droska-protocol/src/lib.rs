@@ -273,7 +273,7 @@ pub struct AppContext {
 }
 
 /// Lifecycle state of a SIM ticket in the 3-role WoOT workflow.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SimStatus {
     Open,
@@ -463,22 +463,31 @@ pub struct SimResponse {
     pub result: SimResult,
 }
 
-/// Execution status for a SIM ticket's automatic tool run.
+/// Phase of work currently active or completed in the SIM event loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SimWorkPhase {
+    ExecutingTool,
+    Reviewing,
+    Reverting,
+}
+
+/// Execution status for a SIM ticket processed by the runtime event loop.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum SimExecutionStatus {
     Idle,
     Running {
-        tool: String,
-        backend: ToolBackendKind,
+        phase: SimWorkPhase,
+        label: String,
     },
     Completed {
-        tool: String,
-        backend: ToolBackendKind,
+        phase: SimWorkPhase,
+        label: String,
     },
     Failed {
-        tool: String,
-        backend: ToolBackendKind,
+        phase: SimWorkPhase,
+        label: String,
         error: String,
     },
 }
@@ -911,16 +920,16 @@ mod tests {
         for status in [
             SimExecutionStatus::Idle,
             SimExecutionStatus::Running {
-                tool: "delete_lines".to_owned(),
-                backend: ToolBackendKind::Wizard,
+                phase: SimWorkPhase::ExecutingTool,
+                label: "delete_lines (wizard)".to_owned(),
             },
             SimExecutionStatus::Completed {
-                tool: "bash".to_owned(),
-                backend: ToolBackendKind::Rust,
+                phase: SimWorkPhase::Reviewing,
+                label: "Reviewer".to_owned(),
             },
             SimExecutionStatus::Failed {
-                tool: "delete_lines".to_owned(),
-                backend: ToolBackendKind::Wizard,
+                phase: SimWorkPhase::Reverting,
+                label: "Revert".to_owned(),
                 error: "command failed".to_owned(),
             },
         ] {
