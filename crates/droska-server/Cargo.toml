@@ -5,6 +5,8 @@ version.workspace = true
 
 [dependencies]
 axum = { workspace = true }
+droska-agent = { workspace = true }
+droska-infer = { workspace = true }
 droska-protocol = { workspace = true }
 droska-tools = { workspace = true }
 serde = { workspace = true }

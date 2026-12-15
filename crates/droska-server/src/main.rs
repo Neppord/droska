@@ -1,5 +1,9 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
+use droska_agent::woot::Qwen4WizardExecutor;
+use droska_infer::tokenizer::ReasoningEffort;
+use droska_tools::ToolRegistry;
 use tokio::net::TcpListener;
 
 const BIND_ADDR: &str = "127.0.0.1:3000";
@@ -10,7 +14,15 @@ async fn main() {
     let initial_dir = std::env::current_dir().expect("failed to get current directory");
     let home_dir = std::env::var("HOME").ok().map(PathBuf::from);
 
-    let app = droska_server::router(dist_dir, initial_dir, home_dir);
+    let wizard = Arc::new(Qwen4WizardExecutor::new(
+        initial_dir.clone(),
+        None,
+        ReasoningEffort::Low,
+        512,
+        0.0,
+    ));
+    let registry = Arc::new(ToolRegistry::with_builtin_tools(Some(wizard)));
+    let app = droska_server::router_with_registry(dist_dir, initial_dir, home_dir, registry);
     let listener = TcpListener::bind(BIND_ADDR)
         .await
         .expect("failed to bind TCP listener");

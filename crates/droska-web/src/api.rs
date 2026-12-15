@@ -1,6 +1,6 @@
 use droska_protocol::{
-    AppContext, Role, SimAction, SimOutput, SimRequest, SimResponse, SimResult, ToolCall,
-    ToolCatalog, ToolOutput, ToolRequest, ToolResponse, ToolResult,
+    AppContext, Role, SimAction, SimExecutionStatus, SimOutput, SimRequest, SimResponse,
+    SimResult, ToolCall, ToolCatalog, ToolOutput, ToolRequest, ToolResponse, ToolResult,
 };
 use gloo_net::http::Request;
 
@@ -102,4 +102,20 @@ pub async fn invoke_sim(action: SimAction) -> Result<SimOutput, String> {
         SimResult::Ok { output } => Ok(output),
         SimResult::Err { error } => Err(error.message),
     }
+}
+
+pub async fn fetch_sim_execution(id: &str) -> Result<SimExecutionStatus, String> {
+    let url = format!("/api/sim/executions/{id}");
+    let resp = Request::get(&url)
+        .send()
+        .await
+        .map_err(|err| format!("failed to fetch execution status: {err}"))?;
+
+    if !resp.ok() {
+        return Err(format!("HTTP {} {}", resp.status(), resp.status_text()));
+    }
+
+    resp.json::<SimExecutionStatus>()
+        .await
+        .map_err(|err| format!("invalid execution status payload: {err}"))
 }

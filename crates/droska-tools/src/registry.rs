@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 
 use droska_protocol::{
@@ -17,6 +18,7 @@ pub struct WizardToolRequest<'a> {
     pub instructions: &'a str,
     pub args: &'a serde_json::Value,
     pub role: Role,
+    pub cwd: Option<&'a Path>,
 }
 
 /// Runtime backend capable of executing a Wizard-backed tool.
@@ -255,6 +257,17 @@ impl ToolRegistry {
         tool_name: &str,
         args: serde_json::Value,
     ) -> Result<serde_json::Value, ToolError> {
+        self.invoke_json_in(role, tool_name, args, None)
+    }
+
+    /// Invoke a registered tool by name using a JSON payload and optional working directory override.
+    pub fn invoke_json_in(
+        &self,
+        role: Role,
+        tool_name: &str,
+        args: serde_json::Value,
+        cwd: Option<&Path>,
+    ) -> Result<serde_json::Value, ToolError> {
         let registered = self.tools.get(tool_name).ok_or_else(|| ToolError {
             code: ToolErrorCode::NotFound,
             message: format!("unknown tool: {tool_name}"),
@@ -288,6 +301,7 @@ impl ToolRegistry {
                     instructions: &spec.instructions,
                     args: &args,
                     role,
+                    cwd,
                 })
             }
         }
@@ -469,6 +483,7 @@ mod tests {
                 "instructions": req.instructions,
                 "args": req.args,
                 "role": req.role,
+                "cwd": req.cwd.map(|p| p.to_string_lossy().into_owned()),
             }))
         }
     }
@@ -638,13 +653,14 @@ mod tests {
             "touch_file"
         );
         assert_eq!(
-            reg.invoke_json(
+            reg.invoke_json_in(
                 Role::WootWizard,
                 "delete_lines",
-                serde_json::json!({"path": "AGENTS.md", "start_line": 1, "end_line": 2})
+                serde_json::json!({"path": "AGENTS.md", "start_line": 1, "end_line": 2}),
+                Some(Path::new("/tmp/custom-root"))
             )
-            .unwrap()["tool"],
-            "delete_lines"
+            .unwrap()["cwd"],
+            "/tmp/custom-root"
         );
         assert_eq!(wizard.calls.load(Ordering::Relaxed), 6);
     }

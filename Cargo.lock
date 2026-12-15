@@ -470,6 +470,8 @@ name = "droska-server"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "droska-agent",
+ "droska-infer",
  "droska-protocol",
  "droska-tools",
  "http-body-util",

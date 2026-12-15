@@ -463,6 +463,26 @@ pub struct SimResponse {
     pub result: SimResult,
 }
 
+/// Execution status for a SIM ticket's automatic tool run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum SimExecutionStatus {
+    Idle,
+    Running {
+        tool: String,
+        backend: ToolBackendKind,
+    },
+    Completed {
+        tool: String,
+        backend: ToolBackendKind,
+    },
+    Failed {
+        tool: String,
+        backend: ToolBackendKind,
+        error: String,
+    },
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -887,5 +907,25 @@ mod tests {
             serde_json::from_value::<ToolCatalog>(cat_val).unwrap(),
             catalog
         );
+
+        for status in [
+            SimExecutionStatus::Idle,
+            SimExecutionStatus::Running {
+                tool: "delete_lines".to_owned(),
+                backend: ToolBackendKind::Wizard,
+            },
+            SimExecutionStatus::Completed {
+                tool: "bash".to_owned(),
+                backend: ToolBackendKind::Rust,
+            },
+            SimExecutionStatus::Failed {
+                tool: "delete_lines".to_owned(),
+                backend: ToolBackendKind::Wizard,
+                error: "command failed".to_owned(),
+            },
+        ] {
+            let val = serde_json::to_value(&status).unwrap();
+            assert_eq!(serde_json::from_value::<SimExecutionStatus>(val).unwrap(), status);
+        }
     }
 }

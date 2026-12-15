@@ -249,7 +249,7 @@ pub fn execute_wizard_tool_with_backend(
     let bash_out = match droska_tools::invoke(
         Role::WootWizard,
         &ToolCall::Bash(BashArgs {
-            command,
+            command: command.clone(),
             cwd: root_str,
             timeout_ms: DEFAULT_BASH_TIMEOUT_MS,
         }),
@@ -258,10 +258,14 @@ pub fn execute_wizard_tool_with_backend(
         other => unreachable!("unexpected Bash output: {other:?}"),
     };
 
-    serde_json::to_value(bash_out).map_err(|err| ToolError {
+    let mut value = serde_json::to_value(&bash_out).map_err(|err| ToolError {
         code: ToolErrorCode::IoError,
         message: format!("failed to serialize wizard bash output: {err}"),
-    })
+    })?;
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("command".to_owned(), serde_json::Value::String(command));
+    }
+    Ok(value)
 }
 
 /// Lazy-loaded local Qwen4 executor implementing [`WizardExecutor`] for Wizard-backed tools.
@@ -327,6 +331,12 @@ impl WizardExecutor for Qwen4WizardExecutor {
         &self,
         req: &WizardToolRequest<'_>,
     ) -> Result<serde_json::Value, ToolError> {
+        let cwd = req.cwd.unwrap_or(&self.root);
+        eprintln!(
+            "[wizard] executing '{}' in {}",
+            req.descriptor.name,
+            cwd.display()
+        );
         let (tokenizer, model) = self.load_model()?;
         let mut backend = Qwen4WootBackend::new(
             model,
@@ -335,7 +345,22 @@ impl WizardExecutor for Qwen4WizardExecutor {
             self.max_tokens,
             self.temperature,
         );
-        execute_wizard_tool_with_backend(&self.root, req, &mut backend, &mut |_| {})
+        let res = execute_wizard_tool_with_backend(cwd, req, &mut backend, &mut |chunk| {
+            use std::io::Write;
+            let mut err = std::io::stderr().lock();
+            let _ = err.write_all(chunk.as_bytes());
+            let _ = err.flush();
+        });
+        eprintln!();
+        match &res {
+            Ok(out) => eprintln!(
+                "[wizard] completed '{}' (exit_code={})",
+                req.descriptor.name,
+                out.get("exit_code").and_then(|v| v.as_i64()).unwrap_or(0)
+            ),
+            Err(err) => eprintln!("[wizard] failed '{}': {}", req.descriptor.name, err.message),
+        }
+        res
     }
 }
 
@@ -414,6 +439,59 @@ pub fn format_rust_tool_execution_summary(
         format!("### Output\n\n{}", fenced_block("json", &out_json)),
     ]
     .join("\n\n")
+}
+
+/// Format either a Wizard shell execution or native Rust tool output for the Reviewer.
+pub fn format_sim_tool_execution_summary(
+    tool_name: &str,
+    args: &serde_json::Value,
+    output: &serde_json::Value,
+    diff_stat: &str,
+) -> String {
+    if let Some(command) = output.get("command").and_then(|v| v.as_str())
+        && let Ok(bash_out) = serde_json::from_value::<BashOutput>(output.clone())
+    {
+        let args_json = serde_json::to_string_pretty(args).unwrap_or_else(|_| args.to_string());
+        return [
+            format!("### Tool\n\n`{tool_name}`"),
+            format!("### Arguments\n\n{}", fenced_block("json", &args_json)),
+            format_execution_summary(command, &bash_out, diff_stat),
+        ]
+        .join("\n\n");
+    }
+    format_rust_tool_execution_summary(tool_name, args, output, diff_stat)
+}
+
+/// Execute an open SIM ticket's `tool_call` directly through `registry` and commit `action` + `executed` fixups.
+pub fn execute_sim_tool_call(
+    registry: &ToolRegistry,
+    root: &Path,
+    ticket: &SimTicket,
+) -> Result<SimTicket, AgentError> {
+    if ticket.status != SimStatus::Open {
+        return Err(AgentError::ContractViolation(format!(
+            "ticket {} has status {:?}; expected open for tool execution",
+            ticket.id, ticket.status
+        )));
+    }
+    let sim_tc = ticket.tool_call.as_ref().ok_or_else(|| {
+        AgentError::ContractViolation(format!("ticket {} has no attached tool_call", ticket.id))
+    })?;
+
+    let repo_root = sim::resolve_git_root(root)?;
+    require_clean_before_action(&repo_root)?;
+    let output = registry.invoke_json_in(
+        Role::WootWizard,
+        &sim_tc.tool,
+        sim_tc.args.clone(),
+        Some(&repo_root),
+    )?;
+
+    let root_str = repo_root.to_string_lossy().into_owned();
+    let (updated, _) = commit_and_mark_executed(&repo_root, &root_str, ticket, |diff_stat| {
+        format_sim_tool_execution_summary(&sim_tc.tool, &sim_tc.args, &output, diff_stat)
+    })?;
+    Ok(updated)
 }
 
 fn select_ticket(root: &str, ticket_id: Option<&str>) -> Result<SimTicket, AgentError> {
@@ -622,6 +700,7 @@ fn handle_open(
                 instructions: &spec.instructions,
                 args: &sim_tc.args,
                 role: Role::WootWizard,
+                cwd: Some(repo_root),
             };
             let user_prompt = build_wizard_tool_user_prompt(root_str, &req);
             execute_bash_prompt_and_mark_executed(
@@ -1483,6 +1562,104 @@ mod tests {
             fs::read_to_string(&target).unwrap(),
             "line1\nline2\nline3\nline4\nline5\n"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn execute_sim_tool_call_runs_wizard_tool_through_registry_with_ticket_cwd() {
+        use std::sync::Arc;
+
+        struct CwdTrackingWizardExecutor {
+            seen_cwd: Mutex<Option<PathBuf>>,
+            backend: Mutex<ScriptedBackend>,
+        }
+
+        impl WizardExecutor for CwdTrackingWizardExecutor {
+            fn execute_wizard_tool(
+                &self,
+                req: &WizardToolRequest<'_>,
+            ) -> Result<serde_json::Value, ToolError> {
+                let cwd = req.cwd.expect("wizard request must receive repo cwd");
+                *self.seen_cwd.lock().unwrap() = Some(cwd.to_path_buf());
+                let mut guard = self.backend.lock().unwrap();
+                execute_wizard_tool_with_backend(cwd, req, &mut *guard, &mut |_| {})
+            }
+        }
+
+        let (dir, root, _) = init_repo("exec-sim-tc");
+        let target = dir.join("notes.txt");
+        fs::write(&target, "a\nb\nc\nd\n").unwrap();
+        for git_args in [
+            vec!["add", "notes.txt"],
+            vec!["commit", "-q", "-m", "add notes.txt"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(&dir)
+                    .args(git_args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+
+        let opened = match sim::dispatch(
+            Role::Human,
+            &SimAction::Open(SimOpenArgs {
+                root,
+                subject: "Delete middle lines via registry".to_owned(),
+                rationale: "Run wizard tool directly via execute_sim_tool_call.".to_owned(),
+                tool_call: Some(SimToolCall {
+                    tool: "delete_lines".to_owned(),
+                    args: serde_json::json!({
+                        "path": "notes.txt",
+                        "start_line": 2,
+                        "end_line": 3
+                    }),
+                }),
+                predicted_outcome: "notes.txt keeps only a and d".to_owned(),
+                parents: None,
+                model: None,
+            }),
+        )
+        .unwrap()
+        {
+            SimOutput::Open(t) => t,
+            other => panic!("unexpected Open output: {other:?}"),
+        };
+
+        let mock = Arc::new(CwdTrackingWizardExecutor {
+            seen_cwd: Mutex::new(None),
+            backend: Mutex::new(ScriptedBackend::new(bash_call_resp(
+                "test -f notes.txt && sed -i '2,3d' -- notes.txt",
+            ))),
+        });
+        let registry = ToolRegistry::with_builtin_tools(Some(mock.clone()));
+
+        let executed = execute_sim_tool_call(&registry, &dir, &opened).unwrap();
+        assert_eq!(executed.status, SimStatus::AwaitingVerification);
+        assert_eq!(
+            *mock.seen_cwd.lock().unwrap(),
+            Some(fs::canonicalize(&dir).unwrap())
+        );
+        assert_eq!(fs::read_to_string(&target).unwrap(), "a\nd\n");
+
+        let summary = executed.execution_summary.as_deref().unwrap();
+        assert!(summary.contains("### Tool\n\n`delete_lines`"));
+        assert!(summary.contains("### Command"));
+        assert!(summary.contains("notes.txt"));
+
+        let log_out = Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["log", "--format=%s%n%b"])
+            .output()
+            .unwrap();
+        let log_str = String::from_utf8_lossy(&log_out.stdout);
+        assert!(log_str.contains("Droska-Sim-Phase: action"));
+        assert!(log_str.contains("Droska-Sim-Phase: executed"));
 
         let _ = fs::remove_dir_all(&dir);
     }
