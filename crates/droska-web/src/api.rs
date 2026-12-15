@@ -1,7 +1,7 @@
 use droska_protocol::{
-    AppContext, MikadoAction, MikadoOutput, MikadoRequest, MikadoResponse, MikadoResult, Role,
-    SimAction, SimExecutionStatus, SimOutput, SimRequest, SimResponse, SimResult, ToolCall,
-    ToolCatalog, ToolOutput, ToolRequest, ToolResponse, ToolResult,
+    AppContext, MikadoAction, MikadoExecutionStatus, MikadoOutput, MikadoRequest, MikadoResponse,
+    MikadoResult, Role, SimAction, SimExecutionStatus, SimOutput, SimRequest, SimResponse,
+    SimResult, ToolCall, ToolCatalog, ToolOutput, ToolRequest, ToolResponse, ToolResult,
 };
 use gloo_net::http::Request;
 
@@ -131,4 +131,20 @@ pub async fn fetch_sim_execution(id: &str) -> Result<SimExecutionStatus, String>
     resp.json::<SimExecutionStatus>()
         .await
         .map_err(|err| format!("invalid execution status payload: {err}"))
+}
+
+pub async fn fetch_mikado_execution(goal_id: &str) -> Result<MikadoExecutionStatus, String> {
+    let url = format!("/api/mikado/executions/{goal_id}");
+    let resp = Request::get(&url)
+        .send()
+        .await
+        .map_err(|err| format!("failed to fetch Mikado execution status: {err}"))?;
+
+    if !resp.ok() {
+        return Err(format!("HTTP {} {}", resp.status(), resp.status_text()));
+    }
+
+    resp.json::<MikadoExecutionStatus>()
+        .await
+        .map_err(|err| format!("invalid Mikado execution status payload: {err}"))
 }

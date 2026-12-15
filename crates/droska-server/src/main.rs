@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use droska_agent::requester::Qwen4RequesterRunner;
 use droska_agent::review::Qwen4ReviewRunner;
 use droska_agent::shared_model::SharedQwen4;
 use droska_agent::woot::Qwen4WizardExecutor;
@@ -25,18 +26,26 @@ async fn main() {
         0.0,
     ));
     let reviewer = Arc::new(Qwen4ReviewRunner::new(
-        shared_model,
+        Arc::clone(&shared_model),
         ReasoningEffort::Low,
         512,
         0.0,
     ));
     let registry = Arc::new(ToolRegistry::with_builtin_tools(Some(wizard)));
+    let requester = Arc::new(Qwen4RequesterRunner::new(
+        shared_model,
+        Arc::clone(&registry),
+        ReasoningEffort::Low,
+        512,
+        0.0,
+    ));
     let (app, loop_handle) = droska_server::router_with_event_loop(
         dist_dir,
         initial_dir,
         home_dir,
         registry,
         Some(reviewer),
+        Some(requester),
     );
     let listener = TcpListener::bind(BIND_ADDR)
         .await

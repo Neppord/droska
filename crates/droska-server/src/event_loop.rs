@@ -3,11 +3,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use droska_agent::requester::SimRequester;
 use droska_agent::review::SimReviewer;
 use droska_agent::woot::{execute_sim_tool_call, finalize_revert};
 use droska_protocol::{
-    Role, SimAction, SimExecutionStatus, SimListArgs, SimOutput, SimStatus, SimTicket,
-    SimWorkPhase, ToolBackendKind,
+    MikadoAction, MikadoExecutionStatus, MikadoListArgs, MikadoLoopState, MikadoOutput, Role,
+    SimAction, SimExecutionStatus, SimListArgs, SimOutput, SimStatus, SimTicket, SimWorkPhase,
+    ToolBackendKind,
 };
 use droska_tools::{ToolRegistry, sim};
 use tokio::sync::Notify;
@@ -30,15 +32,27 @@ pub enum LoopTick {
         goal_id: String,
         node_id: String,
     },
+    MikadoTicketCreated {
+        goal_id: String,
+        node_id: String,
+        sim_ticket_id: String,
+    },
+    MikadoFailed {
+        goal_id: String,
+        node_id: String,
+    },
 }
 
-/// Autonomous SIM background event loop executing attached tools, reviews, and reverts.
+/// Autonomous SIM & Mikado background event loop executing ticket creation, tools, reviews, and reverts.
 pub struct SimEventLoop {
     watched_root: Mutex<PathBuf>,
     registry: Arc<ToolRegistry>,
     reviewer: Option<Arc<dyn SimReviewer>>,
+    requester: Option<Arc<dyn SimRequester>>,
     executions: Mutex<HashMap<String, SimExecutionStatus>>,
     failed_keys: Mutex<HashSet<(String, SimStatus)>>,
+    mikado_executions: Mutex<HashMap<String, MikadoExecutionStatus>>,
+    failed_mikado_keys: Mutex<HashSet<(String, String)>>,
     step_lock: Mutex<()>,
     notify: Notify,
 }
@@ -48,13 +62,17 @@ impl SimEventLoop {
         initial_root: PathBuf,
         registry: Arc<ToolRegistry>,
         reviewer: Option<Arc<dyn SimReviewer>>,
+        requester: Option<Arc<dyn SimRequester>>,
     ) -> Self {
         Self {
             watched_root: Mutex::new(initial_root),
             registry,
             reviewer,
+            requester,
             executions: Mutex::new(HashMap::new()),
             failed_keys: Mutex::new(HashSet::new()),
+            mikado_executions: Mutex::new(HashMap::new()),
+            failed_mikado_keys: Mutex::new(HashSet::new()),
             step_lock: Mutex::new(()),
             notify: Notify::new(),
         }
@@ -69,6 +87,15 @@ impl SimEventLoop {
             .unwrap_or(SimExecutionStatus::Idle)
     }
 
+    pub fn mikado_execution_status(&self, goal_id: &str) -> MikadoExecutionStatus {
+        self.mikado_executions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(goal_id)
+            .cloned()
+            .unwrap_or(MikadoExecutionStatus::Idle)
+    }
+
     /// Update the watched repository root (if inside git), clear any retry gate for `mutated_ticket_id`, and wake the loop.
     pub fn notify_repo(&self, root: &Path, mutated_ticket_id: Option<&str>) {
         if let Ok(repo_root) = sim::resolve_git_root(root) {
@@ -81,6 +108,26 @@ impl SimEventLoop {
                 .retain(|(failed_id, _)| failed_id != id);
         }
         self.notify.notify_one();
+    }
+
+    /// Clear Mikado failure/status gates for `goal_id`, update watched repo, and wake the loop.
+    pub fn notify_mikado(
+        &self,
+        root: &Path,
+        goal_id: Option<&str>,
+        mutated_sim_id: Option<&str>,
+    ) {
+        if let Some(gid) = goal_id {
+            self.failed_mikado_keys
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|(failed_gid, _)| failed_gid != gid);
+            self.mikado_executions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(gid);
+        }
+        self.notify_repo(root, mutated_sim_id);
     }
 
     fn select_next_work(
@@ -141,6 +188,10 @@ impl SimEventLoop {
 
         match droska_tools::mikado::sync_active_experiment(&repo_root) {
             Ok(Some(outcome)) => {
+                self.mikado_executions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&outcome.goal_id);
                 return LoopTick::MikadoSynced {
                     goal_id: outcome.goal_id,
                     node_id: outcome.node_id,
@@ -170,78 +221,140 @@ impl SimEventLoop {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let Some((ticket, phase, label)) = self.select_next_work(&list_out.tickets, &failed) else {
-            return LoopTick::Idle;
-        };
-
-        self.executions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                ticket.id.clone(),
-                SimExecutionStatus::Running {
-                    phase,
-                    label: label.clone(),
-                },
-            );
-
-        let result: Result<(), String> = match phase {
-            SimWorkPhase::Reverting => {
-                finalize_revert(&repo_root, &root_str, &ticket.id)
-                    .map(|_| ())
-                    .map_err(|e| e.to_string())
-            }
-            SimWorkPhase::Reviewing => {
-                let reviewer = self
-                    .reviewer
-                    .as_ref()
-                    .expect("Reviewing phase requires configured SimReviewer");
-                reviewer
-                    .review_ticket(&repo_root, &ticket.id)
-                    .map(|_| ())
-                    .map_err(|e| e.to_string())
-            }
-            SimWorkPhase::ExecutingTool => {
-                execute_sim_tool_call(&self.registry, &repo_root, &ticket)
-                    .map(|_| ())
-                    .map_err(|e| e.to_string())
-            }
-        };
-
-        match result {
-            Ok(()) => {
-                self.executions
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(ticket.id.clone(), SimExecutionStatus::Completed { phase, label });
-                LoopTick::Processed {
-                    ticket_id: ticket.id,
-                    phase,
-                }
-            }
-            Err(error) => {
-                eprintln!(
-                    "[sim-loop] {:?} failed for ticket {} ({label}): {error}",
-                    phase, ticket.id
-                );
-                self.executions.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        if let Some((ticket, phase, label)) = self.select_next_work(&list_out.tickets, &failed) {
+            self.executions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
                     ticket.id.clone(),
-                    SimExecutionStatus::Failed {
+                    SimExecutionStatus::Running {
                         phase,
-                        label,
-                        error,
+                        label: label.clone(),
                     },
                 );
-                self.failed_keys
+
+            let result: Result<(), String> = match phase {
+                SimWorkPhase::Reverting => finalize_revert(&repo_root, &root_str, &ticket.id)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string()),
+                SimWorkPhase::Reviewing => {
+                    let reviewer = self
+                        .reviewer
+                        .as_ref()
+                        .expect("Reviewing phase requires configured SimReviewer");
+                    reviewer
+                        .review_ticket(&repo_root, &ticket.id)
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                }
+                SimWorkPhase::ExecutingTool => {
+                    execute_sim_tool_call(&self.registry, &repo_root, &ticket)
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                }
+            };
+
+            return match result {
+                Ok(()) => {
+                    self.executions
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(ticket.id.clone(), SimExecutionStatus::Completed { phase, label });
+                    LoopTick::Processed {
+                        ticket_id: ticket.id,
+                        phase,
+                    }
+                }
+                Err(error) => {
+                    eprintln!(
+                        "[sim-loop] {:?} failed for ticket {} ({label}): {error}",
+                        phase, ticket.id
+                    );
+                    self.executions.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                        ticket.id.clone(),
+                        SimExecutionStatus::Failed {
+                            phase,
+                            label,
+                            error,
+                        },
+                    );
+                    self.failed_keys
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert((ticket.id.clone(), ticket.status));
+                    LoopTick::Failed {
+                        ticket_id: ticket.id,
+                        phase,
+                    }
+                }
+            };
+        }
+
+        if let Some(requester) = &self.requester
+            && let Ok(MikadoOutput::List(mikado_list)) = droska_tools::mikado::dispatch(
+                Role::Requester,
+                &MikadoAction::List(MikadoListArgs { root: root_str }),
+            )
+            && let MikadoLoopState::Planning { goal_id, node_id } = mikado_list.engine_state
+        {
+            let is_latched = self
+                .failed_mikado_keys
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&(goal_id.clone(), node_id.clone()));
+            if !is_latched {
+                self.mikado_executions
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .insert((ticket.id.clone(), ticket.status));
-                LoopTick::Failed {
-                    ticket_id: ticket.id,
-                    phase,
-                }
+                    .insert(
+                        goal_id.clone(),
+                        MikadoExecutionStatus::CreatingTicket {
+                            node_id: node_id.clone(),
+                        },
+                    );
+                return match requester.create_experiment_ticket(&repo_root, &goal_id, &node_id) {
+                    Ok(out) => {
+                        self.mikado_executions
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(
+                                goal_id.clone(),
+                                MikadoExecutionStatus::Completed {
+                                    node_id: node_id.clone(),
+                                    sim_ticket_id: out.ticket.id.clone(),
+                                },
+                            );
+                        LoopTick::MikadoTicketCreated {
+                            goal_id,
+                            node_id,
+                            sim_ticket_id: out.ticket.id,
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "[mikado-loop] ticket creation failed for {goal_id}/{node_id}: {err}"
+                        );
+                        self.mikado_executions
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(
+                                goal_id.clone(),
+                                MikadoExecutionStatus::Failed {
+                                    node_id: node_id.clone(),
+                                    error: err.to_string(),
+                                },
+                            );
+                        self.failed_mikado_keys
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert((goal_id.clone(), node_id.clone()));
+                        LoopTick::MikadoFailed { goal_id, node_id }
+                    }
+                };
             }
         }
+
+        LoopTick::Idle
     }
 
     /// Run the SIM event loop continuously in a background Tokio task until aborted.
@@ -254,7 +367,9 @@ impl SimEventLoop {
                     .unwrap_or(LoopTick::Idle);
                 if matches!(
                     tick,
-                    LoopTick::Processed { .. } | LoopTick::MikadoSynced { .. }
+                    LoopTick::Processed { .. }
+                        | LoopTick::MikadoSynced { .. }
+                        | LoopTick::MikadoTicketCreated { .. }
                 ) {
                     continue;
                 }
@@ -333,7 +448,7 @@ mod tests {
         };
 
         let reg = Arc::new(ToolRegistry::with_builtin_tools(None));
-        let loop_ctl = SimEventLoop::new(dir.clone(), reg, None);
+        let loop_ctl = SimEventLoop::new(dir.clone(), reg, None, None);
 
         assert_eq!(
             loop_ctl.step_once(),
@@ -362,6 +477,109 @@ mod tests {
                 phase: SimWorkPhase::ExecutingTool,
             }
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_mikado_ticket_creation_is_latched_until_mutated() {
+        use std::sync::atomic::AtomicUsize;
+
+        use droska_agent::error::AgentError;
+        use droska_protocol::{MikadoCreateGoalArgs, MikadoStartExperimentOutput};
+
+        struct FailingRequester {
+            calls: AtomicUsize,
+        }
+
+        impl SimRequester for FailingRequester {
+            fn create_experiment_ticket(
+                &self,
+                _: &Path,
+                _: &str,
+                _: &str,
+            ) -> Result<MikadoStartExperimentOutput, AgentError> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                Err(AgentError::ContractViolation(
+                    "no suitable edit tool found".to_owned(),
+                ))
+            }
+        }
+
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "droska-mikado-latch-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for git_args in [
+            vec!["init", "-q"],
+            vec!["config", "user.name", "Droska Test"],
+            vec!["config", "user.email", "test@droska.local"],
+            vec!["commit", "-q", "--allow-empty", "-m", "init"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(&dir)
+                    .args(git_args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+
+        let root = dir.to_string_lossy().into_owned();
+        let goal = match droska_tools::mikado::dispatch(
+            Role::Human,
+            &MikadoAction::CreateGoal(MikadoCreateGoalArgs {
+                root,
+                title: "Complex goal".to_owned(),
+                description: "Needs a tool that fails once".to_owned(),
+                acceptance_criteria: "Tests latching".to_owned(),
+            }),
+        )
+        .unwrap()
+        {
+            MikadoOutput::CreateGoal(g) => g,
+            other => panic!("expected CreateGoal, got {other:?}"),
+        };
+
+        let requester = Arc::new(FailingRequester {
+            calls: AtomicUsize::new(0),
+        });
+        let reg = Arc::new(ToolRegistry::with_builtin_tools(None));
+        let loop_ctl = SimEventLoop::new(dir.clone(), reg, None, Some(requester.clone()));
+
+        assert_eq!(
+            loop_ctl.step_once(),
+            LoopTick::MikadoFailed {
+                goal_id: goal.goal_id.clone(),
+                node_id: goal.goal_id.clone(),
+            }
+        );
+        assert_eq!(requester.calls.load(Ordering::Relaxed), 1);
+        assert!(matches!(
+            loop_ctl.mikado_execution_status(&goal.goal_id),
+            MikadoExecutionStatus::Failed { .. }
+        ));
+
+        // Immediate subsequent tick does not spin on the failed node.
+        assert_eq!(loop_ctl.step_once(), LoopTick::Idle);
+        assert_eq!(requester.calls.load(Ordering::Relaxed), 1);
+
+        // Mutating notification clears latch & status so retry runs once again.
+        loop_ctl.notify_mikado(&dir, Some(&goal.goal_id), None);
+        assert_eq!(loop_ctl.mikado_execution_status(&goal.goal_id), MikadoExecutionStatus::Idle);
+        assert_eq!(
+            loop_ctl.step_once(),
+            LoopTick::MikadoFailed {
+                goal_id: goal.goal_id.clone(),
+                node_id: goal.goal_id,
+            }
+        );
+        assert_eq!(requester.calls.load(Ordering::Relaxed), 2);
 
         let _ = fs::remove_dir_all(&dir);
     }

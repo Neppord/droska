@@ -6,10 +6,12 @@ use std::sync::Arc;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use droska_agent::requester::SimRequester;
 use droska_agent::review::SimReviewer;
 use droska_protocol::{
-    AppContext, MikadoAction, MikadoOutput, MikadoRequest, MikadoResponse, MikadoResult, Role,
-    SimAction, SimExecutionStatus, SimOutput, SimRequest, SimResponse, SimResult, ToolCatalog,
+    AppContext, MikadoAction, MikadoExecutionStatus, MikadoOutput, MikadoRequest, MikadoResponse,
+    MikadoResult, Role, SimAction, SimExecutionStatus, SimOutput, SimRequest, SimResponse,
+    SimResult, ToolCatalog,
 };
 use droska_tools::ToolRegistry;
 use serde::Deserialize;
@@ -46,6 +48,7 @@ pub fn router_with_registry(
         initial_dir.clone(),
         Arc::clone(&registry),
         None,
+        None,
     ));
     let state = AppState {
         initial_dir,
@@ -63,11 +66,13 @@ pub fn router_with_event_loop(
     home_dir: Option<PathBuf>,
     registry: Arc<ToolRegistry>,
     reviewer: Option<Arc<dyn SimReviewer>>,
+    requester: Option<Arc<dyn SimRequester>>,
 ) -> (Router, tokio::task::JoinHandle<()>) {
     let sim_loop = Arc::new(SimEventLoop::new(
         initial_dir.clone(),
         Arc::clone(&registry),
         reviewer,
+        requester,
     ));
     let handle = Arc::clone(&sim_loop).spawn();
     let state = AppState {
@@ -90,6 +95,7 @@ fn build_router(dist_dir: PathBuf, state: AppState) -> Router {
         .route("/api/sim", post(handle_sim))
         .route("/api/sim/executions/{id}", get(get_sim_execution))
         .route("/api/mikado", post(handle_mikado))
+        .route("/api/mikado/executions/{goal_id}", get(get_mikado_execution))
         .fallback_service(static_files)
         .with_state(state)
 }
@@ -228,6 +234,13 @@ fn mikado_action_root(action: &MikadoAction) -> &str {
     }
 }
 
+async fn get_mikado_execution(
+    State(state): State<AppState>,
+    AxumPath(goal_id): AxumPath<String>,
+) -> Json<MikadoExecutionStatus> {
+    Json(state.sim_loop.mikado_execution_status(&goal_id))
+}
+
 async fn handle_mikado(
     State(state): State<AppState>,
     Json(req): Json<MikadoRequest>,
@@ -241,15 +254,19 @@ async fn handle_mikado(
             .expect("Mikado task panicked");
 
     if let Ok(ref out) = outcome {
-        let mutated_sim_id = match out {
-            MikadoOutput::StartExperiment(exp) => Some(exp.ticket.id.as_str()),
-            MikadoOutput::CreateGoal(_)
-            | MikadoOutput::AddPrerequisites(_)
-            | MikadoOutput::SelectNode(_)
-            | MikadoOutput::Get(_)
-            | MikadoOutput::List(_) => None,
+        let (mutated_goal_id, mutated_sim_id) = match out {
+            MikadoOutput::CreateGoal(g)
+            | MikadoOutput::AddPrerequisites(g)
+            | MikadoOutput::SelectNode(g) => (Some(g.goal_id.as_str()), None),
+            MikadoOutput::StartExperiment(exp) => (
+                Some(exp.graph.goal_id.as_str()),
+                Some(exp.ticket.id.as_str()),
+            ),
+            MikadoOutput::Get(_) | MikadoOutput::List(_) => (None, None),
         };
-        state.sim_loop.notify_repo(&action_root, mutated_sim_id);
+        state
+            .sim_loop
+            .notify_mikado(&action_root, mutated_goal_id, mutated_sim_id);
     }
 
     let result = match outcome {
@@ -1348,6 +1365,7 @@ mod tests {
             None,
             reg,
             None,
+            None,
         );
 
         let open_resp = post_sim(
@@ -1472,6 +1490,7 @@ mod tests {
             None,
             reg,
             None,
+            None,
         );
         let root = dir.path.to_string_lossy().into_owned();
 
@@ -1540,6 +1559,7 @@ mod tests {
             dir.path.clone(),
             None,
             reg,
+            None,
             None,
         );
 
@@ -1686,6 +1706,7 @@ mod tests {
             None,
             reg,
             Some(Arc::new(KeepReviewer)),
+            None,
         );
         let root = dir.path.to_string_lossy().into_owned();
 
@@ -1806,6 +1827,7 @@ mod tests {
             None,
             reg,
             Some(Arc::new(KeepReviewer)),
+            None,
         );
 
         wait_for_execution_status(
@@ -1853,6 +1875,7 @@ mod tests {
             dir.path.clone(),
             None,
             reg,
+            None,
             None,
         );
 
@@ -1970,7 +1993,7 @@ mod tests {
 
         let root = dir.path.to_string_lossy().into_owned();
         let reg = Arc::new(ToolRegistry::with_builtin_tools(None));
-        let loop_ctl = SimEventLoop::new(dir.path.clone(), reg, None);
+        let loop_ctl = SimEventLoop::new(dir.path.clone(), reg, None, None);
 
         let opened = match droska_tools::sim::dispatch(
             Role::Human,
@@ -2194,6 +2217,7 @@ mod tests {
             Some(Arc::new(RevertFirstThenKeepReviewer {
                 calls: AtomicUsize::new(0),
             })),
+            None,
         );
 
         let create_resp = post_mikado(
@@ -2393,5 +2417,194 @@ mod tests {
             fs::read_to_string(dir.path.join("goal.txt")).unwrap(),
             "done\n"
         );
+    }
+
+    #[tokio::test]
+    async fn mikado_goal_auto_creates_sim_ticket_and_runs_full_loop() {
+        use std::sync::atomic::AtomicUsize;
+
+        use droska_agent::requester::{SimRequester, run_requester_with_backend};
+        use droska_agent::review::{ReviewBackend, ReviewOutcome};
+        use droska_agent::woot::{WootBackend, execute_wizard_tool_with_backend};
+        use droska_infer::tokenizer::{ParsedAssistantResponse, ToolCall as InferToolCall};
+        use droska_protocol::{
+            MikadoCreateGoalArgs, MikadoLoopState, MikadoNodeStatus, MikadoStartExperimentOutput,
+        };
+
+        struct OneShotRequesterBackend {
+            calls: AtomicUsize,
+        }
+
+        impl ReviewBackend for OneShotRequesterBackend {
+            fn start_turn(
+                &mut self,
+                _: &str,
+                _: &str,
+                _: &[serde_json::Value],
+                _: &mut dyn FnMut(&str),
+            ) -> Result<ParsedAssistantResponse, droska_agent::error::AgentError> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                Ok(ParsedAssistantResponse {
+                    reasoning_content: None,
+                    content: None,
+                    tool_calls: vec![InferToolCall {
+                        id: None,
+                        name: "open_sim_ticket".to_owned(),
+                        arguments: serde_json::json!({
+                            "subject": "Create AGENTS.md",
+                            "rationale": "Solve Mikado goal directly via touch_file.",
+                            "tool": "touch_file",
+                            "args": { "path": "AGENTS.md" },
+                            "predicted_outcome": "AGENTS.md exists and is empty."
+                        }),
+                    }],
+                })
+            }
+
+            fn continue_with_tool_output(
+                &mut self,
+                _: &str,
+                _: &mut dyn FnMut(&str),
+            ) -> Result<ParsedAssistantResponse, droska_agent::error::AgentError> {
+                unreachable!("unexpected follow-up requester turn")
+            }
+        }
+
+        struct TestRequester {
+            registry: Arc<ToolRegistry>,
+        }
+
+        impl SimRequester for TestRequester {
+            fn create_experiment_ticket(
+                &self,
+                root: &std::path::Path,
+                goal_id: &str,
+                node_id: &str,
+            ) -> Result<MikadoStartExperimentOutput, droska_agent::error::AgentError> {
+                let mut backend = OneShotRequesterBackend {
+                    calls: AtomicUsize::new(0),
+                };
+                run_requester_with_backend(
+                    &self.registry,
+                    root,
+                    goal_id,
+                    node_id,
+                    &mut backend,
+                    &mut |_| {},
+                )
+            }
+        }
+
+        struct ScriptedBash(String);
+        impl WootBackend for ScriptedBash {
+            fn generate_bash_call(
+                &mut self,
+                _: &str,
+                _: &str,
+                _: &[serde_json::Value],
+                _: &mut dyn FnMut(&str),
+            ) -> Result<ParsedAssistantResponse, droska_agent::error::AgentError> {
+                Ok(ParsedAssistantResponse {
+                    reasoning_content: None,
+                    content: None,
+                    tool_calls: vec![InferToolCall {
+                        id: None,
+                        name: "bash".to_owned(),
+                        arguments: serde_json::json!({ "command": self.0 }),
+                    }],
+                })
+            }
+        }
+
+        struct TouchFileWizard;
+        impl WizardExecutor for TouchFileWizard {
+            fn execute_wizard_tool(
+                &self,
+                req: &WizardToolRequest<'_>,
+            ) -> Result<serde_json::Value, droska_protocol::ToolError> {
+                let mut backend = ScriptedBash("touch -- AGENTS.md".to_owned());
+                execute_wizard_tool_with_backend(
+                    req.cwd.unwrap(),
+                    req,
+                    &mut backend,
+                    &mut |_| {},
+                )
+            }
+        }
+
+        struct KeepReviewer;
+        impl SimReviewer for KeepReviewer {
+            fn review_ticket(
+                &self,
+                root: &std::path::Path,
+                ticket_id: &str,
+            ) -> Result<ReviewOutcome, droska_agent::error::AgentError> {
+                let ticket = match droska_tools::sim::dispatch(
+                    Role::Verifier,
+                    &SimAction::Keep(SimKeepArgs {
+                        root: root.to_string_lossy().into_owned(),
+                        id: ticket_id.to_owned(),
+                        observed_outcome: "AGENTS.md created cleanly".to_owned(),
+                    }),
+                )? {
+                    SimOutput::Keep(t) => t,
+                    other => unreachable!("unexpected Keep output: {other:?}"),
+                };
+                Ok(ReviewOutcome::Kept { ticket, turns: 1 })
+            }
+        }
+
+        let dir = TempDir::new_git("mikado-auto-ticket");
+        let root = dir.path.to_string_lossy().into_owned();
+        let reg = Arc::new(ToolRegistry::with_builtin_tools(Some(Arc::new(
+            TouchFileWizard,
+        ))));
+        let requester = Arc::new(TestRequester {
+            registry: Arc::clone(&reg),
+        });
+        let (app, handle) = router_with_event_loop(
+            dir.path.join("dist"),
+            dir.path.clone(),
+            None,
+            reg,
+            Some(Arc::new(KeepReviewer)),
+            Some(requester),
+        );
+
+        let create_resp = post_mikado(
+            &app,
+            &MikadoRequest {
+                role: Role::Human,
+                action: MikadoAction::CreateGoal(MikadoCreateGoalArgs {
+                    root: root.clone(),
+                    title: "Add AGENTS.md".to_owned(),
+                    description: "Create empty AGENTS.md in repository root.".to_owned(),
+                    acceptance_criteria: "AGENTS.md exists and is empty.".to_owned(),
+                }),
+            },
+        )
+        .await;
+        let goal_id = match create_resp.result {
+            MikadoResult::Ok {
+                output: MikadoOutput::CreateGoal(g),
+            } => g.goal_id,
+            other => panic!("unexpected CreateGoal: {other:?}"),
+        };
+
+        let completed = wait_for_mikado_state(&app, &root, &goal_id, |state| {
+            matches!(state, MikadoLoopState::Completed { .. })
+        })
+        .await;
+        handle.abort();
+
+        assert_eq!(
+            completed.loop_state,
+            MikadoLoopState::Completed {
+                goal_id: goal_id.clone(),
+            }
+        );
+        assert_eq!(completed.nodes[0].status, MikadoNodeStatus::Done);
+        assert_eq!(completed.nodes[0].sim_tickets.len(), 1);
+        assert_eq!(fs::read_to_string(dir.path.join("AGENTS.md")).unwrap(), "");
     }
 }

@@ -728,6 +728,24 @@ pub struct MikadoResponse {
     pub result: MikadoResult,
 }
 
+/// Execution status for automatic Mikado SIM-ticket creation in the runtime event loop.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum MikadoExecutionStatus {
+    Idle,
+    CreatingTicket {
+        node_id: String,
+    },
+    Completed {
+        node_id: String,
+        sim_ticket_id: String,
+    },
+    Failed {
+        node_id: String,
+        error: String,
+    },
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1393,5 +1411,26 @@ mod tests {
             serde_json::from_value::<MikadoResponse>(list_val).unwrap(),
             list_resp
         );
+
+        for status in [
+            MikadoExecutionStatus::Idle,
+            MikadoExecutionStatus::CreatingTicket {
+                node_id: "20261215T183000Z-abcdef".to_owned(),
+            },
+            MikadoExecutionStatus::Completed {
+                node_id: "20261215T183000Z-abcdef".to_owned(),
+                sim_ticket_id: "20261215T183030Z-fedcba".to_owned(),
+            },
+            MikadoExecutionStatus::Failed {
+                node_id: "20261215T183000Z-abcdef".to_owned(),
+                error: "no matching edit tool".to_owned(),
+            },
+        ] {
+            let val = serde_json::to_value(&status).unwrap();
+            assert_eq!(
+                serde_json::from_value::<MikadoExecutionStatus>(val).unwrap(),
+                status
+            );
+        }
     }
 }

@@ -1,0 +1,860 @@
+use std::path::Path;
+use std::sync::Arc;
+
+use droska_infer::tokenizer::ReasoningEffort;
+use droska_protocol::{
+    Actor, MikadoAction, MikadoGetArgs, MikadoGoalGraph, MikadoLoopState, MikadoNode,
+    MikadoNodeStatus, MikadoOutput, MikadoStartExperimentArgs, MikadoStartExperimentOutput, Role,
+    SimToolCall, ToolDescriptor,
+};
+use droska_tools::{ToolRegistry, mikado, sim};
+
+use crate::error::AgentError;
+use crate::review::{Qwen4ReviewBackend, ReviewBackend};
+use crate::shared_model::SharedQwen4;
+
+pub const DEFAULT_REQUESTER_MAX_TURNS: usize = 8;
+
+pub const REQUESTER_SYSTEM_PROMPT: &str = "\
+You are the `Requester` for a droska Mikado leaf node. \
+Create a single naive SIM experiment ticket that directly attempts to solve the active Mikado node. \
+Do NOT try to break the work into a plan beforehand: inspect what you need using read-only workspace tools (`list_dir`, `read_file`, `grep`, `recursive_grep`), then emit strictly ONE `open_sim_ticket` tool call attaching one of the allowed non-`bash` write tools. \
+Raw `bash` is strictly forbidden — pick a named write tool matching the edit, or use `create_wizard_tool` if no existing write tool fits. \
+Never mix workspace tool calls and `open_sim_ticket` in the same turn.";
+
+struct TicketProposal {
+    subject: String,
+    rationale: String,
+    tool: String,
+    args: serde_json::Value,
+    predicted_outcome: String,
+}
+
+/// Return all non-`bash` write tools a `Requester` may attach to a SIM experiment ticket.
+pub fn allowed_sim_write_tools(registry: &ToolRegistry) -> Vec<ToolDescriptor> {
+    registry
+        .descriptors_for_role(Role::WootWizard)
+        .into_iter()
+        .filter(|d| d.name != "bash")
+        .collect()
+}
+
+/// Build the Qwen4 tool schemas exposed to the `Requester` (read-only tools + `open_sim_ticket`).
+pub fn requester_tool_schemas(registry: &ToolRegistry) -> Vec<serde_json::Value> {
+    let mut tools = Vec::new();
+    for desc in registry.descriptors_for_role(Role::Requester) {
+        tools.push(serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": desc.name,
+                "description": desc.description,
+                "parameters": desc.parameters,
+            }
+        }));
+    }
+
+    let allowed_names: Vec<String> = allowed_sim_write_tools(registry)
+        .into_iter()
+        .map(|d| d.name)
+        .collect();
+
+    tools.push(serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": "open_sim_ticket",
+            "description": "Terminal action: open a single SIM experiment ticket attaching one allowed non-bash write tool.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "subject": {
+                        "type": "string",
+                        "description": "Concise imperative summary of the SIM ticket."
+                    },
+                    "rationale": {
+                        "type": "string",
+                        "description": "Why this single edit should solve the active Mikado node."
+                    },
+                    "tool": {
+                        "type": "string",
+                        "enum": allowed_names,
+                        "description": "Name of the allowed non-bash write tool to execute."
+                    },
+                    "args": {
+                        "type": "object",
+                        "description": "JSON arguments object matching the chosen tool's parameter schema."
+                    },
+                    "predicted_outcome": {
+                        "type": "string",
+                        "description": "Concrete verifiable outcome expected after the edit succeeds."
+                    }
+                },
+                "required": ["subject", "rationale", "tool", "args", "predicted_outcome"]
+            }
+        }
+    }));
+
+    tools
+}
+
+/// Build the user prompt describing the active Mikado node and available non-`bash` write tools.
+pub fn build_requester_user_prompt(
+    root: &str,
+    graph: &MikadoGoalGraph,
+    node: &MikadoNode,
+    write_tools: &[ToolDescriptor],
+) -> String {
+    let goal_title = graph
+        .nodes
+        .iter()
+        .find(|n| n.id == graph.goal_id)
+        .map(|n| n.title.as_str())
+        .unwrap_or(node.title.as_str());
+
+    let lineage = if let Some(parent_id) = &node.parent_id {
+        let parent_title = graph
+            .nodes
+            .iter()
+            .find(|n| &n.id == parent_id)
+            .map(|n| n.title.as_str())
+            .unwrap_or(parent_id.as_str());
+        format!("\nGoal: {goal_title}\nParent Prerequisite: {parent_title} ({parent_id})")
+    } else {
+        format!("\nGoal: {goal_title} (root node)")
+    };
+
+    let done_prereqs: Vec<String> = graph
+        .nodes
+        .iter()
+        .filter(|n| n.id != node.id && n.status == MikadoNodeStatus::Done)
+        .map(|n| format!("- {} ({})", n.title, n.id))
+        .collect();
+    let done_block = if done_prereqs.is_empty() {
+        String::new()
+    } else {
+        format!("\n\nCompleted Prerequisites:\n{}", done_prereqs.join("\n"))
+    };
+
+    let tools_block: Vec<String> = write_tools
+        .iter()
+        .map(|desc| {
+            let schema = serde_json::to_string_pretty(&desc.parameters)
+                .unwrap_or_else(|_| desc.parameters.to_string());
+            format!(
+                "### `{}`\n{}\nParameters:\n```json\n{schema}\n```",
+                desc.name, desc.description
+            )
+        })
+        .collect();
+
+    format!(
+        "Working directory: {root}{lineage}\n\
+         Active Node: {} ({})\n\n\
+         Description:\n{}\n\n\
+         Acceptance Criteria:\n{}{done_block}\n\n\
+         Allowed Non-Bash Write Tools for `open_sim_ticket`:\n\n{}",
+        node.title,
+        node.id,
+        node.description,
+        node.acceptance_criteria,
+        tools_block.join("\n\n")
+    )
+}
+
+fn require_non_blank_str(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    field: &str,
+) -> Result<String, String> {
+    obj.get(field)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| format!("open_sim_ticket missing non-empty string '{field}'"))
+}
+
+fn schema_allows_null(prop: Option<&serde_json::Value>) -> bool {
+    match prop.and_then(|p| p.get("type")) {
+        Some(serde_json::Value::String(s)) => s == "null",
+        Some(serde_json::Value::Array(arr)) => {
+            arr.iter().any(|v| v.as_str() == Some("null"))
+        }
+        _ => false,
+    }
+}
+
+fn parse_and_validate_ticket_proposal(
+    raw_args: &serde_json::Value,
+    write_tools: &[ToolDescriptor],
+) -> Result<TicketProposal, String> {
+    let obj = raw_args
+        .as_object()
+        .ok_or_else(|| "open_sim_ticket arguments must be a JSON object".to_owned())?;
+
+    let subject = require_non_blank_str(obj, "subject")?;
+    let rationale = require_non_blank_str(obj, "rationale")?;
+    let predicted_outcome = require_non_blank_str(obj, "predicted_outcome")?;
+    let tool = require_non_blank_str(obj, "tool")?;
+
+    let allowed_list: Vec<&str> = write_tools.iter().map(|d| d.name.as_str()).collect();
+    if tool == "bash" {
+        return Err(format!(
+            "tool 'bash' is not permitted for SIM tickets; choose one of: {}",
+            allowed_list.join(", ")
+        ));
+    }
+
+    let desc = write_tools
+        .iter()
+        .find(|d| d.name == tool)
+        .ok_or_else(|| {
+            format!(
+                "unknown or disallowed tool '{tool}'; choose one of: {}",
+                allowed_list.join(", ")
+            )
+        })?;
+
+    let args_val = obj
+        .get("args")
+        .ok_or_else(|| "open_sim_ticket missing required object 'args'".to_owned())?;
+    let args_obj = args_val
+        .as_object()
+        .ok_or_else(|| "open_sim_ticket 'args' must be a JSON object".to_owned())?;
+
+    if let Some(required) = desc.parameters.get("required").and_then(|v| v.as_array()) {
+        let props = desc.parameters.get("properties").and_then(|v| v.as_object());
+        for req_name in required.iter().filter_map(|v| v.as_str()) {
+            let Some(val) = args_obj.get(req_name) else {
+                return Err(format!(
+                    "args for tool '{tool}' missing required field '{req_name}'"
+                ));
+            };
+            if val.is_null() && !schema_allows_null(props.and_then(|p| p.get(req_name))) {
+                return Err(format!(
+                    "args for tool '{tool}' field '{req_name}' must not be null"
+                ));
+            }
+        }
+    }
+
+    Ok(TicketProposal {
+        subject,
+        rationale,
+        tool,
+        args: args_val.clone(),
+        predicted_outcome,
+    })
+}
+
+fn invoke_requester_read_tool(
+    registry: &ToolRegistry,
+    repo_root: &Path,
+    call: &droska_infer::tokenizer::ToolCall,
+) -> serde_json::Value {
+    match registry.invoke_json_in(
+        Role::Requester,
+        &call.name,
+        call.arguments.clone(),
+        Some(repo_root),
+    ) {
+        Ok(output) => serde_json::json!({
+            "tool": call.name,
+            "status": "ok",
+            "output": output,
+        }),
+        Err(error) => serde_json::json!({
+            "tool": call.name,
+            "status": "err",
+            "error": error,
+        }),
+    }
+}
+
+fn run_requester_turns(
+    registry: &ToolRegistry,
+    repo_root: &Path,
+    root_str: &str,
+    graph: &MikadoGoalGraph,
+    node: &MikadoNode,
+    backend: &mut dyn ReviewBackend,
+    on_chunk: &mut dyn FnMut(&str),
+) -> Result<TicketProposal, AgentError> {
+    let write_tools = allowed_sim_write_tools(registry);
+    if write_tools.is_empty() {
+        return Err(AgentError::ContractViolation(
+            "no non-bash write tools are available for Requester".to_owned(),
+        ));
+    }
+
+    let schemas = requester_tool_schemas(registry);
+    let user_prompt = build_requester_user_prompt(root_str, graph, node, &write_tools);
+    let mut parsed =
+        backend.start_turn(REQUESTER_SYSTEM_PROMPT, &user_prompt, &schemas, on_chunk)?;
+
+    for turn in 1..=DEFAULT_REQUESTER_MAX_TURNS {
+        if parsed.tool_calls.is_empty() {
+            return Err(AgentError::ContractViolation(
+                "Requester stopped without emitting a tool call or open_sim_ticket".to_owned(),
+            ));
+        }
+
+        let mut ticket_calls = Vec::new();
+        let mut read_calls = Vec::new();
+        for call in &parsed.tool_calls {
+            if call.name == "open_sim_ticket" {
+                ticket_calls.push(call);
+            } else {
+                read_calls.push(call);
+            }
+        }
+
+        if ticket_calls.len() > 1 {
+            return Err(AgentError::ContractViolation(format!(
+                "Requester emitted {} open_sim_ticket calls in one turn; expected strictly 1",
+                ticket_calls.len()
+            )));
+        }
+
+        if let Some(ticket_call) = ticket_calls.pop() {
+            if !read_calls.is_empty() {
+                return Err(AgentError::ContractViolation(
+                    "Requester cannot mix read-only tool calls with open_sim_ticket in one turn"
+                        .to_owned(),
+                ));
+            }
+            match parse_and_validate_ticket_proposal(&ticket_call.arguments, &write_tools) {
+                Ok(proposal) => return Ok(proposal),
+                Err(msg) => {
+                    if turn == DEFAULT_REQUESTER_MAX_TURNS {
+                        return Err(AgentError::ContractViolation(msg));
+                    }
+                    let err_json = serde_json::to_string_pretty(&serde_json::json!({
+                        "tool": "open_sim_ticket",
+                        "status": "err",
+                        "error": {
+                            "code": "invalid_input",
+                            "message": msg,
+                        }
+                    }))?;
+                    parsed = backend.continue_with_tool_output(&err_json, on_chunk)?;
+                    continue;
+                }
+            }
+        }
+
+        if turn == DEFAULT_REQUESTER_MAX_TURNS {
+            return Err(AgentError::ContractViolation(format!(
+                "Requester exceeded {DEFAULT_REQUESTER_MAX_TURNS} turns without calling open_sim_ticket"
+            )));
+        }
+
+        let results: Vec<serde_json::Value> = read_calls
+            .iter()
+            .map(|call| invoke_requester_read_tool(registry, repo_root, call))
+            .collect();
+        let serialized = if results.len() == 1 {
+            serde_json::to_string_pretty(&results[0])?
+        } else {
+            serde_json::to_string_pretty(&results)?
+        };
+        parsed = backend.continue_with_tool_output(&serialized, on_chunk)?;
+    }
+
+    unreachable!("requester turn loop always returns within 1..=DEFAULT_REQUESTER_MAX_TURNS")
+}
+
+/// Drive a single Mikado SIM-ticket creation cycle using an explicit [`ReviewBackend`].
+pub fn run_requester_with_backend(
+    registry: &ToolRegistry,
+    root: &Path,
+    goal_id: &str,
+    node_id: &str,
+    backend: &mut dyn ReviewBackend,
+    on_chunk: &mut dyn FnMut(&str),
+) -> Result<MikadoStartExperimentOutput, AgentError> {
+    let repo_root = sim::resolve_git_root(root)?;
+    let dirty = sim::worktree_status(&repo_root)?;
+    if !dirty.is_empty() {
+        return Err(AgentError::ContractViolation(format!(
+            "working tree is dirty before starting requester:\n{dirty}"
+        )));
+    }
+    let root_str = repo_root.to_string_lossy().into_owned();
+
+    let graph = match mikado::dispatch(
+        Role::Requester,
+        &MikadoAction::Get(MikadoGetArgs {
+            root: root_str.clone(),
+            goal_id: goal_id.to_owned(),
+        }),
+    )? {
+        MikadoOutput::Get(g) => g,
+        other => unreachable!("unexpected Get output: {other:?}"),
+    };
+
+    match &graph.loop_state {
+        MikadoLoopState::Planning {
+            goal_id: active_goal,
+            node_id: active_node,
+        } if active_goal == goal_id && active_node == node_id => {}
+        other => {
+            return Err(AgentError::ContractViolation(format!(
+                "Mikado goal {goal_id} is in state {other:?}; expected Planning for node {node_id}"
+            )));
+        }
+    }
+
+    let node = graph
+        .nodes
+        .iter()
+        .find(|n| n.id == node_id)
+        .ok_or_else(|| {
+            AgentError::ContractViolation(format!(
+                "Mikado node {node_id} not found in goal {goal_id}"
+            ))
+        })?;
+
+    let proposal =
+        run_requester_turns(registry, &repo_root, &root_str, &graph, node, backend, on_chunk)?;
+
+    let started = match mikado::dispatch(
+        Role::Requester,
+        &MikadoAction::StartExperiment(MikadoStartExperimentArgs {
+            root: root_str,
+            goal_id: goal_id.to_owned(),
+            node_id: node_id.to_owned(),
+            subject: proposal.subject,
+            rationale: proposal.rationale,
+            tool_call: Some(SimToolCall {
+                tool: proposal.tool,
+                args: proposal.args,
+            }),
+            predicted_outcome: proposal.predicted_outcome,
+            model: None,
+        }),
+    )? {
+        MikadoOutput::StartExperiment(out) => out,
+        other => unreachable!("unexpected StartExperiment output: {other:?}"),
+    };
+
+    if started.ticket.actor != Actor::Agent {
+        return Err(AgentError::ContractViolation(
+            "opened SIM ticket did not record agent requester actor".to_owned(),
+        ));
+    }
+
+    Ok(started)
+}
+
+/// Runtime requester interface invoked by the server event loop during Mikado `Planning`.
+pub trait SimRequester: Send + Sync {
+    fn create_experiment_ticket(
+        &self,
+        root: &Path,
+        goal_id: &str,
+        node_id: &str,
+    ) -> Result<MikadoStartExperimentOutput, AgentError>;
+}
+
+/// Requester runner sharing a lazy-loaded [`SharedQwen4`] instance.
+pub struct Qwen4RequesterRunner {
+    model: Arc<SharedQwen4>,
+    registry: Arc<ToolRegistry>,
+    reasoning_effort: ReasoningEffort,
+    max_tokens: usize,
+    temperature: f32,
+}
+
+impl Qwen4RequesterRunner {
+    pub fn new(
+        model: Arc<SharedQwen4>,
+        registry: Arc<ToolRegistry>,
+        reasoning_effort: ReasoningEffort,
+        max_tokens: usize,
+        temperature: f32,
+    ) -> Self {
+        Self {
+            model,
+            registry,
+            reasoning_effort,
+            max_tokens,
+            temperature,
+        }
+    }
+}
+
+impl SimRequester for Qwen4RequesterRunner {
+    fn create_experiment_ticket(
+        &self,
+        root: &Path,
+        goal_id: &str,
+        node_id: &str,
+    ) -> Result<MikadoStartExperimentOutput, AgentError> {
+        let repo_root = sim::resolve_git_root(root)?;
+        eprintln!(
+            "[requester] creating SIM ticket for Mikado {goal_id}/{node_id} in {}",
+            repo_root.display()
+        );
+
+        let (tokenizer, model) = self.model.get_or_load()?;
+        let mut backend = Qwen4ReviewBackend::new(
+            model,
+            tokenizer,
+            self.reasoning_effort,
+            self.max_tokens,
+            self.temperature,
+        )?;
+
+        let out = run_requester_with_backend(
+            &self.registry,
+            &repo_root,
+            goal_id,
+            node_id,
+            &mut backend,
+            &mut |chunk| {
+                use std::io::Write;
+                let mut err = std::io::stderr().lock();
+                let _ = err.write_all(chunk.as_bytes());
+                let _ = err.flush();
+            },
+        )?;
+        eprintln!();
+        eprintln!(
+            "[requester] opened SIM ticket {} for Mikado {goal_id}/{node_id}",
+            out.ticket.id
+        );
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use droska_infer::tokenizer::{ParsedAssistantResponse, ToolCall as InferToolCall};
+    use droska_protocol::{MikadoCreateGoalArgs, SimStatus};
+
+    use super::*;
+
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+    struct ScriptedRequesterBackend {
+        turns: VecDeque<ParsedAssistantResponse>,
+        seen_tool_names: Vec<String>,
+        seen_tool_outputs: Vec<String>,
+    }
+
+    impl ScriptedRequesterBackend {
+        fn new(turns: Vec<ParsedAssistantResponse>) -> Self {
+            Self {
+                turns: turns.into_iter().collect(),
+                seen_tool_names: Vec::new(),
+                seen_tool_outputs: Vec::new(),
+            }
+        }
+    }
+
+    impl ReviewBackend for ScriptedRequesterBackend {
+        fn start_turn(
+            &mut self,
+            _: &str,
+            _: &str,
+            tools: &[serde_json::Value],
+            _: &mut dyn FnMut(&str),
+        ) -> Result<ParsedAssistantResponse, AgentError> {
+            self.seen_tool_names = tools
+                .iter()
+                .filter_map(|t| t["function"]["name"].as_str().map(str::to_owned))
+                .collect();
+            Ok(self
+                .turns
+                .pop_front()
+                .expect("missing scripted turn for start_turn"))
+        }
+
+        fn continue_with_tool_output(
+            &mut self,
+            tool_output: &str,
+            _: &mut dyn FnMut(&str),
+        ) -> Result<ParsedAssistantResponse, AgentError> {
+            self.seen_tool_outputs.push(tool_output.to_owned());
+            Ok(self
+                .turns
+                .pop_front()
+                .expect("missing scripted turn for continue_with_tool_output"))
+        }
+    }
+
+    fn resp_call(name: &str, arguments: serde_json::Value) -> ParsedAssistantResponse {
+        ParsedAssistantResponse {
+            reasoning_content: None,
+            content: None,
+            tool_calls: vec![InferToolCall {
+                id: None,
+                name: name.to_owned(),
+                arguments,
+            }],
+        }
+    }
+
+    fn temp_git_repo(prefix: &str) -> PathBuf {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "droska-requester-{prefix}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("notes.txt"), "line1\nline2\nline3\n").unwrap();
+        for git_args in [
+            vec!["init", "-q"],
+            vec!["config", "user.name", "Droska Requester Test"],
+            vec!["config", "user.email", "requester-test@droska.local"],
+            vec!["add", "notes.txt"],
+            vec!["commit", "-q", "-m", "initial commit"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(&dir)
+                    .args(git_args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        dir
+    }
+
+    #[test]
+    fn requester_schemas_expose_read_only_tools_and_only_non_bash_write_tools() {
+        let reg = ToolRegistry::with_builtin_tools(None);
+        let schemas = requester_tool_schemas(&reg);
+        let names: Vec<&str> = schemas
+            .iter()
+            .filter_map(|s| s["function"]["name"].as_str())
+            .collect();
+
+        for ro in ["grep", "list_dir", "read_file", "recursive_grep"] {
+            assert!(names.contains(&ro), "missing read-only tool {ro}");
+        }
+        assert!(names.contains(&"open_sim_ticket"));
+        assert!(!names.contains(&"bash"));
+
+        let open_schema = schemas
+            .iter()
+            .find(|s| s["function"]["name"] == "open_sim_ticket")
+            .unwrap();
+        let enum_vals: Vec<&str> = open_schema["function"]["parameters"]["properties"]["tool"]
+            ["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(enum_vals.contains(&"create_wizard_tool"));
+        assert!(enum_vals.contains(&"delete_lines"));
+        assert!(enum_vals.contains(&"touch_file"));
+        assert!(!enum_vals.contains(&"bash"));
+    }
+
+    #[test]
+    fn requester_inspects_read_only_and_opens_sim_ticket_for_mikado_goal() {
+        let dir = temp_git_repo("open-ticket");
+        let root = dir.to_string_lossy().into_owned();
+        let goal = match mikado::dispatch(
+            Role::Human,
+            &MikadoAction::CreateGoal(MikadoCreateGoalArgs {
+                root: root.clone(),
+                title: "Add AGENTS.md".to_owned(),
+                description: "Create an empty AGENTS.md file in repo root.".to_owned(),
+                acceptance_criteria: "AGENTS.md exists and is empty.".to_owned(),
+            }),
+        )
+        .unwrap()
+        {
+            MikadoOutput::CreateGoal(g) => g,
+            other => panic!("expected CreateGoal, got {other:?}"),
+        };
+
+        let reg = ToolRegistry::with_builtin_tools(None);
+        let mut backend = ScriptedRequesterBackend::new(vec![
+            resp_call(
+                "read_file",
+                serde_json::json!({
+                    "path": dir.join("notes.txt").to_string_lossy()
+                }),
+            ),
+            resp_call(
+                "open_sim_ticket",
+                serde_json::json!({
+                    "subject": "Create empty AGENTS.md",
+                    "rationale": "Attempt solving Mikado goal directly via touch_file.",
+                    "tool": "touch_file",
+                    "args": { "path": "AGENTS.md" },
+                    "predicted_outcome": "AGENTS.md exists as an empty file."
+                }),
+            ),
+        ]);
+
+        let out = run_requester_with_backend(
+            &reg,
+            &dir,
+            &goal.goal_id,
+            &goal.goal_id,
+            &mut backend,
+            &mut |_| {},
+        )
+        .unwrap();
+
+        assert_eq!(out.ticket.status, SimStatus::Open);
+        assert_eq!(out.ticket.actor, Actor::Agent);
+        let tc = out.ticket.tool_call.as_ref().unwrap();
+        assert_eq!(tc.tool, "touch_file");
+        assert_eq!(tc.args, serde_json::json!({ "path": "AGENTS.md" }));
+        assert_eq!(
+            out.graph.loop_state,
+            MikadoLoopState::Experimenting {
+                goal_id: goal.goal_id.clone(),
+                node_id: goal.goal_id,
+                sim_ticket_id: out.ticket.id,
+            }
+        );
+        assert!(backend.seen_tool_outputs[0].contains("line1"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn requester_rejects_bash_and_self_corrects_on_next_turn() {
+        let dir = temp_git_repo("reject-bash");
+        let root = dir.to_string_lossy().into_owned();
+        let goal = match mikado::dispatch(
+            Role::Human,
+            &MikadoAction::CreateGoal(MikadoCreateGoalArgs {
+                root,
+                title: "Remove line 2 from notes.txt".to_owned(),
+                description: "Delete line 2 cleanly.".to_owned(),
+                acceptance_criteria: "notes.txt has line1 and line3 only.".to_owned(),
+            }),
+        )
+        .unwrap()
+        {
+            MikadoOutput::CreateGoal(g) => g,
+            other => panic!("expected CreateGoal, got {other:?}"),
+        };
+
+        let reg = ToolRegistry::with_builtin_tools(None);
+        let mut backend = ScriptedRequesterBackend::new(vec![
+            resp_call(
+                "open_sim_ticket",
+                serde_json::json!({
+                    "subject": "Delete line via bash",
+                    "rationale": "Try raw bash.",
+                    "tool": "bash",
+                    "args": { "command": "sed -i '2d' notes.txt", "cwd": ".", "timeout_ms": 5000 },
+                    "predicted_outcome": "Line 2 removed"
+                }),
+            ),
+            resp_call(
+                "open_sim_ticket",
+                serde_json::json!({
+                    "subject": "Delete line 2 in notes.txt",
+                    "rationale": "Use delete_lines Wizard tool instead of bash.",
+                    "tool": "delete_lines",
+                    "args": { "path": "notes.txt", "start_line": 2, "end_line": 2 },
+                    "predicted_outcome": "Line 2 is removed from notes.txt"
+                }),
+            ),
+        ]);
+
+        let out = run_requester_with_backend(
+            &reg,
+            &dir,
+            &goal.goal_id,
+            &goal.goal_id,
+            &mut backend,
+            &mut |_| {},
+        )
+        .unwrap();
+
+        assert_eq!(backend.seen_tool_outputs.len(), 1);
+        assert!(backend.seen_tool_outputs[0].contains("'bash' is not permitted"));
+        assert_eq!(out.ticket.tool_call.unwrap().tool, "delete_lines");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn requester_rejects_missing_required_tool_args_and_fails_at_max_turns() {
+        let dir = temp_git_repo("bad-args");
+        let root = dir.to_string_lossy().into_owned();
+        let goal = match mikado::dispatch(
+            Role::Human,
+            &MikadoAction::CreateGoal(MikadoCreateGoalArgs {
+                root: root.clone(),
+                title: "Delete line 1".to_owned(),
+                description: "Delete first line of notes.txt.".to_owned(),
+                acceptance_criteria: "line1 gone.".to_owned(),
+            }),
+        )
+        .unwrap()
+        {
+            MikadoOutput::CreateGoal(g) => g,
+            other => panic!("expected CreateGoal, got {other:?}"),
+        };
+
+        let bad_turns = (0..DEFAULT_REQUESTER_MAX_TURNS)
+            .map(|_| {
+                resp_call(
+                    "open_sim_ticket",
+                    serde_json::json!({
+                        "subject": "Incomplete args",
+                        "rationale": "Missing end_line.",
+                        "tool": "delete_lines",
+                        "args": { "path": "notes.txt", "start_line": 1 },
+                        "predicted_outcome": "Fails validation"
+                    }),
+                )
+            })
+            .collect();
+
+        let reg = ToolRegistry::with_builtin_tools(None);
+        let mut backend = ScriptedRequesterBackend::new(bad_turns);
+        let err = run_requester_with_backend(
+            &reg,
+            &dir,
+            &goal.goal_id,
+            &goal.goal_id,
+            &mut backend,
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("missing required field 'end_line'"));
+
+        let reloaded = match mikado::dispatch(
+            Role::Human,
+            &MikadoAction::Get(MikadoGetArgs {
+                root,
+                goal_id: goal.goal_id.clone(),
+            }),
+        )
+        .unwrap()
+        {
+            MikadoOutput::Get(g) => g,
+            other => panic!("expected Get, got {other:?}"),
+        };
+        assert_eq!(
+            reloaded.loop_state,
+            MikadoLoopState::Planning {
+                goal_id: goal.goal_id.clone(),
+                node_id: goal.goal_id,
+            }
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
