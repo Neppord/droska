@@ -383,9 +383,9 @@ impl ToolRegistry {
             serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "command": { "type": "string" },
-                    "cwd": { "type": "string" },
-                    "timeout_ms": { "type": "integer", "minimum": 1 }
+                    "command": { "type": "string", "description": "Shell command to execute." },
+                    "cwd": { "type": "string", "description": "Working directory for the command." },
+                    "timeout_ms": { "type": "integer", "minimum": 1, "description": "Execution timeout in milliseconds." }
                 },
                 "required": ["command", "cwd", "timeout_ms"]
             }),

@@ -1,12 +1,17 @@
+use std::collections::BTreeMap;
+
 use droska_protocol::{
-    Actor, SimAction, SimGetArgs, SimKeepArgs, SimListArgs, SimListOutput, SimMarkExecutedArgs,
-    SimMarkRevertedArgs, SimOpenArgs, SimOutput, SimRequestRevertArgs, SimStatus, SimTicket,
-    SimToolCall,
+    Actor, Role, SimAction, SimGetArgs, SimKeepArgs, SimListArgs, SimListOutput,
+    SimMarkExecutedArgs, SimMarkRevertedArgs, SimOpenArgs, SimOutput, SimRequestRevertArgs,
+    SimStatus, SimTicket, SimToolCall, ToolBackendKind, ToolDescriptor,
 };
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 
 use crate::api;
+use crate::tool_form::{
+    FieldValue, ParamKind, build_args_json, initial_values, parse_tool_params,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum VerifyDecision {
@@ -84,11 +89,21 @@ pub fn SimView(
     let new_subject = RwSignal::new(String::new());
     let new_rationale = RwSignal::new(String::new());
     let new_tool_name = RwSignal::new(String::new());
-    let new_tool_args = RwSignal::new(String::new());
+    let new_tool_values = RwSignal::new(BTreeMap::<String, FieldValue>::new());
     let new_predicted_outcome = RwSignal::new(String::new());
     let new_custom_parents = RwSignal::new(String::new());
     let new_form_error = RwSignal::new(None::<String>);
     let new_submitting = RwSignal::new(false);
+
+    let available_tools = RwSignal::new(Vec::<ToolDescriptor>::new());
+    let tools_error = RwSignal::new(None::<String>);
+
+    spawn_local(async move {
+        match api::fetch_tools_for_role(Role::WootWizard).await {
+            Ok(catalog) => available_tools.set(catalog.tools),
+            Err(err) => tools_error.set(Some(err)),
+        }
+    });
 
     let fields = TransitionFields::new();
 
@@ -202,6 +217,22 @@ pub fn SimView(
         pane_mode.set(SimPaneMode::NewTicket);
     };
 
+    let on_tool_change = move |ev: leptos::ev::Event| {
+        let chosen = event_target_value(&ev);
+        new_tool_name.set(chosen.clone());
+        let tools = available_tools.get_untracked();
+        if let Some(desc) = tools.iter().find(|t| t.name == chosen) {
+            let params = parse_tool_params(&desc.parameters);
+            new_tool_values.set(initial_values(
+                &desc.name,
+                &params,
+                &sim_root.get_untracked(),
+            ));
+        } else {
+            new_tool_values.set(BTreeMap::new());
+        }
+    };
+
     let on_create_ticket = move |ev: leptos::ev::SubmitEvent| {
         ev.prevent_default();
         if new_submitting.get_untracked() {
@@ -216,17 +247,20 @@ pub fn SimView(
         let tool_call = if tool_name.is_empty() {
             None
         } else {
-            let raw_args = new_tool_args.get_untracked();
-            let trimmed_args = raw_args.trim();
-            let args = if trimmed_args.is_empty() {
-                serde_json::json!({})
-            } else {
-                match serde_json::from_str::<serde_json::Value>(trimmed_args) {
-                    Ok(val) => val,
-                    Err(err) => {
-                        new_form_error.set(Some(format!("Invalid tool arguments JSON: {err}")));
-                        return;
-                    }
+            let Some(desc) = available_tools
+                .get_untracked()
+                .into_iter()
+                .find(|t| t.name == tool_name)
+            else {
+                new_form_error.set(Some(format!("Unknown tool selected: {tool_name}")));
+                return;
+            };
+            let params = parse_tool_params(&desc.parameters);
+            let args = match build_args_json(&params, &new_tool_values.get_untracked()) {
+                Ok(val) => val,
+                Err(msg) => {
+                    new_form_error.set(Some(msg));
+                    return;
                 }
             };
             Some(SimToolCall {
@@ -270,7 +304,7 @@ pub fn SimView(
                     new_subject.set(String::new());
                     new_rationale.set(String::new());
                     new_tool_name.set(String::new());
-                    new_tool_args.set(String::new());
+                    new_tool_values.set(BTreeMap::new());
                     new_predicted_outcome.set(String::new());
                     new_custom_parents.set(String::new());
                     pane_mode.set(SimPaneMode::Ticket(Box::new(ticket)));
@@ -612,27 +646,235 @@ pub fn SimView(
 
                                 <label class="sim-field">
                                     <span class="sim-field-label">"Tool (optional)"</span>
-                                    <input
-                                        type="text"
-                                        class="path-input"
-                                        placeholder="e.g. touch_file"
-                                        spellcheck="false"
+                                    <select
+                                        class="path-input sim-select"
                                         prop:value=move || new_tool_name.get()
-                                        on:input=move |ev| new_tool_name.set(event_target_value(&ev))
-                                    />
+                                        on:change=on_tool_change
+                                    >
+                                        <option value="">"None (free-form action / no structured tool)"</option>
+                                        {move || {
+                                            available_tools
+                                                .get()
+                                                .into_iter()
+                                                .map(|tool| {
+                                                    let backend_label = match tool.backend {
+                                                        ToolBackendKind::Rust => "rust",
+                                                        ToolBackendKind::Wizard => "wizard",
+                                                    };
+                                                    let label = format!("{} ({backend_label})", tool.name);
+                                                    let val = tool.name;
+                                                    view! {
+                                                        <option value=val>{label}</option>
+                                                    }
+                                                })
+                                                .collect_view()
+                                        }}
+                                    </select>
+                                    {move || tools_error.get().map(|err| view! {
+                                        <div class="inline-error">{format!("Failed to load tools: {err}")}</div>
+                                    })}
                                 </label>
 
-                                <label class="sim-field">
-                                    <span class="sim-field-label">"Tool Arguments JSON (optional)"</span>
-                                    <textarea
-                                        class="sim-textarea"
-                                        rows="3"
-                                        placeholder=r#"{"path": "AGENTS.md"}"#
-                                        spellcheck="false"
-                                        prop:value=move || new_tool_args.get()
-                                        on:input=move |ev| new_tool_args.set(event_target_value(&ev))
-                                    ></textarea>
-                                </label>
+                                {move || {
+                                    let selected = new_tool_name.get();
+                                    let tools = available_tools.get();
+                                    let desc = tools.into_iter().find(|t| t.name == selected)?;
+                                    let params = parse_tool_params(&desc.parameters);
+                                    let allowed_via = (!desc.allowed_tools.is_empty()).then(|| {
+                                        format!("via {}", desc.allowed_tools.join(", "))
+                                    });
+
+                                    Some(view! {
+                                        <div class="sim-tool-args-box">
+                                            <div class="sim-tool-meta">
+                                                <div class="sim-tool-meta-desc">{desc.description}</div>
+                                                {allowed_via.map(|via| view! {
+                                                    <span class="tool-badge tool-badge-via">{via}</span>
+                                                })}
+                                            </div>
+                                            {if params.is_empty() {
+                                                view! {
+                                                    <div class="sim-arg-help">"This tool takes no parameters."</div>
+                                                }
+                                                .into_any()
+                                            } else {
+                                                params
+                                                    .into_iter()
+                                                    .map(|field| {
+                                                        let type_label = match (&field.kind, field.nullable) {
+                                                            (ParamKind::String, true) => "string | null",
+                                                            (ParamKind::String, false) => "string",
+                                                            (ParamKind::Enum(_), true) => "enum | null",
+                                                            (ParamKind::Enum(_), false) => "enum",
+                                                            (ParamKind::Integer { .. }, true) => "integer | null",
+                                                            (ParamKind::Integer { .. }, false) => "integer",
+                                                            (ParamKind::Number, true) => "number | null",
+                                                            (ParamKind::Number, false) => "number",
+                                                            (ParamKind::Boolean, true) => "boolean | null",
+                                                            (ParamKind::Boolean, false) => "boolean",
+                                                            (ParamKind::Json, true) => "json | null",
+                                                            (ParamKind::Json, false) => "json",
+                                                        };
+                                                        let read_name = field.name.clone();
+                                                        let write_name = field.name.clone();
+                                                        let help_text = field.description.clone();
+                                                        let is_req = field.required;
+                                                        let field_title = field.name.clone();
+
+                                                        let control = match field.kind {
+                                                            ParamKind::Boolean => view! {
+                                                                <label class="grep-checkbox">
+                                                                    <input
+                                                                        type="checkbox"
+                                                                        prop:checked=move || {
+                                                                            new_tool_values.with(|map| {
+                                                                                matches!(map.get(&read_name), Some(FieldValue::Bool(true)))
+                                                                            })
+                                                                        }
+                                                                        on:change=move |ev| {
+                                                                            let checked = event_target_checked(&ev);
+                                                                            new_tool_values.update(|map| {
+                                                                                map.insert(write_name.clone(), FieldValue::Bool(checked));
+                                                                            });
+                                                                        }
+                                                                    />
+                                                                    <span>{field_title.clone()}</span>
+                                                                </label>
+                                                            }
+                                                            .into_any(),
+                                                            ParamKind::Enum(opts) => view! {
+                                                                <select
+                                                                    class="path-input sim-select"
+                                                                    prop:value=move || {
+                                                                        new_tool_values.with(|map| match map.get(&read_name) {
+                                                                            Some(FieldValue::Text(s)) => s.clone(),
+                                                                            _ => String::new(),
+                                                                        })
+                                                                    }
+                                                                    on:change=move |ev| {
+                                                                        let val = event_target_value(&ev);
+                                                                        new_tool_values.update(|map| {
+                                                                            map.insert(write_name.clone(), FieldValue::Text(val));
+                                                                        });
+                                                                    }
+                                                                >
+                                                                    {(!is_req).then(|| view! { <option value="">"-- optional --"</option> })}
+                                                                    {opts
+                                                                        .into_iter()
+                                                                        .map(|opt| {
+                                                                            let label = opt.clone();
+                                                                            view! { <option value=opt>{label}</option> }
+                                                                        })
+                                                                        .collect_view()}
+                                                                </select>
+                                                            }
+                                                            .into_any(),
+                                                            ParamKind::Integer { minimum } => view! {
+                                                                <input
+                                                                    type="number"
+                                                                    step="1"
+                                                                    min=minimum.map(|m| m.to_string())
+                                                                    class="path-input"
+                                                                    prop:value=move || {
+                                                                        new_tool_values.with(|map| match map.get(&read_name) {
+                                                                            Some(FieldValue::Text(s)) => s.clone(),
+                                                                            _ => String::new(),
+                                                                        })
+                                                                    }
+                                                                    on:input=move |ev| {
+                                                                        let val = event_target_value(&ev);
+                                                                        new_tool_values.update(|map| {
+                                                                            map.insert(write_name.clone(), FieldValue::Text(val));
+                                                                        });
+                                                                    }
+                                                                />
+                                                            }
+                                                            .into_any(),
+                                                            ParamKind::Number => view! {
+                                                                <input
+                                                                    type="number"
+                                                                    step="any"
+                                                                    class="path-input"
+                                                                    prop:value=move || {
+                                                                        new_tool_values.with(|map| match map.get(&read_name) {
+                                                                            Some(FieldValue::Text(s)) => s.clone(),
+                                                                            _ => String::new(),
+                                                                        })
+                                                                    }
+                                                                    on:input=move |ev| {
+                                                                        let val = event_target_value(&ev);
+                                                                        new_tool_values.update(|map| {
+                                                                            map.insert(write_name.clone(), FieldValue::Text(val));
+                                                                        });
+                                                                    }
+                                                                />
+                                                            }
+                                                            .into_any(),
+                                                            ParamKind::Json => view! {
+                                                                <textarea
+                                                                    class="sim-textarea"
+                                                                    rows="3"
+                                                                    spellcheck="false"
+                                                                    placeholder="{}"
+                                                                    prop:value=move || {
+                                                                        new_tool_values.with(|map| match map.get(&read_name) {
+                                                                            Some(FieldValue::Text(s)) => s.clone(),
+                                                                            _ => String::new(),
+                                                                        })
+                                                                    }
+                                                                    on:input=move |ev| {
+                                                                        let val = event_target_value(&ev);
+                                                                        new_tool_values.update(|map| {
+                                                                            map.insert(write_name.clone(), FieldValue::Text(val));
+                                                                        });
+                                                                    }
+                                                                ></textarea>
+                                                            }
+                                                            .into_any(),
+                                                            ParamKind::String => view! {
+                                                                <input
+                                                                    type="text"
+                                                                    class="path-input"
+                                                                    spellcheck="false"
+                                                                    prop:value=move || {
+                                                                        new_tool_values.with(|map| match map.get(&read_name) {
+                                                                            Some(FieldValue::Text(s)) => s.clone(),
+                                                                            _ => String::new(),
+                                                                        })
+                                                                    }
+                                                                    on:input=move |ev| {
+                                                                        let val = event_target_value(&ev);
+                                                                        new_tool_values.update(|map| {
+                                                                            map.insert(write_name.clone(), FieldValue::Text(val));
+                                                                        });
+                                                                    }
+                                                                />
+                                                            }
+                                                            .into_any(),
+                                                        };
+
+                                                        view! {
+                                                            <div class="sim-field">
+                                                                <div class="sim-arg-header">
+                                                                    <span class="sim-field-label">{field.name}</span>
+                                                                    <span class="sim-arg-type">{type_label}</span>
+                                                                    {is_req.then(|| view! {
+                                                                        <span class="sim-arg-required">"required"</span>
+                                                                    })}
+                                                                </div>
+                                                                {control}
+                                                                {help_text.map(|desc| view! {
+                                                                    <div class="sim-arg-help">{desc}</div>
+                                                                })}
+                                                            </div>
+                                                        }
+                                                    })
+                                                    .collect_view()
+                                                    .into_any()
+                                            }}
+                                        </div>
+                                    })
+                                }}
 
                                 <label class="sim-field">
                                     <span class="sim-field-label">"Predicted Outcome"</span>

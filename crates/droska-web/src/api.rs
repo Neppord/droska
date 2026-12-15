@@ -19,8 +19,8 @@ pub async fn fetch_context() -> Result<AppContext, String> {
         .map_err(|err| format!("invalid context payload: {err}"))
 }
 
-pub async fn fetch_tools() -> Result<ToolCatalog, String> {
-    let resp = Request::get("/api/tools")
+async fn fetch_tools_from_url(url: &str) -> Result<ToolCatalog, String> {
+    let resp = Request::get(url)
         .send()
         .await
         .map_err(|err| format!("failed to fetch tool catalog: {err}"))?;
@@ -32,6 +32,20 @@ pub async fn fetch_tools() -> Result<ToolCatalog, String> {
     resp.json::<ToolCatalog>()
         .await
         .map_err(|err| format!("invalid tool catalog payload: {err}"))
+}
+
+pub async fn fetch_tools() -> Result<ToolCatalog, String> {
+    fetch_tools_from_url("/api/tools").await
+}
+
+pub async fn fetch_tools_for_role(role: Role) -> Result<ToolCatalog, String> {
+    let role_param = match role {
+        Role::Human => "human",
+        Role::Requester => "requester",
+        Role::WootWizard => "woot_wizard",
+        Role::Verifier => "verifier",
+    };
+    fetch_tools_from_url(&format!("/api/tools?role={role_param}")).await
 }
 
 pub async fn invoke_tool(call: ToolCall) -> Result<ToolOutput, String> {

@@ -2,6 +2,7 @@ mod api;
 mod app;
 mod format;
 mod sim_view;
+mod tool_form;
 mod tools_view;
 
 fn main() {

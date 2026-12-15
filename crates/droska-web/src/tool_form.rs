@@ -1,0 +1,364 @@
+use std::collections::{BTreeMap, HashSet};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParamKind {
+    String,
+    Enum(Vec<String>),
+    Integer { minimum: Option<i64> },
+    Number,
+    Boolean,
+    Json,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParamField {
+    pub name: String,
+    pub description: Option<String>,
+    pub kind: ParamKind,
+    pub required: bool,
+    pub nullable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FieldValue {
+    Text(String),
+    Bool(bool),
+}
+
+fn parse_param_kind(prop: &serde_json::Value) -> (ParamKind, bool) {
+    if let Some(opts) = prop.get("enum").and_then(|v| v.as_array()) {
+        let strings: Vec<String> = opts
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+        if !strings.is_empty() {
+            return (ParamKind::Enum(strings), false);
+        }
+    }
+
+    let (primary_type, nullable) = match prop.get("type") {
+        Some(serde_json::Value::String(s)) => (Some(s.as_str()), s == "null"),
+        Some(serde_json::Value::Array(arr)) => {
+            let mut non_null = Vec::new();
+            let mut has_null = false;
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    if s == "null" {
+                        has_null = true;
+                    } else {
+                        non_null.push(s);
+                    }
+                }
+            }
+            let primary = if non_null.len() == 1 {
+                Some(non_null[0])
+            } else {
+                None
+            };
+            (primary, has_null)
+        }
+        _ => (None, false),
+    };
+
+    let kind = match primary_type {
+        Some("string") => ParamKind::String,
+        Some("integer") => ParamKind::Integer {
+            minimum: prop.get("minimum").and_then(|v| v.as_i64()),
+        },
+        Some("number") => ParamKind::Number,
+        Some("boolean") => ParamKind::Boolean,
+        _ => ParamKind::Json,
+    };
+
+    (kind, nullable)
+}
+
+fn build_param_field(name: &str, prop: &serde_json::Value, required: bool) -> ParamField {
+    let (kind, nullable) = parse_param_kind(prop);
+    let description = prop
+        .get("description")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    ParamField {
+        name: name.to_owned(),
+        description,
+        kind,
+        required,
+        nullable,
+    }
+}
+
+pub fn parse_tool_params(schema: &serde_json::Value) -> Vec<ParamField> {
+    let Some(props) = schema.get("properties").and_then(|v| v.as_object()) else {
+        return Vec::new();
+    };
+
+    let required_order: Vec<String> = schema
+        .get("required")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut seen_required = HashSet::new();
+    let mut fields = Vec::with_capacity(props.len());
+
+    for req_name in &required_order {
+        if let Some(prop) = props.get(req_name)
+            && seen_required.insert(req_name.clone())
+        {
+            fields.push(build_param_field(req_name, prop, true));
+        }
+    }
+
+    let mut optional_names: Vec<&String> = props
+        .keys()
+        .filter(|name| !seen_required.contains(name.as_str()))
+        .collect();
+    optional_names.sort();
+
+    for opt_name in optional_names {
+        let prop = &props[opt_name];
+        fields.push(build_param_field(opt_name, prop, false));
+    }
+
+    fields
+}
+
+pub fn initial_values(
+    tool_name: &str,
+    fields: &[ParamField],
+    repo_root: &str,
+) -> BTreeMap<String, FieldValue> {
+    let mut values = BTreeMap::new();
+    for field in fields {
+        let val = match &field.kind {
+            ParamKind::Boolean => FieldValue::Bool(false),
+            ParamKind::Enum(opts) => {
+                let initial = if field.required {
+                    opts.first().cloned().unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                FieldValue::Text(initial)
+            }
+            _ => {
+                let default_text = match (tool_name, field.name.as_str()) {
+                    ("bash", "cwd") => repo_root.to_owned(),
+                    ("bash", "timeout_ms") => "30000".to_owned(),
+                    _ => String::new(),
+                };
+                FieldValue::Text(default_text)
+            }
+        };
+        values.insert(field.name.clone(), val);
+    }
+    values
+}
+
+pub fn build_args_json(
+    fields: &[ParamField],
+    values: &BTreeMap<String, FieldValue>,
+) -> Result<serde_json::Value, String> {
+    let mut obj = serde_json::Map::new();
+
+    for field in fields {
+        if let ParamKind::Boolean = &field.kind {
+            let checked = matches!(values.get(&field.name), Some(FieldValue::Bool(true)));
+            obj.insert(field.name.clone(), serde_json::Value::Bool(checked));
+            continue;
+        }
+
+        let raw = match values.get(&field.name) {
+            Some(FieldValue::Text(s)) => s.as_str(),
+            _ => "",
+        };
+        let trimmed = raw.trim();
+
+        if trimmed.is_empty() {
+            if field.required {
+                return Err(format!("Argument '{}' is required.", field.name));
+            }
+            continue;
+        }
+
+        let value = match &field.kind {
+            ParamKind::String | ParamKind::Enum(_) => serde_json::Value::String(raw.to_owned()),
+            ParamKind::Integer { minimum } => {
+                let parsed: i64 = trimmed.parse().map_err(|_| {
+                    format!("Argument '{}' must be a valid integer.", field.name)
+                })?;
+                if let Some(min) = minimum
+                    && parsed < *min
+                {
+                    return Err(format!(
+                        "Argument '{}' must be at least {min}.",
+                        field.name
+                    ));
+                }
+                serde_json::json!(parsed)
+            }
+            ParamKind::Number => {
+                let parsed: f64 = trimmed.parse().map_err(|_| {
+                    format!("Argument '{}' must be a valid number.", field.name)
+                })?;
+                let num = serde_json::Number::from_f64(parsed).ok_or_else(|| {
+                    format!("Argument '{}' must be a finite number.", field.name)
+                })?;
+                serde_json::Value::Number(num)
+            }
+            ParamKind::Json => serde_json::from_str(trimmed).map_err(|err| {
+                format!("Argument '{}' must be valid JSON: {err}", field.name)
+            })?,
+            ParamKind::Boolean => unreachable!("boolean handled above"),
+        };
+
+        obj.insert(field.name.clone(), value);
+    }
+
+    Ok(serde_json::Value::Object(obj))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_and_builds_touch_file_schema() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "path": { "type": "string", "description": "Path to the file to create." }
+            },
+            "required": ["path"]
+        });
+
+        let fields = parse_tool_params(&schema);
+        assert_eq!(
+            fields,
+            vec![ParamField {
+                name: "path".to_owned(),
+                description: Some("Path to the file to create.".to_owned()),
+                kind: ParamKind::String,
+                required: true,
+                nullable: false,
+            }]
+        );
+
+        let mut values = initial_values("touch_file", &fields, "/repo");
+        assert!(build_args_json(&fields, &values).is_err());
+
+        values.insert("path".to_owned(), FieldValue::Text("AGENTS.md".to_owned()));
+        assert_eq!(
+            build_args_json(&fields, &values).unwrap(),
+            serde_json::json!({ "path": "AGENTS.md" })
+        );
+    }
+
+    #[test]
+    fn parses_bash_schema_in_required_order_with_defaults_and_integer_checks() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "timeout_ms": { "type": "integer", "minimum": 1, "description": "Execution timeout in milliseconds." },
+                "command": { "type": "string", "description": "Shell command to execute." },
+                "cwd": { "type": "string", "description": "Working directory for the command." }
+            },
+            "required": ["command", "cwd", "timeout_ms"]
+        });
+
+        let fields = parse_tool_params(&schema);
+        let names: Vec<&str> = fields.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, vec!["command", "cwd", "timeout_ms"]);
+        assert_eq!(fields[2].kind, ParamKind::Integer { minimum: Some(1) });
+
+        let mut values = initial_values("bash", &fields, "/home/neppord/droska");
+        assert_eq!(
+            values.get("cwd"),
+            Some(&FieldValue::Text("/home/neppord/droska".to_owned()))
+        );
+        assert_eq!(
+            values.get("timeout_ms"),
+            Some(&FieldValue::Text("30000".to_owned()))
+        );
+
+        values.insert("command".to_owned(), FieldValue::Text("cargo test".to_owned()));
+        values.insert("timeout_ms".to_owned(), FieldValue::Text("0".to_owned()));
+        assert!(build_args_json(&fields, &values).is_err());
+
+        values.insert("timeout_ms".to_owned(), FieldValue::Text("5000".to_owned()));
+        assert_eq!(
+            build_args_json(&fields, &values).unwrap(),
+            serde_json::json!({
+                "command": "cargo test",
+                "cwd": "/home/neppord/droska",
+                "timeout_ms": 5000
+            })
+        );
+    }
+
+    #[test]
+    fn handles_nullable_optional_enum_boolean_and_json_fields() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "mode": { "type": "string", "enum": ["fast", "thorough"] },
+                "verbose": { "type": "boolean" },
+                "limit": { "type": ["integer", "null"], "minimum": 1 },
+                "ratio": { "type": "number" },
+                "env": { "type": "object" }
+            },
+            "required": ["mode"]
+        });
+
+        let fields = parse_tool_params(&schema);
+        assert_eq!(fields[0].name, "mode");
+        assert_eq!(
+            fields[0].kind,
+            ParamKind::Enum(vec!["fast".to_owned(), "thorough".to_owned()])
+        );
+        assert_eq!(fields[1].name, "env");
+        assert_eq!(fields[1].kind, ParamKind::Json);
+        assert_eq!(fields[2].name, "limit");
+        assert!(fields[2].nullable);
+        assert_eq!(fields[2].kind, ParamKind::Integer { minimum: Some(1) });
+        assert_eq!(fields[3].name, "ratio");
+        assert_eq!(fields[3].kind, ParamKind::Number);
+        assert_eq!(fields[4].name, "verbose");
+        assert_eq!(fields[4].kind, ParamKind::Boolean);
+
+        let mut values = initial_values("custom", &fields, "/repo");
+        assert_eq!(values.get("mode"), Some(&FieldValue::Text("fast".to_owned())));
+        assert_eq!(values.get("verbose"), Some(&FieldValue::Bool(false)));
+
+        // Optional text/json omitted when empty
+        assert_eq!(
+            build_args_json(&fields, &values).unwrap(),
+            serde_json::json!({
+                "mode": "fast",
+                "verbose": false
+            })
+        );
+
+        values.insert("verbose".to_owned(), FieldValue::Bool(true));
+        values.insert("limit".to_owned(), FieldValue::Text("10".to_owned()));
+        values.insert("ratio".to_owned(), FieldValue::Text("0.5".to_owned()));
+        values.insert("env".to_owned(), FieldValue::Text(r#"{"FOO":"bar"}"#.to_owned()));
+        assert_eq!(
+            build_args_json(&fields, &values).unwrap(),
+            serde_json::json!({
+                "mode": "fast",
+                "verbose": true,
+                "limit": 10,
+                "ratio": 0.5,
+                "env": { "FOO": "bar" }
+            })
+        );
+    }
+}
