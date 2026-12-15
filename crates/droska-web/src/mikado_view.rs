@@ -5,8 +5,8 @@ use droska_protocol::{
     MikadoAction, MikadoAddPrerequisitesArgs, MikadoCreateGoalArgs, MikadoExecutionStatus,
     MikadoGetArgs, MikadoGoalGraph, MikadoListArgs, MikadoListOutput, MikadoLoopState, MikadoNode,
     MikadoNodeStatus, MikadoOutput, MikadoPrerequisiteSpec, MikadoSelectNodeArgs,
-    MikadoStartExperimentArgs, Role, SimAction, SimExecutionStatus, SimGetArgs, SimOutput,
-    SimTicket, SimToolCall, SimWorkPhase, ToolBackendKind, ToolDescriptor,
+    MikadoStartExperimentArgs, MikadoWorkPhase, Role, SimAction, SimExecutionStatus, SimGetArgs,
+    SimOutput, SimTicket, SimToolCall, SimWorkPhase, ToolBackendKind, ToolDescriptor,
 };
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -167,6 +167,58 @@ fn refresh_goal_list(root: String, list_state: RwSignal<MikadoListState>) {
     });
 }
 
+fn apply_polled_transition(gen_val: u64, root: String, graph: MikadoGoalGraph, ctx: PollCtx) {
+    let _ = ctx.mikado_exec_status.try_set(MikadoExecutionStatus::Idle);
+    let _ = ctx.exec_status.try_set(SimExecutionStatus::Idle);
+    let _ = ctx.failed_ticket.try_set(None);
+
+    match &graph.loop_state {
+        MikadoLoopState::Planning { goal_id, node_id } => {
+            let g_id = goal_id.clone();
+            let n_id = node_id.clone();
+            if let Some(node) = graph.nodes.iter().find(|n| &n.id == node_id) {
+                prefill_experiment_for_node(node, ctx);
+            }
+            let _ = ctx.selected_node_id.try_set(Some(n_id.clone()));
+            let _ = ctx.pane_mode.try_set(MikadoPaneMode::Goal(Box::new(graph)));
+            refresh_goal_list(root.clone(), ctx.list_state);
+            spawn_planning_poll_step(gen_val, root, g_id, n_id, 3, ctx);
+        }
+        MikadoLoopState::Experimenting {
+            goal_id,
+            node_id,
+            sim_ticket_id,
+        } => {
+            let g_id = goal_id.clone();
+            let s_id = sim_ticket_id.clone();
+            let _ = ctx.selected_node_id.try_set(Some(node_id.clone()));
+            let _ = ctx.pane_mode.try_set(MikadoPaneMode::Goal(Box::new(graph)));
+            refresh_goal_list(root.clone(), ctx.list_state);
+            spawn_experiment_poll_step(gen_val, root, g_id, s_id, ctx);
+        }
+        MikadoLoopState::DiscoveringPrerequisites {
+            goal_id,
+            node_id,
+            failed_sim_ticket_id,
+        } => {
+            let g_id = goal_id.clone();
+            let n_id = node_id.clone();
+            let f_id = failed_sim_ticket_id.clone();
+            let _ = ctx.selected_node_id.try_set(Some(n_id.clone()));
+            spawn_failed_ticket_fetch(root.clone(), f_id.clone(), ctx.failed_ticket);
+            let _ = ctx.pane_mode.try_set(MikadoPaneMode::Goal(Box::new(graph)));
+            refresh_goal_list(root.clone(), ctx.list_state);
+            spawn_discovery_poll_step(gen_val, root, g_id, n_id, f_id, 3, ctx);
+        }
+        MikadoLoopState::Completed { goal_id } => {
+            let _ = ctx.selected_node_id.try_set(Some(goal_id.clone()));
+            let _ = ctx.pane_mode.try_set(MikadoPaneMode::Goal(Box::new(graph)));
+            refresh_goal_list(root, ctx.list_state);
+        }
+        MikadoLoopState::Idle => {}
+    }
+}
+
 fn spawn_experiment_poll_step(
     gen_val: u64,
     root: String,
@@ -210,37 +262,7 @@ fn spawn_experiment_poll_step(
                         Duration::from_millis(1500),
                     );
                 }
-                MikadoLoopState::DiscoveringPrerequisites {
-                    node_id,
-                    failed_sim_ticket_id,
-                    ..
-                } => {
-                    let _ = ctx.selected_node_id.try_set(Some(node_id.clone()));
-                    let _ = ctx.failed_ticket.try_set(None);
-                    spawn_failed_ticket_fetch(
-                        root.clone(),
-                        failed_sim_ticket_id.clone(),
-                        ctx.failed_ticket,
-                    );
-                    let _ = ctx.pane_mode.try_set(MikadoPaneMode::Goal(Box::new(graph)));
-                    refresh_goal_list(root, ctx.list_state);
-                }
-                MikadoLoopState::Planning { node_id, .. } => {
-                    if let Some(node) = graph.nodes.iter().find(|n| &n.id == node_id) {
-                        prefill_experiment_for_node(node, ctx);
-                    }
-                    let _ = ctx.selected_node_id.try_set(Some(node_id.clone()));
-                    let _ = ctx.failed_ticket.try_set(None);
-                    let _ = ctx.pane_mode.try_set(MikadoPaneMode::Goal(Box::new(graph)));
-                    refresh_goal_list(root, ctx.list_state);
-                }
-                MikadoLoopState::Completed { goal_id } => {
-                    let _ = ctx.selected_node_id.try_set(Some(goal_id.clone()));
-                    let _ = ctx.failed_ticket.try_set(None);
-                    let _ = ctx.pane_mode.try_set(MikadoPaneMode::Goal(Box::new(graph)));
-                    refresh_goal_list(root, ctx.list_state);
-                }
-                MikadoLoopState::Idle => {}
+                _ => apply_polled_transition(gen_val, root, graph, ctx),
             }
         }
     });
@@ -297,7 +319,10 @@ fn spawn_planning_poll_step(
                                 Duration::from_millis(1500),
                             );
                         }
-                        MikadoExecutionStatus::Idle if idle_retries_left > 0 => {
+                        MikadoExecutionStatus::Idle
+                        | MikadoExecutionStatus::PrerequisitesAdded { .. }
+                            if idle_retries_left > 0 =>
+                        {
                             set_timeout(
                                 move || {
                                     if ctx.poll_gen.try_get_untracked() == Some(gen_val) {
@@ -314,61 +339,107 @@ fn spawn_planning_poll_step(
                                 Duration::from_millis(400),
                             );
                         }
-                        MikadoExecutionStatus::Failed { .. }
+                        MikadoExecutionStatus::DiscoveringPrerequisites { .. }
                         | MikadoExecutionStatus::Completed { .. }
+                        | MikadoExecutionStatus::PrerequisitesAdded { .. }
+                        | MikadoExecutionStatus::Failed { .. }
                         | MikadoExecutionStatus::Idle => {}
                     }
                 }
             }
-            MikadoLoopState::Experimenting {
-                goal_id,
-                node_id,
-                sim_ticket_id,
-            } => {
-                let g_id = goal_id.clone();
-                let s_id = sim_ticket_id.clone();
-                let _ = ctx.mikado_exec_status.try_set(MikadoExecutionStatus::Idle);
-                let _ = ctx.exec_status.try_set(SimExecutionStatus::Idle);
-                let _ = ctx.failed_ticket.try_set(None);
-                let _ = ctx.selected_node_id.try_set(Some(node_id.clone()));
-                let _ = ctx.pane_mode.try_set(MikadoPaneMode::Goal(Box::new(graph)));
-                refresh_goal_list(root.clone(), ctx.list_state);
-                spawn_experiment_poll_step(gen_val, root, g_id, s_id, ctx);
-            }
+            _ => apply_polled_transition(gen_val, root, graph, ctx),
+        }
+    });
+}
+
+fn spawn_discovery_poll_step(
+    gen_val: u64,
+    root: String,
+    goal_id: String,
+    expected_node_id: String,
+    expected_failed_ticket_id: String,
+    idle_retries_left: u8,
+    ctx: PollCtx,
+) {
+    spawn_local(async move {
+        if ctx.poll_gen.try_get_untracked() != Some(gen_val) {
+            return;
+        }
+        let exec = api::fetch_mikado_execution(&goal_id).await.ok();
+        if ctx.poll_gen.try_get_untracked() != Some(gen_val) {
+            return;
+        }
+
+        let Ok(MikadoOutput::Get(graph)) = api::invoke_mikado(MikadoAction::Get(MikadoGetArgs {
+            root: root.clone(),
+            goal_id: goal_id.clone(),
+        }))
+        .await
+        else {
+            return;
+        };
+        if ctx.poll_gen.try_get_untracked() != Some(gen_val) {
+            return;
+        }
+
+        match &graph.loop_state {
             MikadoLoopState::DiscoveringPrerequisites {
                 node_id,
                 failed_sim_ticket_id,
                 ..
-            } => {
-                let _ = ctx.mikado_exec_status.try_set(MikadoExecutionStatus::Idle);
-                let _ = ctx.selected_node_id.try_set(Some(node_id.clone()));
-                let _ = ctx.failed_ticket.try_set(None);
-                spawn_failed_ticket_fetch(
-                    root.clone(),
-                    failed_sim_ticket_id.clone(),
-                    ctx.failed_ticket,
-                );
-                let _ = ctx.pane_mode.try_set(MikadoPaneMode::Goal(Box::new(graph)));
-                refresh_goal_list(root, ctx.list_state);
-            }
-            MikadoLoopState::Planning { node_id, .. } => {
-                let _ = ctx.mikado_exec_status.try_set(MikadoExecutionStatus::Idle);
-                if let Some(node) = graph.nodes.iter().find(|n| &n.id == node_id) {
-                    prefill_experiment_for_node(node, ctx);
+            } if node_id == &expected_node_id
+                && failed_sim_ticket_id == &expected_failed_ticket_id =>
+            {
+                if let Some(status) = exec {
+                    let _ = ctx.mikado_exec_status.try_set(status.clone());
+                    match status {
+                        MikadoExecutionStatus::DiscoveringPrerequisites { .. } => {
+                            set_timeout(
+                                move || {
+                                    if ctx.poll_gen.try_get_untracked() == Some(gen_val) {
+                                        spawn_discovery_poll_step(
+                                            gen_val,
+                                            root,
+                                            goal_id,
+                                            expected_node_id,
+                                            expected_failed_ticket_id,
+                                            0,
+                                            ctx,
+                                        );
+                                    }
+                                },
+                                Duration::from_millis(1500),
+                            );
+                        }
+                        MikadoExecutionStatus::Idle | MikadoExecutionStatus::Completed { .. }
+                            if idle_retries_left > 0 =>
+                        {
+                            set_timeout(
+                                move || {
+                                    if ctx.poll_gen.try_get_untracked() == Some(gen_val) {
+                                        spawn_discovery_poll_step(
+                                            gen_val,
+                                            root,
+                                            goal_id,
+                                            expected_node_id,
+                                            expected_failed_ticket_id,
+                                            idle_retries_left - 1,
+                                            ctx,
+                                        );
+                                    }
+                                },
+                                Duration::from_millis(400),
+                            );
+                        }
+                        MikadoExecutionStatus::CreatingTicket { .. }
+                        | MikadoExecutionStatus::Completed { .. }
+                        | MikadoExecutionStatus::PrerequisitesAdded { .. }
+                        | MikadoExecutionStatus::Failed { .. }
+                        | MikadoExecutionStatus::Idle => {}
+                    }
                 }
-                let _ = ctx.selected_node_id.try_set(Some(node_id.clone()));
-                let _ = ctx.failed_ticket.try_set(None);
-                let _ = ctx.pane_mode.try_set(MikadoPaneMode::Goal(Box::new(graph)));
-                refresh_goal_list(root, ctx.list_state);
             }
-            MikadoLoopState::Completed { goal_id } => {
-                let _ = ctx.mikado_exec_status.try_set(MikadoExecutionStatus::Idle);
-                let _ = ctx.selected_node_id.try_set(Some(goal_id.clone()));
-                let _ = ctx.failed_ticket.try_set(None);
-                let _ = ctx.pane_mode.try_set(MikadoPaneMode::Goal(Box::new(graph)));
-                refresh_goal_list(root, ctx.list_state);
-            }
-            MikadoLoopState::Idle => {}
+            _ => apply_polled_transition(gen_val, root, graph, ctx),
         }
     });
 }
@@ -664,14 +735,28 @@ pub fn MikadoView(
                 );
             }
             MikadoLoopState::DiscoveringPrerequisites {
+                goal_id,
+                node_id,
                 failed_sim_ticket_id,
-                ..
             } => {
                 failed_ticket.set(None);
                 exec_status.set(SimExecutionStatus::Idle);
                 mikado_exec_status.set(MikadoExecutionStatus::Idle);
                 prereq_rows.set(vec![new_prereq_row()]);
-                spawn_failed_ticket_fetch(root, failed_sim_ticket_id.clone(), failed_ticket);
+                spawn_failed_ticket_fetch(
+                    root.clone(),
+                    failed_sim_ticket_id.clone(),
+                    failed_ticket,
+                );
+                spawn_discovery_poll_step(
+                    next_gen,
+                    root,
+                    goal_id.clone(),
+                    node_id.clone(),
+                    failed_sim_ticket_id.clone(),
+                    3,
+                    poll_ctx,
+                );
             }
             MikadoLoopState::Completed { .. } | MikadoLoopState::Idle => {
                 failed_ticket.set(None);
@@ -1599,12 +1684,15 @@ pub fn MikadoView(
                                                         <div class="woot-banner">"Agent (Requester) is creating a SIM ticket…"</div>
                                                     }
                                                     .into_any(),
-                                                    MikadoExecutionStatus::Failed { error, .. } => view! {
+                                                    MikadoExecutionStatus::Failed {
+                                                        phase: MikadoWorkPhase::CreatingTicket,
+                                                        error,
+                                                        ..
+                                                    } => view! {
                                                         <div class="inline-error">{format!("Automatic SIM ticket creation failed: {error}")}</div>
                                                     }
                                                     .into_any(),
-                                                    MikadoExecutionStatus::Completed { .. }
-                                                    | MikadoExecutionStatus::Idle => ().into_any(),
+                                                    _ => ().into_any(),
                                                 }}
                                                 <form class="sim-form" on:submit=on_start_exp>
                                                     <label class="sim-field">
@@ -1736,6 +1824,21 @@ pub fn MikadoView(
                                         view! {
                                             <div class="sim-section">
                                                 <h3 class="sim-section-title">"Discovering Prerequisites (Reverted Experiment)"</h3>
+                                                {move || match mikado_exec_status.get() {
+                                                    MikadoExecutionStatus::DiscoveringPrerequisites { .. } => view! {
+                                                        <div class="woot-banner">"Agent (Requester) is investigating the reverted experiment and discovering prerequisites…"</div>
+                                                    }
+                                                    .into_any(),
+                                                    MikadoExecutionStatus::Failed {
+                                                        phase: MikadoWorkPhase::DiscoveringPrerequisites,
+                                                        error,
+                                                        ..
+                                                    } => view! {
+                                                        <div class="inline-error">{format!("Automatic prerequisite discovery failed: {error}")}</div>
+                                                    }
+                                                    .into_any(),
+                                                    _ => ().into_any(),
+                                                }}
                                                 {move || match failed_ticket.get() {
                                                     Some(t) => view! {
                                                         <div class="mikado-failed-sim">

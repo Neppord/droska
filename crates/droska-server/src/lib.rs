@@ -2423,7 +2423,9 @@ mod tests {
     async fn mikado_goal_auto_creates_sim_ticket_and_runs_full_loop() {
         use std::sync::atomic::AtomicUsize;
 
-        use droska_agent::requester::{SimRequester, run_requester_with_backend};
+        use droska_agent::requester::{
+            PrerequisiteDiscoveryOutput, SimRequester, run_requester_with_backend,
+        };
         use droska_agent::review::{ReviewBackend, ReviewOutcome};
         use droska_agent::woot::{WootBackend, execute_wizard_tool_with_backend};
         use droska_infer::tokenizer::{ParsedAssistantResponse, ToolCall as InferToolCall};
@@ -2492,6 +2494,16 @@ mod tests {
                     &mut backend,
                     &mut |_| {},
                 )
+            }
+
+            fn discover_prerequisites(
+                &self,
+                _: &std::path::Path,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<PrerequisiteDiscoveryOutput, droska_agent::error::AgentError> {
+                unreachable!("unexpected discover_prerequisites in direct-keep test")
             }
         }
 
@@ -2606,5 +2618,328 @@ mod tests {
         assert_eq!(completed.nodes[0].status, MikadoNodeStatus::Done);
         assert_eq!(completed.nodes[0].sim_tickets.len(), 1);
         assert_eq!(fs::read_to_string(dir.path.join("AGENTS.md")).unwrap(), "");
+    }
+
+    #[tokio::test]
+    async fn mikado_full_autonomous_loop_reverts_discovers_prerequisites_and_completes() {
+        use std::collections::VecDeque;
+
+        use droska_agent::error::AgentError;
+        use droska_agent::requester::{
+            PrerequisiteDiscoveryOutput, SimRequester, run_prerequisite_discovery_with_backend,
+            run_requester_with_backend,
+        };
+        use droska_agent::review::{ReviewBackend, ReviewOutcome};
+        use droska_agent::woot::{WootBackend, execute_wizard_tool_with_backend};
+        use droska_infer::tokenizer::{ParsedAssistantResponse, ToolCall as InferToolCall};
+        use droska_protocol::{
+            MikadoCreateGoalArgs, MikadoGetArgs, MikadoLoopState, MikadoNodeStatus,
+            MikadoStartExperimentOutput, SimGetArgs,
+        };
+
+        struct QueuedBackend(VecDeque<ParsedAssistantResponse>);
+        impl ReviewBackend for QueuedBackend {
+            fn start_turn(
+                &mut self,
+                _: &str,
+                user_prompt: &str,
+                _: &[serde_json::Value],
+                _: &mut dyn FnMut(&str),
+            ) -> Result<ParsedAssistantResponse, AgentError> {
+                if user_prompt.contains("Reverted SIM Experiment Details") {
+                    assert!(user_prompt.contains("goal.txt created without prerequisites"));
+                    assert!(
+                        user_prompt.contains("prereq1.txt and prereq2.txt must be created before goal.txt")
+                    );
+                }
+                Ok(self.0.pop_front().expect("missing start_turn response"))
+            }
+
+            fn continue_with_tool_output(
+                &mut self,
+                _: &str,
+                _: &mut dyn FnMut(&str),
+            ) -> Result<ParsedAssistantResponse, AgentError> {
+                Ok(self
+                    .0
+                    .pop_front()
+                    .expect("missing continue_with_tool_output response"))
+            }
+        }
+
+        fn call_resp(name: &str, arguments: serde_json::Value) -> ParsedAssistantResponse {
+            ParsedAssistantResponse {
+                reasoning_content: None,
+                content: None,
+                tool_calls: vec![InferToolCall {
+                    id: None,
+                    name: name.to_owned(),
+                    arguments,
+                }],
+            }
+        }
+
+        struct AutonomousRequester {
+            registry: Arc<ToolRegistry>,
+        }
+
+        impl SimRequester for AutonomousRequester {
+            fn create_experiment_ticket(
+                &self,
+                root: &std::path::Path,
+                goal_id: &str,
+                node_id: &str,
+            ) -> Result<MikadoStartExperimentOutput, AgentError> {
+                let graph = match droska_tools::mikado::dispatch(
+                    Role::Requester,
+                    &MikadoAction::Get(MikadoGetArgs {
+                        root: root.to_string_lossy().into_owned(),
+                        goal_id: goal_id.to_owned(),
+                    }),
+                )? {
+                    MikadoOutput::Get(g) => g,
+                    other => unreachable!("unexpected Get: {other:?}"),
+                };
+                let node = graph.nodes.iter().find(|n| n.id == node_id).unwrap();
+                let target_file = match node.title.as_str() {
+                    "Create prereq1.txt" => "prereq1.txt",
+                    "Create prereq2.txt" => "prereq2.txt",
+                    _ => "goal.txt",
+                };
+                let mut backend = QueuedBackend(VecDeque::from([call_resp(
+                    "open_sim_ticket",
+                    serde_json::json!({
+                        "subject": format!("Create {target_file}"),
+                        "rationale": format!("Execute touch_file for {target_file}."),
+                        "tool": "touch_file",
+                        "args": { "path": target_file },
+                        "predicted_outcome": format!("{target_file} exists cleanly.")
+                    }),
+                )]));
+                run_requester_with_backend(
+                    &self.registry,
+                    root,
+                    goal_id,
+                    node_id,
+                    &mut backend,
+                    &mut |_| {},
+                )
+            }
+
+            fn discover_prerequisites(
+                &self,
+                root: &std::path::Path,
+                goal_id: &str,
+                node_id: &str,
+                failed_sim_ticket_id: &str,
+            ) -> Result<PrerequisiteDiscoveryOutput, AgentError> {
+                let mut backend = QueuedBackend(VecDeque::from([
+                    call_resp(
+                        "list_dir",
+                        serde_json::json!({
+                            "path": root.to_string_lossy(),
+                            "show_hidden": false
+                        }),
+                    ),
+                    call_resp(
+                        "add_prerequisites",
+                        serde_json::json!({
+                            "prerequisites": [
+                                {
+                                    "title": "Create prereq1.txt",
+                                    "description": "Create prerequisite file 1 before retrying goal.",
+                                    "acceptance_criteria": "prereq1.txt exists."
+                                },
+                                {
+                                    "title": "Create prereq2.txt",
+                                    "description": "Create prerequisite file 2 before retrying goal.",
+                                    "acceptance_criteria": "prereq2.txt exists."
+                                }
+                            ]
+                        }),
+                    ),
+                ]));
+                run_prerequisite_discovery_with_backend(
+                    &self.registry,
+                    root,
+                    goal_id,
+                    node_id,
+                    failed_sim_ticket_id,
+                    &mut backend,
+                    &mut |_| {},
+                )
+            }
+        }
+
+        struct ScriptedBash(String);
+        impl WootBackend for ScriptedBash {
+            fn generate_bash_call(
+                &mut self,
+                _: &str,
+                _: &str,
+                _: &[serde_json::Value],
+                _: &mut dyn FnMut(&str),
+            ) -> Result<ParsedAssistantResponse, AgentError> {
+                Ok(ParsedAssistantResponse {
+                    reasoning_content: None,
+                    content: None,
+                    tool_calls: vec![InferToolCall {
+                        id: None,
+                        name: "bash".to_owned(),
+                        arguments: serde_json::json!({ "command": self.0 }),
+                    }],
+                })
+            }
+        }
+
+        struct DynamicTouchFileWizard;
+        impl WizardExecutor for DynamicTouchFileWizard {
+            fn execute_wizard_tool(
+                &self,
+                req: &WizardToolRequest<'_>,
+            ) -> Result<serde_json::Value, droska_protocol::ToolError> {
+                let path = req.args["path"].as_str().unwrap();
+                let mut backend = ScriptedBash(format!("touch -- {path}"));
+                execute_wizard_tool_with_backend(
+                    req.cwd.unwrap(),
+                    req,
+                    &mut backend,
+                    &mut |_| {},
+                )
+            }
+        }
+
+        struct PrereqCheckingReviewer;
+        impl SimReviewer for PrereqCheckingReviewer {
+            fn review_ticket(
+                &self,
+                root: &std::path::Path,
+                ticket_id: &str,
+            ) -> Result<ReviewOutcome, AgentError> {
+                let root_str = root.to_string_lossy().into_owned();
+                let ticket = match droska_tools::sim::dispatch(
+                    Role::Verifier,
+                    &SimAction::Get(SimGetArgs {
+                        root: root_str.clone(),
+                        id: ticket_id.to_owned(),
+                    }),
+                )? {
+                    SimOutput::Get(t) => t,
+                    other => unreachable!("unexpected Get: {other:?}"),
+                };
+                let target_path = ticket
+                    .tool_call
+                    .as_ref()
+                    .and_then(|tc| tc.args["path"].as_str())
+                    .unwrap_or("");
+                let prereqs_ready =
+                    root.join("prereq1.txt").exists() && root.join("prereq2.txt").exists();
+
+                if target_path == "goal.txt" && !prereqs_ready {
+                    let ticket = match droska_tools::sim::dispatch(
+                        Role::Verifier,
+                        &SimAction::RequestRevert(SimRequestRevertArgs {
+                            root: root_str,
+                            id: ticket_id.to_owned(),
+                            observed_outcome: "goal.txt created without prerequisites".to_owned(),
+                            failure_hypothesis:
+                                "prereq1.txt and prereq2.txt must be created before goal.txt"
+                                    .to_owned(),
+                        }),
+                    )? {
+                        SimOutput::RequestRevert(t) => t,
+                        other => unreachable!("unexpected RequestRevert: {other:?}"),
+                    };
+                    return Ok(ReviewOutcome::Reverted {
+                        ticket,
+                        revert_summary: "Missing prerequisites".to_owned(),
+                        turns: 1,
+                    });
+                }
+
+                assert!(root.join(target_path).exists());
+                let ticket = match droska_tools::sim::dispatch(
+                    Role::Verifier,
+                    &SimAction::Keep(SimKeepArgs {
+                        root: root_str,
+                        id: ticket_id.to_owned(),
+                        observed_outcome: format!("{target_path} verified cleanly."),
+                    }),
+                )? {
+                    SimOutput::Keep(t) => t,
+                    other => unreachable!("unexpected Keep: {other:?}"),
+                };
+                Ok(ReviewOutcome::Kept { ticket, turns: 1 })
+            }
+        }
+
+        let dir = TempDir::new_git("mikado-full-autonomous");
+        let root = dir.path.to_string_lossy().into_owned();
+        let reg = Arc::new(ToolRegistry::with_builtin_tools(Some(Arc::new(
+            DynamicTouchFileWizard,
+        ))));
+        let requester = Arc::new(AutonomousRequester {
+            registry: Arc::clone(&reg),
+        });
+        let (app, handle) = router_with_event_loop(
+            dir.path.join("dist"),
+            dir.path.clone(),
+            None,
+            reg,
+            Some(Arc::new(PrereqCheckingReviewer)),
+            Some(requester),
+        );
+
+        let create_resp = post_mikado(
+            &app,
+            &MikadoRequest {
+                role: Role::Human,
+                action: MikadoAction::CreateGoal(MikadoCreateGoalArgs {
+                    root: root.clone(),
+                    title: "Create goal.txt cleanly".to_owned(),
+                    description: "Create goal.txt only after required prerequisite files exist."
+                        .to_owned(),
+                    acceptance_criteria: "prereq1.txt, prereq2.txt, and goal.txt exist cleanly."
+                        .to_owned(),
+                }),
+            },
+        )
+        .await;
+        let goal_id = match create_resp.result {
+            MikadoResult::Ok {
+                output: MikadoOutput::CreateGoal(g),
+            } => g.goal_id,
+            other => panic!("unexpected CreateGoal: {other:?}"),
+        };
+
+        let completed = wait_for_mikado_state(&app, &root, &goal_id, |state| {
+            matches!(state, MikadoLoopState::Completed { .. })
+        })
+        .await;
+        handle.abort();
+
+        assert_eq!(
+            completed.loop_state,
+            MikadoLoopState::Completed {
+                goal_id: goal_id.clone(),
+            }
+        );
+        assert_eq!(completed.nodes.len(), 3);
+        assert!(
+            completed
+                .nodes
+                .iter()
+                .all(|n| n.status == MikadoNodeStatus::Done)
+        );
+        let root_node = completed.nodes.iter().find(|n| n.id == goal_id).unwrap();
+        assert_eq!(root_node.sim_tickets.len(), 2);
+        for child_id in &root_node.children {
+            let child = completed.nodes.iter().find(|n| n.id == *child_id).unwrap();
+            assert_eq!(child.sim_tickets.len(), 1);
+        }
+        assert!(dir.path.join("prereq1.txt").exists());
+        assert!(dir.path.join("prereq2.txt").exists());
+        assert!(dir.path.join("goal.txt").exists());
+        assert_eq!(droska_tools::sim::worktree_status(&dir.path).unwrap(), "");
     }
 }

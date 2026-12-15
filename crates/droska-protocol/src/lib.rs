@@ -728,7 +728,15 @@ pub struct MikadoResponse {
     pub result: MikadoResult,
 }
 
-/// Execution status for automatic Mikado SIM-ticket creation in the runtime event loop.
+/// Automated Mikado outer-loop phase driven by the runtime event loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MikadoWorkPhase {
+    CreatingTicket,
+    DiscoveringPrerequisites,
+}
+
+/// Execution status for automatic Mikado outer-loop agent work in the runtime event loop.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum MikadoExecutionStatus {
@@ -736,11 +744,20 @@ pub enum MikadoExecutionStatus {
     CreatingTicket {
         node_id: String,
     },
+    DiscoveringPrerequisites {
+        node_id: String,
+        failed_sim_ticket_id: String,
+    },
     Completed {
         node_id: String,
         sim_ticket_id: String,
     },
+    PrerequisitesAdded {
+        node_id: String,
+        prerequisite_count: usize,
+    },
     Failed {
+        phase: MikadoWorkPhase,
         node_id: String,
         error: String,
     },
@@ -1417,13 +1434,27 @@ mod tests {
             MikadoExecutionStatus::CreatingTicket {
                 node_id: "20261215T183000Z-abcdef".to_owned(),
             },
+            MikadoExecutionStatus::DiscoveringPrerequisites {
+                node_id: "20261215T183000Z-abcdef".to_owned(),
+                failed_sim_ticket_id: "20261215T183030Z-fedcba".to_owned(),
+            },
             MikadoExecutionStatus::Completed {
                 node_id: "20261215T183000Z-abcdef".to_owned(),
                 sim_ticket_id: "20261215T183030Z-fedcba".to_owned(),
             },
+            MikadoExecutionStatus::PrerequisitesAdded {
+                node_id: "20261215T183000Z-abcdef".to_owned(),
+                prerequisite_count: 2,
+            },
             MikadoExecutionStatus::Failed {
+                phase: MikadoWorkPhase::CreatingTicket,
                 node_id: "20261215T183000Z-abcdef".to_owned(),
                 error: "no matching edit tool".to_owned(),
+            },
+            MikadoExecutionStatus::Failed {
+                phase: MikadoWorkPhase::DiscoveringPrerequisites,
+                node_id: "20261215T183000Z-abcdef".to_owned(),
+                error: "failed to parse prerequisites".to_owned(),
             },
         ] {
             let val = serde_json::to_value(&status).unwrap();

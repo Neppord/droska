@@ -7,9 +7,9 @@ use droska_agent::requester::SimRequester;
 use droska_agent::review::SimReviewer;
 use droska_agent::woot::{execute_sim_tool_call, finalize_revert};
 use droska_protocol::{
-    MikadoAction, MikadoExecutionStatus, MikadoListArgs, MikadoLoopState, MikadoOutput, Role,
-    SimAction, SimExecutionStatus, SimListArgs, SimOutput, SimStatus, SimTicket, SimWorkPhase,
-    ToolBackendKind,
+    MikadoAction, MikadoExecutionStatus, MikadoListArgs, MikadoLoopState, MikadoOutput,
+    MikadoWorkPhase, Role, SimAction, SimExecutionStatus, SimListArgs, SimOutput, SimStatus,
+    SimTicket, SimWorkPhase, ToolBackendKind,
 };
 use droska_tools::{ToolRegistry, sim};
 use tokio::sync::Notify;
@@ -37,13 +37,19 @@ pub enum LoopTick {
         node_id: String,
         sim_ticket_id: String,
     },
+    MikadoPrerequisitesAdded {
+        goal_id: String,
+        node_id: String,
+        prerequisite_count: usize,
+    },
     MikadoFailed {
         goal_id: String,
         node_id: String,
+        phase: MikadoWorkPhase,
     },
 }
 
-/// Autonomous SIM & Mikado background event loop executing ticket creation, tools, reviews, and reverts.
+/// Autonomous SIM & Mikado background event loop executing ticket creation, prerequisite discovery, tools, reviews, and reverts.
 pub struct SimEventLoop {
     watched_root: Mutex<PathBuf>,
     registry: Arc<ToolRegistry>,
@@ -52,7 +58,7 @@ pub struct SimEventLoop {
     executions: Mutex<HashMap<String, SimExecutionStatus>>,
     failed_keys: Mutex<HashSet<(String, SimStatus)>>,
     mikado_executions: Mutex<HashMap<String, MikadoExecutionStatus>>,
-    failed_mikado_keys: Mutex<HashSet<(String, String)>>,
+    failed_mikado_keys: Mutex<HashSet<(String, String, MikadoWorkPhase)>>,
     step_lock: Mutex<()>,
     notify: Notify,
 }
@@ -121,7 +127,7 @@ impl SimEventLoop {
             self.failed_mikado_keys
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .retain(|(failed_gid, _)| failed_gid != gid);
+                .retain(|(failed_gid, _, _)| failed_gid != gid);
             self.mikado_executions
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -172,6 +178,65 @@ impl SimEventLoop {
         None
     }
 
+    fn run_mikado_phase<F>(
+        &self,
+        goal_id: String,
+        node_id: String,
+        phase: MikadoWorkPhase,
+        running_status: MikadoExecutionStatus,
+        action: F,
+    ) -> Option<LoopTick>
+    where
+        F: FnOnce() -> Result<(MikadoExecutionStatus, LoopTick), String>,
+    {
+        let is_latched = self
+            .failed_mikado_keys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&(goal_id.clone(), node_id.clone(), phase));
+        if is_latched {
+            return None;
+        }
+
+        self.mikado_executions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(goal_id.clone(), running_status);
+
+        Some(match action() {
+            Ok((done_status, tick)) => {
+                self.mikado_executions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(goal_id, done_status);
+                tick
+            }
+            Err(error) => {
+                eprintln!("[mikado-loop] {phase:?} failed for {goal_id}/{node_id}: {error}");
+                self.mikado_executions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(
+                        goal_id.clone(),
+                        MikadoExecutionStatus::Failed {
+                            phase,
+                            node_id: node_id.clone(),
+                            error,
+                        },
+                    );
+                self.failed_mikado_keys
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert((goal_id.clone(), node_id.clone(), phase));
+                LoopTick::MikadoFailed {
+                    goal_id,
+                    node_id,
+                    phase,
+                }
+            }
+        })
+    }
+
     /// Execute at most one actionable SIM transition on the currently watched git repository.
     pub fn step_once(&self) -> LoopTick {
         let _guard = self.step_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -188,6 +253,10 @@ impl SimEventLoop {
 
         match droska_tools::mikado::sync_active_experiment(&repo_root) {
             Ok(Some(outcome)) => {
+                self.failed_mikado_keys
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|(gid, _, _)| gid != &outcome.goal_id);
                 self.mikado_executions
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -295,62 +364,78 @@ impl SimEventLoop {
                 Role::Requester,
                 &MikadoAction::List(MikadoListArgs { root: root_str }),
             )
-            && let MikadoLoopState::Planning { goal_id, node_id } = mikado_list.engine_state
         {
-            let is_latched = self
-                .failed_mikado_keys
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains(&(goal_id.clone(), node_id.clone()));
-            if !is_latched {
-                self.mikado_executions
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(
+            match mikado_list.engine_state {
+                MikadoLoopState::Planning { goal_id, node_id } => {
+                    if let Some(tick) = self.run_mikado_phase(
                         goal_id.clone(),
+                        node_id.clone(),
+                        MikadoWorkPhase::CreatingTicket,
                         MikadoExecutionStatus::CreatingTicket {
                             node_id: node_id.clone(),
                         },
-                    );
-                return match requester.create_experiment_ticket(&repo_root, &goal_id, &node_id) {
-                    Ok(out) => {
-                        self.mikado_executions
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .insert(
-                                goal_id.clone(),
+                        || {
+                            let out = requester
+                                .create_experiment_ticket(&repo_root, &goal_id, &node_id)
+                                .map_err(|e| e.to_string())?;
+                            let sim_ticket_id = out.ticket.id;
+                            Ok((
                                 MikadoExecutionStatus::Completed {
                                     node_id: node_id.clone(),
-                                    sim_ticket_id: out.ticket.id.clone(),
+                                    sim_ticket_id: sim_ticket_id.clone(),
                                 },
-                            );
-                        LoopTick::MikadoTicketCreated {
-                            goal_id,
-                            node_id,
-                            sim_ticket_id: out.ticket.id,
-                        }
+                                LoopTick::MikadoTicketCreated {
+                                    goal_id,
+                                    node_id,
+                                    sim_ticket_id,
+                                },
+                            ))
+                        },
+                    ) {
+                        return tick;
                     }
-                    Err(err) => {
-                        eprintln!(
-                            "[mikado-loop] ticket creation failed for {goal_id}/{node_id}: {err}"
-                        );
-                        self.mikado_executions
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .insert(
-                                goal_id.clone(),
-                                MikadoExecutionStatus::Failed {
+                }
+                MikadoLoopState::DiscoveringPrerequisites {
+                    goal_id,
+                    node_id,
+                    failed_sim_ticket_id,
+                } => {
+                    if let Some(tick) = self.run_mikado_phase(
+                        goal_id.clone(),
+                        node_id.clone(),
+                        MikadoWorkPhase::DiscoveringPrerequisites,
+                        MikadoExecutionStatus::DiscoveringPrerequisites {
+                            node_id: node_id.clone(),
+                            failed_sim_ticket_id: failed_sim_ticket_id.clone(),
+                        },
+                        || {
+                            let out = requester
+                                .discover_prerequisites(
+                                    &repo_root,
+                                    &goal_id,
+                                    &node_id,
+                                    &failed_sim_ticket_id,
+                                )
+                                .map_err(|e| e.to_string())?;
+                            Ok((
+                                MikadoExecutionStatus::PrerequisitesAdded {
                                     node_id: node_id.clone(),
-                                    error: err.to_string(),
+                                    prerequisite_count: out.added_count,
                                 },
-                            );
-                        self.failed_mikado_keys
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .insert((goal_id.clone(), node_id.clone()));
-                        LoopTick::MikadoFailed { goal_id, node_id }
+                                LoopTick::MikadoPrerequisitesAdded {
+                                    goal_id,
+                                    node_id,
+                                    prerequisite_count: out.added_count,
+                                },
+                            ))
+                        },
+                    ) {
+                        return tick;
                     }
-                };
+                }
+                MikadoLoopState::Idle
+                | MikadoLoopState::Experimenting { .. }
+                | MikadoLoopState::Completed { .. } => {}
             }
         }
 
@@ -370,6 +455,7 @@ impl SimEventLoop {
                     LoopTick::Processed { .. }
                         | LoopTick::MikadoSynced { .. }
                         | LoopTick::MikadoTicketCreated { .. }
+                        | LoopTick::MikadoPrerequisitesAdded { .. }
                 ) {
                     continue;
                 }
@@ -486,6 +572,7 @@ mod tests {
         use std::sync::atomic::AtomicUsize;
 
         use droska_agent::error::AgentError;
+        use droska_agent::requester::PrerequisiteDiscoveryOutput;
         use droska_protocol::{MikadoCreateGoalArgs, MikadoStartExperimentOutput};
 
         struct FailingRequester {
@@ -502,6 +589,19 @@ mod tests {
                 self.calls.fetch_add(1, Ordering::Relaxed);
                 Err(AgentError::ContractViolation(
                     "no suitable edit tool found".to_owned(),
+                ))
+            }
+
+            fn discover_prerequisites(
+                &self,
+                _: &Path,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<PrerequisiteDiscoveryOutput, AgentError> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                Err(AgentError::ContractViolation(
+                    "prerequisite discovery failed".to_owned(),
                 ))
             }
         }
@@ -557,12 +657,16 @@ mod tests {
             LoopTick::MikadoFailed {
                 goal_id: goal.goal_id.clone(),
                 node_id: goal.goal_id.clone(),
+                phase: MikadoWorkPhase::CreatingTicket,
             }
         );
         assert_eq!(requester.calls.load(Ordering::Relaxed), 1);
         assert!(matches!(
             loop_ctl.mikado_execution_status(&goal.goal_id),
-            MikadoExecutionStatus::Failed { .. }
+            MikadoExecutionStatus::Failed {
+                phase: MikadoWorkPhase::CreatingTicket,
+                ..
+            }
         ));
 
         // Immediate subsequent tick does not spin on the failed node.
@@ -577,9 +681,193 @@ mod tests {
             LoopTick::MikadoFailed {
                 goal_id: goal.goal_id.clone(),
                 node_id: goal.goal_id,
+                phase: MikadoWorkPhase::CreatingTicket,
             }
         );
         assert_eq!(requester.calls.load(Ordering::Relaxed), 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_mikado_prerequisite_discovery_is_latched_until_mutated() {
+        use std::sync::atomic::AtomicUsize;
+
+        use droska_agent::error::AgentError;
+        use droska_agent::requester::PrerequisiteDiscoveryOutput;
+        use droska_protocol::{
+            MikadoCreateGoalArgs, MikadoStartExperimentArgs, MikadoStartExperimentOutput,
+            SimMarkExecutedArgs, SimMarkRevertedArgs, SimRequestRevertArgs, SimToolCall,
+        };
+
+        struct FailingDiscoveryRequester {
+            discovery_calls: AtomicUsize,
+        }
+
+        impl SimRequester for FailingDiscoveryRequester {
+            fn create_experiment_ticket(
+                &self,
+                _: &Path,
+                _: &str,
+                _: &str,
+            ) -> Result<MikadoStartExperimentOutput, AgentError> {
+                unreachable!("not in Planning state")
+            }
+
+            fn discover_prerequisites(
+                &self,
+                _: &Path,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<PrerequisiteDiscoveryOutput, AgentError> {
+                self.discovery_calls.fetch_add(1, Ordering::Relaxed);
+                Err(AgentError::ContractViolation(
+                    "could not decompose prerequisites".to_owned(),
+                ))
+            }
+        }
+
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "droska-mikado-discovery-latch-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for git_args in [
+            vec!["init", "-q"],
+            vec!["config", "user.name", "Droska Test"],
+            vec!["config", "user.email", "test@droska.local"],
+            vec!["commit", "-q", "--allow-empty", "-m", "init"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(&dir)
+                    .args(git_args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+
+        let root = dir.to_string_lossy().into_owned();
+        let goal = match droska_tools::mikado::dispatch(
+            Role::Human,
+            &MikadoAction::CreateGoal(MikadoCreateGoalArgs {
+                root: root.clone(),
+                title: "Blocked goal".to_owned(),
+                description: "Needs prerequisites after revert".to_owned(),
+                acceptance_criteria: "Tests discovery latching".to_owned(),
+            }),
+        )
+        .unwrap()
+        {
+            MikadoOutput::CreateGoal(g) => g,
+            other => panic!("expected CreateGoal, got {other:?}"),
+        };
+
+        let exp = match droska_tools::mikado::dispatch(
+            Role::Requester,
+            &MikadoAction::StartExperiment(MikadoStartExperimentArgs {
+                root: root.clone(),
+                goal_id: goal.goal_id.clone(),
+                node_id: goal.goal_id.clone(),
+                subject: "Try goal".to_owned(),
+                rationale: "Initial attempt".to_owned(),
+                tool_call: Some(SimToolCall {
+                    tool: "touch_file".to_owned(),
+                    args: serde_json::json!({ "path": "goal.txt" }),
+                }),
+                predicted_outcome: "goal.txt exists".to_owned(),
+                model: None,
+            }),
+        )
+        .unwrap()
+        {
+            MikadoOutput::StartExperiment(out) => out,
+            other => panic!("expected StartExperiment, got {other:?}"),
+        };
+        let sim_id = exp.ticket.id;
+        let _ = sim::dispatch(
+            Role::WootWizard,
+            &SimAction::MarkExecuted(SimMarkExecutedArgs {
+                root: root.clone(),
+                id: sim_id.clone(),
+                execution_summary: "Attempted touch_file".to_owned(),
+            }),
+        )
+        .unwrap();
+        let _ = sim::dispatch(
+            Role::Verifier,
+            &SimAction::RequestRevert(SimRequestRevertArgs {
+                root: root.clone(),
+                id: sim_id.clone(),
+                observed_outcome: "Missing prereq".to_owned(),
+                failure_hypothesis: "Need prereq first".to_owned(),
+            }),
+        )
+        .unwrap();
+        let _ = sim::dispatch(
+            Role::WootWizard,
+            &SimAction::MarkReverted(SimMarkRevertedArgs {
+                root,
+                id: sim_id,
+                revert_summary: "Reverted".to_owned(),
+            }),
+        )
+        .unwrap();
+
+        let requester = Arc::new(FailingDiscoveryRequester {
+            discovery_calls: AtomicUsize::new(0),
+        });
+        let reg = Arc::new(ToolRegistry::with_builtin_tools(None));
+        let loop_ctl = SimEventLoop::new(dir.clone(), reg, None, Some(requester.clone()));
+
+        // First step syncs the reverted SIM ticket into DiscoveringPrerequisites.
+        assert_eq!(
+            loop_ctl.step_once(),
+            LoopTick::MikadoSynced {
+                goal_id: goal.goal_id.clone(),
+                node_id: goal.goal_id.clone(),
+            }
+        );
+
+        // Next step runs discovery once and latches on failure.
+        assert_eq!(
+            loop_ctl.step_once(),
+            LoopTick::MikadoFailed {
+                goal_id: goal.goal_id.clone(),
+                node_id: goal.goal_id.clone(),
+                phase: MikadoWorkPhase::DiscoveringPrerequisites,
+            }
+        );
+        assert_eq!(requester.discovery_calls.load(Ordering::Relaxed), 1);
+        assert!(matches!(
+            loop_ctl.mikado_execution_status(&goal.goal_id),
+            MikadoExecutionStatus::Failed {
+                phase: MikadoWorkPhase::DiscoveringPrerequisites,
+                ..
+            }
+        ));
+
+        // Immediate retry stays idle.
+        assert_eq!(loop_ctl.step_once(), LoopTick::Idle);
+        assert_eq!(requester.discovery_calls.load(Ordering::Relaxed), 1);
+
+        // Explicit notify clears latch so retry happens once more.
+        loop_ctl.notify_mikado(&dir, Some(&goal.goal_id), None);
+        assert_eq!(loop_ctl.mikado_execution_status(&goal.goal_id), MikadoExecutionStatus::Idle);
+        assert_eq!(
+            loop_ctl.step_once(),
+            LoopTick::MikadoFailed {
+                goal_id: goal.goal_id.clone(),
+                node_id: goal.goal_id,
+                phase: MikadoWorkPhase::DiscoveringPrerequisites,
+            }
+        );
+        assert_eq!(requester.discovery_calls.load(Ordering::Relaxed), 2);
 
         let _ = fs::remove_dir_all(&dir);
     }

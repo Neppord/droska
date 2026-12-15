@@ -3,9 +3,10 @@ use std::sync::Arc;
 
 use droska_infer::tokenizer::ReasoningEffort;
 use droska_protocol::{
-    Actor, MikadoAction, MikadoGetArgs, MikadoGoalGraph, MikadoLoopState, MikadoNode,
-    MikadoNodeStatus, MikadoOutput, MikadoStartExperimentArgs, MikadoStartExperimentOutput, Role,
-    SimToolCall, ToolDescriptor,
+    Actor, MikadoAction, MikadoAddPrerequisitesArgs, MikadoGetArgs, MikadoGoalGraph,
+    MikadoLoopState, MikadoNode, MikadoNodeStatus, MikadoOutput, MikadoPrerequisiteSpec,
+    MikadoStartExperimentArgs, MikadoStartExperimentOutput, Role, SimAction, SimGetArgs,
+    SimOutput, SimStatus, SimTicket, SimToolCall, ToolDescriptor,
 };
 use droska_tools::{ToolRegistry, mikado, sim};
 
@@ -21,6 +22,19 @@ Create a single naive SIM experiment ticket that directly attempts to solve the 
 Do NOT try to break the work into a plan beforehand: inspect what you need using read-only workspace tools (`list_dir`, `read_file`, `grep`, `recursive_grep`), then emit strictly ONE `open_sim_ticket` tool call attaching one of the allowed non-`bash` write tools. \
 Raw `bash` is strictly forbidden — pick a named write tool matching the edit, or use `create_wizard_tool` if no existing write tool fits. \
 Never mix workspace tool calls and `open_sim_ticket` in the same turn.";
+
+pub const PREREQUISITE_DISCOVERY_SYSTEM_PROMPT: &str = "\
+You are the `Requester` for a droska Mikado node whose direct SIM experiment failed and was reverted. \
+Inspect the reverted SIM ticket (especially Observed Outcome and Failure Hypothesis) and investigate the repository using read-only workspace tools (`list_dir`, `read_file`, `grep`, `recursive_grep`). \
+Then emit strictly ONE `add_prerequisites` tool call containing one or more smaller, concrete prerequisite child nodes (`title`, `description`, `acceptance_criteria`) that unblock this node when solved in order. \
+Do not repeat already-completed prerequisites, and never mix workspace tool calls and `add_prerequisites` in the same turn.";
+
+/// Result returned when the Requester discovers and adds Mikado prerequisites.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrerequisiteDiscoveryOutput {
+    pub graph: MikadoGoalGraph,
+    pub added_count: usize,
+}
 
 struct TicketProposal {
     subject: String,
@@ -39,19 +53,26 @@ pub fn allowed_sim_write_tools(registry: &ToolRegistry) -> Vec<ToolDescriptor> {
         .collect()
 }
 
+fn read_only_requester_tool_schemas(registry: &ToolRegistry) -> Vec<serde_json::Value> {
+    registry
+        .descriptors_for_role(Role::Requester)
+        .into_iter()
+        .map(|desc| {
+            serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": desc.name,
+                    "description": desc.description,
+                    "parameters": desc.parameters,
+                }
+            })
+        })
+        .collect()
+}
+
 /// Build the Qwen4 tool schemas exposed to the `Requester` (read-only tools + `open_sim_ticket`).
 pub fn requester_tool_schemas(registry: &ToolRegistry) -> Vec<serde_json::Value> {
-    let mut tools = Vec::new();
-    for desc in registry.descriptors_for_role(Role::Requester) {
-        tools.push(serde_json::json!({
-            "type": "function",
-            "function": {
-                "name": desc.name,
-                "description": desc.description,
-                "parameters": desc.parameters,
-            }
-        }));
-    }
+    let mut tools = read_only_requester_tool_schemas(registry);
 
     let allowed_names: Vec<String> = allowed_sim_write_tools(registry)
         .into_iter()
@@ -96,13 +117,49 @@ pub fn requester_tool_schemas(registry: &ToolRegistry) -> Vec<serde_json::Value>
     tools
 }
 
-/// Build the user prompt describing the active Mikado node and available non-`bash` write tools.
-pub fn build_requester_user_prompt(
-    root: &str,
-    graph: &MikadoGoalGraph,
-    node: &MikadoNode,
-    write_tools: &[ToolDescriptor],
-) -> String {
+/// Build the Qwen4 tool schemas exposed during Mikado prerequisite discovery (read-only tools + `add_prerequisites`).
+pub fn prerequisite_discovery_tool_schemas(registry: &ToolRegistry) -> Vec<serde_json::Value> {
+    let mut tools = read_only_requester_tool_schemas(registry);
+    tools.push(serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": "add_prerequisites",
+            "description": "Terminal action: add one or more prerequisite Mikado child nodes required before retrying the blocked node.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "prerequisites": {
+                        "type": "array",
+                        "minItems": 1,
+                        "description": "Ordered list of smaller prerequisite steps that unblock this node.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "title": {
+                                    "type": "string",
+                                    "description": "Short imperative prerequisite title."
+                                },
+                                "description": {
+                                    "type": "string",
+                                    "description": "Scope and concrete implementation detail needed for this prerequisite."
+                                },
+                                "acceptance_criteria": {
+                                    "type": "string",
+                                    "description": "Verifiable condition proving this prerequisite is complete."
+                                }
+                            },
+                            "required": ["title", "description", "acceptance_criteria"]
+                        }
+                    }
+                },
+                "required": ["prerequisites"]
+            }
+        }
+    }));
+    tools
+}
+
+fn format_goal_lineage(graph: &MikadoGoalGraph, node: &MikadoNode) -> String {
     let goal_title = graph
         .nodes
         .iter()
@@ -110,7 +167,7 @@ pub fn build_requester_user_prompt(
         .map(|n| n.title.as_str())
         .unwrap_or(node.title.as_str());
 
-    let lineage = if let Some(parent_id) = &node.parent_id {
+    if let Some(parent_id) = &node.parent_id {
         let parent_title = graph
             .nodes
             .iter()
@@ -120,7 +177,27 @@ pub fn build_requester_user_prompt(
         format!("\nGoal: {goal_title}\nParent Prerequisite: {parent_title} ({parent_id})")
     } else {
         format!("\nGoal: {goal_title} (root node)")
-    };
+    }
+}
+
+fn node_status_word(status: MikadoNodeStatus) -> &'static str {
+    match status {
+        MikadoNodeStatus::Pending => "pending",
+        MikadoNodeStatus::Active => "active",
+        MikadoNodeStatus::Experimenting => "experimenting",
+        MikadoNodeStatus::NeedsPrerequisites => "needs_prerequisites",
+        MikadoNodeStatus::Done => "done",
+    }
+}
+
+/// Build the user prompt describing the active Mikado node and available non-`bash` write tools.
+pub fn build_requester_user_prompt(
+    root: &str,
+    graph: &MikadoGoalGraph,
+    node: &MikadoNode,
+    write_tools: &[ToolDescriptor],
+) -> String {
+    let lineage = format_goal_lineage(graph, node);
 
     let done_prereqs: Vec<String> = graph
         .nodes
@@ -158,6 +235,140 @@ pub fn build_requester_user_prompt(
         node.acceptance_criteria,
         tools_block.join("\n\n")
     )
+}
+
+/// Build the user prompt for discovering Mikado prerequisites after a SIM ticket revert.
+pub fn build_prerequisite_discovery_user_prompt(
+    root: &str,
+    graph: &MikadoGoalGraph,
+    node: &MikadoNode,
+    failed_ticket: &SimTicket,
+    write_tools: &[ToolDescriptor],
+) -> String {
+    let lineage = format_goal_lineage(graph, node);
+
+    let existing_nodes: Vec<String> = graph
+        .nodes
+        .iter()
+        .filter(|n| n.id != node.id)
+        .map(|n| {
+            let child_tag = if n.parent_id.as_deref() == Some(node.id.as_str()) {
+                " [direct child]"
+            } else {
+                ""
+            };
+            format!(
+                "- [{}] {} ({}){child_tag}",
+                node_status_word(n.status),
+                n.title,
+                n.id
+            )
+        })
+        .collect();
+    let existing_block = if existing_nodes.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n\nExisting Nodes / Prerequisites in Graph (do not duplicate done work):\n{}",
+            existing_nodes.join("\n")
+        )
+    };
+
+    let tool_call_block = match &failed_ticket.tool_call {
+        Some(tc) => {
+            let pretty_args =
+                serde_json::to_string_pretty(&tc.args).unwrap_or_else(|_| tc.args.to_string());
+            format!("Tool Call: `{}`\nArgs:\n```json\n{pretty_args}\n```", tc.tool)
+        }
+        None => "Tool Call: (none)".to_owned(),
+    };
+
+    let mut ticket_details = vec![
+        format!("Ticket ID: {}", failed_ticket.id),
+        format!("Subject: {}", failed_ticket.subject),
+        format!("Rationale: {}", failed_ticket.rationale),
+        tool_call_block,
+        format!("Predicted Outcome: {}", failed_ticket.predicted_outcome),
+    ];
+    if let Some(exec_summary) = &failed_ticket.execution_summary {
+        ticket_details.push(format!("Execution Summary: {exec_summary}"));
+    }
+    if let Some(observed) = &failed_ticket.observed_outcome {
+        ticket_details.push(format!("Observed Outcome: {observed}"));
+    }
+    if let Some(hypothesis) = &failed_ticket.failure_hypothesis {
+        ticket_details.push(format!("Failure Hypothesis: {hypothesis}"));
+    }
+    if let Some(revert_summary) = &failed_ticket.revert_summary {
+        ticket_details.push(format!("Revert Summary: {revert_summary}"));
+    }
+
+    let write_tools_summary: Vec<String> = write_tools
+        .iter()
+        .map(|d| format!("- `{}`: {}", d.name, d.description))
+        .collect();
+
+    format!(
+        "Working directory: {root}{lineage}\n\
+         Blocked Node: {} ({})\n\n\
+         Description:\n{}\n\n\
+         Acceptance Criteria:\n{}{existing_block}\n\n\
+         Reverted SIM Experiment Details:\n{}\n\n\
+         Available Non-Bash Write Tools for Future Leaf SIM Tickets (note: `create_wizard_tool` can define missing tools):\n{}",
+        node.title,
+        node.id,
+        node.description,
+        node.acceptance_criteria,
+        ticket_details.join("\n"),
+        write_tools_summary.join("\n")
+    )
+}
+
+fn require_non_blank_field(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    context: &str,
+    field: &str,
+) -> Result<String, String> {
+    obj.get(field)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| format!("{context} missing non-empty string '{field}'"))
+}
+
+fn parse_and_validate_prerequisites(
+    raw_args: &serde_json::Value,
+) -> Result<Vec<MikadoPrerequisiteSpec>, String> {
+    let obj = raw_args
+        .as_object()
+        .ok_or_else(|| "add_prerequisites arguments must be a JSON object".to_owned())?;
+    let items = obj
+        .get("prerequisites")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "add_prerequisites missing required array 'prerequisites'".to_owned())?;
+    if items.is_empty() {
+        return Err("add_prerequisites 'prerequisites' must be a non-empty array".to_owned());
+    }
+
+    let mut specs = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        let context = format!("prerequisites[{idx}]");
+        let item_obj = item
+            .as_object()
+            .ok_or_else(|| format!("{context} must be a JSON object"))?;
+        let title = require_non_blank_field(item_obj, &context, "title")?;
+        let description = require_non_blank_field(item_obj, &context, "description")?;
+        let acceptance_criteria =
+            require_non_blank_field(item_obj, &context, "acceptance_criteria")?;
+        specs.push(MikadoPrerequisiteSpec {
+            title,
+            description,
+            acceptance_criteria,
+        });
+    }
+
+    Ok(specs)
 }
 
 fn require_non_blank_str(
@@ -269,66 +480,63 @@ fn invoke_requester_read_tool(
     }
 }
 
-fn run_requester_turns(
+struct RequesterTurnSpec<'a> {
+    system_prompt: &'a str,
+    user_prompt: &'a str,
+    schemas: &'a [serde_json::Value],
+    terminal_tool_name: &'a str,
+}
+
+fn run_terminal_requester_turns<T>(
     registry: &ToolRegistry,
     repo_root: &Path,
-    root_str: &str,
-    graph: &MikadoGoalGraph,
-    node: &MikadoNode,
+    spec: &RequesterTurnSpec<'_>,
+    validate: impl Fn(&serde_json::Value) -> Result<T, String>,
     backend: &mut dyn ReviewBackend,
     on_chunk: &mut dyn FnMut(&str),
-) -> Result<TicketProposal, AgentError> {
-    let write_tools = allowed_sim_write_tools(registry);
-    if write_tools.is_empty() {
-        return Err(AgentError::ContractViolation(
-            "no non-bash write tools are available for Requester".to_owned(),
-        ));
-    }
-
-    let schemas = requester_tool_schemas(registry);
-    let user_prompt = build_requester_user_prompt(root_str, graph, node, &write_tools);
+) -> Result<T, AgentError> {
+    let terminal_tool_name = spec.terminal_tool_name;
     let mut parsed =
-        backend.start_turn(REQUESTER_SYSTEM_PROMPT, &user_prompt, &schemas, on_chunk)?;
+        backend.start_turn(spec.system_prompt, spec.user_prompt, spec.schemas, on_chunk)?;
 
     for turn in 1..=DEFAULT_REQUESTER_MAX_TURNS {
         if parsed.tool_calls.is_empty() {
-            return Err(AgentError::ContractViolation(
-                "Requester stopped without emitting a tool call or open_sim_ticket".to_owned(),
-            ));
+            return Err(AgentError::ContractViolation(format!(
+                "Requester stopped without emitting a tool call or {terminal_tool_name}"
+            )));
         }
 
-        let mut ticket_calls = Vec::new();
+        let mut terminal_calls = Vec::new();
         let mut read_calls = Vec::new();
         for call in &parsed.tool_calls {
-            if call.name == "open_sim_ticket" {
-                ticket_calls.push(call);
+            if call.name == terminal_tool_name {
+                terminal_calls.push(call);
             } else {
                 read_calls.push(call);
             }
         }
 
-        if ticket_calls.len() > 1 {
+        if terminal_calls.len() > 1 {
             return Err(AgentError::ContractViolation(format!(
-                "Requester emitted {} open_sim_ticket calls in one turn; expected strictly 1",
-                ticket_calls.len()
+                "Requester emitted {} {terminal_tool_name} calls in one turn; expected strictly 1",
+                terminal_calls.len()
             )));
         }
 
-        if let Some(ticket_call) = ticket_calls.pop() {
+        if let Some(terminal_call) = terminal_calls.pop() {
             if !read_calls.is_empty() {
-                return Err(AgentError::ContractViolation(
-                    "Requester cannot mix read-only tool calls with open_sim_ticket in one turn"
-                        .to_owned(),
-                ));
+                return Err(AgentError::ContractViolation(format!(
+                    "Requester cannot mix read-only tool calls with {terminal_tool_name} in one turn"
+                )));
             }
-            match parse_and_validate_ticket_proposal(&ticket_call.arguments, &write_tools) {
-                Ok(proposal) => return Ok(proposal),
+            match validate(&terminal_call.arguments) {
+                Ok(validated) => return Ok(validated),
                 Err(msg) => {
                     if turn == DEFAULT_REQUESTER_MAX_TURNS {
                         return Err(AgentError::ContractViolation(msg));
                     }
                     let err_json = serde_json::to_string_pretty(&serde_json::json!({
-                        "tool": "open_sim_ticket",
+                        "tool": terminal_tool_name,
                         "status": "err",
                         "error": {
                             "code": "invalid_input",
@@ -343,7 +551,7 @@ fn run_requester_turns(
 
         if turn == DEFAULT_REQUESTER_MAX_TURNS {
             return Err(AgentError::ContractViolation(format!(
-                "Requester exceeded {DEFAULT_REQUESTER_MAX_TURNS} turns without calling open_sim_ticket"
+                "Requester exceeded {DEFAULT_REQUESTER_MAX_TURNS} turns without calling {terminal_tool_name}"
             )));
         }
 
@@ -362,6 +570,31 @@ fn run_requester_turns(
     unreachable!("requester turn loop always returns within 1..=DEFAULT_REQUESTER_MAX_TURNS")
 }
 
+fn require_clean_requester_root(root: &Path) -> Result<(std::path::PathBuf, String), AgentError> {
+    let repo_root = sim::resolve_git_root(root)?;
+    let dirty = sim::worktree_status(&repo_root)?;
+    if !dirty.is_empty() {
+        return Err(AgentError::ContractViolation(format!(
+            "working tree is dirty before starting requester:\n{dirty}"
+        )));
+    }
+    let root_str = repo_root.to_string_lossy().into_owned();
+    Ok((repo_root, root_str))
+}
+
+fn load_requester_goal_and_node(root_str: &str, goal_id: &str) -> Result<MikadoGoalGraph, AgentError> {
+    match mikado::dispatch(
+        Role::Requester,
+        &MikadoAction::Get(MikadoGetArgs {
+            root: root_str.to_owned(),
+            goal_id: goal_id.to_owned(),
+        }),
+    )? {
+        MikadoOutput::Get(g) => Ok(g),
+        other => unreachable!("unexpected Get output: {other:?}"),
+    }
+}
+
 /// Drive a single Mikado SIM-ticket creation cycle using an explicit [`ReviewBackend`].
 pub fn run_requester_with_backend(
     registry: &ToolRegistry,
@@ -371,25 +604,8 @@ pub fn run_requester_with_backend(
     backend: &mut dyn ReviewBackend,
     on_chunk: &mut dyn FnMut(&str),
 ) -> Result<MikadoStartExperimentOutput, AgentError> {
-    let repo_root = sim::resolve_git_root(root)?;
-    let dirty = sim::worktree_status(&repo_root)?;
-    if !dirty.is_empty() {
-        return Err(AgentError::ContractViolation(format!(
-            "working tree is dirty before starting requester:\n{dirty}"
-        )));
-    }
-    let root_str = repo_root.to_string_lossy().into_owned();
-
-    let graph = match mikado::dispatch(
-        Role::Requester,
-        &MikadoAction::Get(MikadoGetArgs {
-            root: root_str.clone(),
-            goal_id: goal_id.to_owned(),
-        }),
-    )? {
-        MikadoOutput::Get(g) => g,
-        other => unreachable!("unexpected Get output: {other:?}"),
-    };
+    let (repo_root, root_str) = require_clean_requester_root(root)?;
+    let graph = load_requester_goal_and_node(&root_str, goal_id)?;
 
     match &graph.loop_state {
         MikadoLoopState::Planning {
@@ -413,8 +629,28 @@ pub fn run_requester_with_backend(
             ))
         })?;
 
-    let proposal =
-        run_requester_turns(registry, &repo_root, &root_str, &graph, node, backend, on_chunk)?;
+    let write_tools = allowed_sim_write_tools(registry);
+    if write_tools.is_empty() {
+        return Err(AgentError::ContractViolation(
+            "no non-bash write tools are available for Requester".to_owned(),
+        ));
+    }
+
+    let schemas = requester_tool_schemas(registry);
+    let user_prompt = build_requester_user_prompt(&root_str, &graph, node, &write_tools);
+    let proposal = run_terminal_requester_turns(
+        registry,
+        &repo_root,
+        &RequesterTurnSpec {
+            system_prompt: REQUESTER_SYSTEM_PROMPT,
+            user_prompt: &user_prompt,
+            schemas: &schemas,
+            terminal_tool_name: "open_sim_ticket",
+        },
+        |raw| parse_and_validate_ticket_proposal(raw, &write_tools),
+        backend,
+        on_chunk,
+    )?;
 
     let started = match mikado::dispatch(
         Role::Requester,
@@ -445,7 +681,105 @@ pub fn run_requester_with_backend(
     Ok(started)
 }
 
-/// Runtime requester interface invoked by the server event loop during Mikado `Planning`.
+/// Drive a single Mikado prerequisite-discovery cycle after a SIM revert using an explicit [`ReviewBackend`].
+pub fn run_prerequisite_discovery_with_backend(
+    registry: &ToolRegistry,
+    root: &Path,
+    goal_id: &str,
+    node_id: &str,
+    failed_sim_ticket_id: &str,
+    backend: &mut dyn ReviewBackend,
+    on_chunk: &mut dyn FnMut(&str),
+) -> Result<PrerequisiteDiscoveryOutput, AgentError> {
+    let (repo_root, root_str) = require_clean_requester_root(root)?;
+    let graph = load_requester_goal_and_node(&root_str, goal_id)?;
+
+    match &graph.loop_state {
+        MikadoLoopState::DiscoveringPrerequisites {
+            goal_id: active_goal,
+            node_id: active_node,
+            failed_sim_ticket_id: active_failed_ticket,
+        } if active_goal == goal_id
+            && active_node == node_id
+            && active_failed_ticket == failed_sim_ticket_id => {}
+        other => {
+            return Err(AgentError::ContractViolation(format!(
+                "Mikado goal {goal_id} is in state {other:?}; expected DiscoveringPrerequisites for node {node_id} and SIM ticket {failed_sim_ticket_id}"
+            )));
+        }
+    }
+
+    let node = graph
+        .nodes
+        .iter()
+        .find(|n| n.id == node_id)
+        .ok_or_else(|| {
+            AgentError::ContractViolation(format!(
+                "Mikado node {node_id} not found in goal {goal_id}"
+            ))
+        })?;
+
+    let failed_ticket = match sim::dispatch(
+        Role::Requester,
+        &SimAction::Get(SimGetArgs {
+            root: root_str.clone(),
+            id: failed_sim_ticket_id.to_owned(),
+        }),
+    )? {
+        SimOutput::Get(t) => t,
+        other => unreachable!("unexpected SIM Get output: {other:?}"),
+    };
+    if failed_ticket.status != SimStatus::Reverted {
+        return Err(AgentError::ContractViolation(format!(
+            "SIM ticket {failed_sim_ticket_id} is in status {:?}; expected Reverted",
+            failed_ticket.status
+        )));
+    }
+
+    let write_tools = allowed_sim_write_tools(registry);
+    let schemas = prerequisite_discovery_tool_schemas(registry);
+    let user_prompt = build_prerequisite_discovery_user_prompt(
+        &root_str,
+        &graph,
+        node,
+        &failed_ticket,
+        &write_tools,
+    );
+    let prerequisites = run_terminal_requester_turns(
+        registry,
+        &repo_root,
+        &RequesterTurnSpec {
+            system_prompt: PREREQUISITE_DISCOVERY_SYSTEM_PROMPT,
+            user_prompt: &user_prompt,
+            schemas: &schemas,
+            terminal_tool_name: "add_prerequisites",
+        },
+        parse_and_validate_prerequisites,
+        backend,
+        on_chunk,
+    )?;
+
+    let added_count = prerequisites.len();
+    let updated_graph = match mikado::dispatch(
+        Role::Requester,
+        &MikadoAction::AddPrerequisites(MikadoAddPrerequisitesArgs {
+            root: root_str,
+            goal_id: goal_id.to_owned(),
+            parent_node_id: node_id.to_owned(),
+            prerequisites,
+        }),
+    )? {
+        MikadoOutput::AddPrerequisites(g) => g,
+        other => unreachable!("unexpected AddPrerequisites output: {other:?}"),
+    };
+
+    Ok(PrerequisiteDiscoveryOutput {
+        graph: updated_graph,
+        added_count,
+    })
+}
+
+/// Runtime requester interface invoked by the server event loop during Mikado `Planning` and `DiscoveringPrerequisites`.
 pub trait SimRequester: Send + Sync {
     fn create_experiment_ticket(
         &self,
@@ -453,6 +787,14 @@ pub trait SimRequester: Send + Sync {
         goal_id: &str,
         node_id: &str,
     ) -> Result<MikadoStartExperimentOutput, AgentError>;
+
+    fn discover_prerequisites(
+        &self,
+        root: &Path,
+        goal_id: &str,
+        node_id: &str,
+        failed_sim_ticket_id: &str,
+    ) -> Result<PrerequisiteDiscoveryOutput, AgentError>;
 }
 
 /// Requester runner sharing a lazy-loaded [`SharedQwen4`] instance.
@@ -480,6 +822,28 @@ impl Qwen4RequesterRunner {
             temperature,
         }
     }
+
+    fn run_with_qwen4<T>(
+        &self,
+        f: impl FnOnce(&mut Qwen4ReviewBackend<'_>, &mut dyn FnMut(&str)) -> Result<T, AgentError>,
+    ) -> Result<T, AgentError> {
+        let (tokenizer, model) = self.model.get_or_load()?;
+        let mut backend = Qwen4ReviewBackend::new(
+            model,
+            tokenizer,
+            self.reasoning_effort,
+            self.max_tokens,
+            self.temperature,
+        )?;
+        let out = f(&mut backend, &mut |chunk| {
+            use std::io::Write;
+            let mut err = std::io::stderr().lock();
+            let _ = err.write_all(chunk.as_bytes());
+            let _ = err.flush();
+        })?;
+        eprintln!();
+        Ok(out)
+    }
 }
 
 impl SimRequester for Qwen4RequesterRunner {
@@ -495,32 +859,50 @@ impl SimRequester for Qwen4RequesterRunner {
             repo_root.display()
         );
 
-        let (tokenizer, model) = self.model.get_or_load()?;
-        let mut backend = Qwen4ReviewBackend::new(
-            model,
-            tokenizer,
-            self.reasoning_effort,
-            self.max_tokens,
-            self.temperature,
-        )?;
-
-        let out = run_requester_with_backend(
-            &self.registry,
-            &repo_root,
-            goal_id,
-            node_id,
-            &mut backend,
-            &mut |chunk| {
-                use std::io::Write;
-                let mut err = std::io::stderr().lock();
-                let _ = err.write_all(chunk.as_bytes());
-                let _ = err.flush();
-            },
-        )?;
-        eprintln!();
+        let out = self.run_with_qwen4(|backend, on_chunk| {
+            run_requester_with_backend(
+                &self.registry,
+                &repo_root,
+                goal_id,
+                node_id,
+                backend,
+                on_chunk,
+            )
+        })?;
         eprintln!(
             "[requester] opened SIM ticket {} for Mikado {goal_id}/{node_id}",
             out.ticket.id
+        );
+        Ok(out)
+    }
+
+    fn discover_prerequisites(
+        &self,
+        root: &Path,
+        goal_id: &str,
+        node_id: &str,
+        failed_sim_ticket_id: &str,
+    ) -> Result<PrerequisiteDiscoveryOutput, AgentError> {
+        let repo_root = sim::resolve_git_root(root)?;
+        eprintln!(
+            "[requester] discovering prerequisites for Mikado {goal_id}/{node_id} after SIM revert {failed_sim_ticket_id} in {}",
+            repo_root.display()
+        );
+
+        let out = self.run_with_qwen4(|backend, on_chunk| {
+            run_prerequisite_discovery_with_backend(
+                &self.registry,
+                &repo_root,
+                goal_id,
+                node_id,
+                failed_sim_ticket_id,
+                backend,
+                on_chunk,
+            )
+        })?;
+        eprintln!(
+            "[requester] added {} prerequisite(s) for Mikado {goal_id}/{node_id}",
+            out.added_count
         );
         Ok(out)
     }
@@ -535,7 +917,10 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use droska_infer::tokenizer::{ParsedAssistantResponse, ToolCall as InferToolCall};
-    use droska_protocol::{MikadoCreateGoalArgs, SimStatus};
+    use droska_protocol::{
+        MikadoCreateGoalArgs, SimMarkExecutedArgs, SimMarkRevertedArgs, SimRequestRevertArgs,
+        SimStatus,
+    };
 
     use super::*;
 
@@ -544,6 +929,7 @@ mod tests {
     struct ScriptedRequesterBackend {
         turns: VecDeque<ParsedAssistantResponse>,
         seen_tool_names: Vec<String>,
+        seen_user_prompts: Vec<String>,
         seen_tool_outputs: Vec<String>,
     }
 
@@ -552,6 +938,7 @@ mod tests {
             Self {
                 turns: turns.into_iter().collect(),
                 seen_tool_names: Vec::new(),
+                seen_user_prompts: Vec::new(),
                 seen_tool_outputs: Vec::new(),
             }
         }
@@ -561,10 +948,11 @@ mod tests {
         fn start_turn(
             &mut self,
             _: &str,
-            _: &str,
+            user_prompt: &str,
             tools: &[serde_json::Value],
             _: &mut dyn FnMut(&str),
         ) -> Result<ParsedAssistantResponse, AgentError> {
+            self.seen_user_prompts.push(user_prompt.to_owned());
             self.seen_tool_names = tools
                 .iter()
                 .filter_map(|t| t["function"]["name"].as_str().map(str::to_owned))
@@ -854,6 +1242,295 @@ mod tests {
                 node_id: goal.goal_id,
             }
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn setup_discovering_goal(dir: &Path) -> (MikadoGoalGraph, String) {
+        let root = dir.to_string_lossy().into_owned();
+        let goal = match mikado::dispatch(
+            Role::Human,
+            &MikadoAction::CreateGoal(MikadoCreateGoalArgs {
+                root: root.clone(),
+                title: "Build goal.txt from prerequisites".to_owned(),
+                description: "Needs prerequisite files before writing goal.txt.".to_owned(),
+                acceptance_criteria: "goal.txt exists cleanly.".to_owned(),
+            }),
+        )
+        .unwrap()
+        {
+            MikadoOutput::CreateGoal(g) => g,
+            other => panic!("expected CreateGoal, got {other:?}"),
+        };
+
+        let started = match mikado::dispatch(
+            Role::Requester,
+            &MikadoAction::StartExperiment(MikadoStartExperimentArgs {
+                root: root.clone(),
+                goal_id: goal.goal_id.clone(),
+                node_id: goal.goal_id.clone(),
+                subject: "Directly create goal.txt".to_owned(),
+                rationale: "Attempt goal directly via touch_file.".to_owned(),
+                tool_call: Some(SimToolCall {
+                    tool: "touch_file".to_owned(),
+                    args: serde_json::json!({ "path": "goal.txt" }),
+                }),
+                predicted_outcome: "goal.txt works cleanly.".to_owned(),
+                model: None,
+            }),
+        )
+        .unwrap()
+        {
+            MikadoOutput::StartExperiment(out) => out,
+            other => panic!("expected StartExperiment, got {other:?}"),
+        };
+        let sim_id = started.ticket.id;
+
+        let _ = sim::dispatch(
+            Role::WootWizard,
+            &SimAction::MarkExecuted(SimMarkExecutedArgs {
+                root: root.clone(),
+                id: sim_id.clone(),
+                execution_summary: "Ran touch_file goal.txt".to_owned(),
+            }),
+        )
+        .unwrap();
+        let _ = sim::dispatch(
+            Role::Verifier,
+            &SimAction::RequestRevert(SimRequestRevertArgs {
+                root: root.clone(),
+                id: sim_id.clone(),
+                observed_outcome: "Verification failed because prereq_a.txt and prereq_b.txt do not exist.".to_owned(),
+                failure_hypothesis: "Create prereq_a.txt and prereq_b.txt as prerequisites first.".to_owned(),
+            }),
+        )
+        .unwrap();
+        let _ = sim::dispatch(
+            Role::WootWizard,
+            &SimAction::MarkReverted(SimMarkRevertedArgs {
+                root,
+                id: sim_id.clone(),
+                revert_summary: "Reverted direct goal.txt attempt.".to_owned(),
+            }),
+        )
+        .unwrap();
+
+        let sync = mikado::sync_active_experiment(dir).unwrap().unwrap();
+        assert_eq!(
+            sync.loop_state,
+            MikadoLoopState::DiscoveringPrerequisites {
+                goal_id: goal.goal_id.clone(),
+                node_id: goal.goal_id.clone(),
+                failed_sim_ticket_id: sim_id.clone(),
+            }
+        );
+
+        let refreshed = match mikado::dispatch(
+            Role::Requester,
+            &MikadoAction::Get(MikadoGetArgs {
+                root: dir.to_string_lossy().into_owned(),
+                goal_id: goal.goal_id.clone(),
+            }),
+        )
+        .unwrap()
+        {
+            MikadoOutput::Get(g) => g,
+            other => panic!("expected Get, got {other:?}"),
+        };
+        (refreshed, sim_id)
+    }
+
+    #[test]
+    fn prerequisite_discovery_schemas_expose_read_only_tools_and_add_prerequisites() {
+        let reg = ToolRegistry::with_builtin_tools(None);
+        let schemas = prerequisite_discovery_tool_schemas(&reg);
+        let names: Vec<&str> = schemas
+            .iter()
+            .filter_map(|s| s["function"]["name"].as_str())
+            .collect();
+
+        for ro in ["grep", "list_dir", "read_file", "recursive_grep"] {
+            assert!(names.contains(&ro), "missing read-only tool {ro}");
+        }
+        assert!(names.contains(&"add_prerequisites"));
+        assert!(!names.contains(&"bash"));
+        assert!(!names.contains(&"open_sim_ticket"));
+
+        let add_schema = schemas
+            .iter()
+            .find(|s| s["function"]["name"] == "add_prerequisites")
+            .unwrap();
+        assert_eq!(
+            add_schema["function"]["parameters"]["required"],
+            serde_json::json!(["prerequisites"])
+        );
+    }
+
+    #[test]
+    fn prerequisite_discovery_reads_reverted_ticket_and_adds_mikado_nodes() {
+        let dir = temp_git_repo("discover-prereqs");
+        let (goal, sim_id) = setup_discovering_goal(&dir);
+        let reg = ToolRegistry::with_builtin_tools(None);
+        let mut backend = ScriptedRequesterBackend::new(vec![
+            resp_call(
+                "read_file",
+                serde_json::json!({
+                    "path": dir.join("notes.txt").to_string_lossy()
+                }),
+            ),
+            resp_call(
+                "add_prerequisites",
+                serde_json::json!({
+                    "prerequisites": [
+                        {
+                            "title": "Create prereq_a.txt",
+                            "description": "Create prerequisite file A.",
+                            "acceptance_criteria": "prereq_a.txt exists."
+                        },
+                        {
+                            "title": "Create prereq_b.txt",
+                            "description": "Create prerequisite file B.",
+                            "acceptance_criteria": "prereq_b.txt exists."
+                        }
+                    ]
+                }),
+            ),
+        ]);
+
+        let out = run_prerequisite_discovery_with_backend(
+            &reg,
+            &dir,
+            &goal.goal_id,
+            &goal.goal_id,
+            &sim_id,
+            &mut backend,
+            &mut |_| {},
+        )
+        .unwrap();
+
+        assert_eq!(out.added_count, 2);
+        assert!(backend.seen_tool_outputs[0].contains("line1"));
+        assert!(
+            backend.seen_user_prompts[0]
+                .contains("Verification failed because prereq_a.txt and prereq_b.txt do not exist.")
+        );
+        assert!(
+            backend.seen_user_prompts[0]
+                .contains("Create prereq_a.txt and prereq_b.txt as prerequisites first.")
+        );
+
+        let root_node = out
+            .graph
+            .nodes
+            .iter()
+            .find(|n| n.id == goal.goal_id)
+            .unwrap();
+        assert_eq!(root_node.status, MikadoNodeStatus::Pending);
+        assert_eq!(root_node.children.len(), 2);
+
+        let child_a = out
+            .graph
+            .nodes
+            .iter()
+            .find(|n| n.title == "Create prereq_a.txt")
+            .unwrap();
+        let child_b = out
+            .graph
+            .nodes
+            .iter()
+            .find(|n| n.title == "Create prereq_b.txt")
+            .unwrap();
+        assert!(root_node.children.contains(&child_a.id));
+        assert!(root_node.children.contains(&child_b.id));
+        assert_eq!(child_a.status, MikadoNodeStatus::Active);
+        assert_eq!(child_b.status, MikadoNodeStatus::Pending);
+        assert_eq!(
+            out.graph.loop_state,
+            MikadoLoopState::Planning {
+                goal_id: goal.goal_id.clone(),
+                node_id: child_a.id.clone(),
+            }
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prerequisite_discovery_rejects_empty_prerequisites_and_self_corrects() {
+        let dir = temp_git_repo("discover-self-correct");
+        let (goal, sim_id) = setup_discovering_goal(&dir);
+        let reg = ToolRegistry::with_builtin_tools(None);
+        let mut backend = ScriptedRequesterBackend::new(vec![
+            resp_call(
+                "add_prerequisites",
+                serde_json::json!({
+                    "prerequisites": []
+                }),
+            ),
+            resp_call(
+                "add_prerequisites",
+                serde_json::json!({
+                    "prerequisites": [
+                        {
+                            "title": "Create prereq_a.txt",
+                            "description": "Create prerequisite file A.",
+                            "acceptance_criteria": "prereq_a.txt exists."
+                        }
+                    ]
+                }),
+            ),
+        ]);
+
+        let out = run_prerequisite_discovery_with_backend(
+            &reg,
+            &dir,
+            &goal.goal_id,
+            &goal.goal_id,
+            &sim_id,
+            &mut backend,
+            &mut |_| {},
+        )
+        .unwrap();
+
+        assert_eq!(out.added_count, 1);
+        assert_eq!(backend.seen_tool_outputs.len(), 1);
+        assert!(backend.seen_tool_outputs[0].contains("must be a non-empty array"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prerequisite_discovery_rejects_non_discovering_state() {
+        let dir = temp_git_repo("discover-wrong-state");
+        let root = dir.to_string_lossy().into_owned();
+        let goal = match mikado::dispatch(
+            Role::Human,
+            &MikadoAction::CreateGoal(MikadoCreateGoalArgs {
+                root,
+                title: "Already planning".to_owned(),
+                description: "Goal is still Planning, not DiscoveringPrerequisites.".to_owned(),
+                acceptance_criteria: "Rejected.".to_owned(),
+            }),
+        )
+        .unwrap()
+        {
+            MikadoOutput::CreateGoal(g) => g,
+            other => panic!("expected CreateGoal, got {other:?}"),
+        };
+
+        let reg = ToolRegistry::with_builtin_tools(None);
+        let mut backend = ScriptedRequesterBackend::new(vec![]);
+        let err = run_prerequisite_discovery_with_backend(
+            &reg,
+            &dir,
+            &goal.goal_id,
+            &goal.goal_id,
+            "20261215T000000Z-fake00",
+            &mut backend,
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("expected DiscoveringPrerequisites"));
 
         let _ = fs::remove_dir_all(&dir);
     }
