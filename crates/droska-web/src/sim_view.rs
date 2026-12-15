@@ -1,11 +1,52 @@
 use droska_protocol::{
-    SimCloseArgs, SimGetArgs, SimListArgs, SimListOutput, SimOpenArgs, SimStatus, SimTicket,
-    SimVerdict, ToolCall, ToolOutput,
+    Actor, SimGetArgs, SimKeepArgs, SimListArgs, SimListOutput, SimMarkExecutedArgs,
+    SimMarkRevertedArgs, SimOpenArgs, SimRequestRevertArgs, SimStatus, SimTicket, ToolCall,
+    ToolOutput,
 };
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 
 use crate::api;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VerifyDecision {
+    Keep,
+    RequestRevert,
+}
+
+#[derive(Clone, Copy)]
+struct TransitionFields {
+    exec_summary: RwSignal<String>,
+    verify_decision: RwSignal<VerifyDecision>,
+    verify_observed: RwSignal<String>,
+    verify_hypothesis: RwSignal<String>,
+    revert_summary: RwSignal<String>,
+    error: RwSignal<Option<String>>,
+    submitting: RwSignal<bool>,
+}
+
+impl TransitionFields {
+    fn new() -> Self {
+        Self {
+            exec_summary: RwSignal::new(String::new()),
+            verify_decision: RwSignal::new(VerifyDecision::Keep),
+            verify_observed: RwSignal::new(String::new()),
+            verify_hypothesis: RwSignal::new(String::new()),
+            revert_summary: RwSignal::new(String::new()),
+            error: RwSignal::new(None),
+            submitting: RwSignal::new(false),
+        }
+    }
+
+    fn reset(&self) {
+        self.exec_summary.set(String::new());
+        self.verify_decision.set(VerifyDecision::Keep);
+        self.verify_observed.set(String::new());
+        self.verify_hypothesis.set(String::new());
+        self.revert_summary.set(String::new());
+        self.error.set(None);
+    }
+}
 
 #[derive(Clone)]
 enum SimListState {
@@ -47,11 +88,7 @@ pub fn SimView(
     let new_form_error = RwSignal::new(None::<String>);
     let new_submitting = RwSignal::new(false);
 
-    let close_verdict = RwSignal::new(SimVerdict::Kept);
-    let close_observed_outcome = RwSignal::new(String::new());
-    let close_failure_hypothesis = RwSignal::new(String::new());
-    let close_form_error = RwSignal::new(None::<String>);
-    let close_submitting = RwSignal::new(false);
+    let fields = TransitionFields::new();
 
     let load_list = move |root: String| {
         let trimmed = root.trim().to_owned();
@@ -106,10 +143,7 @@ pub fn SimView(
 
         let req_id = ticket_req_id.get_untracked() + 1;
         ticket_req_id.set(req_id);
-        close_verdict.set(SimVerdict::Kept);
-        close_observed_outcome.set(String::new());
-        close_failure_hypothesis.set(String::new());
-        close_form_error.set(None);
+        fields.reset();
         pane_mode.set(SimPaneMode::LoadingTicket(id.clone()));
 
         spawn_local(async move {
@@ -283,6 +317,8 @@ pub fn SimView(
                         {[
                             (None, "All"),
                             (Some(SimStatus::Open), "Open"),
+                            (Some(SimStatus::AwaitingVerification), "Verify"),
+                            (Some(SimStatus::RevertRequested), "Revert Req"),
                             (Some(SimStatus::Kept), "Kept"),
                             (Some(SimStatus::Reverted), "Reverted"),
                         ]
@@ -579,12 +615,11 @@ pub fn SimView(
                     SimPaneMode::Ticket(ticket) => {
                         let status_cls = status_badge_class(ticket.status);
                         let status_text = status_label(ticket.status);
-                        let actor_label = match ticket.actor {
-                            droska_protocol::Actor::Human => "human",
-                            droska_protocol::Actor::Agent => "agent",
-                        };
+                        let actor_label = actor_name(ticket.actor);
                         let raw_file_path = ticket.file_path.clone();
-                        let ticket_id_for_close = ticket.id.clone();
+                        let ticket_id_exec = ticket.id.clone();
+                        let ticket_id_verify = ticket.id.clone();
+                        let ticket_id_revert = ticket.id.clone();
 
                         let parent_chips = ticket
                             .parents
@@ -624,51 +659,100 @@ pub fn SimView(
 
                         let has_parents = !ticket.parents.is_empty();
                         let has_children = !ticket.children.is_empty();
-                        let is_open = ticket.status == SimStatus::Open;
+                        let status = ticket.status;
+                        let executed_at = ticket.executed_at.clone();
+                        let executed_by = ticket.executed_by.map(actor_name);
+                        let revert_requested_at = ticket.revert_requested_at.clone();
+                        let verified_by = ticket.verified_by.map(actor_name);
+                        let reverted_by = ticket.reverted_by.map(actor_name);
                         let closed_at = ticket.closed_at.clone();
+                        let closed_by = match status {
+                            SimStatus::Kept => verified_by,
+                            SimStatus::Reverted => reverted_by,
+                            _ => None,
+                        };
                         let model = ticket.model.clone();
-                        let observed = ticket.observed_outcome.clone().unwrap_or_default();
+                        let execution_summary = ticket.execution_summary.clone();
+                        let observed = ticket.observed_outcome.clone();
                         let failure_hypothesis = ticket.failure_hypothesis.clone();
+                        let revert_summary = ticket.revert_summary.clone();
+                        let woot_prompt = woot_handoff_hint(status);
 
-                        let on_close_submit = move |ev: leptos::ev::SubmitEvent| {
-                            ev.prevent_default();
-                            if close_submitting.get_untracked() {
+                        let run_transition = move |call: ToolCall| {
+                            if fields.submitting.get_untracked() {
                                 return;
                             }
                             let root = sim_root.get_untracked();
-                            let id = ticket_id_for_close.clone();
-                            let verdict = close_verdict.get_untracked();
-                            let observed_outcome = close_observed_outcome.get_untracked();
-                            let failure_hypothesis = (verdict == SimVerdict::Reverted)
-                                .then(|| close_failure_hypothesis.get_untracked());
-
-                            close_form_error.set(None);
-                            close_submitting.set(true);
+                            fields.error.set(None);
+                            fields.submitting.set(true);
 
                             spawn_local(async move {
-                                let result = api::invoke_tool(ToolCall::SimClose(SimCloseArgs {
-                                    root: root.clone(),
-                                    id,
-                                    verdict,
-                                    observed_outcome,
-                                    failure_hypothesis,
-                                }))
-                                .await;
-
-                                close_submitting.set(false);
+                                let result = api::invoke_tool(call).await;
+                                fields.submitting.set(false);
 
                                 match result {
-                                    Ok(ToolOutput::SimClose(updated)) => {
-                                        close_observed_outcome.set(String::new());
-                                        close_failure_hypothesis.set(String::new());
+                                    Ok(
+                                        ToolOutput::SimMarkExecuted(updated)
+                                        | ToolOutput::SimKeep(updated)
+                                        | ToolOutput::SimRequestRevert(updated)
+                                        | ToolOutput::SimMarkReverted(updated),
+                                    ) => {
+                                        fields.reset();
                                         pane_mode.set(SimPaneMode::Ticket(updated));
                                         load_list(root);
                                     }
-                                    Ok(_) => close_form_error
+                                    Ok(_) => fields
+                                        .error
                                         .set(Some("unexpected tool response".to_owned())),
-                                    Err(message) => close_form_error.set(Some(message)),
+                                    Err(message) => fields.error.set(Some(message)),
                                 }
                             });
+                        };
+
+                        let on_exec_submit = move |ev: leptos::ev::SubmitEvent| {
+                            ev.prevent_default();
+                            run_transition(ToolCall::SimMarkExecuted(SimMarkExecutedArgs {
+                                root: sim_root.get_untracked(),
+                                id: ticket_id_exec.clone(),
+                                execution_summary: fields.exec_summary.get_untracked(),
+                            }));
+                        };
+
+                        let on_verify_submit = move |ev: leptos::ev::SubmitEvent| {
+                            ev.prevent_default();
+                            let root = sim_root.get_untracked();
+                            let id = ticket_id_verify.clone();
+                            let observed_outcome = fields.verify_observed.get_untracked();
+                            match fields.verify_decision.get_untracked() {
+                                VerifyDecision::Keep => {
+                                    run_transition(ToolCall::SimKeep(SimKeepArgs {
+                                        root,
+                                        id,
+                                        observed_outcome,
+                                    }));
+                                }
+                                VerifyDecision::RequestRevert => {
+                                    run_transition(ToolCall::SimRequestRevert(
+                                        SimRequestRevertArgs {
+                                            root,
+                                            id,
+                                            observed_outcome,
+                                            failure_hypothesis: fields
+                                                .verify_hypothesis
+                                                .get_untracked(),
+                                        },
+                                    ));
+                                }
+                            }
+                        };
+
+                        let on_revert_submit = move |ev: leptos::ev::SubmitEvent| {
+                            ev.prevent_default();
+                            run_transition(ToolCall::SimMarkReverted(SimMarkRevertedArgs {
+                                root: sim_root.get_untracked(),
+                                id: ticket_id_revert.clone(),
+                                revert_summary: fields.revert_summary.get_untracked(),
+                            }));
                         };
 
                         view! {
@@ -694,12 +778,36 @@ pub fn SimView(
                             <div class="dag-strip">
                                 <div class="dag-group">
                                     <span class="dag-label">"Created:"</span>
-                                    <span class="dag-value">{ticket.created_at}</span>
-                                    {closed_at.map(|ts| view! {
-                                        <>
-                                            <span class="dag-label">"Closed:"</span>
-                                            <span class="dag-value">{ts}</span>
-                                        </>
+                                    <span class="dag-value">{format!("{} ({actor_label})", ticket.created_at)}</span>
+                                    {executed_at.map(|ts| {
+                                        let by = executed_by.unwrap_or("unknown");
+                                        view! {
+                                            <>
+                                                <span class="dag-label">"Executed:"</span>
+                                                <span class="dag-value">{format!("{ts} ({by})")}</span>
+                                            </>
+                                        }
+                                    })}
+                                    {revert_requested_at.map(|ts| {
+                                        let by = verified_by.unwrap_or("unknown");
+                                        view! {
+                                            <>
+                                                <span class="dag-label">"Revert Req:"</span>
+                                                <span class="dag-value">{format!("{ts} ({by})")}</span>
+                                            </>
+                                        }
+                                    })}
+                                    {closed_at.map(|ts| {
+                                        let text = match closed_by {
+                                            Some(by) => format!("{ts} ({by})"),
+                                            None => ts,
+                                        };
+                                        view! {
+                                            <>
+                                                <span class="dag-label">"Closed:"</span>
+                                                <span class="dag-value">{text}</span>
+                                            </>
+                                        }
                                     })}
                                 </div>
 
@@ -723,6 +831,10 @@ pub fn SimView(
                             </div>
 
                             <div class="sim-detail">
+                                {woot_prompt.map(|hint| view! {
+                                    <div class="woot-banner">{hint}</div>
+                                })}
+
                                 <section class="sim-section">
                                     <h3 class="sim-section-title">"Root Cause"</h3>
                                     <div class="sim-cause-value">{ticket.root_cause}</div>
@@ -738,31 +850,94 @@ pub fn SimView(
                                     <pre class="sim-prose">{ticket.predicted_outcome}</pre>
                                 </section>
 
-                                <section class="sim-section">
-                                    <h3 class="sim-section-title">"Observed Outcome"</h3>
-                                    {if is_open {
-                                        view! {
-                                            <form class="sim-form" on:submit=on_close_submit>
+                                {execution_summary.map(|summary| view! {
+                                    <section class="sim-section">
+                                        <h3 class="sim-section-title">"Execution Summary"</h3>
+                                        <pre class="sim-prose">{summary}</pre>
+                                    </section>
+                                })}
+
+                                {observed.map(|obs| view! {
+                                    <section class="sim-section">
+                                        <h3 class="sim-section-title">"Observed Outcome"</h3>
+                                        <pre class="sim-prose">{obs}</pre>
+                                    </section>
+                                })}
+
+                                {failure_hypothesis.map(|hypothesis| view! {
+                                    <section class="sim-section">
+                                        <h3 class="sim-section-title">"Failure Hypothesis"</h3>
+                                        <pre class="sim-prose">{hypothesis}</pre>
+                                    </section>
+                                })}
+
+                                {revert_summary.map(|summary| view! {
+                                    <section class="sim-section">
+                                        <h3 class="sim-section-title">"Revert Summary"</h3>
+                                        <pre class="sim-prose">{summary}</pre>
+                                    </section>
+                                })}
+
+                                {match status {
+                                    SimStatus::Open => view! {
+                                        <section class="sim-section">
+                                            <h3 class="sim-section-title">"Tool Wizard · Mark Executed"</h3>
+                                            <form class="sim-form" on:submit=on_exec_submit>
+                                                <textarea
+                                                    class="sim-textarea"
+                                                    rows="4"
+                                                    placeholder="Summarize what the tool or wizard executed…"
+                                                    prop:value=move || fields.exec_summary.get()
+                                                    on:input=move |ev| {
+                                                        fields.exec_summary.set(event_target_value(&ev));
+                                                    }
+                                                ></textarea>
+                                                {move || fields.error.get().map(|err| view! {
+                                                    <div class="inline-error">{err}</div>
+                                                })}
+                                                <div class="sim-form-actions">
+                                                    <button
+                                                        type="submit"
+                                                        class="nav-btn primary-btn"
+                                                        disabled=move || fields.submitting.get()
+                                                    >
+                                                        {move || {
+                                                            if fields.submitting.get() {
+                                                                "Submitting…"
+                                                            } else {
+                                                                "Mark Executed"
+                                                            }
+                                                        }}
+                                                    </button>
+                                                </div>
+                                            </form>
+                                        </section>
+                                    }
+                                    .into_any(),
+                                    SimStatus::AwaitingVerification => view! {
+                                        <section class="sim-section">
+                                            <h3 class="sim-section-title">"Verifier · Inspect Outcome"</h3>
+                                            <form class="sim-form" on:submit=on_verify_submit>
                                                 <div class="verdict-row">
-                                                    <span class="sim-field-label">"Verdict"</span>
+                                                    <span class="sim-field-label">"Decision"</span>
                                                     <div class="status-pills">
                                                         {[
-                                                            (SimVerdict::Kept, "Kept"),
-                                                            (SimVerdict::Reverted, "Reverted"),
+                                                            (VerifyDecision::Keep, "Keep"),
+                                                            (VerifyDecision::RequestRevert, "Request Revert"),
                                                         ]
                                                         .into_iter()
-                                                        .map(|(v, label)| {
+                                                        .map(|(decision, label)| {
                                                             view! {
                                                                 <button
                                                                     type="button"
                                                                     class=move || {
-                                                                        if close_verdict.get() == v {
+                                                                        if fields.verify_decision.get() == decision {
                                                                             "pill-btn active"
                                                                         } else {
                                                                             "pill-btn"
                                                                         }
                                                                     }
-                                                                    on:click=move |_| close_verdict.set(v)
+                                                                    on:click=move |_| fields.verify_decision.set(decision)
                                                                 >
                                                                     {label}
                                                                 </button>
@@ -775,29 +950,29 @@ pub fn SimView(
                                                 <textarea
                                                     class="sim-textarea"
                                                     rows="4"
-                                                    placeholder="Record what actually happened after the edit action…"
-                                                    prop:value=move || close_observed_outcome.get()
+                                                    placeholder="Record what actually happened after execution…"
+                                                    prop:value=move || fields.verify_observed.get()
                                                     on:input=move |ev| {
-                                                        close_observed_outcome.set(event_target_value(&ev));
+                                                        fields.verify_observed.set(event_target_value(&ev));
                                                     }
                                                 ></textarea>
 
-                                                {move || (close_verdict.get() == SimVerdict::Reverted).then(|| view! {
+                                                {move || (fields.verify_decision.get() == VerifyDecision::RequestRevert).then(|| view! {
                                                     <label class="sim-field">
                                                         <span class="sim-field-label">"Failure Hypothesis"</span>
                                                         <textarea
                                                             class="sim-textarea"
                                                             rows="3"
-                                                            placeholder="Why did the edit fail its prediction or need reverting?"
-                                                            prop:value=move || close_failure_hypothesis.get()
+                                                            placeholder="Why did the execution fail its prediction or require reverting?"
+                                                            prop:value=move || fields.verify_hypothesis.get()
                                                             on:input=move |ev| {
-                                                                close_failure_hypothesis.set(event_target_value(&ev));
+                                                                fields.verify_hypothesis.set(event_target_value(&ev));
                                                             }
                                                         ></textarea>
                                                     </label>
                                                 })}
 
-                                                {move || close_form_error.get().map(|err| view! {
+                                                {move || fields.error.get().map(|err| view! {
                                                     <div class="inline-error">{err}</div>
                                                 })}
 
@@ -805,31 +980,60 @@ pub fn SimView(
                                                     <button
                                                         type="submit"
                                                         class="nav-btn primary-btn"
-                                                        disabled=move || close_submitting.get()
+                                                        disabled=move || fields.submitting.get()
                                                     >
                                                         {move || {
-                                                            if close_submitting.get() {
-                                                                "Archiving…"
+                                                            if fields.submitting.get() {
+                                                                "Submitting…"
+                                                            } else if fields.verify_decision.get() == VerifyDecision::Keep {
+                                                                "Approve & Keep"
                                                             } else {
-                                                                "Complete & Archive Ticket"
+                                                                "Request Revert"
                                                             }
                                                         }}
                                                     </button>
                                                 </div>
                                             </form>
-                                        }
-                                        .into_any()
-                                    } else {
-                                        view! { <pre class="sim-prose">{observed}</pre> }.into_any()
-                                    }}
-                                </section>
-
-                                {failure_hypothesis.map(|hypothesis| view! {
-                                    <section class="sim-section">
-                                        <h3 class="sim-section-title">"Failure Hypothesis"</h3>
-                                        <pre class="sim-prose">{hypothesis}</pre>
-                                    </section>
-                                })}
+                                        </section>
+                                    }
+                                    .into_any(),
+                                    SimStatus::RevertRequested => view! {
+                                        <section class="sim-section">
+                                            <h3 class="sim-section-title">"Tool Wizard · Confirm Revert"</h3>
+                                            <form class="sim-form" on:submit=on_revert_submit>
+                                                <textarea
+                                                    class="sim-textarea"
+                                                    rows="3"
+                                                    placeholder="Describe how the change was reverted…"
+                                                    prop:value=move || fields.revert_summary.get()
+                                                    on:input=move |ev| {
+                                                        fields.revert_summary.set(event_target_value(&ev));
+                                                    }
+                                                ></textarea>
+                                                {move || fields.error.get().map(|err| view! {
+                                                    <div class="inline-error">{err}</div>
+                                                })}
+                                                <div class="sim-form-actions">
+                                                    <button
+                                                        type="submit"
+                                                        class="nav-btn primary-btn"
+                                                        disabled=move || fields.submitting.get()
+                                                    >
+                                                        {move || {
+                                                            if fields.submitting.get() {
+                                                                "Submitting…"
+                                                            } else {
+                                                                "Confirm Reverted"
+                                                            }
+                                                        }}
+                                                    </button>
+                                                </div>
+                                            </form>
+                                        </section>
+                                    }
+                                    .into_any(),
+                                    SimStatus::Kept | SimStatus::Reverted => ().into_any(),
+                                }}
                             </div>
                         }
                         .into_any()
@@ -840,9 +1044,33 @@ pub fn SimView(
     }
 }
 
+fn actor_name(actor: Actor) -> &'static str {
+    match actor {
+        Actor::Human => "human",
+        Actor::Agent => "agent",
+    }
+}
+
+fn woot_handoff_hint(status: SimStatus) -> Option<&'static str> {
+    match status {
+        SimStatus::Open => {
+            Some("Baton: Tool Wizard — execute the planned edit and record an Execution Summary.")
+        }
+        SimStatus::AwaitingVerification => {
+            Some("Baton: Verifier — check observed outcome against Predicted Outcome.")
+        }
+        SimStatus::RevertRequested => {
+            Some("Baton: Tool Wizard — revert the change and confirm revert completion.")
+        }
+        SimStatus::Kept | SimStatus::Reverted => None,
+    }
+}
+
 fn status_badge_class(status: SimStatus) -> &'static str {
     match status {
         SimStatus::Open => "status-badge status-open",
+        SimStatus::AwaitingVerification => "status-badge status-verify",
+        SimStatus::RevertRequested => "status-badge status-revert-req",
         SimStatus::Kept => "status-badge status-kept",
         SimStatus::Reverted => "status-badge status-reverted",
     }
@@ -851,6 +1079,8 @@ fn status_badge_class(status: SimStatus) -> &'static str {
 fn status_label(status: SimStatus) -> &'static str {
     match status {
         SimStatus::Open => "open",
+        SimStatus::AwaitingVerification => "verify",
+        SimStatus::RevertRequested => "revert req",
         SimStatus::Kept => "kept",
         SimStatus::Reverted => "reverted",
     }

@@ -15,7 +15,16 @@ pub fn invoke(actor: Actor, call: &ToolCall) -> Result<ToolOutput, ToolError> {
         ToolCall::ListDir(args) => list_dir::list_dir(args).map(ToolOutput::ListDir),
         ToolCall::ReadFile(args) => read_file::read_file(args).map(ToolOutput::ReadFile),
         ToolCall::SimOpen(args) => sim::sim_open(actor, args).map(ToolOutput::SimOpen),
-        ToolCall::SimClose(args) => sim::sim_close(args).map(ToolOutput::SimClose),
+        ToolCall::SimMarkExecuted(args) => {
+            sim::sim_mark_executed(actor, args).map(ToolOutput::SimMarkExecuted)
+        }
+        ToolCall::SimKeep(args) => sim::sim_keep(actor, args).map(ToolOutput::SimKeep),
+        ToolCall::SimRequestRevert(args) => {
+            sim::sim_request_revert(actor, args).map(ToolOutput::SimRequestRevert)
+        }
+        ToolCall::SimMarkReverted(args) => {
+            sim::sim_mark_reverted(actor, args).map(ToolOutput::SimMarkReverted)
+        }
         ToolCall::SimGet(args) => sim::sim_get(args).map(ToolOutput::SimGet),
         ToolCall::SimList(args) => sim::sim_list(args).map(ToolOutput::SimList),
     }

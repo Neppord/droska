@@ -676,6 +676,18 @@ body {
   border-color: rgba(88, 166, 255, 0.35);
 }
 
+.status-verify {
+  color: #b392f0;
+  background: rgba(179, 146, 240, 0.14);
+  border-color: rgba(179, 146, 240, 0.35);
+}
+
+.status-revert-req {
+  color: #ff7b72;
+  background: rgba(255, 123, 114, 0.14);
+  border-color: rgba(255, 123, 114, 0.35);
+}
+
 .status-kept {
   color: #56d364;
   background: rgba(86, 211, 100, 0.14);
@@ -820,6 +832,16 @@ body {
   border: 1px solid var(--border-subtle);
   border-radius: 6px;
   padding: 8px 10px;
+}
+
+.woot-banner {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border: 1px solid rgba(88, 166, 255, 0.35);
+  border-radius: 6px;
+  padding: 8px 12px;
 }
 
 .sim-textarea {

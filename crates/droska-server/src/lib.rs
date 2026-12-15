@@ -62,8 +62,9 @@ mod tests {
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use droska_protocol::{
-        Actor, ListDirArgs, ReadFileArgs, SimCloseArgs, SimGetArgs, SimListArgs, SimOpenArgs,
-        SimStatus, SimVerdict, ToolCall, ToolErrorCode, ToolOutput,
+        Actor, ListDirArgs, ReadFileArgs, SimGetArgs, SimKeepArgs, SimListArgs,
+        SimMarkExecutedArgs, SimMarkRevertedArgs, SimOpenArgs, SimRequestRevertArgs, SimStatus,
+        ToolCall, ToolErrorCode, ToolOutput,
     };
     use http_body_util::BodyExt;
     use tower::ServiceExt;
@@ -223,38 +224,46 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn invoke_endpoint_supports_sim_lifecycle() {
-        let dir = TempDir::new("sim");
-        let root = dir.path.to_string_lossy().into_owned();
-        let app = router(dir.path.join("dist"), dir.path.clone(), None);
-
-        let open_req = ToolRequest {
-            actor: Actor::Human,
-            call: ToolCall::SimOpen(SimOpenArgs {
-                root: root.clone(),
-                root_cause: "missing_guard".to_owned(),
-                planned_edit: "Add validation check".to_owned(),
-                predicted_outcome: "Invalid paths rejected".to_owned(),
-                parents: None,
-                model: None,
-            }),
-        };
-        let open_resp = app
+    async fn post_invoke(app: &Router, req: &ToolRequest) -> ToolResponse {
+        let resp = app
             .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
                     .uri("/api/tools/invoke")
                     .header("content-type", "application/json")
-                    .body(Body::from(serde_json::to_vec(&open_req).unwrap()))
+                    .body(Body::from(serde_json::to_vec(req).unwrap()))
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(open_resp.status(), StatusCode::OK);
-        let open_bytes = open_resp.into_body().collect().await.unwrap().to_bytes();
-        let open_parsed: ToolResponse = serde_json::from_slice(&open_bytes).unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn invoke_endpoint_supports_sim_lifecycle() {
+        let dir = TempDir::new("sim");
+        let root = dir.path.to_string_lossy().into_owned();
+        let app = router(dir.path.join("dist"), dir.path.clone(), None);
+
+        // Path A: open -> conflict on premature keep -> mark_executed -> keep -> conflict on duplicate keep
+        let open_parsed = post_invoke(
+            &app,
+            &ToolRequest {
+                actor: Actor::Human,
+                call: ToolCall::SimOpen(SimOpenArgs {
+                    root: root.clone(),
+                    root_cause: "missing_guard".to_owned(),
+                    planned_edit: "Add validation check".to_owned(),
+                    predicted_outcome: "Invalid paths rejected".to_owned(),
+                    parents: None,
+                    model: None,
+                }),
+            },
+        )
+        .await;
         let ticket_id = match open_parsed.result {
             ToolResult::Ok {
                 output: ToolOutput::SimOpen(ticket),
@@ -266,30 +275,20 @@ mod tests {
             other => panic!("unexpected sim_open response: {other:?}"),
         };
 
-        let list_req = ToolRequest {
-            actor: Actor::Human,
-            call: ToolCall::SimList(SimListArgs {
-                root: root.clone(),
-                status: None,
-                root_cause: None,
-                actor: None,
-                query: None,
-            }),
-        };
-        let list_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/tools/invoke")
-                    .header("content-type", "application/json")
-                    .body(Body::from(serde_json::to_vec(&list_req).unwrap()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let list_bytes = list_resp.into_body().collect().await.unwrap().to_bytes();
-        let list_parsed: ToolResponse = serde_json::from_slice(&list_bytes).unwrap();
+        let list_parsed = post_invoke(
+            &app,
+            &ToolRequest {
+                actor: Actor::Human,
+                call: ToolCall::SimList(SimListArgs {
+                    root: root.clone(),
+                    status: None,
+                    root_cause: None,
+                    actor: None,
+                    query: None,
+                }),
+            },
+        )
+        .await;
         match list_parsed.result {
             ToolResult::Ok {
                 output: ToolOutput::SimList(out),
@@ -300,27 +299,17 @@ mod tests {
             other => panic!("unexpected sim_list response: {other:?}"),
         }
 
-        let get_req = ToolRequest {
-            actor: Actor::Human,
-            call: ToolCall::SimGet(SimGetArgs {
-                root: root.clone(),
-                id: ticket_id.clone(),
-            }),
-        };
-        let get_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/tools/invoke")
-                    .header("content-type", "application/json")
-                    .body(Body::from(serde_json::to_vec(&get_req).unwrap()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let get_bytes = get_resp.into_body().collect().await.unwrap().to_bytes();
-        let get_parsed: ToolResponse = serde_json::from_slice(&get_bytes).unwrap();
+        let get_parsed = post_invoke(
+            &app,
+            &ToolRequest {
+                actor: Actor::Human,
+                call: ToolCall::SimGet(SimGetArgs {
+                    root: root.clone(),
+                    id: ticket_id.clone(),
+                }),
+            },
+        )
+        .await;
         match get_parsed.result {
             ToolResult::Ok {
                 output: ToolOutput::SimGet(ticket),
@@ -328,81 +317,86 @@ mod tests {
             other => panic!("unexpected sim_get response: {other:?}"),
         }
 
-        let close_req = ToolRequest {
-            actor: Actor::Human,
-            call: ToolCall::SimClose(SimCloseArgs {
+        let premature_keep = post_invoke(
+            &app,
+            &ToolRequest {
+                actor: Actor::Agent,
+                call: ToolCall::SimKeep(SimKeepArgs {
+                    root: root.clone(),
+                    id: ticket_id.clone(),
+                    observed_outcome: "Cannot keep before executed".to_owned(),
+                }),
+            },
+        )
+        .await;
+        match premature_keep.result {
+            ToolResult::Err { error } => assert_eq!(error.code, ToolErrorCode::Conflict),
+            other => panic!("expected Conflict on premature sim_keep: {other:?}"),
+        }
+
+        let exec_parsed = post_invoke(
+            &app,
+            &ToolRequest {
+                actor: Actor::Agent,
+                call: ToolCall::SimMarkExecuted(SimMarkExecutedArgs {
+                    root: root.clone(),
+                    id: ticket_id.clone(),
+                    execution_summary: "Implemented guard".to_owned(),
+                }),
+            },
+        )
+        .await;
+        match exec_parsed.result {
+            ToolResult::Ok {
+                output: ToolOutput::SimMarkExecuted(ticket),
+            } => {
+                assert_eq!(ticket.status, SimStatus::AwaitingVerification);
+                assert_eq!(ticket.executed_by, Some(Actor::Agent));
+            }
+            other => panic!("unexpected sim_mark_executed response: {other:?}"),
+        }
+
+        let keep_req = ToolRequest {
+            actor: Actor::Agent,
+            call: ToolCall::SimKeep(SimKeepArgs {
                 root: root.clone(),
                 id: ticket_id,
-                verdict: SimVerdict::Kept,
                 observed_outcome: "Tests pass".to_owned(),
-                failure_hypothesis: None,
             }),
         };
-        let close_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/tools/invoke")
-                    .header("content-type", "application/json")
-                    .body(Body::from(serde_json::to_vec(&close_req).unwrap()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let close_bytes = close_resp.into_body().collect().await.unwrap().to_bytes();
-        let close_parsed: ToolResponse = serde_json::from_slice(&close_bytes).unwrap();
-        match close_parsed.result {
+        let keep_parsed = post_invoke(&app, &keep_req).await;
+        match keep_parsed.result {
             ToolResult::Ok {
-                output: ToolOutput::SimClose(ticket),
-            } => assert_eq!(ticket.status, SimStatus::Kept),
-            other => panic!("unexpected sim_close response: {other:?}"),
+                output: ToolOutput::SimKeep(ticket),
+            } => {
+                assert_eq!(ticket.status, SimStatus::Kept);
+                assert_eq!(ticket.verified_by, Some(Actor::Agent));
+            }
+            other => panic!("unexpected sim_keep response: {other:?}"),
         }
 
-        let conflict_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/tools/invoke")
-                    .header("content-type", "application/json")
-                    .body(Body::from(serde_json::to_vec(&close_req).unwrap()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let conflict_bytes = conflict_resp.into_body().collect().await.unwrap().to_bytes();
-        let conflict_parsed: ToolResponse = serde_json::from_slice(&conflict_bytes).unwrap();
+        let conflict_parsed = post_invoke(&app, &keep_req).await;
         match conflict_parsed.result {
             ToolResult::Err { error } => assert_eq!(error.code, ToolErrorCode::Conflict),
-            other => panic!("unexpected second sim_close response: {other:?}"),
+            other => panic!("expected Conflict on second sim_keep: {other:?}"),
         }
 
-        let open2_req = ToolRequest {
-            actor: Actor::Human,
-            call: ToolCall::SimOpen(SimOpenArgs {
-                root: root.clone(),
-                root_cause: "reverted_probe".to_owned(),
-                planned_edit: "Try risky change".to_owned(),
-                predicted_outcome: "Passes".to_owned(),
-                parents: None,
-                model: None,
-            }),
-        };
-        let open2_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/tools/invoke")
-                    .header("content-type", "application/json")
-                    .body(Body::from(serde_json::to_vec(&open2_req).unwrap()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let open2_bytes = open2_resp.into_body().collect().await.unwrap().to_bytes();
-        let open2_parsed: ToolResponse = serde_json::from_slice(&open2_bytes).unwrap();
+        // Path B: open -> mark_executed -> request_revert -> mark_reverted
+        let open2_parsed = post_invoke(
+            &app,
+            &ToolRequest {
+                actor: Actor::Human,
+                call: ToolCall::SimOpen(SimOpenArgs {
+                    root: root.clone(),
+                    root_cause: "reverted_probe".to_owned(),
+                    planned_edit: "Try risky change".to_owned(),
+                    predicted_outcome: "Passes".to_owned(),
+                    parents: None,
+                    model: None,
+                }),
+            },
+        )
+        .await;
         let ticket2_id = match open2_parsed.result {
             ToolResult::Ok {
                 output: ToolOutput::SimOpen(ticket),
@@ -410,74 +404,86 @@ mod tests {
             other => panic!("unexpected second sim_open response: {other:?}"),
         };
 
-        let missing_hyp_req = ToolRequest {
-            actor: Actor::Human,
-            call: ToolCall::SimClose(SimCloseArgs {
-                root: root.clone(),
-                id: ticket2_id.clone(),
-                verdict: SimVerdict::Reverted,
-                observed_outcome: "Broke test".to_owned(),
-                failure_hypothesis: None,
-            }),
-        };
-        let missing_hyp_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/tools/invoke")
-                    .header("content-type", "application/json")
-                    .body(Body::from(serde_json::to_vec(&missing_hyp_req).unwrap()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let missing_hyp_bytes = missing_hyp_resp
-            .into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes();
-        let missing_hyp_parsed: ToolResponse = serde_json::from_slice(&missing_hyp_bytes).unwrap();
-        match missing_hyp_parsed.result {
+        post_invoke(
+            &app,
+            &ToolRequest {
+                actor: Actor::Agent,
+                call: ToolCall::SimMarkExecuted(SimMarkExecutedArgs {
+                    root: root.clone(),
+                    id: ticket2_id.clone(),
+                    execution_summary: "Applied risky change".to_owned(),
+                }),
+            },
+        )
+        .await;
+
+        let blank_hyp_parsed = post_invoke(
+            &app,
+            &ToolRequest {
+                actor: Actor::Agent,
+                call: ToolCall::SimRequestRevert(SimRequestRevertArgs {
+                    root: root.clone(),
+                    id: ticket2_id.clone(),
+                    observed_outcome: "Broke test".to_owned(),
+                    failure_hypothesis: "   ".to_owned(),
+                }),
+            },
+        )
+        .await;
+        match blank_hyp_parsed.result {
             ToolResult::Err { error } => assert_eq!(error.code, ToolErrorCode::InvalidInput),
-            other => panic!("expected InvalidInput for missing failure_hypothesis: {other:?}"),
+            other => panic!("expected InvalidInput for blank failure_hypothesis: {other:?}"),
         }
 
-        let revert_req = ToolRequest {
-            actor: Actor::Human,
-            call: ToolCall::SimClose(SimCloseArgs {
-                root,
-                id: ticket2_id,
-                verdict: SimVerdict::Reverted,
-                observed_outcome: "Broke test".to_owned(),
-                failure_hypothesis: Some("Assumed invariant did not hold".to_owned()),
-            }),
-        };
-        let revert_resp = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/tools/invoke")
-                    .header("content-type", "application/json")
-                    .body(Body::from(serde_json::to_vec(&revert_req).unwrap()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let revert_bytes = revert_resp.into_body().collect().await.unwrap().to_bytes();
-        let revert_parsed: ToolResponse = serde_json::from_slice(&revert_bytes).unwrap();
-        match revert_parsed.result {
+        let req_revert_parsed = post_invoke(
+            &app,
+            &ToolRequest {
+                actor: Actor::Agent,
+                call: ToolCall::SimRequestRevert(SimRequestRevertArgs {
+                    root: root.clone(),
+                    id: ticket2_id.clone(),
+                    observed_outcome: "Broke test".to_owned(),
+                    failure_hypothesis: "Assumed invariant did not hold".to_owned(),
+                }),
+            },
+        )
+        .await;
+        match req_revert_parsed.result {
             ToolResult::Ok {
-                output: ToolOutput::SimClose(ticket),
+                output: ToolOutput::SimRequestRevert(ticket),
             } => {
-                assert_eq!(ticket.status, SimStatus::Reverted);
+                assert_eq!(ticket.status, SimStatus::RevertRequested);
                 assert_eq!(
                     ticket.failure_hypothesis.as_deref(),
                     Some("Assumed invariant did not hold")
                 );
             }
-            other => panic!("unexpected reverted sim_close response: {other:?}"),
+            other => panic!("unexpected sim_request_revert response: {other:?}"),
+        }
+
+        let reverted_parsed = post_invoke(
+            &app,
+            &ToolRequest {
+                actor: Actor::Agent,
+                call: ToolCall::SimMarkReverted(SimMarkRevertedArgs {
+                    root,
+                    id: ticket2_id,
+                    revert_summary: "Restored previous code".to_owned(),
+                }),
+            },
+        )
+        .await;
+        match reverted_parsed.result {
+            ToolResult::Ok {
+                output: ToolOutput::SimMarkReverted(ticket),
+            } => {
+                assert_eq!(ticket.status, SimStatus::Reverted);
+                assert_eq!(
+                    ticket.revert_summary.as_deref(),
+                    Some("Restored previous code")
+                );
+            }
+            other => panic!("unexpected sim_mark_reverted response: {other:?}"),
         }
     }
 

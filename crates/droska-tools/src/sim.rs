@@ -4,8 +4,9 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use droska_protocol::{
-    Actor, SimCloseArgs, SimGetArgs, SimListArgs, SimListOutput, SimOpenArgs, SimRootCauseSummary,
-    SimStatus, SimTicket, SimVerdict, ToolError, ToolErrorCode,
+    Actor, SimGetArgs, SimKeepArgs, SimListArgs, SimListOutput, SimMarkExecutedArgs,
+    SimMarkRevertedArgs, SimOpenArgs, SimRequestRevertArgs, SimRootCauseSummary, SimStatus,
+    SimTicket, ToolError, ToolErrorCode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -14,8 +15,10 @@ use crate::{map_io_error, resolve_non_empty_path};
 const SIM_DIR_NAME: &str = ".sim";
 const HEADING_PLANNED: &str = "## Planned Edit & Rationale";
 const HEADING_PREDICTED: &str = "## Predicted Outcome";
+const HEADING_EXECUTION: &str = "## Execution Summary";
 const HEADING_OBSERVED: &str = "## Observed Outcome";
 const HEADING_FAILURE_HYPOTHESIS: &str = "## Failure Hypothesis";
+const HEADING_REVERT: &str = "## Revert Summary";
 const MAX_ID_ATTEMPTS: usize = 8;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -28,7 +31,17 @@ struct SimFrontmatter {
     actor: Actor,
     #[serde(default)]
     model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    executed_by: Option<Actor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    verified_by: Option<Actor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reverted_by: Option<Actor>,
     created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    executed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    revert_requested_at: Option<String>,
     #[serde(default)]
     closed_at: Option<String>,
 }
@@ -39,8 +52,10 @@ struct StoredTicket {
     frontmatter: SimFrontmatter,
     planned_edit: String,
     predicted_outcome: String,
+    execution_summary: Option<String>,
     observed_outcome: Option<String>,
     failure_hypothesis: Option<String>,
+    revert_summary: Option<String>,
 }
 
 impl StoredTicket {
@@ -60,12 +75,19 @@ impl StoredTicket {
             root_cause: self.frontmatter.root_cause.clone(),
             actor: self.frontmatter.actor,
             model: self.frontmatter.model.clone(),
+            executed_by: self.frontmatter.executed_by,
+            verified_by: self.frontmatter.verified_by,
+            reverted_by: self.frontmatter.reverted_by,
             created_at: self.frontmatter.created_at.clone(),
+            executed_at: self.frontmatter.executed_at.clone(),
+            revert_requested_at: self.frontmatter.revert_requested_at.clone(),
             closed_at: self.frontmatter.closed_at.clone(),
             planned_edit: self.planned_edit.clone(),
             predicted_outcome: self.predicted_outcome.clone(),
+            execution_summary: self.execution_summary.clone(),
             observed_outcome: self.observed_outcome.clone(),
             failure_hypothesis: self.failure_hypothesis.clone(),
+            revert_summary: self.revert_summary.clone(),
         }
     }
 }
@@ -140,13 +162,20 @@ pub fn sim_open(actor: Actor, args: &SimOpenArgs) -> Result<SimTicket, ToolError
                 root_cause: root_cause.clone(),
                 actor,
                 model: model.clone(),
+                executed_by: None,
+                verified_by: None,
+                reverted_by: None,
                 created_at: created_at.clone(),
+                executed_at: None,
+                revert_requested_at: None,
                 closed_at: None,
             },
             planned_edit: planned_edit.clone(),
             predicted_outcome: predicted_outcome.clone(),
+            execution_summary: None,
             observed_outcome: None,
             failure_hypothesis: None,
+            revert_summary: None,
         };
 
         let rendered = render_ticket_markdown(&stored)?;
@@ -169,12 +198,19 @@ pub fn sim_open(actor: Actor, args: &SimOpenArgs) -> Result<SimTicket, ToolError
                     root_cause,
                     actor,
                     model,
+                    executed_by: None,
+                    verified_by: None,
+                    reverted_by: None,
                     created_at,
+                    executed_at: None,
+                    revert_requested_at: None,
                     closed_at: None,
                     planned_edit,
                     predicted_outcome,
+                    execution_summary: None,
                     observed_outcome: None,
                     failure_hypothesis: None,
+                    revert_summary: None,
                 });
             }
             Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
@@ -188,32 +224,22 @@ pub fn sim_open(actor: Actor, args: &SimOpenArgs) -> Result<SimTicket, ToolError
     })
 }
 
-pub fn sim_close(args: &SimCloseArgs) -> Result<SimTicket, ToolError> {
-    let id = args.id.trim();
-    validate_ticket_id(id)?;
-    let observed_outcome = require_non_blank("observed_outcome", &args.observed_outcome)?;
-    let failure_hypothesis = match args.verdict {
-        SimVerdict::Kept => {
-            if args.failure_hypothesis.is_some() {
-                return Err(ToolError {
-                    code: ToolErrorCode::InvalidInput,
-                    message: "failure_hypothesis is not allowed when verdict is kept".to_owned(),
-                });
-            }
-            None
-        }
-        SimVerdict::Reverted => {
-            let raw = args.failure_hypothesis.as_deref().unwrap_or("");
-            Some(require_non_blank("failure_hypothesis", raw)?)
-        }
-    };
+struct LoadedTicket {
+    sim_dir: PathBuf,
+    children_map: HashMap<String, Vec<String>>,
+    ticket: StoredTicket,
+}
 
-    let repo_root = resolve_repo_root(&args.root)?;
+fn load_ticket_for_transition(root: &str, raw_id: &str) -> Result<LoadedTicket, ToolError> {
+    let id = raw_id.trim();
+    validate_ticket_id(id)?;
+
+    let repo_root = resolve_repo_root(root)?;
     let sim_dir = repo_root.join(SIM_DIR_NAME);
     let tickets = load_all_tickets(&sim_dir)?;
     let (children_map, _) = build_dag(&tickets);
 
-    let mut ticket = tickets
+    let ticket = tickets
         .into_iter()
         .find(|t| t.frontmatter.id == id)
         .ok_or_else(|| ToolError {
@@ -221,25 +247,35 @@ pub fn sim_close(args: &SimCloseArgs) -> Result<SimTicket, ToolError> {
             message: format!("SIM ticket not found: {id}"),
         })?;
 
-    if ticket.frontmatter.status != SimStatus::Open {
+    Ok(LoadedTicket {
+        sim_dir,
+        children_map,
+        ticket,
+    })
+}
+
+fn expect_status(ticket: &StoredTicket, expected: SimStatus, action: &str) -> Result<(), ToolError> {
+    if ticket.frontmatter.status != expected {
         return Err(ToolError {
             code: ToolErrorCode::Conflict,
             message: format!(
-                "SIM ticket {id} is already closed ({:?})",
-                ticket.frontmatter.status
+                "SIM ticket {} cannot {action} from status {:?} (expected {:?})",
+                ticket.frontmatter.id, ticket.frontmatter.status, expected
             ),
         });
     }
+    Ok(())
+}
 
-    let closed_at = jiff::Timestamp::now()
+fn now_utc() -> String {
+    jiff::Timestamp::now()
         .strftime("%Y-%m-%dT%H:%M:%SZ")
-        .to_string();
-    ticket.frontmatter.status = args.verdict.into();
-    ticket.frontmatter.closed_at = Some(closed_at);
-    ticket.observed_outcome = Some(observed_outcome);
-    ticket.failure_hypothesis = failure_hypothesis;
+        .to_string()
+}
 
-    let rendered = render_ticket_markdown(&ticket)?;
+fn write_ticket_atomic(sim_dir: &Path, ticket: &StoredTicket) -> Result<(), ToolError> {
+    let rendered = render_ticket_markdown(ticket)?;
+    let id = &ticket.frontmatter.id;
     let tmp_path = sim_dir.join(format!(".{id}.tmp.{}", std::process::id()));
     let write_res = (|| -> std::io::Result<()> {
         let mut tmp_file = OpenOptions::new()
@@ -258,8 +294,80 @@ pub fn sim_close(args: &SimCloseArgs) -> Result<SimTicket, ToolError> {
         let _ = fs::remove_file(&tmp_path);
         return Err(map_io_error(err, &ticket.file_path));
     }
+    Ok(())
+}
 
-    Ok(ticket.to_sim_ticket(&children_map))
+pub fn sim_mark_executed(actor: Actor, args: &SimMarkExecutedArgs) -> Result<SimTicket, ToolError> {
+    let summary = require_non_blank("execution_summary", &args.execution_summary)?;
+    let mut loaded = load_ticket_for_transition(&args.root, &args.id)?;
+    expect_status(&loaded.ticket, SimStatus::Open, "sim_mark_executed")?;
+
+    loaded.ticket.frontmatter.status = SimStatus::AwaitingVerification;
+    loaded.ticket.frontmatter.executed_by = Some(actor);
+    loaded.ticket.frontmatter.executed_at = Some(now_utc());
+    loaded.ticket.execution_summary = Some(summary);
+
+    write_ticket_atomic(&loaded.sim_dir, &loaded.ticket)?;
+    Ok(loaded.ticket.to_sim_ticket(&loaded.children_map))
+}
+
+pub fn sim_keep(actor: Actor, args: &SimKeepArgs) -> Result<SimTicket, ToolError> {
+    let observed_outcome = require_non_blank("observed_outcome", &args.observed_outcome)?;
+    let mut loaded = load_ticket_for_transition(&args.root, &args.id)?;
+    expect_status(
+        &loaded.ticket,
+        SimStatus::AwaitingVerification,
+        "sim_keep",
+    )?;
+
+    loaded.ticket.frontmatter.status = SimStatus::Kept;
+    loaded.ticket.frontmatter.verified_by = Some(actor);
+    loaded.ticket.frontmatter.closed_at = Some(now_utc());
+    loaded.ticket.observed_outcome = Some(observed_outcome);
+
+    write_ticket_atomic(&loaded.sim_dir, &loaded.ticket)?;
+    Ok(loaded.ticket.to_sim_ticket(&loaded.children_map))
+}
+
+pub fn sim_request_revert(
+    actor: Actor,
+    args: &SimRequestRevertArgs,
+) -> Result<SimTicket, ToolError> {
+    let observed_outcome = require_non_blank("observed_outcome", &args.observed_outcome)?;
+    let failure_hypothesis = require_non_blank("failure_hypothesis", &args.failure_hypothesis)?;
+    let mut loaded = load_ticket_for_transition(&args.root, &args.id)?;
+    expect_status(
+        &loaded.ticket,
+        SimStatus::AwaitingVerification,
+        "sim_request_revert",
+    )?;
+
+    loaded.ticket.frontmatter.status = SimStatus::RevertRequested;
+    loaded.ticket.frontmatter.verified_by = Some(actor);
+    loaded.ticket.frontmatter.revert_requested_at = Some(now_utc());
+    loaded.ticket.observed_outcome = Some(observed_outcome);
+    loaded.ticket.failure_hypothesis = Some(failure_hypothesis);
+
+    write_ticket_atomic(&loaded.sim_dir, &loaded.ticket)?;
+    Ok(loaded.ticket.to_sim_ticket(&loaded.children_map))
+}
+
+pub fn sim_mark_reverted(actor: Actor, args: &SimMarkRevertedArgs) -> Result<SimTicket, ToolError> {
+    let revert_summary = require_non_blank("revert_summary", &args.revert_summary)?;
+    let mut loaded = load_ticket_for_transition(&args.root, &args.id)?;
+    expect_status(
+        &loaded.ticket,
+        SimStatus::RevertRequested,
+        "sim_mark_reverted",
+    )?;
+
+    loaded.ticket.frontmatter.status = SimStatus::Reverted;
+    loaded.ticket.frontmatter.reverted_by = Some(actor);
+    loaded.ticket.frontmatter.closed_at = Some(now_utc());
+    loaded.ticket.revert_summary = Some(revert_summary);
+
+    write_ticket_atomic(&loaded.sim_dir, &loaded.ticket)?;
+    Ok(loaded.ticket.to_sim_ticket(&loaded.children_map))
 }
 
 pub fn sim_get(args: &SimGetArgs) -> Result<SimTicket, ToolError> {
@@ -342,6 +450,10 @@ pub fn sim_list(args: &SimListArgs) -> Result<SimListOutput, ToolError> {
                     || ticket.planned_edit.to_lowercase().contains(q)
                     || ticket.predicted_outcome.to_lowercase().contains(q)
                     || ticket
+                        .execution_summary
+                        .as_deref()
+                        .is_some_and(|exec| exec.to_lowercase().contains(q))
+                    || ticket
                         .observed_outcome
                         .as_deref()
                         .is_some_and(|obs| obs.to_lowercase().contains(q))
@@ -349,6 +461,10 @@ pub fn sim_list(args: &SimListArgs) -> Result<SimListOutput, ToolError> {
                         .failure_hypothesis
                         .as_deref()
                         .is_some_and(|hyp| hyp.to_lowercase().contains(q))
+                    || ticket
+                        .revert_summary
+                        .as_deref()
+                        .is_some_and(|rev| rev.to_lowercase().contains(q))
                     || ticket
                         .frontmatter
                         .model
@@ -500,7 +616,20 @@ fn render_ticket_markdown(ticket: &StoredTicket) -> Result<String, ToolError> {
     out.push_str(HEADING_PREDICTED);
     out.push_str("\n\n");
     out.push_str(ticket.predicted_outcome.trim());
-    out.push_str("\n\n");
+    out.push('\n');
+    if let Some(execution) = ticket
+        .execution_summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.push('\n');
+        out.push_str(HEADING_EXECUTION);
+        out.push_str("\n\n");
+        out.push_str(execution);
+        out.push('\n');
+    }
+    out.push('\n');
     out.push_str(HEADING_OBSERVED);
     out.push('\n');
     if let Some(observed) = ticket
@@ -523,6 +652,18 @@ fn render_ticket_markdown(ticket: &StoredTicket) -> Result<String, ToolError> {
         out.push_str(HEADING_FAILURE_HYPOTHESIS);
         out.push_str("\n\n");
         out.push_str(hypothesis);
+        out.push('\n');
+    }
+    if let Some(revert_summary) = ticket
+        .revert_summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.push('\n');
+        out.push_str(HEADING_REVERT);
+        out.push_str("\n\n");
+        out.push_str(revert_summary);
         out.push('\n');
     }
 
@@ -576,19 +717,25 @@ fn parse_ticket_markdown(
     enum Section {
         Planned,
         Predicted,
+        Execution,
         Observed,
         FailureHypothesis,
+        Revert,
     }
 
     let mut current: Option<Section> = None;
     let mut saw_planned = false;
     let mut saw_predicted = false;
+    let mut saw_execution = false;
     let mut saw_observed = false;
     let mut saw_failure_hypothesis = false;
+    let mut saw_revert = false;
     let mut planned_lines = Vec::new();
     let mut predicted_lines = Vec::new();
+    let mut execution_lines = Vec::new();
     let mut observed_lines = Vec::new();
     let mut hypothesis_lines = Vec::new();
+    let mut revert_lines = Vec::new();
 
     for &line in &lines[(close_idx + 1)..] {
         if line == HEADING_PLANNED {
@@ -597,18 +744,26 @@ fn parse_ticket_markdown(
         } else if line == HEADING_PREDICTED {
             current = Some(Section::Predicted);
             saw_predicted = true;
+        } else if line == HEADING_EXECUTION {
+            current = Some(Section::Execution);
+            saw_execution = true;
         } else if line == HEADING_OBSERVED {
             current = Some(Section::Observed);
             saw_observed = true;
         } else if line == HEADING_FAILURE_HYPOTHESIS {
             current = Some(Section::FailureHypothesis);
             saw_failure_hypothesis = true;
+        } else if line == HEADING_REVERT {
+            current = Some(Section::Revert);
+            saw_revert = true;
         } else {
             match current {
                 Some(Section::Planned) => planned_lines.push(line),
                 Some(Section::Predicted) => predicted_lines.push(line),
+                Some(Section::Execution) => execution_lines.push(line),
                 Some(Section::Observed) => observed_lines.push(line),
                 Some(Section::FailureHypothesis) => hypothesis_lines.push(line),
+                Some(Section::Revert) => revert_lines.push(line),
                 None if !line.trim().is_empty() => {
                     return Err(ToolError {
                         code: ToolErrorCode::InvalidData,
@@ -642,29 +797,67 @@ fn parse_ticket_markdown(
         });
     }
 
+    let execution_str = trim_section_lines(&execution_lines);
+    let execution_summary = (!execution_str.is_empty()).then_some(execution_str);
     let observed_str = trim_section_lines(&observed_lines);
     let observed_outcome = (!observed_str.is_empty()).then_some(observed_str);
     let hypothesis_str = trim_section_lines(&hypothesis_lines);
     let failure_hypothesis = (!hypothesis_str.is_empty()).then_some(hypothesis_str);
+    let revert_str = trim_section_lines(&revert_lines);
+    let revert_summary = (!revert_str.is_empty()).then_some(revert_str);
 
-    if frontmatter.status == SimStatus::Reverted && failure_hypothesis.is_none() {
+    let has_execution = saw_execution || execution_summary.is_some();
+    let has_hypothesis = saw_failure_hypothesis || failure_hypothesis.is_some();
+    let has_revert = saw_revert || revert_summary.is_some();
+
+    let invalid_reason = match frontmatter.status {
+        SimStatus::Open => {
+            (has_execution || observed_outcome.is_some() || has_hypothesis || has_revert)
+                .then_some("open SIM ticket cannot contain execution, observation, hypothesis, or revert sections")
+        }
+        SimStatus::AwaitingVerification => {
+            if execution_summary.is_none() {
+                Some("awaiting_verification SIM ticket must include Execution Summary")
+            } else if observed_outcome.is_some() || has_hypothesis || has_revert {
+                Some("awaiting_verification SIM ticket cannot contain observation, hypothesis, or revert sections")
+            } else {
+                None
+            }
+        }
+        SimStatus::RevertRequested => {
+            if execution_summary.is_none()
+                || observed_outcome.is_none()
+                || failure_hypothesis.is_none()
+            {
+                Some("revert_requested SIM ticket must include Execution Summary, Observed Outcome, and Failure Hypothesis")
+            } else if has_revert {
+                Some("revert_requested SIM ticket cannot contain Revert Summary")
+            } else {
+                None
+            }
+        }
+        SimStatus::Kept => {
+            if observed_outcome.is_none() {
+                Some("kept SIM ticket must include Observed Outcome")
+            } else if has_hypothesis || has_revert {
+                Some("kept SIM ticket cannot include Failure Hypothesis or Revert Summary")
+            } else {
+                None
+            }
+        }
+        SimStatus::Reverted => {
+            if observed_outcome.is_none() || failure_hypothesis.is_none() {
+                Some("reverted SIM ticket must include Observed Outcome and Failure Hypothesis")
+            } else {
+                None
+            }
+        }
+    };
+
+    if let Some(reason) = invalid_reason {
         return Err(ToolError {
             code: ToolErrorCode::InvalidData,
-            message: format!(
-                "{}: reverted SIM ticket must include a non-empty Failure Hypothesis",
-                file_path.display()
-            ),
-        });
-    }
-    if frontmatter.status != SimStatus::Reverted
-        && (saw_failure_hypothesis || failure_hypothesis.is_some())
-    {
-        return Err(ToolError {
-            code: ToolErrorCode::InvalidData,
-            message: format!(
-                "{}: only reverted SIM tickets may include Failure Hypothesis",
-                file_path.display()
-            ),
+            message: format!("{}: {reason}", file_path.display()),
         });
     }
 
@@ -673,8 +866,10 @@ fn parse_ticket_markdown(
         frontmatter,
         planned_edit,
         predicted_outcome,
+        execution_summary,
         observed_outcome,
         failure_hypothesis,
+        revert_summary,
     })
 }
 
@@ -848,8 +1043,8 @@ mod tests {
     }
 
     #[test]
-    fn close_archives_ticket_and_rejects_second_close() {
-        let dir = TempDir::new("close");
+    fn keep_workflow_transitions_and_rejects_invalid_states() {
+        let dir = TempDir::new("keep-flow");
         let t = sim_open(
             Actor::Human,
             &SimOpenArgs {
@@ -863,121 +1058,266 @@ mod tests {
         )
         .unwrap();
 
-        let closed = sim_close(&SimCloseArgs {
-            root: dir.root(),
-            id: t.id.clone(),
-            verdict: SimVerdict::Kept,
-            observed_outcome: "All tests green".to_owned(),
-            failure_hypothesis: None,
-        })
+        let premature_keep = sim_keep(
+            Actor::Agent,
+            &SimKeepArgs {
+                root: dir.root(),
+                id: t.id.clone(),
+                observed_outcome: "Cannot verify yet".to_owned(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(premature_keep.code, ToolErrorCode::Conflict);
+
+        let executed = sim_mark_executed(
+            Actor::Agent,
+            &SimMarkExecutedArgs {
+                root: dir.root(),
+                id: t.id.clone(),
+                execution_summary: "Updated parser bounds".to_owned(),
+            },
+        )
+        .unwrap();
+        assert_eq!(executed.status, SimStatus::AwaitingVerification);
+        assert_eq!(executed.executed_by, Some(Actor::Agent));
+        assert!(executed.executed_at.is_some());
+        assert_eq!(
+            executed.execution_summary.as_deref(),
+            Some("Updated parser bounds")
+        );
+
+        let double_exec = sim_mark_executed(
+            Actor::Agent,
+            &SimMarkExecutedArgs {
+                root: dir.root(),
+                id: t.id.clone(),
+                execution_summary: "Again".to_owned(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(double_exec.code, ToolErrorCode::Conflict);
+
+        let kept = sim_keep(
+            Actor::Human,
+            &SimKeepArgs {
+                root: dir.root(),
+                id: t.id.clone(),
+                observed_outcome: "All tests green".to_owned(),
+            },
+        )
         .unwrap();
 
-        assert_eq!(closed.status, SimStatus::Kept);
-        assert!(closed.closed_at.is_some());
-        assert_eq!(closed.planned_edit, "## Details\n\nEdit parser");
-        assert_eq!(closed.predicted_outcome, "## Expect\n\nAll green");
-        assert_eq!(closed.observed_outcome.as_deref(), Some("All tests green"));
-        assert_eq!(closed.failure_hypothesis, None);
-        assert_eq!(closed.root_cause, "yaml: \"special\" #chars");
-        let kept_disk = fs::read_to_string(&closed.file_path).unwrap();
+        assert_eq!(kept.status, SimStatus::Kept);
+        assert_eq!(kept.verified_by, Some(Actor::Human));
+        assert!(kept.closed_at.is_some());
+        assert_eq!(kept.planned_edit, "## Details\n\nEdit parser");
+        assert_eq!(kept.predicted_outcome, "## Expect\n\nAll green");
+        assert_eq!(
+            kept.execution_summary.as_deref(),
+            Some("Updated parser bounds")
+        );
+        assert_eq!(kept.observed_outcome.as_deref(), Some("All tests green"));
+        assert_eq!(kept.failure_hypothesis, None);
+        assert_eq!(kept.revert_summary, None);
+        assert_eq!(kept.root_cause, "yaml: \"special\" #chars");
+        let kept_disk = fs::read_to_string(&kept.file_path).unwrap();
+        assert!(kept_disk.contains(HEADING_EXECUTION));
         assert!(!kept_disk.contains(HEADING_FAILURE_HYPOTHESIS));
+        assert!(!kept_disk.contains(HEADING_REVERT));
 
-        let conflict = sim_close(&SimCloseArgs {
+        let reloaded = sim_get(&SimGetArgs {
             root: dir.root(),
-            id: t.id,
-            verdict: SimVerdict::Reverted,
-            observed_outcome: "Try overwriting".to_owned(),
-            failure_hypothesis: Some("Should conflict".to_owned()),
+            id: t.id.clone(),
         })
+        .unwrap();
+        assert_eq!(reloaded, kept);
+
+        let conflict = sim_keep(
+            Actor::Agent,
+            &SimKeepArgs {
+                root: dir.root(),
+                id: t.id,
+                observed_outcome: "Try overwriting".to_owned(),
+            },
+        )
         .unwrap_err();
         assert_eq!(conflict.code, ToolErrorCode::Conflict);
     }
 
     #[test]
-    fn failure_hypothesis_enforcement_and_persistence() {
-        let dir = TempDir::new("hypothesis");
+    fn revert_workflow_transitions_and_query_indexing() {
+        let dir = TempDir::new("revert-flow");
 
-        let t_kept = sim_open(
+        let t = sim_open(
             Actor::Human,
             &SimOpenArgs {
                 root: dir.root(),
-                root_cause: "kept_guard".to_owned(),
-                planned_edit: "Add guard".to_owned(),
-                predicted_outcome: "Guard works".to_owned(),
+                root_cause: "tachys_harness".to_owned(),
+                planned_edit: "Add render test".to_owned(),
+                predicted_outcome: "Fails assertions".to_owned(),
                 parents: None,
                 model: None,
             },
         )
         .unwrap();
 
-        let kept_with_hyp = sim_close(&SimCloseArgs {
-            root: dir.root(),
-            id: t_kept.id.clone(),
-            verdict: SimVerdict::Kept,
-            observed_outcome: "Worked".to_owned(),
-            failure_hypothesis: Some("Not allowed on kept".to_owned()),
-        })
+        let early_revert_req = sim_request_revert(
+            Actor::Agent,
+            &SimRequestRevertArgs {
+                root: dir.root(),
+                id: t.id.clone(),
+                observed_outcome: "Not executed".to_owned(),
+                failure_hypothesis: "Too early".to_owned(),
+            },
+        )
         .unwrap_err();
-        assert_eq!(kept_with_hyp.code, ToolErrorCode::InvalidInput);
+        assert_eq!(early_revert_req.code, ToolErrorCode::Conflict);
 
-        let reverted_missing = sim_close(&SimCloseArgs {
-            root: dir.root(),
-            id: t_kept.id.clone(),
-            verdict: SimVerdict::Reverted,
-            observed_outcome: "Failed".to_owned(),
-            failure_hypothesis: None,
-        })
+        sim_mark_executed(
+            Actor::Agent,
+            &SimMarkExecutedArgs {
+                root: dir.root(),
+                id: t.id.clone(),
+                execution_summary: "Added test in app.rs".to_owned(),
+            },
+        )
+        .unwrap();
+
+        let early_mark_reverted = sim_mark_reverted(
+            Actor::Agent,
+            &SimMarkRevertedArgs {
+                root: dir.root(),
+                id: t.id.clone(),
+                revert_summary: "Not requested yet".to_owned(),
+            },
+        )
         .unwrap_err();
-        assert_eq!(reverted_missing.code, ToolErrorCode::InvalidInput);
+        assert_eq!(early_mark_reverted.code, ToolErrorCode::Conflict);
 
-        let reverted_blank = sim_close(&SimCloseArgs {
-            root: dir.root(),
-            id: t_kept.id.clone(),
-            verdict: SimVerdict::Reverted,
-            observed_outcome: "Failed".to_owned(),
-            failure_hypothesis: Some("   ".to_owned()),
-        })
+        let blank_hyp = sim_request_revert(
+            Actor::Agent,
+            &SimRequestRevertArgs {
+                root: dir.root(),
+                id: t.id.clone(),
+                observed_outcome: "Panicked".to_owned(),
+                failure_hypothesis: "   ".to_owned(),
+            },
+        )
         .unwrap_err();
-        assert_eq!(reverted_blank.code, ToolErrorCode::InvalidInput);
+        assert_eq!(blank_hyp.code, ToolErrorCode::InvalidInput);
 
-        let reverted = sim_close(&SimCloseArgs {
-            root: dir.root(),
-            id: t_kept.id.clone(),
-            verdict: SimVerdict::Reverted,
-            observed_outcome: "Panicked in tachys".to_owned(),
-            failure_hypothesis: Some("Missing tachys ssr feature on native test target".to_owned()),
-        })
+        let revert_req = sim_request_revert(
+            Actor::Agent,
+            &SimRequestRevertArgs {
+                root: dir.root(),
+                id: t.id.clone(),
+                observed_outcome: "Panicked in tachys".to_owned(),
+                failure_hypothesis: "Missing tachys ssr feature on native test target".to_owned(),
+            },
+        )
+        .unwrap();
+        assert_eq!(revert_req.status, SimStatus::RevertRequested);
+        assert_eq!(revert_req.verified_by, Some(Actor::Agent));
+        assert!(revert_req.revert_requested_at.is_some());
+        assert!(revert_req.closed_at.is_none());
+
+        let keep_after_req = sim_keep(
+            Actor::Human,
+            &SimKeepArgs {
+                root: dir.root(),
+                id: t.id.clone(),
+                observed_outcome: "Keep anyway".to_owned(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(keep_after_req.code, ToolErrorCode::Conflict);
+
+        let reverted = sim_mark_reverted(
+            Actor::Agent,
+            &SimMarkRevertedArgs {
+                root: dir.root(),
+                id: t.id.clone(),
+                revert_summary: "Removed test block from app.rs".to_owned(),
+            },
+        )
         .unwrap();
         assert_eq!(reverted.status, SimStatus::Reverted);
+        assert_eq!(reverted.reverted_by, Some(Actor::Agent));
+        assert!(reverted.closed_at.is_some());
         assert_eq!(
-            reverted.failure_hypothesis.as_deref(),
-            Some("Missing tachys ssr feature on native test target")
+            reverted.revert_summary.as_deref(),
+            Some("Removed test block from app.rs")
         );
 
         let disk = fs::read_to_string(&reverted.file_path).unwrap();
+        assert!(disk.contains(HEADING_EXECUTION));
         assert!(disk.contains(HEADING_FAILURE_HYPOTHESIS));
-        assert!(disk.contains("Missing tachys ssr feature on native test target"));
+        assert!(disk.contains(HEADING_REVERT));
 
         let reloaded = sim_get(&SimGetArgs {
             root: dir.root(),
-            id: t_kept.id.clone(),
+            id: t.id.clone(),
         })
         .unwrap();
-        assert_eq!(
-            reloaded.failure_hypothesis.as_deref(),
-            Some("Missing tachys ssr feature on native test target")
-        );
+        assert_eq!(reloaded, reverted);
 
-        let searched = sim_list(&SimListArgs {
+        for term in ["Added test in app.rs", "tachys ssr feature", "Removed test block"] {
+            let searched = sim_list(&SimListArgs {
+                root: dir.root(),
+                status: None,
+                root_cause: None,
+                actor: None,
+                query: Some(term.to_owned()),
+            })
+            .unwrap();
+            assert_eq!(searched.tickets.len(), 1);
+            assert_eq!(searched.tickets[0].id, t.id);
+        }
+    }
+
+    #[test]
+    fn parses_legacy_pre_woot_tickets_without_execution_or_revert_sections() {
+        let dir = TempDir::new("legacy");
+        let sim_dir = dir.path.join(".sim");
+        fs::create_dir_all(&sim_dir).unwrap();
+
+        fs::write(
+            sim_dir.join("20261214T205910Z-ef1f6e.md"),
+            "---\nid: 20261214T205910Z-ef1f6e\nparents: []\nstatus: kept\nroot_cause: legacy_kept\nactor: agent\nmodel: Orchestrator (Neon)\ncreated_at: \"2026-12-14T20:59:10Z\"\nclosed_at: \"2026-12-14T20:59:20Z\"\n---\n\n## Planned Edit & Rationale\n\nAdd dep\n\n## Predicted Outcome\n\nBuilds\n\n## Observed Outcome\n\nBuilt ok\n",
+        )
+        .unwrap();
+
+        fs::write(
+            sim_dir.join("20261214T205924Z-1ecdfe.md"),
+            "---\nid: 20261214T205924Z-1ecdfe\nparents:\n- 20261214T205910Z-ef1f6e\nstatus: reverted\nroot_cause: legacy_rev\nactor: agent\ncreated_at: \"2026-12-14T20:59:24Z\"\nclosed_at: \"2026-12-14T21:00:50Z\"\n---\n\n## Planned Edit & Rationale\n\nAdd test\n\n## Predicted Outcome\n\nFails assertions\n\n## Observed Outcome\n\nPanicked\n\n## Failure Hypothesis\n\nMissing ssr\n",
+        )
+        .unwrap();
+
+        let listed = sim_list(&SimListArgs {
             root: dir.root(),
             status: None,
             root_cause: None,
             actor: None,
-            query: Some("tachys ssr feature".to_owned()),
+            query: None,
         })
         .unwrap();
-        assert_eq!(searched.tickets.len(), 1);
-        assert_eq!(searched.tickets[0].id, t_kept.id);
+        assert_eq!(listed.total_tickets, 2);
+        let kept = sim_get(&SimGetArgs {
+            root: dir.root(),
+            id: "20261214T205910Z-ef1f6e".to_owned(),
+        })
+        .unwrap();
+        assert_eq!(kept.status, SimStatus::Kept);
+        assert_eq!(kept.execution_summary, None);
+
+        let rev = sim_get(&SimGetArgs {
+            root: dir.root(),
+            id: "20261214T205924Z-1ecdfe".to_owned(),
+        })
+        .unwrap();
+        assert_eq!(rev.status, SimStatus::Reverted);
+        assert_eq!(rev.failure_hypothesis.as_deref(), Some("Missing ssr"));
+        assert_eq!(rev.revert_summary, None);
     }
 
     #[test]
@@ -1006,13 +1346,33 @@ mod tests {
             },
         )
         .unwrap();
-        sim_close(&SimCloseArgs {
-            root: dir.root(),
-            id: t1.id.clone(),
-            verdict: SimVerdict::Reverted,
-            observed_outcome: "Broke binary probe".to_owned(),
-            failure_hypothesis: Some("CR stripping ran before UTF-8 probe".to_owned()),
-        })
+        sim_mark_executed(
+            Actor::Agent,
+            &SimMarkExecutedArgs {
+                root: dir.root(),
+                id: t1.id.clone(),
+                execution_summary: "Applied CRLF patch".to_owned(),
+            },
+        )
+        .unwrap();
+        sim_request_revert(
+            Actor::Agent,
+            &SimRequestRevertArgs {
+                root: dir.root(),
+                id: t1.id.clone(),
+                observed_outcome: "Broke binary probe".to_owned(),
+                failure_hypothesis: "CR stripping ran before UTF-8 probe".to_owned(),
+            },
+        )
+        .unwrap();
+        sim_mark_reverted(
+            Actor::Agent,
+            &SimMarkRevertedArgs {
+                root: dir.root(),
+                id: t1.id.clone(),
+                revert_summary: "Reverted CRLF patch".to_owned(),
+            },
+        )
         .unwrap();
 
         let t2 = sim_open(
@@ -1121,13 +1481,14 @@ mod tests {
         .unwrap_err();
         assert_eq!(traversal.code, ToolErrorCode::InvalidInput);
 
-        let missing = sim_close(&SimCloseArgs {
-            root: dir.root(),
-            id: "20261214T000000Z-abcdef".to_owned(),
-            verdict: SimVerdict::Reverted,
-            observed_outcome: "none".to_owned(),
-            failure_hypothesis: Some("missing".to_owned()),
-        })
+        let missing = sim_mark_reverted(
+            Actor::Agent,
+            &SimMarkRevertedArgs {
+                root: dir.root(),
+                id: "20261214T000000Z-abcdef".to_owned(),
+                revert_summary: "none".to_owned(),
+            },
+        )
         .unwrap_err();
         assert_eq!(missing.code, ToolErrorCode::NotFound);
 

@@ -15,7 +15,10 @@ pub enum ToolCall {
     ListDir(ListDirArgs),
     ReadFile(ReadFileArgs),
     SimOpen(SimOpenArgs),
-    SimClose(SimCloseArgs),
+    SimMarkExecuted(SimMarkExecutedArgs),
+    SimKeep(SimKeepArgs),
+    SimRequestRevert(SimRequestRevertArgs),
+    SimMarkReverted(SimMarkRevertedArgs),
     SimGet(SimGetArgs),
     SimList(SimListArgs),
 }
@@ -34,7 +37,10 @@ pub enum ToolOutput {
     ListDir(ListDirOutput),
     ReadFile(ReadFileOutput),
     SimOpen(SimTicket),
-    SimClose(SimTicket),
+    SimMarkExecuted(SimTicket),
+    SimKeep(SimTicket),
+    SimRequestRevert(SimTicket),
+    SimMarkReverted(SimTicket),
     SimGet(SimTicket),
     SimList(SimListOutput),
 }
@@ -143,30 +149,15 @@ pub struct AppContext {
     pub home_dir: Option<String>,
 }
 
-/// Lifecycle state of a SIM ticket.
+/// Lifecycle state of a SIM ticket in the 3-role WoOT workflow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SimStatus {
     Open,
+    AwaitingVerification,
+    RevertRequested,
     Kept,
     Reverted,
-}
-
-/// Final outcome verdict assigned when closing a SIM ticket.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SimVerdict {
-    Kept,
-    Reverted,
-}
-
-impl From<SimVerdict> for SimStatus {
-    fn from(verdict: SimVerdict) -> Self {
-        match verdict {
-            SimVerdict::Kept => Self::Kept,
-            SimVerdict::Reverted => Self::Reverted,
-        }
-    }
 }
 
 /// Arguments for opening a new `.sim/<id>.md` ticket before an edit action.
@@ -180,14 +171,37 @@ pub struct SimOpenArgs {
     pub model: Option<String>,
 }
 
-/// Arguments for closing and archiving an open SIM ticket after an edit action.
+/// Arguments for marking an open SIM ticket as executed (`open -> awaiting_verification`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SimCloseArgs {
+pub struct SimMarkExecutedArgs {
     pub root: String,
     pub id: String,
-    pub verdict: SimVerdict,
+    pub execution_summary: String,
+}
+
+/// Arguments for verifying and keeping a SIM ticket (`awaiting_verification -> kept`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SimKeepArgs {
+    pub root: String,
+    pub id: String,
     pub observed_outcome: String,
-    pub failure_hypothesis: Option<String>,
+}
+
+/// Arguments for rejecting an executed SIM ticket and requesting revert (`awaiting_verification -> revert_requested`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SimRequestRevertArgs {
+    pub root: String,
+    pub id: String,
+    pub observed_outcome: String,
+    pub failure_hypothesis: String,
+}
+
+/// Arguments for confirming revert completion (`revert_requested -> reverted`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SimMarkRevertedArgs {
+    pub root: String,
+    pub id: String,
+    pub revert_summary: String,
 }
 
 /// Arguments for retrieving a single SIM ticket by ID.
@@ -219,12 +233,19 @@ pub struct SimTicket {
     pub root_cause: String,
     pub actor: Actor,
     pub model: Option<String>,
+    pub executed_by: Option<Actor>,
+    pub verified_by: Option<Actor>,
+    pub reverted_by: Option<Actor>,
     pub created_at: String,
+    pub executed_at: Option<String>,
+    pub revert_requested_at: Option<String>,
     pub closed_at: Option<String>,
     pub planned_edit: String,
     pub predicted_outcome: String,
+    pub execution_summary: Option<String>,
     pub observed_outcome: Option<String>,
     pub failure_hypothesis: Option<String>,
+    pub revert_summary: Option<String>,
 }
 
 /// Count of tickets sharing a root cause within `<root>/.sim/`.
@@ -376,40 +397,69 @@ mod tests {
         assert_eq!(open_json["call"]["tool"], "sim_open");
         assert_eq!(serde_json::from_value::<ToolRequest>(open_json).unwrap(), open_req);
 
-        let close_req = ToolRequest {
+        let exec_req = ToolRequest {
             actor: Actor::Agent,
-            call: ToolCall::SimClose(SimCloseArgs {
+            call: ToolCall::SimMarkExecuted(SimMarkExecutedArgs {
                 root: "/tmp/repo".to_owned(),
                 id: "20261214T214500Z-a1b2c3".to_owned(),
-                verdict: SimVerdict::Kept,
-                observed_outcome: "All 8 tests passed".to_owned(),
-                failure_hypothesis: None,
+                execution_summary: "Edited read_file slice bounds".to_owned(),
             }),
         };
-        let close_json = serde_json::to_value(&close_req).unwrap();
-        assert_eq!(close_json["call"]["tool"], "sim_close");
-        assert_eq!(close_json["call"]["args"]["verdict"], "kept");
-        assert_eq!(serde_json::from_value::<ToolRequest>(close_json).unwrap(), close_req);
-
-        let revert_req = ToolRequest {
-            actor: Actor::Agent,
-            call: ToolCall::SimClose(SimCloseArgs {
-                root: "/tmp/repo".to_owned(),
-                id: "20261214T214500Z-a1b2c3".to_owned(),
-                verdict: SimVerdict::Reverted,
-                observed_outcome: "Panicked in tachys".to_owned(),
-                failure_hypothesis: Some("Missing tachys ssr feature".to_owned()),
-            }),
-        };
-        let revert_json = serde_json::to_value(&revert_req).unwrap();
-        assert_eq!(revert_json["call"]["args"]["verdict"], "reverted");
+        let exec_json = serde_json::to_value(&exec_req).unwrap();
+        assert_eq!(exec_json["call"]["tool"], "sim_mark_executed");
         assert_eq!(
-            revert_json["call"]["args"]["failure_hypothesis"],
+            serde_json::from_value::<ToolRequest>(exec_json).unwrap(),
+            exec_req
+        );
+
+        let keep_req = ToolRequest {
+            actor: Actor::Agent,
+            call: ToolCall::SimKeep(SimKeepArgs {
+                root: "/tmp/repo".to_owned(),
+                id: "20261214T214500Z-a1b2c3".to_owned(),
+                observed_outcome: "All 8 tests passed".to_owned(),
+            }),
+        };
+        let keep_json = serde_json::to_value(&keep_req).unwrap();
+        assert_eq!(keep_json["call"]["tool"], "sim_keep");
+        assert_eq!(
+            serde_json::from_value::<ToolRequest>(keep_json).unwrap(),
+            keep_req
+        );
+
+        let req_revert = ToolRequest {
+            actor: Actor::Agent,
+            call: ToolCall::SimRequestRevert(SimRequestRevertArgs {
+                root: "/tmp/repo".to_owned(),
+                id: "20261214T214500Z-a1b2c3".to_owned(),
+                observed_outcome: "Panicked in tachys".to_owned(),
+                failure_hypothesis: "Missing tachys ssr feature".to_owned(),
+            }),
+        };
+        let req_revert_json = serde_json::to_value(&req_revert).unwrap();
+        assert_eq!(req_revert_json["call"]["tool"], "sim_request_revert");
+        assert_eq!(
+            req_revert_json["call"]["args"]["failure_hypothesis"],
             "Missing tachys ssr feature"
         );
         assert_eq!(
-            serde_json::from_value::<ToolRequest>(revert_json).unwrap(),
-            revert_req
+            serde_json::from_value::<ToolRequest>(req_revert_json).unwrap(),
+            req_revert
+        );
+
+        let mark_reverted = ToolRequest {
+            actor: Actor::Agent,
+            call: ToolCall::SimMarkReverted(SimMarkRevertedArgs {
+                root: "/tmp/repo".to_owned(),
+                id: "20261214T214500Z-a1b2c3".to_owned(),
+                revert_summary: "Restored app.rs to clean state".to_owned(),
+            }),
+        };
+        let mark_reverted_json = serde_json::to_value(&mark_reverted).unwrap();
+        assert_eq!(mark_reverted_json["call"]["tool"], "sim_mark_reverted");
+        assert_eq!(
+            serde_json::from_value::<ToolRequest>(mark_reverted_json).unwrap(),
+            mark_reverted
         );
 
         let get_req = ToolRequest {
@@ -447,12 +497,19 @@ mod tests {
             root_cause: "truncate_off_by_one".to_owned(),
             actor: Actor::Human,
             model: Some("local-7b".to_owned()),
+            executed_by: Some(Actor::Agent),
+            verified_by: Some(Actor::Agent),
+            reverted_by: None,
             created_at: "2026-12-14T21:45:00Z".to_owned(),
+            executed_at: Some("2026-12-14T21:45:30Z".to_owned()),
+            revert_requested_at: None,
             closed_at: Some("2026-12-14T21:46:00Z".to_owned()),
             planned_edit: "Fix bounds".to_owned(),
             predicted_outcome: "Passes tests".to_owned(),
+            execution_summary: Some("Updated slice indices".to_owned()),
             observed_outcome: Some("Passed".to_owned()),
             failure_hypothesis: None,
+            revert_summary: None,
         };
 
         let resp = ToolResponse {
