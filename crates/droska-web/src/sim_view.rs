@@ -1,7 +1,7 @@
 use droska_protocol::{
-    Actor, SimGetArgs, SimKeepArgs, SimListArgs, SimListOutput, SimMarkExecutedArgs,
-    SimMarkRevertedArgs, SimOpenArgs, SimRequestRevertArgs, SimStatus, SimTicket, ToolCall,
-    ToolOutput,
+    Actor, SimAction, SimGetArgs, SimKeepArgs, SimListArgs, SimListOutput, SimMarkExecutedArgs,
+    SimMarkRevertedArgs, SimOpenArgs, SimOutput, SimRequestRevertArgs, SimStatus, SimTicket,
+    SimToolCall,
 };
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -60,7 +60,7 @@ enum SimPaneMode {
     Empty,
     NewTicket,
     LoadingTicket(String),
-    Ticket(SimTicket),
+    Ticket(Box<SimTicket>),
     TicketError(String),
 }
 
@@ -72,7 +72,7 @@ pub fn SimView(
 ) -> impl IntoView {
     let sim_root_input = RwSignal::new(sim_root.get_untracked());
     let status_filter = RwSignal::new(None::<SimStatus>);
-    let root_cause_filter = RwSignal::new(None::<String>);
+    let subject_filter = RwSignal::new(None::<String>);
     let query_input = RwSignal::new(String::new());
 
     let list_state = RwSignal::new(SimListState::Loading);
@@ -81,8 +81,10 @@ pub fn SimView(
     let pane_mode = RwSignal::new(SimPaneMode::Empty);
     let ticket_req_id = RwSignal::new(0u64);
 
-    let new_root_cause = RwSignal::new(String::new());
-    let new_planned_edit = RwSignal::new(String::new());
+    let new_subject = RwSignal::new(String::new());
+    let new_rationale = RwSignal::new(String::new());
+    let new_tool_name = RwSignal::new(String::new());
+    let new_tool_args = RwSignal::new(String::new());
     let new_predicted_outcome = RwSignal::new(String::new());
     let new_custom_parents = RwSignal::new(String::new());
     let new_form_error = RwSignal::new(None::<String>);
@@ -101,7 +103,7 @@ pub fn SimView(
         list_state.set(SimListState::Loading);
 
         let status = status_filter.get_untracked();
-        let root_cause = root_cause_filter
+        let subject = subject_filter
             .get_untracked()
             .filter(|s| !s.trim().is_empty());
         let query = {
@@ -111,10 +113,10 @@ pub fn SimView(
         };
 
         spawn_local(async move {
-            let result = api::invoke_tool(ToolCall::SimList(SimListArgs {
+            let result = api::invoke_sim(SimAction::List(SimListArgs {
                 root: trimmed,
                 status,
-                root_cause,
+                subject,
                 actor: None,
                 query,
             }))
@@ -125,11 +127,11 @@ pub fn SimView(
             }
 
             match result {
-                Ok(ToolOutput::SimList(output)) => {
+                Ok(SimOutput::List(output)) => {
                     sim_root_input.set(output.root.clone());
                     list_state.set(SimListState::Loaded(output));
                 }
-                Ok(_) => list_state.set(SimListState::Error("unexpected tool response".to_owned())),
+                Ok(_) => list_state.set(SimListState::Error("unexpected SIM response".to_owned())),
                 Err(message) => list_state.set(SimListState::Error(message)),
             }
         });
@@ -147,17 +149,17 @@ pub fn SimView(
         pane_mode.set(SimPaneMode::LoadingTicket(id.clone()));
 
         spawn_local(async move {
-            let result = api::invoke_tool(ToolCall::SimGet(SimGetArgs { root, id })).await;
+            let result = api::invoke_sim(SimAction::Get(SimGetArgs { root, id })).await;
 
             if ticket_req_id.get_untracked() != req_id {
                 return;
             }
 
             match result {
-                Ok(ToolOutput::SimGet(ticket)) => pane_mode.set(SimPaneMode::Ticket(ticket)),
+                Ok(SimOutput::Get(ticket)) => pane_mode.set(SimPaneMode::Ticket(Box::new(ticket))),
                 Ok(_) => {
                     pane_mode.set(SimPaneMode::TicketError(
-                        "unexpected tool response".to_owned(),
+                        "unexpected SIM response".to_owned(),
                     ));
                 }
                 Err(message) => pane_mode.set(SimPaneMode::TicketError(message)),
@@ -207,9 +209,31 @@ pub fn SimView(
         }
 
         let root = sim_root.get_untracked();
-        let root_cause = new_root_cause.get_untracked();
-        let planned_edit = new_planned_edit.get_untracked();
+        let subject = new_subject.get_untracked();
+        let rationale = new_rationale.get_untracked();
         let predicted_outcome = new_predicted_outcome.get_untracked();
+        let tool_name = new_tool_name.get_untracked().trim().to_owned();
+        let tool_call = if tool_name.is_empty() {
+            None
+        } else {
+            let raw_args = new_tool_args.get_untracked();
+            let trimmed_args = raw_args.trim();
+            let args = if trimmed_args.is_empty() {
+                serde_json::json!({})
+            } else {
+                match serde_json::from_str::<serde_json::Value>(trimmed_args) {
+                    Ok(val) => val,
+                    Err(err) => {
+                        new_form_error.set(Some(format!("Invalid tool arguments JSON: {err}")));
+                        return;
+                    }
+                }
+            };
+            Some(SimToolCall {
+                tool: tool_name,
+                args,
+            })
+        };
         let raw_parents = new_custom_parents.get_untracked();
         let parents = if raw_parents.trim().is_empty() {
             None
@@ -228,10 +252,11 @@ pub fn SimView(
         new_submitting.set(true);
 
         spawn_local(async move {
-            let result = api::invoke_tool(ToolCall::SimOpen(SimOpenArgs {
+            let result = api::invoke_sim(SimAction::Open(SimOpenArgs {
                 root: root.clone(),
-                root_cause,
-                planned_edit,
+                subject,
+                rationale,
+                tool_call,
                 predicted_outcome,
                 parents,
                 model: None,
@@ -241,15 +266,17 @@ pub fn SimView(
             new_submitting.set(false);
 
             match result {
-                Ok(ToolOutput::SimOpen(ticket)) => {
-                    new_root_cause.set(String::new());
-                    new_planned_edit.set(String::new());
+                Ok(SimOutput::Open(ticket)) => {
+                    new_subject.set(String::new());
+                    new_rationale.set(String::new());
+                    new_tool_name.set(String::new());
+                    new_tool_args.set(String::new());
                     new_predicted_outcome.set(String::new());
                     new_custom_parents.set(String::new());
-                    pane_mode.set(SimPaneMode::Ticket(ticket));
+                    pane_mode.set(SimPaneMode::Ticket(Box::new(ticket)));
                     load_list(root);
                 }
-                Ok(_) => new_form_error.set(Some("unexpected tool response".to_owned())),
+                Ok(_) => new_form_error.set(Some("unexpected SIM response".to_owned())),
                 Err(message) => new_form_error.set(Some(message)),
             }
         });
@@ -347,35 +374,35 @@ pub fn SimView(
                     </div>
 
                     {move || match list_state.get() {
-                        SimListState::Loaded(out) if !out.root_causes.is_empty() => {
+                        SimListState::Loaded(out) if !out.subjects.is_empty() => {
                             let chips = out
-                                .root_causes
+                                .subjects
                                 .into_iter()
                                 .map(|item| {
-                                    let cause = item.root_cause;
-                                    let cause_cmp = cause.clone();
-                                    let cause_click = cause.clone();
-                                    let label = format!("{cause} ({})", item.count);
+                                    let subj = item.subject;
+                                    let subj_cmp = subj.clone();
+                                    let subj_click = subj.clone();
+                                    let label = format!("{subj} ({})", item.count);
                                     view! {
                                         <button
                                             type="button"
                                             class=move || {
-                                                if root_cause_filter.get().as_deref() == Some(cause_cmp.as_str()) {
+                                                if subject_filter.get().as_deref() == Some(subj_cmp.as_str()) {
                                                     "cause-chip active"
                                                 } else {
                                                     "cause-chip"
                                                 }
                                             }
-                                            title=cause.clone()
+                                            title=subj.clone()
                                             on:click=move |_| {
-                                                let next = if root_cause_filter.get_untracked().as_deref()
-                                                    == Some(cause_click.as_str())
+                                                let next = if subject_filter.get_untracked().as_deref()
+                                                    == Some(subj_click.as_str())
                                                 {
                                                     None
                                                 } else {
-                                                    Some(cause_click.clone())
+                                                    Some(subj_click.clone())
                                                 };
-                                                root_cause_filter.set(next);
+                                                subject_filter.set(next);
                                                 load_list(sim_root.get_untracked());
                                             }
                                         >
@@ -440,7 +467,7 @@ pub fn SimView(
                                             Some(model) => format!("{} · {actor_text} ({model})", ticket.id),
                                             None => format!("{} · {actor_text}", ticket.id),
                                         };
-                                        let root_cause_title = ticket.root_cause.clone();
+                                        let subject_title = ticket.subject.clone();
 
                                         view! {
                                             <button
@@ -456,8 +483,8 @@ pub fn SimView(
                                             >
                                                 <div class="ticket-row-top">
                                                     <span class=status_cls>{status_text}</span>
-                                                    <span class="ticket-cause" title=root_cause_title>
-                                                        {ticket.root_cause}
+                                                    <span class="ticket-cause" title=subject_title>
+                                                        {ticket.subject}
                                                     </span>
                                                     {ticket.is_tip.then(|| view! {
                                                         <span class="tip-badge">"tip"</span>
@@ -521,11 +548,11 @@ pub fn SimView(
                         } else {
                             format!("Auto-link current tips: {}", current_tips.join(", "))
                         };
-                        let cause_options = match list_state.get() {
+                        let subject_options = match list_state.get() {
                             SimListState::Loaded(out) => out
-                                .root_causes
+                                .subjects
                                 .into_iter()
-                                .map(|c| view! { <option value=c.root_cause /> })
+                                .map(|c| view! { <option value=c.subject /> })
                                 .collect_view(),
                             _ => Vec::new().collect_view(),
                         };
@@ -548,16 +575,16 @@ pub fn SimView(
                                 <div class="sim-lineage-hint">{tips_summary}</div>
 
                                 <label class="sim-field">
-                                    <span class="sim-field-label">"Root Cause"</span>
+                                    <span class="sim-field-label">"Subject"</span>
                                     <input
                                         type="text"
                                         class="path-input"
-                                        list="sim-root-causes"
-                                        placeholder="e.g. truncate_off_by_one"
-                                        prop:value=move || new_root_cause.get()
-                                        on:input=move |ev| new_root_cause.set(event_target_value(&ev))
+                                        list="sim-subjects"
+                                        placeholder="e.g. Add an empty AGENTS.md file"
+                                        prop:value=move || new_subject.get()
+                                        on:input=move |ev| new_subject.set(event_target_value(&ev))
                                     />
-                                    <datalist id="sim-root-causes">{cause_options}</datalist>
+                                    <datalist id="sim-subjects">{subject_options}</datalist>
                                 </label>
 
                                 <label class="sim-field">
@@ -573,13 +600,37 @@ pub fn SimView(
                                 </label>
 
                                 <label class="sim-field">
-                                    <span class="sim-field-label">"Planned Edit & Rationale"</span>
+                                    <span class="sim-field-label">"Rationale"</span>
                                     <textarea
                                         class="sim-textarea"
-                                        rows="5"
-                                        placeholder="What change do you plan to make, and why?"
-                                        prop:value=move || new_planned_edit.get()
-                                        on:input=move |ev| new_planned_edit.set(event_target_value(&ev))
+                                        rows="4"
+                                        placeholder="Why is this change needed?"
+                                        prop:value=move || new_rationale.get()
+                                        on:input=move |ev| new_rationale.set(event_target_value(&ev))
+                                    ></textarea>
+                                </label>
+
+                                <label class="sim-field">
+                                    <span class="sim-field-label">"Tool (optional)"</span>
+                                    <input
+                                        type="text"
+                                        class="path-input"
+                                        placeholder="e.g. touch_file"
+                                        spellcheck="false"
+                                        prop:value=move || new_tool_name.get()
+                                        on:input=move |ev| new_tool_name.set(event_target_value(&ev))
+                                    />
+                                </label>
+
+                                <label class="sim-field">
+                                    <span class="sim-field-label">"Tool Arguments JSON (optional)"</span>
+                                    <textarea
+                                        class="sim-textarea"
+                                        rows="3"
+                                        placeholder=r#"{"path": "AGENTS.md"}"#
+                                        spellcheck="false"
+                                        prop:value=move || new_tool_args.get()
+                                        on:input=move |ev| new_tool_args.set(event_target_value(&ev))
                                     ></textarea>
                                 </label>
 
@@ -672,13 +723,14 @@ pub fn SimView(
                             _ => None,
                         };
                         let model = ticket.model.clone();
+                        let tool_call = ticket.tool_call.clone();
                         let execution_summary = ticket.execution_summary.clone();
                         let observed = ticket.observed_outcome.clone();
                         let failure_hypothesis = ticket.failure_hypothesis.clone();
                         let revert_summary = ticket.revert_summary.clone();
                         let woot_prompt = woot_handoff_hint(status);
 
-                        let run_transition = move |call: ToolCall| {
+                        let run_transition = move |action: SimAction| {
                             if fields.submitting.get_untracked() {
                                 return;
                             }
@@ -687,23 +739,23 @@ pub fn SimView(
                             fields.submitting.set(true);
 
                             spawn_local(async move {
-                                let result = api::invoke_tool(call).await;
+                                let result = api::invoke_sim(action).await;
                                 fields.submitting.set(false);
 
                                 match result {
                                     Ok(
-                                        ToolOutput::SimMarkExecuted(updated)
-                                        | ToolOutput::SimKeep(updated)
-                                        | ToolOutput::SimRequestRevert(updated)
-                                        | ToolOutput::SimMarkReverted(updated),
+                                        SimOutput::MarkExecuted(updated)
+                                        | SimOutput::Keep(updated)
+                                        | SimOutput::RequestRevert(updated)
+                                        | SimOutput::MarkReverted(updated),
                                     ) => {
                                         fields.reset();
-                                        pane_mode.set(SimPaneMode::Ticket(updated));
+                                        pane_mode.set(SimPaneMode::Ticket(Box::new(updated)));
                                         load_list(root);
                                     }
                                     Ok(_) => fields
                                         .error
-                                        .set(Some("unexpected tool response".to_owned())),
+                                        .set(Some("unexpected SIM response".to_owned())),
                                     Err(message) => fields.error.set(Some(message)),
                                 }
                             });
@@ -711,7 +763,7 @@ pub fn SimView(
 
                         let on_exec_submit = move |ev: leptos::ev::SubmitEvent| {
                             ev.prevent_default();
-                            run_transition(ToolCall::SimMarkExecuted(SimMarkExecutedArgs {
+                            run_transition(SimAction::MarkExecuted(SimMarkExecutedArgs {
                                 root: sim_root.get_untracked(),
                                 id: ticket_id_exec.clone(),
                                 execution_summary: fields.exec_summary.get_untracked(),
@@ -725,14 +777,14 @@ pub fn SimView(
                             let observed_outcome = fields.verify_observed.get_untracked();
                             match fields.verify_decision.get_untracked() {
                                 VerifyDecision::Keep => {
-                                    run_transition(ToolCall::SimKeep(SimKeepArgs {
+                                    run_transition(SimAction::Keep(SimKeepArgs {
                                         root,
                                         id,
                                         observed_outcome,
                                     }));
                                 }
                                 VerifyDecision::RequestRevert => {
-                                    run_transition(ToolCall::SimRequestRevert(
+                                    run_transition(SimAction::RequestRevert(
                                         SimRequestRevertArgs {
                                             root,
                                             id,
@@ -748,7 +800,7 @@ pub fn SimView(
 
                         let on_revert_submit = move |ev: leptos::ev::SubmitEvent| {
                             ev.prevent_default();
-                            run_transition(ToolCall::SimMarkReverted(SimMarkRevertedArgs {
+                            run_transition(SimAction::MarkReverted(SimMarkRevertedArgs {
                                 root: sim_root.get_untracked(),
                                 id: ticket_id_revert.clone(),
                                 revert_summary: fields.revert_summary.get_untracked(),
@@ -836,14 +888,24 @@ pub fn SimView(
                                 })}
 
                                 <section class="sim-section">
-                                    <h3 class="sim-section-title">"Root Cause"</h3>
-                                    <div class="sim-cause-value">{ticket.root_cause}</div>
+                                    <h3 class="sim-section-title">"Subject"</h3>
+                                    <div class="sim-cause-value">{ticket.subject}</div>
                                 </section>
 
                                 <section class="sim-section">
-                                    <h3 class="sim-section-title">"Planned Edit & Rationale"</h3>
-                                    <pre class="sim-prose">{ticket.planned_edit}</pre>
+                                    <h3 class="sim-section-title">"Rationale"</h3>
+                                    <pre class="sim-prose">{ticket.rationale}</pre>
                                 </section>
+
+                                {tool_call.map(|tc| {
+                                    let body = serde_json::to_string_pretty(&tc).unwrap_or(tc.tool);
+                                    view! {
+                                        <section class="sim-section">
+                                            <h3 class="sim-section-title">"Tool Call"</h3>
+                                            <pre class="sim-prose">{body}</pre>
+                                        </section>
+                                    }
+                                })}
 
                                 <section class="sim-section">
                                     <h3 class="sim-section-title">"Predicted Outcome"</h3>

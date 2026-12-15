@@ -1,0 +1,1377 @@
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+use droska_infer::generate::{SamplingConfig, generate};
+use droska_infer::model::Qwen4Model;
+use droska_infer::tokenizer::{
+    ChatMessage, ParsedAssistantResponse, Qwen4Tokenizer, ReasoningEffort,
+};
+use droska_infer::{DEFAULT_MODEL_REPO, resolve_hf_snapshot};
+use droska_protocol::{
+    BashArgs, BashOutput, Role, SimAction, SimGetArgs, SimListArgs, SimMarkExecutedArgs,
+    SimMarkRevertedArgs, SimOutput, SimStatus, SimTicket, ToolBackendKind, ToolCall, ToolError,
+    ToolErrorCode, ToolOutput,
+};
+use droska_tools::{DEFAULT_BASH_TIMEOUT_MS, ToolRegistry, WizardExecutor, WizardToolRequest, sim};
+
+use crate::error::AgentError;
+
+const DEFAULT_TOP_K: usize = 20;
+const DEFAULT_TOP_P: f32 = 0.95;
+
+pub const WOOT_SYSTEM_PROMPT: &str = "\
+You are executing a single edit action as an atomic tool. \
+You have access to ONLY one tool: `bash`. \
+You may make strictly ONE `bash` call total — do not inspect files first and edit later; \
+perform the entire requested action in that single `bash` call.";
+
+/// Configuration for running one WoOT SIM ticket cycle.
+#[derive(Debug, Clone)]
+pub struct WootConfig {
+    pub root: PathBuf,
+    pub ticket_id: Option<String>,
+    pub model_dir: Option<PathBuf>,
+    pub reasoning_effort: ReasoningEffort,
+    pub max_tokens: usize,
+    pub temperature: f32,
+}
+
+/// Result produced after handling one `open` or `revert_requested` SIM ticket.
+#[derive(Debug, Clone)]
+pub enum WootOutcome {
+    Executed {
+        ticket: SimTicket,
+        bash_command: String,
+        bash_exit_code: i32,
+        diff_stat: String,
+    },
+    Reverted {
+        ticket: SimTicket,
+        revert_summary: String,
+    },
+}
+
+/// Abstract single-turn model backend for driving the WoOT tool call.
+pub trait WootBackend {
+    fn generate_bash_call(
+        &mut self,
+        system_prompt: &str,
+        user_prompt: &str,
+        tools: &[serde_json::Value],
+        on_chunk: &mut dyn FnMut(&str),
+    ) -> Result<ParsedAssistantResponse, AgentError>;
+}
+
+/// Local Qwen4 backend for [`WootBackend`].
+pub struct Qwen4WootBackend<'a> {
+    model: &'a Qwen4Model,
+    tokenizer: &'a Qwen4Tokenizer,
+    effort: ReasoningEffort,
+    max_tokens: usize,
+    sampling: SamplingConfig,
+}
+
+impl<'a> Qwen4WootBackend<'a> {
+    pub fn new(
+        model: &'a Qwen4Model,
+        tokenizer: &'a Qwen4Tokenizer,
+        effort: ReasoningEffort,
+        max_tokens: usize,
+        temperature: f32,
+    ) -> Self {
+        let sampling = if temperature <= 0.0 {
+            SamplingConfig::greedy()
+        } else {
+            SamplingConfig {
+                temperature,
+                top_k: DEFAULT_TOP_K,
+                top_p: DEFAULT_TOP_P,
+                seed: None,
+            }
+        };
+        Self {
+            model,
+            tokenizer,
+            effort,
+            max_tokens,
+            sampling,
+        }
+    }
+}
+
+impl WootBackend for Qwen4WootBackend<'_> {
+    fn generate_bash_call(
+        &mut self,
+        system_prompt: &str,
+        user_prompt: &str,
+        tools: &[serde_json::Value],
+        on_chunk: &mut dyn FnMut(&str),
+    ) -> Result<ParsedAssistantResponse, AgentError> {
+        let msgs = [
+            ChatMessage::system(system_prompt),
+            ChatMessage::user(user_prompt),
+        ];
+        let prompt_ids = self
+            .tokenizer
+            .encode_chat(&msgs, tools, true, self.effort, true)?;
+        let mut cache = self.model.new_cache();
+        let stats = generate(
+            self.model,
+            self.tokenizer,
+            &mut cache,
+            &prompt_ids,
+            self.max_tokens,
+            &self.sampling,
+            on_chunk,
+        )?;
+        Ok(self
+            .tokenizer
+            .parse_generated_turn(&stats.generated_ids, self.effort)?)
+    }
+}
+
+/// Build the sole `bash` JSON schema exposed to the WoOT model.
+pub fn woot_bash_tool_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": "bash",
+            "description": "Execute a single bash command in the workspace to perform the requested edit action.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {
+                        "type": "string",
+                        "description": "The bash command to execute."
+                    }
+                },
+                "required": ["command"]
+            }
+        }
+    })
+}
+
+/// Build the action-only user prompt, keeping WoOT blind to SIM metadata/history.
+pub fn build_woot_user_prompt(root: &str, planned_edit: &str) -> String {
+    format!("Working directory: {root}\n\nAction:\n{planned_edit}")
+}
+
+/// Build the prompt sent to a Wizard-backed tool executor (hiding SIM subject/rationale/outcome).
+pub fn build_wizard_tool_user_prompt(root: &str, req: &WizardToolRequest<'_>) -> String {
+    let args_json = serde_json::to_string_pretty(req.args).unwrap_or_else(|_| req.args.to_string());
+    let mode_note = if req.descriptor.is_read_only() {
+        "Mode: read-only (do NOT modify, create, or delete files)\n\n"
+    } else {
+        ""
+    };
+    format!(
+        "Working directory: {root}\n\
+         Tool: {}\n\
+         Description: {}\n\
+         {mode_note}Instructions:\n{}\n\n\
+         Arguments (JSON):\n{args_json}",
+        req.descriptor.name, req.descriptor.description, req.instructions
+    )
+}
+
+fn agent_err_to_tool_err(err: AgentError) -> ToolError {
+    match err {
+        AgentError::Tool(tool_err) => tool_err,
+        AgentError::InvalidArgs(message) | AgentError::ContractViolation(message) => ToolError {
+            code: ToolErrorCode::InvalidInput,
+            message,
+        },
+        other => ToolError {
+            code: ToolErrorCode::IoError,
+            message: other.to_string(),
+        },
+    }
+}
+
+fn generate_single_bash_command(
+    system_prompt: &str,
+    user_prompt: &str,
+    backend: &mut dyn WootBackend,
+    on_chunk: &mut dyn FnMut(&str),
+) -> Result<String, AgentError> {
+    let tools = [woot_bash_tool_schema()];
+    let turn0 = backend.generate_bash_call(system_prompt, user_prompt, &tools, on_chunk)?;
+
+    if turn0.tool_calls.len() != 1 {
+        return Err(AgentError::ContractViolation(format!(
+            "WoOT must emit strictly 1 bash call on Turn 0, got {}",
+            turn0.tool_calls.len()
+        )));
+    }
+    let call = &turn0.tool_calls[0];
+    if call.name != "bash" {
+        return Err(AgentError::ContractViolation(format!(
+            "WoOT called unsupported tool '{}'; only 'bash' is permitted",
+            call.name
+        )));
+    }
+    let command = call
+        .arguments
+        .get("command")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            AgentError::ContractViolation("bash tool call missing non-empty 'command'".to_owned())
+        })?
+        .to_owned();
+    Ok(command)
+}
+
+/// Execute a registered Wizard-backed tool via a single `bash` call, enforcing allowed_tools.
+pub fn execute_wizard_tool_with_backend(
+    root: &Path,
+    req: &WizardToolRequest<'_>,
+    backend: &mut dyn WootBackend,
+    on_chunk: &mut dyn FnMut(&str),
+) -> Result<serde_json::Value, ToolError> {
+    if !req.descriptor.allowed_tools.iter().any(|t| t == "bash") {
+        return Err(ToolError {
+            code: ToolErrorCode::PermissionDenied,
+            message: format!(
+                "wizard tool '{}' is not permitted to invoke 'bash'",
+                req.descriptor.name
+            ),
+        });
+    }
+
+    let root_str = root.to_string_lossy().into_owned();
+    let user_prompt = build_wizard_tool_user_prompt(&root_str, req);
+    let command =
+        generate_single_bash_command(WOOT_SYSTEM_PROMPT, &user_prompt, backend, on_chunk)
+            .map_err(agent_err_to_tool_err)?;
+
+    let bash_out = match droska_tools::invoke(
+        Role::WootWizard,
+        &ToolCall::Bash(BashArgs {
+            command,
+            cwd: root_str,
+            timeout_ms: DEFAULT_BASH_TIMEOUT_MS,
+        }),
+    )? {
+        ToolOutput::Bash(out) => out,
+        other => unreachable!("unexpected Bash output: {other:?}"),
+    };
+
+    serde_json::to_value(bash_out).map_err(|err| ToolError {
+        code: ToolErrorCode::IoError,
+        message: format!("failed to serialize wizard bash output: {err}"),
+    })
+}
+
+/// Lazy-loaded local Qwen4 executor implementing [`WizardExecutor`] for Wizard-backed tools.
+pub struct Qwen4WizardExecutor {
+    root: PathBuf,
+    model_dir: Option<PathBuf>,
+    reasoning_effort: ReasoningEffort,
+    max_tokens: usize,
+    temperature: f32,
+    init_lock: Mutex<()>,
+    loaded: OnceLock<(Qwen4Tokenizer, Qwen4Model)>,
+}
+
+impl Qwen4WizardExecutor {
+    pub fn new(
+        root: PathBuf,
+        model_dir: Option<PathBuf>,
+        reasoning_effort: ReasoningEffort,
+        max_tokens: usize,
+        temperature: f32,
+    ) -> Self {
+        Self {
+            root,
+            model_dir,
+            reasoning_effort,
+            max_tokens,
+            temperature,
+            init_lock: Mutex::new(()),
+            loaded: OnceLock::new(),
+        }
+    }
+
+    fn load_model(&self) -> Result<&(Qwen4Tokenizer, Qwen4Model), ToolError> {
+        if let Some(pair) = self.loaded.get() {
+            return Ok(pair);
+        }
+        let _guard = self.init_lock.lock().map_err(|_| ToolError {
+            code: ToolErrorCode::IoError,
+            message: "wizard model init lock poisoned".to_owned(),
+        })?;
+        if let Some(pair) = self.loaded.get() {
+            return Ok(pair);
+        }
+        let resolved_dir = match &self.model_dir {
+            Some(dir) => dir.clone(),
+            None => resolve_hf_snapshot(DEFAULT_MODEL_REPO)
+                .map_err(|err| agent_err_to_tool_err(err.into()))?,
+        };
+        let tokenizer =
+            Qwen4Tokenizer::load(&resolved_dir).map_err(|err| agent_err_to_tool_err(err.into()))?;
+        let model =
+            Qwen4Model::load(&resolved_dir).map_err(|err| agent_err_to_tool_err(err.into()))?;
+        let _ = self.loaded.set((tokenizer, model));
+        Ok(self
+            .loaded
+            .get()
+            .expect("Qwen4 wizard model must be initialized"))
+    }
+}
+
+impl WizardExecutor for Qwen4WizardExecutor {
+    fn execute_wizard_tool(
+        &self,
+        req: &WizardToolRequest<'_>,
+    ) -> Result<serde_json::Value, ToolError> {
+        let (tokenizer, model) = self.load_model()?;
+        let mut backend = Qwen4WootBackend::new(
+            model,
+            tokenizer,
+            self.reasoning_effort,
+            self.max_tokens,
+            self.temperature,
+        );
+        execute_wizard_tool_with_backend(&self.root, req, &mut backend, &mut |_| {})
+    }
+}
+
+fn max_backtick_run(text: &str) -> usize {
+    let mut max_run = 0usize;
+    let mut run = 0usize;
+    for b in text.bytes() {
+        if b == b'`' {
+            run += 1;
+            if run > max_run {
+                max_run = run;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    max_run
+}
+
+fn fenced_block(lang: &str, content: &str) -> String {
+    let fence_len = max_backtick_run(content).max(2) + 1;
+    let fence = "`".repeat(fence_len);
+    let trailing_nl = if content.ends_with('\n') { "" } else { "\n" };
+    format!("{fence}{lang}\n{content}{trailing_nl}{fence}")
+}
+
+/// Format raw bash execution output and git diff stat as markdown for the Reviewer.
+pub fn format_execution_summary(command: &str, bash_out: &BashOutput, diff_stat: &str) -> String {
+    let flags = match (bash_out.timed_out, bash_out.truncated) {
+        (false, false) => "",
+        (true, false) => " (timed out)",
+        (false, true) => " (output truncated)",
+        (true, true) => " (timed out, output truncated)",
+    };
+
+    let command_sec = format!("### Command\n\n{}", fenced_block("bash", command));
+    let exit_sec = format!("### Exit Code\n\n`{}`{flags}", bash_out.exit_code);
+    let diff_sec = if diff_stat.trim().is_empty() {
+        "### Git Diff Stat\n\n_(no file changes)_".to_owned()
+    } else {
+        format!("### Git Diff Stat\n\n{}", fenced_block("text", diff_stat))
+    };
+    let stdout_sec = if bash_out.stdout.is_empty() {
+        "### Stdout\n\n_(empty)_".to_owned()
+    } else {
+        format!("### Stdout\n\n{}", fenced_block("text", &bash_out.stdout))
+    };
+    let stderr_sec = if bash_out.stderr.is_empty() {
+        "### Stderr\n\n_(empty)_".to_owned()
+    } else {
+        format!("### Stderr\n\n{}", fenced_block("text", &bash_out.stderr))
+    };
+
+    [command_sec, exit_sec, diff_sec, stdout_sec, stderr_sec].join("\n\n")
+}
+
+/// Format a native Rust SIM tool invocation and git diff stat as markdown for the Reviewer.
+pub fn format_rust_tool_execution_summary(
+    tool_name: &str,
+    args: &serde_json::Value,
+    output: &serde_json::Value,
+    diff_stat: &str,
+) -> String {
+    let args_json = serde_json::to_string_pretty(args).unwrap_or_else(|_| args.to_string());
+    let out_json = serde_json::to_string_pretty(output).unwrap_or_else(|_| output.to_string());
+    let diff_sec = if diff_stat.trim().is_empty() {
+        "### Git Diff Stat\n\n_(no file changes)_".to_owned()
+    } else {
+        format!("### Git Diff Stat\n\n{}", fenced_block("text", diff_stat))
+    };
+
+    [
+        format!("### Tool\n\n`{tool_name}`"),
+        format!("### Arguments\n\n{}", fenced_block("json", &args_json)),
+        diff_sec,
+        format!("### Output\n\n{}", fenced_block("json", &out_json)),
+    ]
+    .join("\n\n")
+}
+
+fn select_ticket(root: &str, ticket_id: Option<&str>) -> Result<SimTicket, AgentError> {
+    if let Some(id) = ticket_id {
+        match sim::dispatch(
+            Role::WootWizard,
+            &SimAction::Get(SimGetArgs {
+                root: root.to_owned(),
+                id: id.to_owned(),
+            }),
+        )? {
+            SimOutput::Get(t) => return Ok(t),
+            other => unreachable!("unexpected Get output: {other:?}"),
+        }
+    }
+
+    for status in [SimStatus::RevertRequested, SimStatus::Open] {
+        match sim::dispatch(
+            Role::WootWizard,
+            &SimAction::List(SimListArgs {
+                root: root.to_owned(),
+                status: Some(status),
+                subject: None,
+                actor: None,
+                query: None,
+            }),
+        )? {
+            SimOutput::List(out) => {
+                if let Some(ticket) = out.tickets.into_iter().next() {
+                    return Ok(ticket);
+                }
+            }
+            other => unreachable!("unexpected List output: {other:?}"),
+        }
+    }
+
+    Err(AgentError::InvalidArgs(
+        "no open or revert_requested SIM tickets found".to_owned(),
+    ))
+}
+
+fn require_clean_before_action(repo_root: &Path) -> Result<(), AgentError> {
+    let dirty = sim::worktree_status(repo_root)?;
+    if !dirty.is_empty() {
+        return Err(AgentError::ContractViolation(format!(
+            "working tree is dirty before executing SIM action:\n{dirty}"
+        )));
+    }
+    Ok(())
+}
+
+fn commit_and_mark_executed(
+    repo_root: &Path,
+    root_str: &str,
+    ticket: &SimTicket,
+    summary_builder: impl FnOnce(&str) -> String,
+) -> Result<(SimTicket, String), AgentError> {
+    let action = sim::commit_action(repo_root, &ticket.id)?;
+    let execution_summary = summary_builder(&action.diff_stat);
+    let updated = match sim::dispatch(
+        Role::WootWizard,
+        &SimAction::MarkExecuted(SimMarkExecutedArgs {
+            root: root_str.to_owned(),
+            id: ticket.id.clone(),
+            execution_summary,
+        }),
+    )? {
+        SimOutput::MarkExecuted(t) => t,
+        other => unreachable!("unexpected MarkExecuted output: {other:?}"),
+    };
+    Ok((updated, action.diff_stat))
+}
+
+pub(crate) fn compute_revert_summary(repo_root: &Path, ticket_id: &str) -> Result<String, AgentError> {
+    let diff = sim::action_diff(repo_root, ticket_id)?;
+    if diff.revert_diff_stat.trim().is_empty() {
+        Ok(format!(
+            "Removed action commit {} (no file changes)",
+            diff.action_commit
+        ))
+    } else {
+        Ok(diff.revert_diff_stat)
+    }
+}
+
+pub(crate) fn finalize_revert(
+    repo_root: &Path,
+    root_str: &str,
+    ticket_id: &str,
+) -> Result<(SimTicket, String), AgentError> {
+    let revert_summary = compute_revert_summary(repo_root, ticket_id)?;
+    let updated = match sim::dispatch(
+        Role::WootWizard,
+        &SimAction::MarkReverted(SimMarkRevertedArgs {
+            root: root_str.to_owned(),
+            id: ticket_id.to_owned(),
+            revert_summary: revert_summary.clone(),
+        }),
+    )? {
+        SimOutput::MarkReverted(t) => t,
+        other => unreachable!("unexpected MarkReverted output: {other:?}"),
+    };
+    Ok((updated, revert_summary))
+}
+
+fn handle_revert(
+    repo_root: &Path,
+    root_str: &str,
+    ticket: &SimTicket,
+) -> Result<WootOutcome, AgentError> {
+    let (updated, revert_summary) = finalize_revert(repo_root, root_str, &ticket.id)?;
+    Ok(WootOutcome::Reverted {
+        ticket: updated,
+        revert_summary,
+    })
+}
+
+fn execute_bash_prompt_and_mark_executed(
+    repo_root: &Path,
+    root_str: &str,
+    ticket: &SimTicket,
+    user_prompt: &str,
+    backend: &mut dyn WootBackend,
+    on_chunk: &mut dyn FnMut(&str),
+) -> Result<WootOutcome, AgentError> {
+    require_clean_before_action(repo_root)?;
+    let command =
+        generate_single_bash_command(WOOT_SYSTEM_PROMPT, user_prompt, backend, on_chunk)?;
+
+    let bash_out = match droska_tools::invoke(
+        Role::WootWizard,
+        &ToolCall::Bash(BashArgs {
+            command: command.clone(),
+            cwd: root_str.to_owned(),
+            timeout_ms: DEFAULT_BASH_TIMEOUT_MS,
+        }),
+    )? {
+        ToolOutput::Bash(out) => out,
+        other => unreachable!("unexpected Bash output: {other:?}"),
+    };
+
+    let (updated, stat) = commit_and_mark_executed(repo_root, root_str, ticket, |diff_stat| {
+        format_execution_summary(&command, &bash_out, diff_stat)
+    })?;
+
+    Ok(WootOutcome::Executed {
+        ticket: updated,
+        bash_command: command,
+        bash_exit_code: bash_out.exit_code,
+        diff_stat: stat,
+    })
+}
+
+fn handle_open(
+    repo_root: &Path,
+    root_str: &str,
+    ticket: &SimTicket,
+    backend: &mut dyn WootBackend,
+    on_chunk: &mut dyn FnMut(&str),
+) -> Result<WootOutcome, AgentError> {
+    let Some(sim_tc) = &ticket.tool_call else {
+        let user_prompt = build_woot_user_prompt(root_str, &ticket.rationale);
+        return execute_bash_prompt_and_mark_executed(
+            repo_root,
+            root_str,
+            ticket,
+            &user_prompt,
+            backend,
+            on_chunk,
+        );
+    };
+
+    let registry = ToolRegistry::with_builtin_tools(None);
+    let desc = registry.descriptor(&sim_tc.tool).ok_or_else(|| {
+        AgentError::Tool(ToolError {
+            code: ToolErrorCode::NotFound,
+            message: format!("unknown SIM tool_call tool: {}", sim_tc.tool),
+        })
+    })?;
+    if !registry.is_allowed(Role::WootWizard, &sim_tc.tool) {
+        return Err(AgentError::Tool(ToolError {
+            code: ToolErrorCode::PermissionDenied,
+            message: format!(
+                "role WootWizard is not permitted to invoke '{}'",
+                sim_tc.tool
+            ),
+        }));
+    }
+
+    match desc.backend {
+        ToolBackendKind::Wizard => {
+            let spec = registry
+                .wizard_spec(&sim_tc.tool)
+                .expect("wizard tool must have spec");
+            if !desc.allowed_tools.iter().any(|t| t == "bash") {
+                return Err(AgentError::Tool(ToolError {
+                    code: ToolErrorCode::PermissionDenied,
+                    message: format!(
+                        "wizard tool '{}' is not permitted to invoke 'bash'",
+                        desc.name
+                    ),
+                }));
+            }
+            let req = WizardToolRequest {
+                descriptor: desc,
+                instructions: &spec.instructions,
+                args: &sim_tc.args,
+                role: Role::WootWizard,
+            };
+            let user_prompt = build_wizard_tool_user_prompt(root_str, &req);
+            execute_bash_prompt_and_mark_executed(
+                repo_root,
+                root_str,
+                ticket,
+                &user_prompt,
+                backend,
+                on_chunk,
+            )
+        }
+        ToolBackendKind::Rust => {
+            require_clean_before_action(repo_root)?;
+            let output =
+                registry.invoke_json(Role::WootWizard, &sim_tc.tool, sim_tc.args.clone())?;
+
+            let exit_code = output
+                .get("exit_code")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0) as i32;
+            let bash_command = sim_tc
+                .args
+                .get("command")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("tool:{}", sim_tc.tool));
+
+            let (updated, stat) =
+                commit_and_mark_executed(repo_root, root_str, ticket, |diff_stat| {
+                    format_rust_tool_execution_summary(
+                        &sim_tc.tool,
+                        &sim_tc.args,
+                        &output,
+                        diff_stat,
+                    )
+                })?;
+
+            Ok(WootOutcome::Executed {
+                ticket: updated,
+                bash_command,
+                bash_exit_code: exit_code,
+                diff_stat: stat,
+            })
+        }
+    }
+}
+
+/// Drive a single WoOT ticket cycle using an explicit [`WootBackend`].
+pub fn run_woot_with_backend(
+    root: &Path,
+    ticket_id: Option<&str>,
+    backend: &mut dyn WootBackend,
+    on_chunk: &mut dyn FnMut(&str),
+) -> Result<WootOutcome, AgentError> {
+    let root_str = root.to_string_lossy().into_owned();
+    let repo_root = sim::resolve_git_root(root)?;
+    let ticket = select_ticket(&root_str, ticket_id)?;
+
+    match ticket.status {
+        SimStatus::RevertRequested => handle_revert(&repo_root, &root_str, &ticket),
+        SimStatus::Open => handle_open(&repo_root, &root_str, &ticket, backend, on_chunk),
+        other => Err(AgentError::ContractViolation(format!(
+            "ticket {} has status {other:?}; WoOT handles only open or revert_requested",
+            ticket.id
+        ))),
+    }
+}
+
+struct UnusedRustBackend;
+
+impl WootBackend for UnusedRustBackend {
+    fn generate_bash_call(
+        &mut self,
+        _: &str,
+        _: &str,
+        _: &[serde_json::Value],
+        _: &mut dyn FnMut(&str),
+    ) -> Result<ParsedAssistantResponse, AgentError> {
+        unreachable!("Rust-backed SIM tool_call must not invoke LLM backend")
+    }
+}
+
+/// Drive a single WoOT ticket cycle, lazy-loading local Qwen4 only for LLM-backed `open` tickets.
+pub fn run_woot(
+    cfg: &WootConfig,
+    on_chunk: &mut dyn FnMut(&str),
+) -> Result<WootOutcome, AgentError> {
+    let root_str = cfg.root.to_string_lossy().into_owned();
+    let repo_root = sim::resolve_git_root(&cfg.root)?;
+    let ticket = select_ticket(&root_str, cfg.ticket_id.as_deref())?;
+
+    match ticket.status {
+        SimStatus::RevertRequested => handle_revert(&repo_root, &root_str, &ticket),
+        SimStatus::Open => {
+            let needs_llm = ticket.tool_call.as_ref().is_none_or(|tc| {
+                ToolRegistry::with_builtin_tools(None)
+                    .descriptor(&tc.tool)
+                    .is_some_and(|d| d.backend == ToolBackendKind::Wizard)
+            });
+            if !needs_llm {
+                let mut unused = UnusedRustBackend;
+                return handle_open(
+                    &repo_root,
+                    &root_str,
+                    &ticket,
+                    &mut unused,
+                    on_chunk,
+                );
+            }
+
+            let model_dir = match &cfg.model_dir {
+                Some(dir) => dir.clone(),
+                None => resolve_hf_snapshot(DEFAULT_MODEL_REPO)?,
+            };
+            let tokenizer = Qwen4Tokenizer::load(&model_dir)?;
+            let model = Qwen4Model::load(&model_dir)?;
+            let mut backend = Qwen4WootBackend::new(
+                &model,
+                &tokenizer,
+                cfg.reasoning_effort,
+                cfg.max_tokens,
+                cfg.temperature,
+            );
+            handle_open(
+                &repo_root,
+                &root_str,
+                &ticket,
+                &mut backend,
+                on_chunk,
+            )
+        }
+        other => Err(AgentError::ContractViolation(format!(
+            "ticket {} has status {other:?}; WoOT handles only open or revert_requested",
+            ticket.id
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::process::Command;
+
+    use droska_protocol::{SimOpenArgs, SimRequestRevertArgs, SimToolCall};
+
+    use super::*;
+
+    struct ScriptedBackend {
+        turn0: Option<ParsedAssistantResponse>,
+        seen_system: String,
+        seen_user: String,
+        seen_tools_len: usize,
+        seen_tool_name: String,
+    }
+
+    impl ScriptedBackend {
+        fn new(turn0: ParsedAssistantResponse) -> Self {
+            Self {
+                turn0: Some(turn0),
+                seen_system: String::new(),
+                seen_user: String::new(),
+                seen_tools_len: 0,
+                seen_tool_name: String::new(),
+            }
+        }
+    }
+
+    impl WootBackend for ScriptedBackend {
+        fn generate_bash_call(
+            &mut self,
+            system_prompt: &str,
+            user_prompt: &str,
+            tools: &[serde_json::Value],
+            _on_chunk: &mut dyn FnMut(&str),
+        ) -> Result<ParsedAssistantResponse, AgentError> {
+            self.seen_system = system_prompt.to_owned();
+            self.seen_user = user_prompt.to_owned();
+            self.seen_tools_len = tools.len();
+            self.seen_tool_name = tools[0]["function"]["name"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned();
+            Ok(self.turn0.take().unwrap())
+        }
+    }
+
+    fn init_repo(label: &str) -> (PathBuf, String, SimTicket) {
+        let dir = std::env::temp_dir().join(format!("droska-woot-{label}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        assert!(
+            Command::new("git")
+                .args(["-C", &dir.to_string_lossy(), "init", "-q"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["-C", &dir.to_string_lossy(), "config", "user.email", "t@t"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["-C", &dir.to_string_lossy(), "config", "user.name", "T"])
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        fs::write(dir.join("hello.txt"), "hello world\n").unwrap();
+        assert!(
+            Command::new("git")
+                .args(["-C", &dir.to_string_lossy(), "add", "hello.txt"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["-C", &dir.to_string_lossy(), "commit", "-q", "-m", "init"])
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let root = dir.to_string_lossy().into_owned();
+        let ticket = match sim::dispatch(
+            Role::Requester,
+            &SimAction::Open(SimOpenArgs {
+                root: root.clone(),
+                subject: "SECRET_SUBJECT".to_owned(),
+                rationale: "Replace world with droska in hello.txt".to_owned(),
+                tool_call: None,
+                predicted_outcome: "SECRET_PREDICTED_OUTCOME".to_owned(),
+                parents: None,
+                model: None,
+            }),
+        )
+        .unwrap()
+        {
+            SimOutput::Open(t) => t,
+            other => panic!("unexpected Open output: {other:?}"),
+        };
+
+        (dir, root, ticket)
+    }
+
+    fn bash_call_resp(cmd: &str) -> ParsedAssistantResponse {
+        ParsedAssistantResponse {
+            reasoning_content: Some("edit directly".to_owned()),
+            content: None,
+            tool_calls: vec![droska_infer::tokenizer::ToolCall {
+                id: None,
+                name: "bash".to_owned(),
+                arguments: serde_json::json!({ "command": cmd }),
+            }],
+        }
+    }
+
+    #[test]
+    fn full_execute_and_deterministic_revert_preserves_sim_blindness() {
+        let (dir, root, ticket) = init_repo("full");
+        let cmd = "sed -i 's/world/droska/' hello.txt && touch added.txt && echo 'out-ok' && echo 'err-note' >&2";
+        let mut backend = ScriptedBackend::new(bash_call_resp(cmd));
+
+        let outcome = run_woot_with_backend(&dir, None, &mut backend, &mut |_| {}).unwrap();
+        let summary_in_outcome = match outcome {
+            WootOutcome::Executed {
+                ticket: updated,
+                bash_exit_code,
+                ..
+            } => {
+                assert_eq!(updated.status, SimStatus::AwaitingVerification);
+                assert_eq!(bash_exit_code, 0);
+                updated.execution_summary.clone().unwrap()
+            }
+            other => panic!("expected Executed, got {other:?}"),
+        };
+
+        // Verify blind 1-turn context and single bash tool schema
+        assert_eq!(backend.seen_tools_len, 1);
+        assert_eq!(backend.seen_tool_name, "bash");
+        assert!(backend.seen_user.contains(&ticket.rationale));
+        assert!(!backend.seen_user.contains(&ticket.id));
+        assert!(!backend.seen_user.contains("SECRET_SUBJECT"));
+        assert!(!backend.seen_user.contains("SECRET_PREDICTED_OUTCOME"));
+        assert!(!backend.seen_system.contains("After you receive"));
+        assert!(!backend.seen_system.contains("reply with"));
+        assert!(!backend.seen_system.contains("sim_"));
+
+        // Verify harness-formatted markdown execution_summary and .sim/<id>.md round-trip
+        assert!(summary_in_outcome.contains("### Command"));
+        assert!(summary_in_outcome.contains(cmd));
+        assert!(summary_in_outcome.contains("### Exit Code"));
+        assert!(summary_in_outcome.contains("`0`"));
+        assert!(summary_in_outcome.contains("### Git Diff Stat"));
+        assert!(summary_in_outcome.contains("hello.txt"));
+        assert!(summary_in_outcome.contains("### Stdout"));
+        assert!(summary_in_outcome.contains("out-ok"));
+        assert!(summary_in_outcome.contains("### Stderr"));
+        assert!(summary_in_outcome.contains("err-note"));
+
+        let reloaded = select_ticket(&root, Some(&ticket.id)).unwrap();
+        assert_eq!(
+            reloaded.execution_summary.as_deref(),
+            Some(summary_in_outcome.as_str())
+        );
+
+        assert_eq!(
+            fs::read_to_string(dir.join("hello.txt")).unwrap(),
+            "hello droska\n"
+        );
+        assert!(dir.join("added.txt").is_file());
+        assert_eq!(sim::worktree_status(&dir).unwrap(), "");
+
+        // Git log contains C1 (open) -> C2 (action fixup) -> C3 (executed fixup)
+        let action_diff = sim::action_diff(&dir, &ticket.id).unwrap();
+        assert!(action_diff.diff_stat.contains("hello.txt"));
+        assert!(action_diff.diff_stat.contains("added.txt"));
+        let log_before = Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["log", "--format=%s%n%b"])
+            .output()
+            .unwrap();
+        let log_before_str = String::from_utf8_lossy(&log_before.stdout);
+        assert!(log_before_str.contains("Droska-Sim-Phase: action"));
+        assert!(log_before_str.contains("Droska-Sim-Phase: executed"));
+
+        // Verifier requests revert
+        sim::dispatch(
+            Role::Verifier,
+            &SimAction::RequestRevert(SimRequestRevertArgs {
+                root: root.clone(),
+                id: ticket.id.clone(),
+                observed_outcome: "added unexpected file".to_owned(),
+                failure_hypothesis: "extra touch command".to_owned(),
+            }),
+        )
+        .unwrap();
+
+        // Dummy backend that panics if called (revert must NOT invoke LLM)
+        struct NeverCalledBackend;
+        impl WootBackend for NeverCalledBackend {
+            fn generate_bash_call(
+                &mut self,
+                _: &str,
+                _: &str,
+                _: &[serde_json::Value],
+                _: &mut dyn FnMut(&str),
+            ) -> Result<ParsedAssistantResponse, AgentError> {
+                panic!("revert should not invoke LLM");
+            }
+        }
+
+        let mut never = NeverCalledBackend;
+        let rev_outcome = run_woot_with_backend(&dir, None, &mut never, &mut |_| {}).unwrap();
+        match rev_outcome {
+            WootOutcome::Reverted {
+                ticket: reverted,
+                revert_summary,
+            } => {
+                assert_eq!(reverted.status, SimStatus::Reverted);
+                assert!(revert_summary.contains("hello.txt"));
+                assert!(revert_summary.contains("added.txt"));
+            }
+            other => panic!("expected Reverted, got {other:?}"),
+        }
+
+        let log_after = Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["log", "--format=%s%n%b"])
+            .output()
+            .unwrap();
+        let log_after_str = String::from_utf8_lossy(&log_after.stdout);
+        assert!(!log_after_str.contains("Droska-Sim-Phase: action"));
+        assert!(log_after_str.contains("Droska-Sim-Phase: reverted"));
+
+        assert_eq!(
+            fs::read_to_string(dir.join("hello.txt")).unwrap(),
+            "hello world\n"
+        );
+        assert!(!dir.join("added.txt").exists());
+        assert_eq!(sim::worktree_status(&dir).unwrap(), "");
+        assert!(dir.join(".sim").join(format!("{}.md", ticket.id)).is_file());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_zero_two_or_non_bash_calls() {
+        // 1. Zero tool calls on Turn 0
+        let (dir, root, ticket) = init_repo("zero");
+        let mut b_zero = ScriptedBackend::new(ParsedAssistantResponse {
+            reasoning_content: None,
+            content: Some("I cannot do that".to_owned()),
+            tool_calls: Vec::new(),
+        });
+        assert!(matches!(
+            run_woot_with_backend(&dir, Some(&ticket.id), &mut b_zero, &mut |_| {}),
+            Err(AgentError::ContractViolation(_))
+        ));
+        assert_eq!(
+            select_ticket(&root, Some(&ticket.id)).unwrap().status,
+            SimStatus::Open
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        // 2. Two tool calls on Turn 0 -> neither runs
+        let (dir, root, ticket) = init_repo("two");
+        let mut b_two = ScriptedBackend::new(ParsedAssistantResponse {
+            reasoning_content: None,
+            content: None,
+            tool_calls: vec![
+                droska_infer::tokenizer::ToolCall {
+                    id: None,
+                    name: "bash".to_owned(),
+                    arguments: serde_json::json!({ "command": "touch never1" }),
+                },
+                droska_infer::tokenizer::ToolCall {
+                    id: None,
+                    name: "bash".to_owned(),
+                    arguments: serde_json::json!({ "command": "touch never2" }),
+                },
+            ],
+        });
+        assert!(matches!(
+            run_woot_with_backend(&dir, Some(&ticket.id), &mut b_two, &mut |_| {}),
+            Err(AgentError::ContractViolation(_))
+        ));
+        assert!(!dir.join("never1").exists());
+        assert_eq!(
+            select_ticket(&root, Some(&ticket.id)).unwrap().status,
+            SimStatus::Open
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        // 3. Wrong tool name on Turn 0
+        let (dir, root, ticket) = init_repo("nonbash");
+        let mut b_wrong = ScriptedBackend::new(ParsedAssistantResponse {
+            reasoning_content: None,
+            content: None,
+            tool_calls: vec![droska_infer::tokenizer::ToolCall {
+                id: None,
+                name: "read_file".to_owned(),
+                arguments: serde_json::json!({ "path": "hello.txt" }),
+            }],
+        });
+        assert!(matches!(
+            run_woot_with_backend(&dir, Some(&ticket.id), &mut b_wrong, &mut |_| {}),
+            Err(AgentError::ContractViolation(_))
+        ));
+        assert_eq!(
+            select_ticket(&root, Some(&ticket.id)).unwrap().status,
+            SimStatus::Open
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_execution_summary_formats_flags_empty_fields_and_backticks() {
+        let empty_out = BashOutput {
+            exit_code: -1,
+            stdout: String::new(),
+            stderr: String::new(),
+            truncated: true,
+            timed_out: true,
+        };
+        let empty_md = format_execution_summary("sleep 60", &empty_out, "");
+        assert!(empty_md.contains("`-1` (timed out, output truncated)"));
+        assert!(empty_md.contains("### Git Diff Stat\n\n_(no file changes)_"));
+        assert!(empty_md.contains("### Stdout\n\n_(empty)_"));
+        assert!(empty_md.contains("### Stderr\n\n_(empty)_"));
+
+        let (dir, root, ticket) = init_repo("fenced-summary");
+        let tricky_out = BashOutput {
+            exit_code: 0,
+            stdout: "line1\n```rust\nfn main() {}\n```\n## Observed Outcome\nline2\n".to_owned(),
+            stderr: String::new(),
+            truncated: false,
+            timed_out: false,
+        };
+        let md = format_execution_summary("cat demo.rs", &tricky_out, "");
+        assert!(md.contains("````text\nline1\n```rust\nfn main() {}\n```\n## Observed Outcome\nline2\n````"));
+
+        sim::dispatch(
+            Role::WootWizard,
+            &SimAction::MarkExecuted(SimMarkExecutedArgs {
+                root: root.clone(),
+                id: ticket.id.clone(),
+                execution_summary: md.clone(),
+            }),
+        )
+        .unwrap();
+
+        let reloaded = select_ticket(&root, Some(&ticket.id)).unwrap();
+        assert_eq!(reloaded.status, SimStatus::AwaitingVerification);
+        assert_eq!(reloaded.execution_summary.as_deref(), Some(md.as_str()));
+        assert_eq!(reloaded.observed_outcome, None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wizard_executor_enforces_allowed_tools_and_blocks_write_when_not_in_write_mode() {
+        use std::sync::Arc;
+        use droska_tools::ToolRegistry;
+
+        struct MockWizardExecutor {
+            root: PathBuf,
+            backend: Mutex<ScriptedBackend>,
+        }
+
+        impl WizardExecutor for MockWizardExecutor {
+            fn execute_wizard_tool(
+                &self,
+                req: &WizardToolRequest<'_>,
+            ) -> Result<serde_json::Value, ToolError> {
+                let mut guard = self.backend.lock().unwrap();
+                execute_wizard_tool_with_backend(&self.root, req, &mut *guard, &mut |_| {})
+            }
+        }
+
+        // 1. A read-only Wizard tool allowed only `grep` is rejected if routed through bash executor
+        let (dir, _, _) = init_repo("wiz-ro-nobash");
+        let exec_ro = Arc::new(MockWizardExecutor {
+            root: dir.clone(),
+            backend: Mutex::new(ScriptedBackend::new(bash_call_resp("cat hello.txt"))),
+        });
+        let mut reg_ro = ToolRegistry::with_builtin_tools(Some(exec_ro));
+        reg_ro
+            .register_wizard(
+                "wiz_grep_only",
+                "Read-only wizard helper backed by grep",
+                serde_json::json!({"type": "object"}),
+                vec!["grep".to_owned()],
+                "Inspect status without writing.",
+            )
+            .unwrap();
+        let ro_err = reg_ro
+            .invoke_json(Role::Requester, "wiz_grep_only", serde_json::json!({}))
+            .unwrap_err();
+        assert_eq!(ro_err.code, ToolErrorCode::PermissionDenied);
+        let _ = fs::remove_dir_all(&dir);
+
+        // 2. Built-in `touch_file` (`allowed_tools: ["bash"]`) rejects Requester and Verifier
+        struct PanickingWizardExecutor;
+        impl WizardExecutor for PanickingWizardExecutor {
+            fn execute_wizard_tool(
+                &self,
+                _: &WizardToolRequest<'_>,
+            ) -> Result<serde_json::Value, ToolError> {
+                panic!("write tool should not execute outside write mode");
+            }
+        }
+        let reg_write =
+            ToolRegistry::with_builtin_tools(Some(Arc::new(PanickingWizardExecutor)));
+        for role in [Role::Requester, Role::Verifier] {
+            let err = reg_write
+                .invoke_json(
+                    role,
+                    "touch_file",
+                    serde_json::json!({"path": "AGENTS.md"}),
+                )
+                .unwrap_err();
+            assert_eq!(err.code, ToolErrorCode::PermissionDenied);
+        }
+
+        // 3. Human or WootWizard CAN invoke `touch_file` via WizardExecutor
+        let (dir, _, _) = init_repo("wiz-touch");
+        let exec_touch = Arc::new(MockWizardExecutor {
+            root: dir.clone(),
+            backend: Mutex::new(ScriptedBackend::new(bash_call_resp("touch -- AGENTS.md"))),
+        });
+        let reg_touch = ToolRegistry::with_builtin_tools(Some(exec_touch));
+        let out = reg_touch
+            .invoke_json(
+                Role::WootWizard,
+                "touch_file",
+                serde_json::json!({"path": "AGENTS.md"}),
+            )
+            .unwrap();
+        assert_eq!(out["exit_code"], 0);
+        assert_eq!(fs::read_to_string(dir.join("AGENTS.md")).unwrap(), "");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn touch_file_sim_ticket_hides_subject_and_rationale_and_reverts_cleanly() {
+        let (dir, root, _) = init_repo("touch-agents");
+        let opened = match sim::dispatch(
+            Role::Requester,
+            &SimAction::Open(SimOpenArgs {
+                root: root.clone(),
+                subject: "Add an empty AGENTS.md file".to_owned(),
+                rationale:
+                    "This is so that we have a place to put instructions for agents working in the repository."
+                        .to_owned(),
+                tool_call: Some(SimToolCall {
+                    tool: "touch_file".to_owned(),
+                    args: serde_json::json!({ "path": "AGENTS.md" }),
+                }),
+                predicted_outcome:
+                    "An empty AGENTS.md file should be created with no other changes to the repository or environment."
+                        .to_owned(),
+                parents: None,
+                model: None,
+            }),
+        )
+        .unwrap()
+        {
+            SimOutput::Open(t) => t,
+            other => panic!("unexpected Open output: {other:?}"),
+        };
+
+        let mut backend = ScriptedBackend::new(bash_call_resp("touch -- AGENTS.md"));
+        let outcome =
+            run_woot_with_backend(&dir, Some(&opened.id), &mut backend, &mut |_| {}).unwrap();
+        match outcome {
+            WootOutcome::Executed {
+                ticket,
+                bash_exit_code,
+                ..
+            } => {
+                assert_eq!(ticket.status, SimStatus::AwaitingVerification);
+                assert_eq!(bash_exit_code, 0);
+            }
+            other => panic!("expected Executed, got {other:?}"),
+        }
+
+        // Wizard prompt sees ONLY tool descriptor + instructions + args, NOT subject/rationale/predicted_outcome/id
+        assert!(backend.seen_user.contains("touch_file"));
+        assert!(backend.seen_user.contains("AGENTS.md"));
+        assert!(!backend.seen_user.contains(&opened.id));
+        assert!(!backend.seen_user.contains("Add an empty AGENTS.md file"));
+        assert!(
+            !backend
+                .seen_user
+                .contains("place to put instructions for agents")
+        );
+        assert!(
+            !backend
+                .seen_user
+                .contains("with no other changes to the repository")
+        );
+
+        assert_eq!(fs::read_to_string(dir.join("AGENTS.md")).unwrap(), "");
+        let touch_diff = sim::action_diff(&dir, &opened.id).unwrap();
+        assert!(touch_diff.diff_stat.contains("AGENTS.md"));
+
+        // Reviewer requests revert -> deterministic revert removes AGENTS.md cleanly
+        sim::dispatch(
+            Role::Verifier,
+            &SimAction::RequestRevert(SimRequestRevertArgs {
+                root: root.clone(),
+                id: opened.id.clone(),
+                observed_outcome: "Testing deterministic revert".to_owned(),
+                failure_hypothesis: "Exercise touch_file revert".to_owned(),
+            }),
+        )
+        .unwrap();
+
+        let cfg = WootConfig {
+            root: dir.clone(),
+            ticket_id: Some(opened.id),
+            model_dir: None,
+            reasoning_effort: ReasoningEffort::Low,
+            max_tokens: 128,
+            temperature: 0.0,
+        };
+        let rev = run_woot(&cfg, &mut |_| {}).unwrap();
+        assert!(matches!(
+            rev,
+            WootOutcome::Reverted { ticket, .. } if ticket.status == SimStatus::Reverted
+        ));
+        assert!(!dir.join("AGENTS.md").exists());
+        assert_eq!(sim::worktree_status(&dir).unwrap(), "");
+        let log_after = Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["log", "--format=%s%n%b"])
+            .output()
+            .unwrap();
+        let log_after_str = String::from_utf8_lossy(&log_after.stdout);
+        assert!(!log_after_str.contains("Droska-Sim-Phase: action"));
+        assert!(log_after_str.contains("Droska-Sim-Phase: reverted"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rust_tool_call_runs_without_invoking_llm() {
+        let (dir, root, _) = init_repo("rust-tc");
+        let opened = match sim::dispatch(
+            Role::Requester,
+            &SimAction::Open(SimOpenArgs {
+                root: root.clone(),
+                subject: "Create rust_marker.txt via bash tool_call".to_owned(),
+                rationale: "Verify Rust-backed SIM tool_call bypasses LLM load.".to_owned(),
+                tool_call: Some(SimToolCall {
+                    tool: "bash".to_owned(),
+                    args: serde_json::json!({
+                        "command": "echo rust-ok > rust_marker.txt",
+                        "cwd": root,
+                        "timeout_ms": 5000
+                    }),
+                }),
+                predicted_outcome: "rust_marker.txt exists with rust-ok".to_owned(),
+                parents: None,
+                model: None,
+            }),
+        )
+        .unwrap()
+        {
+            SimOutput::Open(t) => t,
+            other => panic!("unexpected Open output: {other:?}"),
+        };
+
+        let cfg = WootConfig {
+            root: dir.clone(),
+            ticket_id: Some(opened.id),
+            model_dir: Some(PathBuf::from("/nonexistent-never-loaded")),
+            reasoning_effort: ReasoningEffort::Low,
+            max_tokens: 128,
+            temperature: 0.0,
+        };
+        let outcome = run_woot(&cfg, &mut |_| {}).unwrap();
+        match outcome {
+            WootOutcome::Executed {
+                ticket,
+                bash_exit_code,
+                ..
+            } => {
+                assert_eq!(ticket.status, SimStatus::AwaitingVerification);
+                assert_eq!(bash_exit_code, 0);
+                let summary = ticket.execution_summary.as_deref().unwrap();
+                assert!(summary.contains("### Tool\n\n`bash`"));
+                assert!(summary.contains("rust_marker.txt"));
+            }
+            other => panic!("expected Executed, got {other:?}"),
+        }
+        assert_eq!(
+            fs::read_to_string(dir.join("rust_marker.txt")).unwrap(),
+            "rust-ok\n"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

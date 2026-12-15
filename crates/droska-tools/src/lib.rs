@@ -1,33 +1,33 @@
+mod bash;
+mod grep;
 mod list_dir;
 mod read_file;
-mod sim;
+mod registry;
+pub mod sim;
+mod sim_git;
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
-use droska_protocol::{Actor, ToolCall, ToolError, ToolErrorCode, ToolOutput};
+use droska_protocol::{Role, ToolCall, ToolError, ToolErrorCode, ToolOutput};
 
+pub use bash::{DEFAULT_BASH_TIMEOUT_MS, MAX_BASH_STREAM_BYTES};
+pub use grep::{DEFAULT_MAX_MATCHES, MAX_GREP_LINE_BYTES, MAX_GREP_MATCHES, MAX_GREP_OUTPUT_BYTES};
 pub use read_file::{DEFAULT_MAX_LINES, MAX_OUTPUT_BYTES};
+pub use registry::{
+    RustToolHandler, ToolImplementation, ToolRegistry, WizardExecutor, WizardToolRequest,
+    WizardToolSpec,
+};
 
-/// Dispatches a canonical tool call to its Rust implementation.
-pub fn invoke(actor: Actor, call: &ToolCall) -> Result<ToolOutput, ToolError> {
-    match call {
-        ToolCall::ListDir(args) => list_dir::list_dir(args).map(ToolOutput::ListDir),
-        ToolCall::ReadFile(args) => read_file::read_file(args).map(ToolOutput::ReadFile),
-        ToolCall::SimOpen(args) => sim::sim_open(actor, args).map(ToolOutput::SimOpen),
-        ToolCall::SimMarkExecuted(args) => {
-            sim::sim_mark_executed(actor, args).map(ToolOutput::SimMarkExecuted)
-        }
-        ToolCall::SimKeep(args) => sim::sim_keep(actor, args).map(ToolOutput::SimKeep),
-        ToolCall::SimRequestRevert(args) => {
-            sim::sim_request_revert(actor, args).map(ToolOutput::SimRequestRevert)
-        }
-        ToolCall::SimMarkReverted(args) => {
-            sim::sim_mark_reverted(actor, args).map(ToolOutput::SimMarkReverted)
-        }
-        ToolCall::SimGet(args) => sim::sim_get(args).map(ToolOutput::SimGet),
-        ToolCall::SimList(args) => sim::sim_list(args).map(ToolOutput::SimList),
-    }
+fn builtin_registry() -> &'static ToolRegistry {
+    static REGISTRY: OnceLock<ToolRegistry> = OnceLock::new();
+    REGISTRY.get_or_init(|| ToolRegistry::with_builtin_tools(None))
+}
+
+/// Dispatches a canonical tool call to its Rust implementation after enforcing role policy.
+pub fn invoke(role: Role, call: &ToolCall) -> Result<ToolOutput, ToolError> {
+    builtin_registry().invoke(role, call)
 }
 
 pub(crate) fn expand_tilde(path: &str) -> PathBuf {
@@ -64,5 +64,269 @@ pub(crate) fn map_io_error(err: std::io::Error, path: &Path) -> ToolError {
     ToolError {
         code,
         message: format!("{}: {err}", path.display()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use droska_protocol::{
+        Actor, BashArgs, GrepArgs, ListDirArgs, ReadFileArgs, SimAction, SimGetArgs, SimKeepArgs,
+        SimListArgs, SimMarkExecutedArgs, SimMarkRevertedArgs, SimOpenArgs, SimOutput,
+        SimRequestRevertArgs, SimStatus,
+    };
+
+    use super::*;
+
+    #[test]
+    fn role_gating_enforces_tool_permissions_and_executes_woot_cycle() {
+        let dir = std::env::temp_dir().join(format!("droska-role-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("note.txt");
+        std::fs::write(&file, "before\n").unwrap();
+        for git_args in [
+            vec!["init", "-q"],
+            vec!["config", "user.name", "Droska Test"],
+            vec!["config", "user.email", "test@droska.local"],
+            vec!["add", "note.txt"],
+            vec!["commit", "-q", "-m", "init"],
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&dir)
+                    .args(git_args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let root = dir.to_string_lossy().into_owned();
+
+        // Requester is denied Bash; Verifier is allowed Bash for checks
+        let bash_call = ToolCall::Bash(BashArgs {
+            command: "echo hi".to_owned(),
+            cwd: root.clone(),
+            timeout_ms: DEFAULT_BASH_TIMEOUT_MS,
+        });
+        assert_eq!(
+            invoke(Role::Requester, &bash_call).unwrap_err().code,
+            ToolErrorCode::PermissionDenied
+        );
+        let verifier_bash = match invoke(Role::Verifier, &bash_call).unwrap() {
+            ToolOutput::Bash(out) => out,
+            other => panic!("expected Bash, got {other:?}"),
+        };
+        assert_eq!(verifier_bash.stdout, "hi\n");
+        assert!(builtin_registry().is_allowed(Role::Verifier, "bash"));
+        assert!(!builtin_registry().is_allowed(Role::Verifier, "touch_file"));
+
+        // WootWizard is denied ReadFile, ListDir, Grep, RecursiveGrep, and SIM open/keep/request_revert
+        let read_call = ToolCall::ReadFile(ReadFileArgs {
+            path: file.to_string_lossy().into_owned(),
+            start_line: None,
+            end_line: None,
+        });
+        assert_eq!(
+            invoke(Role::WootWizard, &read_call).unwrap_err().code,
+            ToolErrorCode::PermissionDenied
+        );
+        let grep_call = ToolCall::Grep(GrepArgs {
+            pattern: "before".to_owned(),
+            path: root.clone(),
+            case_insensitive: false,
+            fixed_strings: true,
+            show_hidden: false,
+            max_matches: None,
+        });
+        let grep_rec_call = ToolCall::RecursiveGrep(GrepArgs {
+            pattern: "before".to_owned(),
+            path: root.clone(),
+            case_insensitive: false,
+            fixed_strings: true,
+            show_hidden: false,
+            max_matches: None,
+        });
+        assert_eq!(
+            invoke(Role::WootWizard, &grep_call).unwrap_err().code,
+            ToolErrorCode::PermissionDenied
+        );
+        assert_eq!(
+            invoke(Role::WootWizard, &grep_rec_call).unwrap_err().code,
+            ToolErrorCode::PermissionDenied
+        );
+        assert!(matches!(
+            invoke(Role::Requester, &grep_call).unwrap(),
+            ToolOutput::Grep(out) if out.matches.len() == 1
+        ));
+        assert!(matches!(
+            invoke(Role::Verifier, &grep_rec_call).unwrap(),
+            ToolOutput::RecursiveGrep(out) if out.matches.len() == 1
+        ));
+        let list_call = ToolCall::ListDir(ListDirArgs {
+            path: root.clone(),
+            show_hidden: false,
+        });
+        assert_eq!(
+            invoke(Role::WootWizard, &list_call).unwrap_err().code,
+            ToolErrorCode::PermissionDenied
+        );
+        assert_eq!(
+            builtin_registry()
+                .invoke_json(Role::Human, "sim_open", serde_json::json!({}))
+                .unwrap_err()
+                .code,
+            ToolErrorCode::NotFound
+        );
+
+        let open_action = SimAction::Open(SimOpenArgs {
+            root: root.clone(),
+            subject: "Write after to note.txt".to_owned(),
+            rationale: "Need note.txt to contain after.".to_owned(),
+            tool_call: None,
+            predicted_outcome: "contains after".to_owned(),
+            parents: None,
+            model: None,
+        });
+        assert_eq!(
+            sim::dispatch(Role::WootWizard, &open_action).unwrap_err().code,
+            ToolErrorCode::PermissionDenied
+        );
+
+        // Human can run Bash
+        let human_bash = match invoke(Role::Human, &bash_call).unwrap() {
+            ToolOutput::Bash(out) => out,
+            other => panic!("expected Bash, got {other:?}"),
+        };
+        assert_eq!(human_bash.stdout, "hi\n");
+
+        // Requester opens ticket via SIM runtime dispatch
+        let ticket = match sim::dispatch(Role::Requester, &open_action).unwrap() {
+            SimOutput::Open(t) => t,
+            other => panic!("expected Open, got {other:?}"),
+        };
+        assert_eq!(ticket.actor, Actor::Agent);
+
+        // WootWizard is denied Keep / RequestRevert
+        assert_eq!(
+            sim::dispatch(
+                Role::WootWizard,
+                &SimAction::Keep(SimKeepArgs {
+                    root: root.clone(),
+                    id: ticket.id.clone(),
+                    observed_outcome: "nope".to_owned(),
+                }),
+            )
+            .unwrap_err()
+            .code,
+            ToolErrorCode::PermissionDenied
+        );
+        assert_eq!(
+            sim::dispatch(
+                Role::WootWizard,
+                &SimAction::RequestRevert(SimRequestRevertArgs {
+                    root: root.clone(),
+                    id: ticket.id.clone(),
+                    observed_outcome: "nope".to_owned(),
+                    failure_hypothesis: "hyp".to_owned(),
+                }),
+            )
+            .unwrap_err()
+            .code,
+            ToolErrorCode::PermissionDenied
+        );
+
+        // WootWizard executes bash + mark_executed + reads get / list
+        assert!(matches!(
+            sim::dispatch(
+                Role::WootWizard,
+                &SimAction::Get(SimGetArgs {
+                    root: root.clone(),
+                    id: ticket.id.clone(),
+                }),
+            )
+            .unwrap(),
+            SimOutput::Get(_)
+        ));
+        assert!(matches!(
+            sim::dispatch(
+                Role::WootWizard,
+                &SimAction::List(SimListArgs {
+                    root: root.clone(),
+                    status: Some(SimStatus::Open),
+                    subject: None,
+                    actor: None,
+                    query: None,
+                }),
+            )
+            .unwrap(),
+            SimOutput::List(_)
+        ));
+        let wiz_bash = match invoke(
+            Role::WootWizard,
+            &ToolCall::Bash(BashArgs {
+                command: "echo after > note.txt".to_owned(),
+                cwd: root.clone(),
+                timeout_ms: DEFAULT_BASH_TIMEOUT_MS,
+            }),
+        )
+        .unwrap()
+        {
+            ToolOutput::Bash(out) => out,
+            other => panic!("expected Bash, got {other:?}"),
+        };
+        assert_eq!(wiz_bash.exit_code, 0);
+
+        let exec_ticket = match sim::dispatch(
+            Role::WootWizard,
+            &SimAction::MarkExecuted(SimMarkExecutedArgs {
+                root: root.clone(),
+                id: ticket.id.clone(),
+                execution_summary: "wrote after".to_owned(),
+            }),
+        )
+        .unwrap()
+        {
+            SimOutput::MarkExecuted(t) => t,
+            other => panic!("expected MarkExecuted, got {other:?}"),
+        };
+        assert_eq!(exec_ticket.executed_by, Some(Actor::Agent));
+
+        // Verifier checks file via ReadFile and requests revert
+        let _ = invoke(Role::Verifier, &read_call).unwrap();
+        let req_rev = match sim::dispatch(
+            Role::Verifier,
+            &SimAction::RequestRevert(SimRequestRevertArgs {
+                root: root.clone(),
+                id: ticket.id.clone(),
+                observed_outcome: "wrong text".to_owned(),
+                failure_hypothesis: "needed newline".to_owned(),
+            }),
+        )
+        .unwrap()
+        {
+            SimOutput::RequestRevert(t) => t,
+            other => panic!("expected RequestRevert, got {other:?}"),
+        };
+        assert_eq!(req_rev.status, SimStatus::RevertRequested);
+
+        // Requester cannot mark reverted; WootWizard can
+        let mark_rev_action = SimAction::MarkReverted(SimMarkRevertedArgs {
+            root: root.clone(),
+            id: ticket.id,
+            revert_summary: "restored".to_owned(),
+        });
+        assert_eq!(
+            sim::dispatch(Role::Requester, &mark_rev_action).unwrap_err().code,
+            ToolErrorCode::PermissionDenied
+        );
+        let reverted = match sim::dispatch(Role::WootWizard, &mark_rev_action).unwrap() {
+            SimOutput::MarkReverted(t) => t,
+            other => panic!("expected MarkReverted, got {other:?}"),
+        };
+        assert_eq!(reverted.status, SimStatus::Reverted);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "before\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

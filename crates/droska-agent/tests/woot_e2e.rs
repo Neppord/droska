@@ -1,0 +1,396 @@
+use std::fs;
+use std::io::Write;
+use std::process::Command;
+
+use droska_agent::review::{ReviewConfig, ReviewOutcome, run_review};
+use droska_agent::woot::{WootConfig, WootOutcome, run_woot};
+use droska_infer::tokenizer::ReasoningEffort;
+use droska_protocol::{
+    Role, SimAction, SimOpenArgs, SimOutput, SimRequestRevertArgs, SimStatus, SimToolCall,
+};
+use droska_tools::sim;
+
+#[test]
+#[ignore]
+fn real_qwen4_woot_execute_and_revert_e2e() {
+    let dir = std::env::temp_dir().join(format!("droska-woot-e2e-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let dir_str = dir.to_string_lossy().into_owned();
+    assert!(
+        Command::new("git")
+            .args(["-C", &dir_str, "init", "-q"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["-C", &dir_str, "config", "user.email", "e2e@droska.local"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["-C", &dir_str, "config", "user.name", "Droska E2E"])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    fs::write(dir.join("hello.txt"), "hello world\n").unwrap();
+    assert!(
+        Command::new("git")
+            .args(["-C", &dir_str, "add", "hello.txt"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["-C", &dir_str, "commit", "-q", "-m", "init"])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let opened = match sim::dispatch(
+        Role::Requester,
+        &SimAction::Open(SimOpenArgs {
+            root: dir_str.clone(),
+            subject: "Replace world with droska in hello.txt".to_owned(),
+            rationale: "Update greeting from world to droska in hello.txt.".to_owned(),
+            tool_call: None,
+            predicted_outcome: "hello.txt contains 'hello droska'".to_owned(),
+            parents: None,
+            model: None,
+        }),
+    )
+    .unwrap()
+    {
+        SimOutput::Open(t) => t,
+        other => panic!("unexpected Open output: {other:?}"),
+    };
+
+    let cfg = WootConfig {
+        root: dir.clone(),
+        ticket_id: None,
+        model_dir: None,
+        reasoning_effort: ReasoningEffort::Low,
+        max_tokens: 512,
+        temperature: 0.0,
+    };
+
+    let outcome = run_woot(&cfg, &mut |chunk| {
+        let mut err = std::io::stderr().lock();
+        let _ = err.write_all(chunk.as_bytes());
+        let _ = err.flush();
+    })
+    .unwrap();
+    eprintln!();
+
+    match &outcome {
+        WootOutcome::Executed {
+            ticket,
+            bash_command,
+            bash_exit_code,
+            diff_stat,
+        } => {
+            eprintln!("Executed ticket {} cmd={bash_command:?} exit={bash_exit_code}\n{diff_stat}", ticket.id);
+            assert_eq!(ticket.id, opened.id);
+            assert_eq!(ticket.status, SimStatus::AwaitingVerification);
+            assert_eq!(*bash_exit_code, 0);
+            let summary = ticket.execution_summary.as_deref().unwrap();
+            eprintln!("{summary}");
+            assert!(summary.contains("### Command"));
+            assert!(summary.contains("### Exit Code"));
+            assert!(summary.contains("`0`"));
+            assert!(summary.contains("### Git Diff Stat"));
+            assert!(summary.contains("hello.txt"));
+            assert!(summary.contains("### Stdout"));
+            assert!(summary.contains("### Stderr"));
+        }
+        other => panic!("expected Executed, got {other:?}"),
+    }
+
+    assert_eq!(
+        fs::read_to_string(dir.join("hello.txt")).unwrap(),
+        "hello droska\n"
+    );
+
+    sim::dispatch(
+        Role::Verifier,
+        &SimAction::RequestRevert(SimRequestRevertArgs {
+            root: dir_str,
+            id: opened.id.clone(),
+            observed_outcome: "test revert path".to_owned(),
+            failure_hypothesis: "verifying deterministic snapshot restoration".to_owned(),
+        }),
+    )
+    .unwrap();
+
+    let rev = run_woot(&cfg, &mut |_| {}).unwrap();
+    match rev {
+        WootOutcome::Reverted {
+            ticket,
+            revert_summary,
+        } => {
+            eprintln!("Reverted ticket {}: {revert_summary}", ticket.id);
+            assert_eq!(ticket.status, SimStatus::Reverted);
+        }
+        other => panic!("expected Reverted, got {other:?}"),
+    }
+
+    assert_eq!(
+        fs::read_to_string(dir.join("hello.txt")).unwrap(),
+        "hello world\n"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore]
+fn real_qwen4_touch_file_agents_md_e2e() {
+    let dir = std::env::temp_dir().join(format!("droska-touch-e2e-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let dir_str = dir.to_string_lossy().into_owned();
+    assert!(
+        Command::new("git")
+            .args(["-C", &dir_str, "init", "-q"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["-C", &dir_str, "config", "user.email", "e2e@droska.local"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["-C", &dir_str, "config", "user.name", "Droska E2E"])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    fs::write(dir.join("README.md"), "# Demo Repo\n").unwrap();
+    assert!(
+        Command::new("git")
+            .args(["-C", &dir_str, "add", "README.md"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["-C", &dir_str, "commit", "-q", "-m", "init"])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let opened = match sim::dispatch(
+        Role::Requester,
+        &SimAction::Open(SimOpenArgs {
+            root: dir_str.clone(),
+            subject: "Add an empty AGENTS.md file".to_owned(),
+            rationale:
+                "This is so that we have a place to put instructions for agents working in the repository."
+                    .to_owned(),
+            tool_call: Some(SimToolCall {
+                tool: "touch_file".to_owned(),
+                args: serde_json::json!({ "path": "AGENTS.md" }),
+            }),
+            predicted_outcome:
+                "An empty AGENTS.md file should be created with no other changes to the repository or environment."
+                    .to_owned(),
+            parents: None,
+            model: None,
+        }),
+    )
+    .unwrap()
+    {
+        SimOutput::Open(t) => t,
+        other => panic!("unexpected Open output: {other:?}"),
+    };
+
+    let cfg = WootConfig {
+        root: dir.clone(),
+        ticket_id: Some(opened.id.clone()),
+        model_dir: None,
+        reasoning_effort: ReasoningEffort::Low,
+        max_tokens: 512,
+        temperature: 0.0,
+    };
+
+    let outcome = run_woot(&cfg, &mut |chunk| {
+        let mut err = std::io::stderr().lock();
+        let _ = err.write_all(chunk.as_bytes());
+        let _ = err.flush();
+    })
+    .unwrap();
+    eprintln!();
+
+    match &outcome {
+        WootOutcome::Executed {
+            ticket,
+            bash_command,
+            bash_exit_code,
+            diff_stat,
+        } => {
+            eprintln!("Executed touch_file ticket {} cmd={bash_command:?} exit={bash_exit_code}\n{diff_stat}", ticket.id);
+            assert_eq!(ticket.id, opened.id);
+            assert_eq!(ticket.status, SimStatus::AwaitingVerification);
+            assert_eq!(*bash_exit_code, 0);
+            let summary = ticket.execution_summary.as_deref().unwrap();
+            eprintln!("{summary}");
+            assert!(summary.contains("AGENTS.md"));
+        }
+        other => panic!("expected Executed, got {other:?}"),
+    }
+
+    assert_eq!(fs::read_to_string(dir.join("AGENTS.md")).unwrap(), "");
+    assert_eq!(fs::read_to_string(dir.join("README.md")).unwrap(), "# Demo Repo\n");
+
+    sim::dispatch(
+        Role::Verifier,
+        &SimAction::RequestRevert(SimRequestRevertArgs {
+            root: dir_str,
+            id: opened.id.clone(),
+            observed_outcome: "Verified empty AGENTS.md creation; testing revert".to_owned(),
+            failure_hypothesis: "Exercise deterministic revert on touch_file".to_owned(),
+        }),
+    )
+    .unwrap();
+
+    let rev = run_woot(&cfg, &mut |_| {}).unwrap();
+    match rev {
+        WootOutcome::Reverted {
+            ticket,
+            revert_summary,
+        } => {
+            eprintln!("Reverted touch_file ticket {}: {revert_summary}", ticket.id);
+            assert_eq!(ticket.status, SimStatus::Reverted);
+        }
+        other => panic!("expected Reverted, got {other:?}"),
+    }
+
+    assert!(!dir.join("AGENTS.md").exists());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore]
+fn real_qwen4_touch_file_woot_and_review_e2e() {
+    let dir = std::env::temp_dir().join(format!("droska-woot-review-e2e-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let dir_str = dir.to_string_lossy().into_owned();
+    for git_args in [
+        vec!["init", "-q"],
+        vec!["config", "user.email", "e2e@droska.local"],
+        vec!["config", "user.name", "Droska E2E"],
+    ] {
+        assert!(
+            Command::new("git")
+                .args(["-C", &dir_str])
+                .args(git_args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    fs::write(dir.join("README.md"), "# Demo Repo\n").unwrap();
+    for git_args in [vec!["add", "README.md"], vec!["commit", "-q", "-m", "init"]] {
+        assert!(
+            Command::new("git")
+                .args(["-C", &dir_str])
+                .args(git_args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    let opened = match sim::dispatch(
+        Role::Requester,
+        &SimAction::Open(SimOpenArgs {
+            root: dir_str,
+            subject: "Add an empty AGENTS.md file".to_owned(),
+            rationale:
+                "This is so that we have a place to put instructions for agents working in the repository."
+                    .to_owned(),
+            tool_call: Some(SimToolCall {
+                tool: "touch_file".to_owned(),
+                args: serde_json::json!({ "path": "AGENTS.md" }),
+            }),
+            predicted_outcome:
+                "An empty AGENTS.md file should be created with no other changes to the repository or environment."
+                    .to_owned(),
+            parents: None,
+            model: None,
+        }),
+    )
+    .unwrap()
+    {
+        SimOutput::Open(t) => t,
+        other => panic!("unexpected Open output: {other:?}"),
+    };
+
+    let woot_cfg = WootConfig {
+        root: dir.clone(),
+        ticket_id: Some(opened.id.clone()),
+        model_dir: None,
+        reasoning_effort: ReasoningEffort::Low,
+        max_tokens: 512,
+        temperature: 0.0,
+    };
+    let woot_out = run_woot(&woot_cfg, &mut |chunk| {
+        let mut err = std::io::stderr().lock();
+        let _ = err.write_all(chunk.as_bytes());
+        let _ = err.flush();
+    })
+    .unwrap();
+    eprintln!();
+    assert!(matches!(woot_out, WootOutcome::Executed { .. }));
+
+    let review_cfg = ReviewConfig {
+        root: dir.clone(),
+        ticket_id: Some(opened.id.clone()),
+        model_dir: None,
+        reasoning_effort: ReasoningEffort::Low,
+        max_tokens: 512,
+        temperature: 0.0,
+    };
+    let review_out = run_review(&review_cfg, &mut |chunk| {
+        let mut err = std::io::stderr().lock();
+        let _ = err.write_all(chunk.as_bytes());
+        let _ = err.flush();
+    })
+    .unwrap();
+    eprintln!();
+    match review_out {
+        ReviewOutcome::Kept { ticket, turns } => {
+            eprintln!("Kept ticket {} after {turns} review turn(s)", ticket.id);
+            assert_eq!(ticket.id, opened.id);
+            assert_eq!(ticket.status, SimStatus::Kept);
+        }
+        other => panic!("expected Kept, got {other:?}"),
+    }
+
+    assert_eq!(fs::read_to_string(dir.join("AGENTS.md")).unwrap(), "");
+    assert_eq!(sim::worktree_status(&dir).unwrap(), "");
+
+    let _ = fs::remove_dir_all(&dir);
+}

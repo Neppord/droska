@@ -158,6 +158,146 @@ fn drain_valid_utf8(pending: &mut Vec<u8>, out_text: &mut String, mut on_chunk: 
     }
 }
 
+/// Output produced by one turn of incremental generation inside [`ChatSession`].
+#[derive(Debug, Clone)]
+pub struct TurnOutput {
+    pub generated_ids: Vec<u32>,
+    pub stop_token: Option<u32>,
+    pub text: String,
+    pub decode_ms: f64,
+}
+
+/// Persistent multi-turn decode session preserving KV, GDN, and PLE states across turns.
+pub struct ChatSession<'a> {
+    model: &'a Qwen4Model,
+    tokenizer: &'a Qwen4Tokenizer,
+    cache: DecodeCache,
+    last_logits: Option<Vec<f32>>,
+    rng_state: u64,
+    total_tokens: usize,
+}
+
+impl<'a> ChatSession<'a> {
+    /// Initialize a session with an empty decode cache.
+    pub fn new(
+        model: &'a Qwen4Model,
+        tokenizer: &'a Qwen4Tokenizer,
+        seed: Option<u64>,
+    ) -> Result<Self, InferError> {
+        Ok(Self {
+            model,
+            tokenizer,
+            cache: model.new_cache(),
+            last_logits: None,
+            rng_state: init_rng(seed)?,
+            total_tokens: 0,
+        })
+    }
+
+    pub fn total_tokens(&self) -> usize {
+        self.total_tokens
+    }
+
+    pub fn last_logits(&self) -> Option<&[f32]> {
+        self.last_logits.as_deref()
+    }
+
+    /// Prefill `token_ids` into the persistent cache and return prefill duration in milliseconds.
+    pub fn append_tokens(&mut self, token_ids: &[u32]) -> Result<f64, InferError> {
+        if token_ids.is_empty() {
+            return Err(InferError::InvalidConfig(
+                "cannot append zero tokens to session".into(),
+            ));
+        }
+        let start = Instant::now();
+        for &tok in &token_ids[..token_ids.len() - 1] {
+            let _ = self.model.forward_hidden(&mut self.cache, tok);
+        }
+        let logits = self
+            .model
+            .forward_logits(&mut self.cache, token_ids[token_ids.len() - 1]);
+        self.last_logits = Some(logits);
+        self.total_tokens += token_ids.len();
+        Ok(start.elapsed().as_secs_f64() * 1000.0)
+    }
+
+    /// Generate up to `max_new_tokens` from the current appended state, streaming UTF-8 chunks.
+    ///
+    /// When an EOS token stops generation, that token is also fed into `DecodeCache` so the cache
+    /// stays aligned for an immediate `append_tokens` call on the next turn.
+    pub fn generate_turn(
+        &mut self,
+        max_new_tokens: usize,
+        sampling: &SamplingConfig,
+        mut on_chunk: impl FnMut(&str),
+    ) -> Result<TurnOutput, InferError> {
+        let mut logits = self.last_logits.take().ok_or_else(|| {
+            InferError::InvalidConfig("no prompt tokens appended before generate_turn".into())
+        })?;
+
+        let mut generated_ids = Vec::with_capacity(max_new_tokens);
+        let mut pending_bytes = Vec::new();
+        let mut full_text = String::new();
+        let mut stop_token = None;
+
+        let decode_start = Instant::now();
+        for step in 0..max_new_tokens {
+            let next_id = sample_next_token(&logits, sampling, &mut self.rng_state);
+            if self.model.gen_config.eos_token_ids.contains(&next_id) {
+                let _ = self.model.forward_hidden(&mut self.cache, next_id);
+                self.total_tokens += 1;
+                stop_token = Some(next_id);
+                break;
+            }
+            generated_ids.push(next_id);
+            emit_token_utf8(
+                self.tokenizer,
+                next_id,
+                &mut pending_bytes,
+                &mut full_text,
+                &mut on_chunk,
+            )?;
+
+            self.total_tokens += 1;
+            if step + 1 < max_new_tokens {
+                logits = self.model.forward_logits(&mut self.cache, next_id);
+            } else {
+                let _ = self.model.forward_hidden(&mut self.cache, next_id);
+            }
+        }
+        flush_utf8_tail(&pending_bytes, &mut full_text, &mut on_chunk);
+        let decode_ms = decode_start.elapsed().as_secs_f64() * 1000.0;
+
+        Ok(TurnOutput {
+            generated_ids,
+            stop_token,
+            text: full_text,
+            decode_ms,
+        })
+    }
+}
+
+fn emit_token_utf8(
+    tokenizer: &Qwen4Tokenizer,
+    tok_id: u32,
+    pending_bytes: &mut Vec<u8>,
+    full_text: &mut String,
+    mut on_chunk: impl FnMut(&str),
+) -> Result<(), InferError> {
+    let tok_bytes = tokenizer.decode_bytes(&[tok_id])?;
+    pending_bytes.extend_from_slice(&tok_bytes);
+    drain_valid_utf8(pending_bytes, full_text, &mut on_chunk);
+    Ok(())
+}
+
+fn flush_utf8_tail(pending_bytes: &[u8], full_text: &mut String, mut on_chunk: impl FnMut(&str)) {
+    if !pending_bytes.is_empty() {
+        let tail = String::from_utf8_lossy(pending_bytes);
+        full_text.push_str(&tail);
+        on_chunk(&tail);
+    }
+}
+
 /// Prefill `prompt_tokens` and decode up to `max_new_tokens`, streaming UTF-8 chunks via `on_chunk`.
 pub fn generate(
     model: &Qwen4Model,
@@ -193,19 +333,19 @@ pub fn generate(
             break;
         }
         generated_ids.push(next_id);
-        let tok_bytes = tokenizer.decode_bytes(&[next_id])?;
-        pending_bytes.extend_from_slice(&tok_bytes);
-        drain_valid_utf8(&mut pending_bytes, &mut full_text, &mut on_chunk);
+        emit_token_utf8(
+            tokenizer,
+            next_id,
+            &mut pending_bytes,
+            &mut full_text,
+            &mut on_chunk,
+        )?;
 
         if step + 1 < max_new_tokens {
             logits = model.forward_logits(cache, next_id);
         }
     }
-    if !pending_bytes.is_empty() {
-        let tail = String::from_utf8_lossy(&pending_bytes);
-        full_text.push_str(&tail);
-        on_chunk(&tail);
-    }
+    flush_utf8_tail(&pending_bytes, &mut full_text, &mut on_chunk);
     let decode_ms = decode_start.elapsed().as_secs_f64() * 1000.0;
 
     Ok(GenerateStats {

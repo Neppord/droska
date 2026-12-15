@@ -2,6 +2,7 @@ mod api;
 mod app;
 mod format;
 mod sim_view;
+mod tools_view;
 
 fn main() {
     console_error_panic_hook::set_once();

@@ -1,0 +1,19 @@
+[package]
+name = "droska-agent"
+edition.workspace = true
+version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "droska-agent"
+path = "src/main.rs"
+
+[dependencies]
+droska-infer = { workspace = true }
+droska-protocol = { workspace = true }
+droska-tools = { workspace = true }
+getrandom = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

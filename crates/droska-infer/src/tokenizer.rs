@@ -379,18 +379,54 @@ impl Qwen4Tokenizer {
         }
 
         if add_generation_prompt {
-            push_sp(&mut segs, format!("{IM_START}assistant\n"));
-            push_sp(&mut segs, THINK_O.to_string());
-            if reasoning_effort == ReasoningEffort::Off {
-                push_sp(&mut segs, THINK_C.to_string());
-            }
+            push_generation_prompt(&mut segs, reasoning_effort);
         }
 
+        self.tokenize_segments(&segs)
+    }
+
+    /// Encode only the incremental suffix appending a `tool` turn and assistant prompt after `<|im_end|>`.
+    pub fn encode_tool_turn_suffix(
+        &self,
+        tool_output: &str,
+        reasoning_effort: ReasoningEffort,
+    ) -> Result<Vec<u32>, InferError> {
+        let mut segs: Vec<Segment<'_>> = Vec::new();
+        push_sp(&mut segs, "\n".to_string());
+        push_sp(&mut segs, format!("{IM_START}tool\n"));
+        push_dt(&mut segs, tool_output.to_string());
+        push_sp(&mut segs, format!("\n{IM_END}\n"));
+        push_generation_prompt(&mut segs, reasoning_effort);
+        self.tokenize_segments(&segs)
+    }
+
+    fn tokenize_segments(&self, segs: &[Segment<'_>]) -> Result<Vec<u32>, InferError> {
         let mut token_ids = Vec::new();
         for seg in segs {
             token_ids.extend(self.tokenize_segment(&seg.text, seg.allow_special)?);
         }
         Ok(token_ids)
+    }
+
+    /// Parse generated assistant tokens when the prompt pre-filled `<think>` (and `</think>` when Off).
+    pub fn parse_generated_turn(
+        &self,
+        generated_ids: &[u32],
+        reasoning_effort: ReasoningEffort,
+    ) -> Result<ParsedAssistantResponse, InferError> {
+        let think_o = self.special_token_id(THINK_O).ok_or_else(|| {
+            InferError::Tokenizer(format!("missing protocol control token {THINK_O}"))
+        })?;
+        let mut full = Vec::with_capacity(generated_ids.len() + 2);
+        full.push(think_o);
+        if reasoning_effort == ReasoningEffort::Off {
+            let think_c = self.special_token_id(THINK_C).ok_or_else(|| {
+                InferError::Tokenizer(format!("missing protocol control token {THINK_C}"))
+            })?;
+            full.push(think_c);
+        }
+        full.extend_from_slice(generated_ids);
+        self.parse_assistant_response_ids(&full)
     }
 
     /// Parse generated assistant token IDs into reasoning text, content, and XML tool calls.
@@ -519,6 +555,14 @@ fn byte_pair_merge(
         out.push(id);
     }
     Ok(())
+}
+
+fn push_generation_prompt(segs: &mut Vec<Segment<'_>>, reasoning_effort: ReasoningEffort) {
+    push_sp(segs, format!("{IM_START}assistant\n"));
+    push_sp(segs, THINK_O.to_string());
+    if reasoning_effort == ReasoningEffort::Off {
+        push_sp(segs, THINK_C.to_string());
+    }
 }
 
 fn push_sp(segs: &mut Vec<Segment<'_>>, text: String) {
@@ -792,6 +836,7 @@ mod tests {
         // Multi-byte merge tokens
         let merges = [
             b"Reasoning effort is set to high.".as_slice(),
+            b"Reasoning effort is set to low.".as_slice(),
             b"Reasoning effort is set to off.".as_slice(),
             b"system".as_slice(),
             b"user".as_slice(),
@@ -805,13 +850,13 @@ mod tests {
         fs::write(dir.join("tiktoken.model"), lines.join("\r\n")).unwrap();
 
         let specials = [
-            (263, "<|endoftext|>"),
-            (264, "<|im_start|>"),
-            (265, "<|im_end|>"),
-            (266, "<tool_call>"),
-            (267, "</tool_call>"),
-            (268, "<think>"),
-            (269, "</think>"),
+            (264, "<|endoftext|>"),
+            (265, "<|im_start|>"),
+            (266, "<|im_end|>"),
+            (267, "<tool_call>"),
+            (268, "</tool_call>"),
+            (269, "<think>"),
+            (270, "</think>"),
         ];
         let mut atd = serde_json::Map::new();
         for (id, text) in specials {
@@ -824,12 +869,12 @@ mod tests {
         .unwrap();
 
         let tok = Qwen4Tokenizer::load(&dir).unwrap();
-        assert_eq!(tok.vocab_size(), 270);
+        assert_eq!(tok.vocab_size(), 271);
 
         // User data cannot inject control tokens
         let injected = tok.tokenize_segment("<think>", false).unwrap();
-        assert!(!injected.contains(&268));
-        assert_eq!(tok.tokenize_segment("<think>", true).unwrap(), vec![268]);
+        assert!(!injected.contains(&269));
+        assert_eq!(tok.tokenize_segment("<think>", true).unwrap(), vec![269]);
 
         // Chat encoding with reasoning off pre-fills <think></think>
         let off_ids = tok
@@ -841,15 +886,15 @@ mod tests {
                 true,
             )
             .unwrap();
-        assert!(off_ids.ends_with(&[264, 260, b'\n' as u32, 268, 269]));
-        assert_eq!(off_ids.iter().filter(|&&id| id == 268).count(), 1);
+        assert!(off_ids.ends_with(&[265, 261, b'\n' as u32, 269, 270]));
+        assert_eq!(off_ids.iter().filter(|&&id| id == 269).count(), 1);
 
         // Parse assistant response containing reasoning, content, and XML tool call
-        let mut resp_ids = vec![268];
+        let mut resp_ids = vec![269];
         resp_ids.extend(tok.tokenize_segment("plan step", false).unwrap());
-        resp_ids.push(269);
+        resp_ids.push(270);
         resp_ids.extend(tok.tokenize_segment("calling", false).unwrap());
-        resp_ids.push(266);
+        resp_ids.push(267);
         resp_ids.extend(
             tok.tokenize_segment(
                 "\n<function=read>\n<parameter=limit>\n42\n</parameter>\n<parameter=path>\nsrc/main.rs\n</parameter>\n</function>\n",
@@ -857,8 +902,8 @@ mod tests {
             )
             .unwrap(),
         );
-        resp_ids.push(267);
-        resp_ids.push(265);
+        resp_ids.push(268);
+        resp_ids.push(266);
 
         let parsed = tok.parse_assistant_response_ids(&resp_ids).unwrap();
         assert_eq!(parsed.reasoning_content.as_deref(), Some("plan step"));
@@ -870,6 +915,83 @@ mod tests {
             parsed.tool_calls[0].arguments["path"],
             serde_json::json!("src/main.rs")
         );
+
+        // Incremental tool-turn suffix matches full multi-turn encode_chat token-for-token
+        let tool_schema = serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "bash",
+                "parameters": { "type": "object" }
+            }
+        });
+        let sys = ChatMessage::system("Sys prompt.");
+        let usr = ChatMessage::user("Action: do x");
+        let tool_out = "{\"exit_code\":0}";
+
+        for effort in [ReasoningEffort::Low, ReasoningEffort::Off] {
+            let prefix = tok
+                .encode_chat(
+                    &[sys.clone(), usr.clone()],
+                    std::slice::from_ref(&tool_schema),
+                    true,
+                    effort,
+                    true,
+                )
+                .unwrap();
+
+            let mut gen_ids = Vec::new();
+            if effort != ReasoningEffort::Off {
+                gen_ids.extend(tok.tokenize_segment("think", false).unwrap());
+                gen_ids.push(270); // </think>
+            }
+            gen_ids.push(267); // <tool_call>
+            gen_ids.extend(
+                tok.tokenize_segment("\n<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>\n", false)
+                    .unwrap(),
+            );
+            gen_ids.push(268); // </tool_call>
+
+            let suffix = tok.encode_tool_turn_suffix(tool_out, effort).unwrap();
+            let mut incremental = Vec::new();
+            incremental.extend_from_slice(&prefix);
+            incremental.extend_from_slice(&gen_ids);
+            incremental.push(266); // <|im_end|>
+            incremental.extend_from_slice(&suffix);
+
+            let asst_msg = ChatMessage {
+                role: ChatRole::Assistant,
+                content: None,
+                reasoning_content: (effort != ReasoningEffort::Off).then(|| "think".to_owned()),
+                tool_calls: vec![ToolCall {
+                    id: None,
+                    name: "bash".to_owned(),
+                    arguments: serde_json::json!({ "command": "ls" }),
+                }],
+                tool_call_id: None,
+            };
+            let tool_msg = ChatMessage {
+                role: ChatRole::Tool,
+                content: Some(tool_out.to_owned()),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            };
+            let full = tok
+                .encode_chat(
+                    &[sys.clone(), usr.clone(), asst_msg, tool_msg],
+                    std::slice::from_ref(&tool_schema),
+                    true,
+                    effort,
+                    true,
+                )
+                .unwrap();
+            assert_eq!(incremental, full, "suffix mismatch for {effort:?}");
+
+            let parsed_turn = tok.parse_generated_turn(&gen_ids, effort).unwrap();
+            assert_eq!(parsed_turn.tool_calls.len(), 1);
+            assert_eq!(parsed_turn.tool_calls[0].name, "bash");
+            assert_eq!(parsed_turn.tool_calls[0].arguments["command"], "ls");
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

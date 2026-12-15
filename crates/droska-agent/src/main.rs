@@ -1,0 +1,194 @@
+use std::env;
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::process;
+
+use droska_agent::error::AgentError;
+use droska_agent::review::{ReviewConfig, ReviewOutcome, run_review};
+use droska_agent::woot::{WootConfig, WootOutcome, run_woot};
+use droska_infer::tokenizer::ReasoningEffort;
+
+const DEFAULT_MAX_TOKENS: usize = 512;
+
+struct CliArgs {
+    root: PathBuf,
+    ticket_id: Option<String>,
+    model_dir: Option<PathBuf>,
+    reasoning_effort: ReasoningEffort,
+    max_tokens: usize,
+    temperature: f32,
+}
+
+fn parse_cli_args(mut args: impl Iterator<Item = String>) -> Result<CliArgs, AgentError> {
+    let mut root = PathBuf::from(".");
+    let mut ticket_id = None;
+    let mut model_dir = None;
+    let mut reasoning_effort = ReasoningEffort::Low;
+    let mut max_tokens = DEFAULT_MAX_TOKENS;
+    let mut temperature = 0.0_f32;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--root" => {
+                let val = args.next().ok_or_else(|| {
+                    AgentError::InvalidArgs("--root requires a path".into())
+                })?;
+                root = PathBuf::from(val);
+            }
+            "--ticket" => {
+                let val = args.next().ok_or_else(|| {
+                    AgentError::InvalidArgs("--ticket requires an ID".into())
+                })?;
+                ticket_id = Some(val);
+            }
+            "--model-dir" => {
+                let val = args.next().ok_or_else(|| {
+                    AgentError::InvalidArgs("--model-dir requires a path".into())
+                })?;
+                model_dir = Some(PathBuf::from(val));
+            }
+            "--reasoning-effort" => {
+                let val = args.next().ok_or_else(|| {
+                    AgentError::InvalidArgs("--reasoning-effort requires off|low|high|xhigh".into())
+                })?;
+                reasoning_effort = ReasoningEffort::parse(&val)?;
+            }
+            "--max-tokens" => {
+                let val = args.next().ok_or_else(|| {
+                    AgentError::InvalidArgs("--max-tokens requires an integer".into())
+                })?;
+                max_tokens = val.parse().map_err(|_| {
+                    AgentError::InvalidArgs(format!("invalid --max-tokens '{val}'"))
+                })?;
+            }
+            "--temperature" => {
+                let val = args.next().ok_or_else(|| {
+                    AgentError::InvalidArgs("--temperature requires a float".into())
+                })?;
+                temperature = val.parse().map_err(|_| {
+                    AgentError::InvalidArgs(format!("invalid --temperature '{val}'"))
+                })?;
+            }
+            other => {
+                return Err(AgentError::InvalidArgs(format!(
+                    "unexpected argument '{other}'"
+                )));
+            }
+        }
+    }
+
+    Ok(CliArgs {
+        root,
+        ticket_id,
+        model_dir,
+        reasoning_effort,
+        max_tokens,
+        temperature,
+    })
+}
+
+fn run() -> Result<(), AgentError> {
+    let mut args = env::args().skip(1);
+    let Some(subcmd) = args.next() else {
+        return Err(AgentError::InvalidArgs(
+            "usage: droska-agent <woot|review> [--root PATH] [--ticket ID] [--model-dir PATH] [--reasoning-effort off|low|high|xhigh] [--max-tokens N] [--temperature F]"
+                .into(),
+        ));
+    };
+
+    let parsed = parse_cli_args(args)?;
+    let mut stderr = io::stderr().lock();
+
+    match subcmd.as_str() {
+        "woot" => {
+            let cfg = WootConfig {
+                root: parsed.root,
+                ticket_id: parsed.ticket_id,
+                model_dir: parsed.model_dir,
+                reasoning_effort: parsed.reasoning_effort,
+                max_tokens: parsed.max_tokens,
+                temperature: parsed.temperature,
+            };
+            let outcome = run_woot(&cfg, &mut |chunk| {
+                let _ = stderr.write_all(chunk.as_bytes());
+                let _ = stderr.flush();
+            })?;
+            eprintln!();
+
+            match outcome {
+                WootOutcome::Executed { ticket, .. } => {
+                    println!("status=awaiting_verification ticket={}", ticket.id);
+                    if let Some(summary) = ticket.execution_summary {
+                        println!("{summary}");
+                    }
+                }
+                WootOutcome::Reverted {
+                    ticket,
+                    revert_summary,
+                } => {
+                    println!("status=reverted ticket={}", ticket.id);
+                    println!("revert_summary:\n{revert_summary}");
+                }
+            }
+        }
+        "review" => {
+            let cfg = ReviewConfig {
+                root: parsed.root,
+                ticket_id: parsed.ticket_id,
+                model_dir: parsed.model_dir,
+                reasoning_effort: parsed.reasoning_effort,
+                max_tokens: parsed.max_tokens,
+                temperature: parsed.temperature,
+            };
+            let outcome = run_review(&cfg, &mut |chunk| {
+                let _ = stderr.write_all(chunk.as_bytes());
+                let _ = stderr.flush();
+            })?;
+            eprintln!();
+
+            match outcome {
+                ReviewOutcome::Kept { ticket, turns } => {
+                    println!("status=kept ticket={} turns={turns}", ticket.id);
+                    if let Some(observed) = ticket.observed_outcome {
+                        println!("observed_outcome:\n{observed}");
+                    }
+                }
+                ReviewOutcome::Reverted {
+                    ticket,
+                    revert_summary,
+                    turns,
+                } => {
+                    println!("status=reverted ticket={} turns={turns}", ticket.id);
+                    println!("revert_summary:\n{revert_summary}");
+                }
+                ReviewOutcome::InvalidatedAndReverted {
+                    ticket,
+                    dirty_status,
+                    revert_summary,
+                    turns,
+                } => {
+                    println!(
+                        "status=invalidated_and_reverted ticket={} turns={turns}",
+                        ticket.id
+                    );
+                    println!("dirty_status:\n{dirty_status}");
+                    println!("revert_summary:\n{revert_summary}");
+                }
+            }
+        }
+        other => {
+            return Err(AgentError::InvalidArgs(format!(
+                "unknown subcommand '{other}', expected 'woot' or 'review'"
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+fn main() {
+    if let Err(err) = run() {
+        eprintln!("error: {err}");
+        process::exit(1);
+    }
+}

@@ -885,3 +885,236 @@ body {
   justify-content: flex-end;
   gap: 8px;
 }
+
+.tools-catalog {
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.tool-card {
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+  border-radius: 6px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  cursor: pointer;
+}
+
+.tool-card:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+}
+
+.tool-card-active {
+  border-color: var(--accent);
+  background: var(--bg-active);
+}
+
+.tool-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.tool-card-name {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.tool-card-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.tool-badge {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+}
+
+.tool-badge-rust {
+  color: #58a6ff;
+  background: rgba(88, 166, 255, 0.14);
+  border-color: rgba(88, 166, 255, 0.35);
+}
+
+.tool-badge-wizard {
+  color: #d2a8ff;
+  background: rgba(210, 168, 255, 0.14);
+  border-color: rgba(210, 168, 255, 0.35);
+}
+
+.tool-badge-ro {
+  color: #56d364;
+  background: rgba(86, 211, 100, 0.14);
+  border-color: rgba(86, 211, 100, 0.35);
+}
+
+.tool-badge-write {
+  color: #ff7b72;
+  background: rgba(255, 123, 114, 0.14);
+  border-color: rgba(255, 123, 114, 0.35);
+}
+
+.tool-badge-via {
+  color: var(--text-secondary);
+  background: var(--bg-elevated);
+  border-color: var(--border-subtle);
+}
+
+.tool-card-desc {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  line-height: 1.4;
+}
+
+.grep-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-panel);
+  flex: 0 0 auto;
+}
+
+.grep-inputs-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.grep-pattern-input {
+  flex: 1 1 220px;
+}
+
+.grep-path-input {
+  flex: 1 1 240px;
+}
+
+.grep-options {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.grep-checkbox {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.grep-results {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+}
+
+.grep-results-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 14px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-muted);
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+}
+
+.grep-match-row {
+  width: 100%;
+  appearance: none;
+  border: none;
+  border-bottom: 1px solid rgba(38, 48, 64, 0.55);
+  background: transparent;
+  color: var(--text-primary);
+  padding: 8px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.grep-match-row:hover {
+  background: var(--bg-hover);
+}
+
+.grep-match-loc {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--accent);
+}
+
+.grep-match-line {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.bash-exit-err {
+  color: var(--error-text);
+  font-weight: 600;
+}
+
+.bash-output-streams {
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.bash-stream-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.bash-stream-label {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+
+.bash-stream {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-panel);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-x: auto;
+}
+
+.bash-stream-stderr {
+  border-color: var(--error-border);
+  color: var(--error-text);
+}

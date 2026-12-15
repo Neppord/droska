@@ -1,0 +1,773 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use droska_protocol::{
+    BashArgs, GrepArgs, ListDirArgs, ReadFileArgs, Role, ToolBackendKind, ToolCall, ToolDescriptor,
+    ToolError, ToolErrorCode, ToolOutput, ToolTag,
+};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+use crate::{bash, grep, list_dir, read_file};
+
+/// Invocation request delivered to a configured [`WizardExecutor`] for Wizard-backed tools.
+#[derive(Debug, Clone, Copy)]
+pub struct WizardToolRequest<'a> {
+    pub descriptor: &'a ToolDescriptor,
+    pub instructions: &'a str,
+    pub args: &'a serde_json::Value,
+    pub role: Role,
+}
+
+/// Runtime backend capable of executing a Wizard-backed tool.
+pub trait WizardExecutor: Send + Sync {
+    fn execute_wizard_tool(&self, req: &WizardToolRequest<'_>) -> Result<serde_json::Value, ToolError>;
+}
+
+/// Native Rust tool handler operating on typed JSON arguments and results.
+pub type RustToolHandler =
+    Arc<dyn Fn(Role, serde_json::Value) -> Result<serde_json::Value, ToolError> + Send + Sync>;
+
+/// Specification stored for a Wizard-backed tool.
+#[derive(Debug, Clone)]
+pub struct WizardToolSpec {
+    pub instructions: String,
+}
+
+/// Concrete backend implementation backing a registered tool.
+#[derive(Clone)]
+pub enum ToolImplementation {
+    Rust(RustToolHandler),
+    Wizard(WizardToolSpec),
+}
+
+struct RegisteredTool {
+    descriptor: ToolDescriptor,
+    implementation: ToolImplementation,
+}
+
+/// Central catalog and policy-enforcing dispatcher for both Rust and Wizard-backed tools.
+pub struct ToolRegistry {
+    tools: BTreeMap<String, RegisteredTool>,
+    wizard: Option<Arc<dyn WizardExecutor>>,
+}
+
+impl ToolRegistry {
+    /// Create an empty registry with an optional [`WizardExecutor`].
+    pub fn new(wizard: Option<Arc<dyn WizardExecutor>>) -> Self {
+        Self {
+            tools: BTreeMap::new(),
+            wizard,
+        }
+    }
+
+    /// Create a registry pre-populated with all built-in Rust tools.
+    pub fn with_builtin_tools(wizard: Option<Arc<dyn WizardExecutor>>) -> Self {
+        let mut reg = Self::new(wizard);
+        reg.register_builtins()
+            .expect("built-in tool definitions must always be valid");
+        reg
+    }
+
+    /// Register a native Rust tool handler under `name` with policy `tags`.
+    /// Register a Wizard-backed tool under `name`, inheriting capability tags from `allowed_tools`.
+    pub fn register_wizard(
+        &mut self,
+        name: impl Into<String>,
+        description: impl Into<String>,
+        parameters: serde_json::Value,
+        allowed_tools: Vec<String>,
+        instructions: impl Into<String>,
+    ) -> Result<(), ToolError> {
+        let mut unique_allowed = Vec::with_capacity(allowed_tools.len());
+        let mut inherited_tags = Vec::new();
+        for raw in allowed_tools {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(ToolError {
+                    code: ToolErrorCode::InvalidInput,
+                    message: "allowed_tools entries must not be empty".to_owned(),
+                });
+            }
+            if !unique_allowed.iter().any(|existing: &String| existing == trimmed) {
+                let target = self.tools.get(trimmed).ok_or_else(|| ToolError {
+                    code: ToolErrorCode::NotFound,
+                    message: format!("unknown tool in allowed_tools: {trimmed}"),
+                })?;
+                for &tag in &target.descriptor.tags {
+                    if !inherited_tags.contains(&tag) {
+                        inherited_tags.push(tag);
+                    }
+                }
+                unique_allowed.push(trimmed.to_owned());
+            }
+        }
+        if unique_allowed.is_empty() {
+            return Err(ToolError {
+                code: ToolErrorCode::InvalidInput,
+                message: "wizard tool must specify at least one allowed tool".to_owned(),
+            });
+        }
+
+        self.register(
+            name.into(),
+            description.into(),
+            parameters,
+            inherited_tags,
+            unique_allowed,
+            ToolImplementation::Wizard(WizardToolSpec {
+                instructions: instructions.into(),
+            }),
+        )
+    }
+
+    pub fn register_rust(
+        &mut self,
+        name: impl Into<String>,
+        description: impl Into<String>,
+        parameters: serde_json::Value,
+        tags: Vec<ToolTag>,
+        handler: RustToolHandler,
+    ) -> Result<(), ToolError> {
+        self.register(
+            name.into(),
+            description.into(),
+            parameters,
+            tags,
+            Vec::new(),
+            ToolImplementation::Rust(handler),
+        )
+    }
+
+    fn register(
+        &mut self,
+        name: String,
+        description: String,
+        parameters: serde_json::Value,
+        tags: Vec<ToolTag>,
+        allowed_tools: Vec<String>,
+        implementation: ToolImplementation,
+    ) -> Result<(), ToolError> {
+        let name = name.trim().to_owned();
+        if name.is_empty() {
+            return Err(ToolError {
+                code: ToolErrorCode::InvalidInput,
+                message: "tool name must not be empty".to_owned(),
+            });
+        }
+        if self.tools.contains_key(&name) {
+            return Err(ToolError {
+                code: ToolErrorCode::Conflict,
+                message: format!("duplicate tool registration: {name}"),
+            });
+        }
+        if tags.is_empty() {
+            return Err(ToolError {
+                code: ToolErrorCode::InvalidInput,
+                message: format!("tool '{name}' must specify at least one capability tag"),
+            });
+        }
+
+        let canonical_tags: Vec<ToolTag> = [ToolTag::Read, ToolTag::Write]
+            .into_iter()
+            .filter(|tag| tags.contains(tag))
+            .collect();
+
+        let backend = match &implementation {
+            ToolImplementation::Rust(_) => ToolBackendKind::Rust,
+            ToolImplementation::Wizard(_) => ToolBackendKind::Wizard,
+        };
+        let requires_sim_ticket = canonical_tags.contains(&ToolTag::Write);
+
+        let descriptor = ToolDescriptor {
+            name: name.clone(),
+            description,
+            parameters,
+            tags: canonical_tags,
+            backend,
+            allowed_tools,
+            requires_sim_ticket,
+        };
+
+        self.tools.insert(
+            name,
+            RegisteredTool {
+                descriptor,
+                implementation,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn wizard_spec(&self, name: &str) -> Option<&WizardToolSpec> {
+        self.tools.get(name).and_then(|t| match &t.implementation {
+            ToolImplementation::Wizard(spec) => Some(spec),
+            ToolImplementation::Rust(_) => None,
+        })
+    }
+
+    pub fn descriptor(&self, name: &str) -> Option<&ToolDescriptor> {
+        self.tools.get(name).map(|t| &t.descriptor)
+    }
+
+    pub fn descriptors(&self) -> Vec<ToolDescriptor> {
+        self.tools.values().map(|t| t.descriptor.clone()).collect()
+    }
+
+    pub fn descriptors_for_role(&self, role: Role) -> Vec<ToolDescriptor> {
+        self.tools
+            .values()
+            .filter(|t| self.is_allowed(role, &t.descriptor.name))
+            .map(|t| t.descriptor.clone())
+            .collect()
+    }
+
+    pub fn read_only_descriptors(&self) -> Vec<ToolDescriptor> {
+        self.tools
+            .values()
+            .filter(|t| t.descriptor.is_read_only())
+            .map(|t| t.descriptor.clone())
+            .collect()
+    }
+
+    /// Enforce tag-driven capability gating for `role` and `tool_name`.
+    pub fn is_allowed(&self, role: Role, tool_name: &str) -> bool {
+        let Some(registered) = self.tools.get(tool_name) else {
+            return false;
+        };
+        if role == Role::Human || (role == Role::Verifier && tool_name == "bash") {
+            return true;
+        }
+        let desc = &registered.descriptor;
+        if desc.is_write() {
+            return matches!(role, Role::WootWizard);
+        }
+        if desc.is_read_only() {
+            return matches!(role, Role::Requester | Role::Verifier);
+        }
+        false
+    }
+
+    /// Invoke a registered tool by name using a JSON argument payload.
+    pub fn invoke_json(
+        &self,
+        role: Role,
+        tool_name: &str,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, ToolError> {
+        let registered = self.tools.get(tool_name).ok_or_else(|| ToolError {
+            code: ToolErrorCode::NotFound,
+            message: format!("unknown tool: {tool_name}"),
+        })?;
+
+        if !self.is_allowed(role, tool_name) {
+            let message = if registered.descriptor.is_write() {
+                format!(
+                    "role {role:?} is not permitted to invoke write tool '{tool_name}' (requires write mode / SIM ticket)"
+                )
+            } else {
+                format!("role {role:?} is not permitted to invoke tool '{tool_name}'")
+            };
+            return Err(ToolError {
+                code: ToolErrorCode::PermissionDenied,
+                message,
+            });
+        }
+
+        match &registered.implementation {
+            ToolImplementation::Rust(handler) => handler(role, args),
+            ToolImplementation::Wizard(spec) => {
+                let executor = self.wizard.as_ref().ok_or_else(|| ToolError {
+                    code: ToolErrorCode::InvalidData,
+                    message: format!(
+                        "tool '{tool_name}' is wizard-backed, but no WizardExecutor is configured"
+                    ),
+                })?;
+                executor.execute_wizard_tool(&WizardToolRequest {
+                    descriptor: &registered.descriptor,
+                    instructions: &spec.instructions,
+                    args: &args,
+                    role,
+                })
+            }
+        }
+    }
+
+    /// Invoke a strongly-typed [`ToolCall`] through the canonical registry path.
+    pub fn invoke(&self, role: Role, call: &ToolCall) -> Result<ToolOutput, ToolError> {
+        let name = call.name();
+        let mut serialized = serde_json::to_value(call).map_err(|err| ToolError {
+            code: ToolErrorCode::InvalidInput,
+            message: format!("failed to serialize tool call: {err}"),
+        })?;
+        let args = serialized
+            .as_object_mut()
+            .and_then(|obj| obj.remove("args"))
+            .unwrap_or(serde_json::Value::Null);
+
+        let result_value = self.invoke_json(role, name, args)?;
+        serde_json::from_value(serde_json::json!({
+            "tool": name,
+            "result": result_value,
+        }))
+        .map_err(|err| ToolError {
+            code: ToolErrorCode::IoError,
+            message: format!("failed to decode output for tool '{name}': {err}"),
+        })
+    }
+
+    fn register_builtins(&mut self) -> Result<(), ToolError> {
+        self.register_rust(
+            "list_dir",
+            "List immediate entries in a directory without modifying files.",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Directory path to list." },
+                    "show_hidden": { "type": "boolean", "description": "Include dotfiles." }
+                },
+                "required": ["path", "show_hidden"]
+            }),
+            vec![ToolTag::Read],
+            typed_handler(|_, args: ListDirArgs| list_dir::list_dir(&args)),
+        )?;
+
+        self.register_rust(
+            "read_file",
+            "Read a UTF-8 text file or line range without modifying files.",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "File path to read." },
+                    "start_line": { "type": ["integer", "null"], "minimum": 1 },
+                    "end_line": { "type": ["integer", "null"], "minimum": 1 }
+                },
+                "required": ["path"]
+            }),
+            vec![ToolTag::Read],
+            typed_handler(|_, args: ReadFileArgs| read_file::read_file(&args)),
+        )?;
+
+        let grep_schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "pattern": { "type": "string", "description": "Regex or fixed substring pattern to search for." },
+                "path": { "type": "string", "description": "Target file or directory path." },
+                "case_insensitive": { "type": "boolean", "description": "Perform case-insensitive matching." },
+                "fixed_strings": { "type": "boolean", "description": "Treat pattern as a literal substring instead of regex." },
+                "show_hidden": { "type": "boolean", "description": "Include dotfiles and hidden directories (still skips .git)." },
+                "max_matches": { "type": ["integer", "null"], "minimum": 1 }
+            },
+            "required": ["pattern", "path"]
+        });
+
+        self.register_rust(
+            "grep",
+            "Search for a pattern in a file or immediate files in a directory (non-recursive).",
+            grep_schema.clone(),
+            vec![ToolTag::Read],
+            typed_handler(|_, args: GrepArgs| grep::grep(&args)),
+        )?;
+
+        self.register_rust(
+            "recursive_grep",
+            "Search for a pattern recursively across files in subdirectories.",
+            grep_schema,
+            vec![ToolTag::Read],
+            typed_handler(|_, args: GrepArgs| grep::recursive_grep(&args)),
+        )?;
+
+        self.register_rust(
+            "bash",
+            "Execute a shell command in the workspace (write mode / SIM execution only).",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string" },
+                    "cwd": { "type": "string" },
+                    "timeout_ms": { "type": "integer", "minimum": 1 }
+                },
+                "required": ["command", "cwd", "timeout_ms"]
+            }),
+            vec![ToolTag::Read, ToolTag::Write],
+            typed_handler(|_, args: BashArgs| bash::run_bash(&args)),
+        )?;
+
+        self.register_wizard(
+            "touch_file",
+            "Create an empty file at the specified path (or update its timestamp if it already exists).",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Path to the file to create." }
+                },
+                "required": ["path"]
+            }),
+            vec!["bash".to_owned()],
+            "Create an empty file at the requested `path` (e.g. `touch -- <path>`). Do not modify, delete, or create any other files.",
+        )?;
+
+        Ok(())
+    }
+}
+
+fn typed_handler<A, R, F>(f: F) -> RustToolHandler
+where
+    A: DeserializeOwned + 'static,
+    R: Serialize + 'static,
+    F: Fn(Role, A) -> Result<R, ToolError> + Send + Sync + 'static,
+{
+    Arc::new(move |role, raw_args| {
+        let args: A = serde_json::from_value(raw_args).map_err(|err| ToolError {
+            code: ToolErrorCode::InvalidInput,
+            message: format!("invalid tool arguments: {err}"),
+        })?;
+        let out = f(role, args)?;
+        serde_json::to_value(out).map_err(|err| ToolError {
+            code: ToolErrorCode::IoError,
+            message: format!("failed to serialize tool output: {err}"),
+        })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    use droska_protocol::GrepOutput;
+
+    use super::*;
+
+    struct CountingWizard {
+        calls: AtomicUsize,
+    }
+
+    impl WizardExecutor for CountingWizard {
+        fn execute_wizard_tool(
+            &self,
+            req: &WizardToolRequest<'_>,
+        ) -> Result<serde_json::Value, ToolError> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok(serde_json::json!({
+                "tool": req.descriptor.name,
+                "instructions": req.instructions,
+                "args": req.args,
+                "role": req.role,
+            }))
+        }
+    }
+
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn read_only_and_write_tags_gate_rust_and_wizard_tools_automatically() {
+        let wizard = Arc::new(CountingWizard {
+            calls: AtomicUsize::new(0),
+        });
+        let mut reg = ToolRegistry::with_builtin_tools(Some(wizard.clone()));
+
+        reg.register_rust(
+            "custom_ro_rust",
+            "Read-only Rust helper",
+            serde_json::json!({"type": "object"}),
+            vec![ToolTag::Read],
+            Arc::new(|_, args| Ok(serde_json::json!({"kind": "ro_rust", "args": args}))),
+        )
+        .unwrap();
+
+        reg.register_wizard(
+            "custom_ro_wizard",
+            "Read-only Wizard helper",
+            serde_json::json!({"type": "object"}),
+            vec!["grep".to_owned()],
+            "Inspect status without modifying files",
+        )
+        .unwrap();
+
+        reg.register_rust(
+            "custom_write_rust",
+            "Write-mode Rust helper",
+            serde_json::json!({"type": "object"}),
+            vec![ToolTag::Read, ToolTag::Write],
+            Arc::new(|_, _| Ok(serde_json::json!({"wrote": true}))),
+        )
+        .unwrap();
+
+        reg.register_wizard(
+            "custom_write_wizard",
+            "Write-mode Wizard helper",
+            serde_json::json!({"type": "object"}),
+            vec!["bash".to_owned()],
+            "Edit a target file",
+        )
+        .unwrap();
+
+        // Check capability inheritance and metadata derivation
+        let ro_wiz = reg.descriptor("custom_ro_wizard").unwrap();
+        assert_eq!(ro_wiz.backend, ToolBackendKind::Wizard);
+        assert_eq!(ro_wiz.tags, vec![ToolTag::Read]);
+        assert_eq!(ro_wiz.allowed_tools, vec!["grep"]);
+        assert!(ro_wiz.is_read_only());
+        assert!(!ro_wiz.requires_sim_ticket);
+
+        let wr_wiz = reg.descriptor("custom_write_wizard").unwrap();
+        assert_eq!(wr_wiz.backend, ToolBackendKind::Wizard);
+        assert_eq!(wr_wiz.tags, vec![ToolTag::Read, ToolTag::Write]);
+        assert_eq!(wr_wiz.allowed_tools, vec!["bash"]);
+        assert!(wr_wiz.is_write());
+        assert!(wr_wiz.requires_sim_ticket);
+
+        let touch_desc = reg.descriptor("touch_file").unwrap();
+        assert_eq!(touch_desc.backend, ToolBackendKind::Wizard);
+        assert_eq!(touch_desc.tags, vec![ToolTag::Read, ToolTag::Write]);
+        assert_eq!(touch_desc.allowed_tools, vec!["bash"]);
+        assert!(touch_desc.is_write());
+        assert!(touch_desc.requires_sim_ticket);
+
+        let ro_list: Vec<String> = reg
+            .read_only_descriptors()
+            .into_iter()
+            .map(|d| d.name)
+            .collect();
+        assert!(ro_list.contains(&"grep".to_owned()));
+        assert!(ro_list.contains(&"recursive_grep".to_owned()));
+        assert!(ro_list.contains(&"custom_ro_rust".to_owned()));
+        assert!(ro_list.contains(&"custom_ro_wizard".to_owned()));
+        assert!(!ro_list.contains(&"custom_write_wizard".to_owned()));
+        assert!(!ro_list.contains(&"touch_file".to_owned()));
+
+        // Read-only Rust & Wizard tools automatically work for Human, Requester, Verifier without SIM ticket
+        for role in [Role::Human, Role::Requester, Role::Verifier] {
+            let out_rust = reg
+                .invoke_json(role, "custom_ro_rust", serde_json::json!({"x": 1}))
+                .unwrap();
+            assert_eq!(out_rust["kind"], "ro_rust");
+
+            let out_wiz = reg
+                .invoke_json(role, "custom_ro_wizard", serde_json::json!({"q": "hi"}))
+                .unwrap();
+            assert_eq!(out_wiz["tool"], "custom_ro_wizard");
+        }
+        assert_eq!(wizard.calls.load(Ordering::Relaxed), 3);
+
+        // WootWizard cannot invoke read-only discovery tools
+        assert_eq!(
+            reg.invoke_json(Role::WootWizard, "custom_ro_rust", serde_json::json!({}))
+                .unwrap_err()
+                .code,
+            ToolErrorCode::PermissionDenied
+        );
+        assert_eq!(
+            reg.invoke_json(Role::WootWizard, "custom_ro_wizard", serde_json::json!({}))
+                .unwrap_err()
+                .code,
+            ToolErrorCode::PermissionDenied
+        );
+
+        // Requester is denied all write tools (Rust and Wizard)
+        for write_tool in ["bash", "touch_file", "custom_write_rust", "custom_write_wizard"] {
+            let err = reg
+                .invoke_json(Role::Requester, write_tool, serde_json::json!({}))
+                .unwrap_err();
+            assert_eq!(err.code, ToolErrorCode::PermissionDenied);
+        }
+        // Verifier is allowed `bash` for verification, but denied other write tools
+        assert!(reg.is_allowed(Role::Verifier, "bash"));
+        for write_tool in ["touch_file", "custom_write_rust", "custom_write_wizard"] {
+            let err = reg
+                .invoke_json(Role::Verifier, write_tool, serde_json::json!({}))
+                .unwrap_err();
+            assert_eq!(err.code, ToolErrorCode::PermissionDenied);
+        }
+        // Write tools did not invoke Wizard when denied
+        assert_eq!(wizard.calls.load(Ordering::Relaxed), 3);
+
+        // Human & WootWizard can invoke Write tools
+        assert_eq!(
+            reg.invoke_json(Role::WootWizard, "custom_write_rust", serde_json::json!({}))
+                .unwrap()["wrote"],
+            true
+        );
+        assert_eq!(
+            reg.invoke_json(Role::Human, "custom_write_wizard", serde_json::json!({}))
+                .unwrap()["tool"],
+            "custom_write_wizard"
+        );
+        assert_eq!(
+            reg.invoke_json(
+                Role::WootWizard,
+                "touch_file",
+                serde_json::json!({"path": "AGENTS.md"})
+            )
+            .unwrap()["tool"],
+            "touch_file"
+        );
+        assert_eq!(wizard.calls.load(Ordering::Relaxed), 5);
+    }
+
+    #[test]
+    fn builtin_grep_tools_have_read_only_metadata_and_run_via_registry() {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "droska-reg-grep-{}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub = dir.join("nested");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(dir.join("top.txt"), "hello root\n").unwrap();
+        std::fs::write(sub.join("deep.txt"), "hello deep\n").unwrap();
+
+        let reg = ToolRegistry::with_builtin_tools(None);
+        let names: Vec<String> = reg.descriptors().into_iter().map(|d| d.name).collect();
+        assert_eq!(
+            names,
+            vec![
+                "bash".to_owned(),
+                "grep".to_owned(),
+                "list_dir".to_owned(),
+                "read_file".to_owned(),
+                "recursive_grep".to_owned(),
+                "touch_file".to_owned(),
+            ]
+        );
+        assert!(!names.iter().any(|name| name.starts_with("sim_")));
+
+        for name in ["grep", "recursive_grep"] {
+            let desc = reg.descriptor(name).unwrap();
+            assert_eq!(desc.backend, ToolBackendKind::Rust);
+            assert_eq!(desc.tags, vec![ToolTag::Read]);
+            assert!(desc.is_read_only());
+            assert!(!desc.requires_sim_ticket);
+        }
+        let bash_desc = reg.descriptor("bash").unwrap();
+        assert_eq!(bash_desc.tags, vec![ToolTag::Read, ToolTag::Write]);
+        assert!(bash_desc.requires_sim_ticket);
+
+        let dir_str = dir.to_string_lossy().into_owned();
+        let flat_out: GrepOutput = match reg
+            .invoke(
+                Role::Requester,
+                &ToolCall::Grep(GrepArgs {
+                    pattern: "hello".to_owned(),
+                    path: dir_str.clone(),
+                    case_insensitive: false,
+                    fixed_strings: true,
+                    show_hidden: false,
+                    max_matches: None,
+                }),
+            )
+            .unwrap()
+        {
+            ToolOutput::Grep(out) => out,
+            other => panic!("expected Grep, got {other:?}"),
+        };
+        assert_eq!(flat_out.matches.len(), 1);
+
+        let rec_out: GrepOutput = match reg
+            .invoke(
+                Role::Verifier,
+                &ToolCall::RecursiveGrep(GrepArgs {
+                    pattern: "hello".to_owned(),
+                    path: dir_str.clone(),
+                    case_insensitive: false,
+                    fixed_strings: true,
+                    show_hidden: false,
+                    max_matches: None,
+                }),
+            )
+            .unwrap()
+        {
+            ToolOutput::RecursiveGrep(out) => out,
+            other => panic!("expected RecursiveGrep, got {other:?}"),
+        };
+        assert_eq!(rec_out.matches.len(), 2);
+
+        let wiz_err = reg
+            .invoke(
+                Role::WootWizard,
+                &ToolCall::Grep(GrepArgs {
+                    pattern: "hello".to_owned(),
+                    path: dir_str,
+                    case_insensitive: false,
+                    fixed_strings: true,
+                    show_hidden: false,
+                    max_matches: None,
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(wiz_err.code, ToolErrorCode::PermissionDenied);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn registration_rejects_invalid_names_duplicates_and_missing_allowed_tools() {
+        let mut reg = ToolRegistry::with_builtin_tools(None);
+
+        assert_eq!(
+            reg.register_rust(
+                "   ",
+                "blank",
+                serde_json::json!({}),
+                vec![ToolTag::Read],
+                Arc::new(|_, _| Ok(serde_json::json!({}))),
+            )
+            .unwrap_err()
+            .code,
+            ToolErrorCode::InvalidInput
+        );
+
+        assert_eq!(
+            reg.register_rust(
+                "grep",
+                "dup",
+                serde_json::json!({}),
+                vec![ToolTag::Read],
+                Arc::new(|_, _| Ok(serde_json::json!({}))),
+            )
+            .unwrap_err()
+            .code,
+            ToolErrorCode::Conflict
+        );
+
+        assert_eq!(
+            reg.register_rust(
+                "no_tags",
+                "missing tags",
+                serde_json::json!({}),
+                vec![],
+                Arc::new(|_, _| Ok(serde_json::json!({}))),
+            )
+            .unwrap_err()
+            .code,
+            ToolErrorCode::InvalidInput
+        );
+
+        assert_eq!(
+            reg.register_wizard(
+                "no_allowed",
+                "empty allowed_tools",
+                serde_json::json!({}),
+                vec![],
+                "do nothing",
+            )
+            .unwrap_err()
+            .code,
+            ToolErrorCode::InvalidInput
+        );
+
+        assert_eq!(
+            reg.register_wizard(
+                "unknown_allowed",
+                "references unknown tool",
+                serde_json::json!({}),
+                vec!["does_not_exist".to_owned()],
+                "do nothing",
+            )
+            .unwrap_err()
+            .code,
+            ToolErrorCode::NotFound
+        );
+    }
+}

@@ -8,10 +8,12 @@ use leptos::task::spawn_local;
 use crate::api;
 use crate::format::{LINE_PAGE_SIZE, breadcrumbs, format_bytes};
 use crate::sim_view::SimView;
+use crate::tools_view::ToolsView;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ActiveTab {
     Files,
+    Tools,
     Sim,
 }
 
@@ -136,6 +138,13 @@ pub fn App() -> impl IntoView {
         open_file(file_path, None, None);
     });
 
+    let on_open_match = Callback::new(move |(file_path, line): (String, usize)| {
+        let start = line.saturating_sub(10).max(1);
+        let end = start + LINE_PAGE_SIZE - 1;
+        active_tab.set(ActiveTab::Files);
+        open_file(file_path, Some(start), Some(end));
+    });
+
     let up_target = move || match dir_state.get() {
         DirState::Loaded(output) => output.parent,
         DirState::Error(_) => {
@@ -180,6 +189,20 @@ pub fn App() -> impl IntoView {
                         on:click=move |_| active_tab.set(ActiveTab::Files)
                     >
                         "Files"
+                    </button>
+                    <button
+                        type="button"
+                        role="tab"
+                        class=move || {
+                            if active_tab.get() == ActiveTab::Tools {
+                                "mode-tab active"
+                            } else {
+                                "mode-tab"
+                            }
+                        }
+                        on:click=move |_| active_tab.set(ActiveTab::Tools)
+                    >
+                        "Tools"
                     </button>
                     <button
                         type="button"
@@ -252,6 +275,13 @@ pub fn App() -> impl IntoView {
             </header>
 
             {move || match active_tab.get() {
+                ActiveTab::Tools => view! {
+                    <ToolsView
+                        browsed_dir=current_dir
+                        on_open_match=on_open_match
+                    />
+                }
+                .into_any(),
                 ActiveTab::Sim => view! {
                     <SimView
                         sim_root=sim_root
@@ -796,5 +826,26 @@ mod tests {
             "hidden-files toggle check failed:\n- {}",
             failures.join("\n- ")
         );
+    }
+
+    #[test]
+    fn topbar_renders_files_tools_and_sim_tabs() {
+        let html = render_app_html();
+        let topbar = extract_element(&html, "<header class=\"topbar\"", "</header>")
+            .expect("topbar should render");
+        let mode_pos = topbar
+            .find("mode-tabs")
+            .expect("topbar should contain mode-tabs");
+        let open_pos = topbar[..mode_pos]
+            .rfind("<div")
+            .expect("mode-tabs opening div should exist");
+        let after_lt = &topbar[open_pos..];
+        let tag_end = after_lt.find('>').unwrap();
+        let mode_tabs = extract_element(after_lt, &after_lt[..tag_end], "</div>")
+            .expect("mode-tabs should render");
+        let text = strip_tags(mode_tabs);
+        assert!(text.contains("Files"), "missing Files tab: {text}");
+        assert!(text.contains("Tools"), "missing Tools tab: {text}");
+        assert!(text.contains("SIM"), "missing SIM tab: {text}");
     }
 }

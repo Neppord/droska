@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use droska_infer::generate::{SamplingConfig, generate};
+use droska_infer::generate::{ChatSession, SamplingConfig, generate};
 use droska_infer::model::Qwen4Model;
 use droska_infer::ops::f32_to_bf16;
 use droska_infer::tokenizer::Qwen4Tokenizer;
@@ -364,6 +364,38 @@ fn synthetic_qwen4_generate_and_utf8_streaming() {
     let s1 = generate(&model, &tok, &mut sc1, &prompt_ids, 4, &sampled_cfg, |_| {}).unwrap();
     let s2 = generate(&model, &tok, &mut sc2, &prompt_ids, 4, &sampled_cfg, |_| {}).unwrap();
     assert_eq!(s1.generated_ids, s2.generated_ids);
+
+    // Multi-turn ChatSession cache parity vs fresh full-sequence prefill (crossing indexer_budget=8)
+    let p1 = [1u32, 2, 3, 4, 5];
+    let p2 = [6u32, 7, 8, 9, 10, 11];
+    let mut session = ChatSession::new(&model, &tok, Some(99)).unwrap();
+    session.append_tokens(&p1).unwrap();
+    let turn = session
+        .generate_turn(3, &SamplingConfig::greedy(), |_| {})
+        .unwrap();
+    session.append_tokens(&p2).unwrap();
+    let sess_logits = session.last_logits().unwrap().to_vec();
+
+    let mut all_tokens = Vec::new();
+    all_tokens.extend_from_slice(&p1);
+    all_tokens.extend_from_slice(&turn.generated_ids);
+    if let Some(stop) = turn.stop_token {
+        all_tokens.push(stop);
+    }
+    all_tokens.extend_from_slice(&p2);
+    assert_eq!(session.total_tokens(), all_tokens.len());
+
+    let mut ref_cache = model.new_cache();
+    for &t in &all_tokens[..all_tokens.len() - 1] {
+        let _ = model.forward_hidden(&mut ref_cache, t);
+    }
+    let ref_logits = model.forward_logits(&mut ref_cache, all_tokens[all_tokens.len() - 1]);
+    let max_diff = sess_logits
+        .iter()
+        .zip(&ref_logits)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(max_diff < 1e-5, "max_diff={max_diff}");
 
     let _ = fs::remove_dir_all(&dir);
 }

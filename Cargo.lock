@@ -433,6 +433,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "669a445ee724c5c69b1b06fe0b63e70a1c84bc9bb7d9696cd4f4e3ec45050408"
 
 [[package]]
+name = "droska-agent"
+version = "0.1.0"
+dependencies = [
+ "droska-infer",
+ "droska-protocol",
+ "droska-tools",
+ "getrandom",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "droska-infer"
 version = "0.1.0"
 dependencies = [
@@ -461,6 +473,7 @@ dependencies = [
  "droska-protocol",
  "droska-tools",
  "http-body-util",
+ "serde",
  "serde_json",
  "tokio",
  "tower",
@@ -474,8 +487,10 @@ dependencies = [
  "droska-protocol",
  "getrandom",
  "jiff",
+ "regex",
  "serde",
  "serde-saphyr",
+ "serde_json",
 ]
 
 [[package]]
@@ -487,6 +502,7 @@ dependencies = [
  "droska-protocol",
  "gloo-net 0.8.0",
  "leptos",
+ "serde_json",
  "tachys",
 ]
 
