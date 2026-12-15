@@ -361,4 +361,39 @@ mod tests {
             })
         );
     }
+
+    #[test]
+    fn parses_and_builds_delete_lines_schema() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "end_line": { "type": "integer", "minimum": 1, "description": "1-based last line number to delete (inclusive)." },
+                "path": { "type": "string", "description": "Path to the existing file." },
+                "start_line": { "type": "integer", "minimum": 1, "description": "1-based first line number to delete (inclusive)." }
+            },
+            "required": ["path", "start_line", "end_line"]
+        });
+
+        let fields = parse_tool_params(&schema);
+        let names: Vec<&str> = fields.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, vec!["path", "start_line", "end_line"]);
+        assert_eq!(fields[1].kind, ParamKind::Integer { minimum: Some(1) });
+        assert_eq!(fields[2].kind, ParamKind::Integer { minimum: Some(1) });
+
+        let mut values = initial_values("delete_lines", &fields, "/repo");
+        values.insert("path".to_owned(), FieldValue::Text("src/sim_view.rs".to_owned()));
+        values.insert("start_line".to_owned(), FieldValue::Text("10".to_owned()));
+        values.insert("end_line".to_owned(), FieldValue::Text("20".to_owned()));
+        assert_eq!(
+            build_args_json(&fields, &values).unwrap(),
+            serde_json::json!({
+                "path": "src/sim_view.rs",
+                "start_line": 10,
+                "end_line": 20
+            })
+        );
+
+        values.insert("start_line".to_owned(), FieldValue::Text("0".to_owned()));
+        assert!(build_args_json(&fields, &values).is_err());
+    }
 }

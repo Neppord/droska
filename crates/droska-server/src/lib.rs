@@ -812,6 +812,7 @@ mod tests {
             all_names,
             vec![
                 "bash".to_owned(),
+                "delete_lines".to_owned(),
                 "grep".to_owned(),
                 "list_dir".to_owned(),
                 "read_file".to_owned(),
@@ -844,6 +845,17 @@ mod tests {
         assert_eq!(touch_desc.tags, vec![ToolTag::Read, ToolTag::Write]);
         assert_eq!(touch_desc.allowed_tools, vec!["bash"]);
         assert!(touch_desc.requires_sim_ticket);
+
+        let del_desc = all_catalog
+            .tools
+            .iter()
+            .find(|t| t.name == "delete_lines")
+            .unwrap();
+        assert_eq!(del_desc.backend, ToolBackendKind::Wizard);
+        assert_eq!(del_desc.tags, vec![ToolTag::Read, ToolTag::Write]);
+        assert_eq!(del_desc.allowed_tools, vec!["bash"]);
+        assert!(del_desc.requires_sim_ticket);
+
         assert!(all_catalog.tools.iter().any(|t| t.name == "bash"));
 
         let req_resp = app
@@ -892,6 +904,29 @@ mod tests {
                 "list_dir".to_owned(),
                 "read_file".to_owned(),
                 "recursive_grep".to_owned(),
+            ]
+        );
+
+        let woot_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/tools?role=woot_wizard")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(woot_resp.status(), StatusCode::OK);
+        let woot_bytes = woot_resp.into_body().collect().await.unwrap().to_bytes();
+        let woot_catalog: ToolCatalog = serde_json::from_slice(&woot_bytes).unwrap();
+        let woot_names: Vec<String> = woot_catalog.tools.iter().map(|t| t.name.clone()).collect();
+        assert_eq!(
+            woot_names,
+            vec![
+                "bash".to_owned(),
+                "delete_lines".to_owned(),
+                "touch_file".to_owned(),
             ]
         );
 

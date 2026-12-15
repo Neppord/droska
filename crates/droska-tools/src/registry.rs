@@ -407,6 +407,22 @@ impl ToolRegistry {
             "Create an empty file at the requested `path` (e.g. `touch -- <path>`). Do not modify, delete, or create any other files.",
         )?;
 
+        self.register_wizard(
+            "delete_lines",
+            "Delete an inclusive 1-based line range from an existing file.",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Path to the existing file." },
+                    "start_line": { "type": "integer", "minimum": 1, "description": "1-based first line number to delete (inclusive)." },
+                    "end_line": { "type": "integer", "minimum": 1, "description": "1-based last line number to delete (inclusive)." }
+                },
+                "required": ["path", "start_line", "end_line"]
+            }),
+            vec!["bash".to_owned()],
+            "Verify `path` is an existing regular file and `start_line <= end_line` (1-based, inclusive), then delete lines `start_line` through `end_line` inclusive from that file (e.g. `test -f <path> && sed -i '<start_line>,<end_line>d' -- <path>`). Do not modify, create, or delete any other files.",
+        )?;
+
         Ok(())
     }
 }
@@ -524,6 +540,13 @@ mod tests {
         assert!(touch_desc.is_write());
         assert!(touch_desc.requires_sim_ticket);
 
+        let delete_desc = reg.descriptor("delete_lines").unwrap();
+        assert_eq!(delete_desc.backend, ToolBackendKind::Wizard);
+        assert_eq!(delete_desc.tags, vec![ToolTag::Read, ToolTag::Write]);
+        assert_eq!(delete_desc.allowed_tools, vec!["bash"]);
+        assert!(delete_desc.is_write());
+        assert!(delete_desc.requires_sim_ticket);
+
         let ro_list: Vec<String> = reg
             .read_only_descriptors()
             .into_iter()
@@ -535,6 +558,7 @@ mod tests {
         assert!(ro_list.contains(&"custom_ro_wizard".to_owned()));
         assert!(!ro_list.contains(&"custom_write_wizard".to_owned()));
         assert!(!ro_list.contains(&"touch_file".to_owned()));
+        assert!(!ro_list.contains(&"delete_lines".to_owned()));
 
         // Read-only Rust & Wizard tools automatically work for Human, Requester, Verifier without SIM ticket
         for role in [Role::Human, Role::Requester, Role::Verifier] {
@@ -565,7 +589,13 @@ mod tests {
         );
 
         // Requester is denied all write tools (Rust and Wizard)
-        for write_tool in ["bash", "touch_file", "custom_write_rust", "custom_write_wizard"] {
+        for write_tool in [
+            "bash",
+            "touch_file",
+            "delete_lines",
+            "custom_write_rust",
+            "custom_write_wizard",
+        ] {
             let err = reg
                 .invoke_json(Role::Requester, write_tool, serde_json::json!({}))
                 .unwrap_err();
@@ -573,7 +603,12 @@ mod tests {
         }
         // Verifier is allowed `bash` for verification, but denied other write tools
         assert!(reg.is_allowed(Role::Verifier, "bash"));
-        for write_tool in ["touch_file", "custom_write_rust", "custom_write_wizard"] {
+        for write_tool in [
+            "touch_file",
+            "delete_lines",
+            "custom_write_rust",
+            "custom_write_wizard",
+        ] {
             let err = reg
                 .invoke_json(Role::Verifier, write_tool, serde_json::json!({}))
                 .unwrap_err();
@@ -602,7 +637,16 @@ mod tests {
             .unwrap()["tool"],
             "touch_file"
         );
-        assert_eq!(wizard.calls.load(Ordering::Relaxed), 5);
+        assert_eq!(
+            reg.invoke_json(
+                Role::WootWizard,
+                "delete_lines",
+                serde_json::json!({"path": "AGENTS.md", "start_line": 1, "end_line": 2})
+            )
+            .unwrap()["tool"],
+            "delete_lines"
+        );
+        assert_eq!(wizard.calls.load(Ordering::Relaxed), 6);
     }
 
     #[test]
@@ -624,6 +668,7 @@ mod tests {
             names,
             vec![
                 "bash".to_owned(),
+                "delete_lines".to_owned(),
                 "grep".to_owned(),
                 "list_dir".to_owned(),
                 "read_file".to_owned(),

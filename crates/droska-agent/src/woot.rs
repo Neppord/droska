@@ -1374,4 +1374,116 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn delete_lines_sim_ticket_executes_via_wizard_and_reverts_cleanly() {
+        let (dir, root, _) = init_repo("delete-lines");
+        let target = dir.join("notes.txt");
+        fs::write(&target, "line1\nline2\nline3\nline4\nline5\n").unwrap();
+        for git_args in [
+            vec!["add", "notes.txt"],
+            vec!["commit", "-q", "-m", "add notes.txt"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(&dir)
+                    .args(git_args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+
+        let opened = match sim::dispatch(
+            Role::Requester,
+            &SimAction::Open(SimOpenArgs {
+                root: root.clone(),
+                subject: "Delete obsolete middle lines from notes.txt".to_owned(),
+                rationale: "Lines 2 through 3 are no longer needed.".to_owned(),
+                tool_call: Some(SimToolCall {
+                    tool: "delete_lines".to_owned(),
+                    args: serde_json::json!({
+                        "path": "notes.txt",
+                        "start_line": 2,
+                        "end_line": 3
+                    }),
+                }),
+                predicted_outcome: "notes.txt contains only line1, line4, and line5.".to_owned(),
+                parents: None,
+                model: None,
+            }),
+        )
+        .unwrap()
+        {
+            SimOutput::Open(t) => t,
+            other => panic!("unexpected Open output: {other:?}"),
+        };
+
+        let mut backend =
+            ScriptedBackend::new(bash_call_resp("test -f notes.txt && sed -i '2,3d' -- notes.txt"));
+        let outcome =
+            run_woot_with_backend(&dir, Some(&opened.id), &mut backend, &mut |_| {}).unwrap();
+        assert!(matches!(
+            outcome,
+            WootOutcome::Executed {
+                bash_exit_code: 0,
+                ..
+            }
+        ));
+
+        assert!(backend.seen_user.contains("delete_lines"));
+        assert!(backend.seen_user.contains("notes.txt"));
+        assert!(backend.seen_user.contains("\"start_line\": 2"));
+        assert!(backend.seen_user.contains("\"end_line\": 3"));
+        assert!(!backend.seen_user.contains(&opened.id));
+        assert!(
+            !backend
+                .seen_user
+                .contains("Delete obsolete middle lines from notes.txt")
+        );
+        assert!(
+            !backend
+                .seen_user
+                .contains("Lines 2 through 3 are no longer needed.")
+        );
+        assert!(
+            !backend
+                .seen_user
+                .contains("notes.txt contains only line1, line4, and line5.")
+        );
+
+        assert_eq!(fs::read_to_string(&target).unwrap(), "line1\nline4\nline5\n");
+
+        sim::dispatch(
+            Role::Verifier,
+            &SimAction::RequestRevert(SimRequestRevertArgs {
+                root,
+                id: opened.id.clone(),
+                observed_outcome: "Testing deterministic revert for delete_lines".to_owned(),
+                failure_hypothesis: "Exercise delete_lines revert".to_owned(),
+            }),
+        )
+        .unwrap();
+
+        let cfg = WootConfig {
+            root: dir.clone(),
+            ticket_id: Some(opened.id),
+            model_dir: None,
+            reasoning_effort: ReasoningEffort::Low,
+            max_tokens: 128,
+            temperature: 0.0,
+        };
+        let rev = run_woot(&cfg, &mut |_| {}).unwrap();
+        assert!(matches!(
+            rev,
+            WootOutcome::Reverted { ticket, .. } if ticket.status == SimStatus::Reverted
+        ));
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "line1\nline2\nline3\nline4\nline5\n"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
