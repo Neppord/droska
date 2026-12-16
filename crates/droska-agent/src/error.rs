@@ -8,6 +8,7 @@ use droska_protocol::ToolError;
 pub enum AgentError {
     Io(std::io::Error),
     Json(serde_json::Error),
+    Http(String),
     Infer(InferError),
     Tool(ToolError),
     Git(String),
@@ -20,6 +21,7 @@ impl fmt::Display for AgentError {
         match self {
             Self::Io(err) => write!(f, "I/O error: {err}"),
             Self::Json(err) => write!(f, "JSON error: {err}"),
+            Self::Http(msg) => write!(f, "HTTP error: {msg}"),
             Self::Infer(err) => write!(f, "inference error: {err}"),
             Self::Tool(err) => write!(f, "tool error ({:?}): {}", err.code, err.message),
             Self::Git(msg) => write!(f, "git error: {msg}"),

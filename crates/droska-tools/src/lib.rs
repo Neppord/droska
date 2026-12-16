@@ -16,7 +16,10 @@ use std::sync::OnceLock;
 use droska_protocol::{Role, ToolCall, ToolError, ToolErrorCode, ToolOutput};
 
 pub use bash::{DEFAULT_BASH_TIMEOUT_MS, MAX_BASH_STREAM_BYTES};
-pub use grep::{DEFAULT_MAX_MATCHES, MAX_GREP_LINE_BYTES, MAX_GREP_MATCHES, MAX_GREP_OUTPUT_BYTES};
+pub use grep::{
+    DEFAULT_MAX_MATCHES, DEFAULT_MAX_OUTPUT_BYTES, MAX_GREP_LINE_BYTES, MAX_GREP_MATCHES,
+    MAX_GREP_OUTPUT_BYTES,
+};
 pub use read_file::{DEFAULT_MAX_LINES, MAX_OUTPUT_BYTES};
 pub use registry::{
     RustToolContext, RustToolHandler, ToolImplementation, ToolRegistry, WizardExecutor,
@@ -148,6 +151,8 @@ mod tests {
             fixed_strings: true,
             show_hidden: false,
             max_matches: None,
+            offset: 0,
+            max_output_bytes: None,
         });
         let grep_rec_call = ToolCall::RecursiveGrep(GrepArgs {
             pattern: "before".to_owned(),
@@ -156,6 +161,8 @@ mod tests {
             fixed_strings: true,
             show_hidden: false,
             max_matches: None,
+            offset: 0,
+            max_output_bytes: None,
         });
         assert_eq!(
             invoke(Role::WootWizard, &grep_call).unwrap_err().code,

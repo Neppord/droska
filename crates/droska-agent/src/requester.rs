@@ -11,7 +11,7 @@ use droska_protocol::{
 use droska_tools::{ToolRegistry, mikado, sim};
 
 use crate::error::AgentError;
-use crate::review::{Qwen4ReviewBackend, ReviewBackend};
+use crate::review::{Qwen4ReviewBackend, ReviewBackend, ToolResultMessage};
 use crate::shared_model::SharedQwen4;
 
 pub const DEFAULT_REQUESTER_MAX_TURNS: usize = 8;
@@ -528,7 +528,13 @@ fn run_terminal_requester_turns<T>(
                             "message": msg,
                         }
                     }))?;
-                    parsed = backend.continue_with_tool_output(&err_json, on_chunk)?;
+                    parsed = backend.continue_with_tool_results(
+                        &[ToolResultMessage {
+                            call_id: terminal_call.id.clone(),
+                            content: err_json,
+                        }],
+                        on_chunk,
+                    )?;
                     continue;
                 }
             }
@@ -540,16 +546,17 @@ fn run_terminal_requester_turns<T>(
             )));
         }
 
-        let results: Vec<serde_json::Value> = read_calls
-            .iter()
-            .map(|call| invoke_requester_read_tool(registry, repo_root, call))
-            .collect();
-        let serialized = if results.len() == 1 {
-            serde_json::to_string_pretty(&results[0])?
-        } else {
-            serde_json::to_string_pretty(&results)?
-        };
-        parsed = backend.continue_with_tool_output(&serialized, on_chunk)?;
+        let tool_names: Vec<&str> = read_calls.iter().map(|c| c.name.as_str()).collect();
+        eprintln!("[requester] executing read tool(s): {}", tool_names.join(", "));
+        let mut results = Vec::with_capacity(read_calls.len());
+        for call in read_calls {
+            let val = invoke_requester_read_tool(registry, repo_root, call);
+            results.push(ToolResultMessage {
+                call_id: call.id.clone(),
+                content: serde_json::to_string_pretty(&val)?,
+            });
+        }
+        parsed = backend.continue_with_tool_results(&results, on_chunk)?;
     }
 
     unreachable!("requester turn loop always returns within 1..=DEFAULT_REQUESTER_MAX_TURNS")
@@ -948,16 +955,21 @@ mod tests {
                 .expect("missing scripted turn for start_turn"))
         }
 
-        fn continue_with_tool_output(
+        fn continue_with_tool_results(
             &mut self,
-            tool_output: &str,
+            results: &[ToolResultMessage],
             _: &mut dyn FnMut(&str),
         ) -> Result<ParsedAssistantResponse, AgentError> {
-            self.seen_tool_outputs.push(tool_output.to_owned());
+            let joined = results
+                .iter()
+                .map(|r| r.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            self.seen_tool_outputs.push(joined);
             Ok(self
                 .turns
                 .pop_front()
-                .expect("missing scripted turn for continue_with_tool_output"))
+                .expect("missing scripted turn for continue_with_tool_results"))
         }
     }
 

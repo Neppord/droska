@@ -6,6 +6,7 @@ version.workspace = true
 [dependencies]
 droska-protocol = { workspace = true }
 getrandom = { workspace = true }
+ignore = { workspace = true }
 jiff = { workspace = true }
 regex = { workspace = true }
 serde = { workspace = true }

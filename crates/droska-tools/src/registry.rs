@@ -398,14 +398,16 @@ impl ToolRegistry {
                 "case_insensitive": { "type": "boolean", "description": "Perform case-insensitive matching." },
                 "fixed_strings": { "type": "boolean", "description": "Treat pattern as a literal substring instead of regex." },
                 "show_hidden": { "type": "boolean", "description": "Include dotfiles and hidden directories (still skips .git)." },
-                "max_matches": { "type": ["integer", "null"], "minimum": 1 }
+                "max_matches": { "type": ["integer", "null"], "minimum": 1, "description": "Maximum matches to return per page (capped at 500)." },
+                "offset": { "type": "integer", "minimum": 0, "description": "0-based match offset for pagination (pass next_offset from a truncated result)." },
+                "max_output_bytes": { "type": ["integer", "null"], "minimum": 1, "description": "Maximum byte budget for returned matches on this page." }
             },
             "required": ["pattern", "path"]
         });
 
         self.register_rust(
             "grep",
-            "Search for a pattern in a file or immediate files in a directory (non-recursive).",
+            "Search for a pattern in a file or immediate files in a directory (non-recursive, paginated).",
             grep_schema.clone(),
             vec![ToolTag::Read],
             typed_handler(|_, args: GrepArgs| grep::grep(&args)),
@@ -413,7 +415,7 @@ impl ToolRegistry {
 
         self.register_rust(
             "recursive_grep",
-            "Search for a pattern recursively across files in subdirectories.",
+            "Search for a pattern recursively across files in subdirectories (skips .git, target/, and .gitignore entries; paginated).",
             grep_schema,
             vec![ToolTag::Read],
             typed_handler(|_, args: GrepArgs| grep::recursive_grep(&args)),
@@ -813,6 +815,8 @@ mod tests {
                     fixed_strings: true,
                     show_hidden: false,
                     max_matches: None,
+                    offset: 0,
+                    max_output_bytes: None,
                 }),
             )
             .unwrap()
@@ -832,6 +836,8 @@ mod tests {
                     fixed_strings: true,
                     show_hidden: false,
                     max_matches: None,
+                    offset: 0,
+                    max_output_bytes: None,
                 }),
             )
             .unwrap()
@@ -851,6 +857,8 @@ mod tests {
                     fixed_strings: true,
                     show_hidden: false,
                     max_matches: None,
+                    offset: 0,
+                    max_output_bytes: None,
                 }),
             )
             .unwrap_err();

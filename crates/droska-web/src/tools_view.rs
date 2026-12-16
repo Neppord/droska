@@ -55,6 +55,7 @@ pub fn ToolsView(
 
     let grep_state = RwSignal::new(GrepState::Idle);
     let search_req_id = RwSignal::new(0u64);
+    let prev_offsets = RwSignal::new(Vec::<usize>::new());
 
     let bash_command = RwSignal::new(String::new());
     let bash_state = RwSignal::new(BashState::Idle);
@@ -74,7 +75,7 @@ pub fn ToolsView(
         }
     });
 
-    let run_search = move || {
+    let run_search_at = move |offset: usize| {
         let pattern = pattern_input.get_untracked();
         let path = path_input.get_untracked().trim().to_owned();
         if pattern.is_empty() || path.is_empty() {
@@ -95,6 +96,8 @@ pub fn ToolsView(
             fixed_strings: fixed_strings.get_untracked(),
             show_hidden: show_hidden.get_untracked(),
             max_matches: None,
+            offset,
+            max_output_bytes: None,
         };
         let call = if mode.get_untracked() == RunnerMode::RecursiveGrep {
             ToolCall::RecursiveGrep(args)
@@ -119,7 +122,8 @@ pub fn ToolsView(
 
     let on_submit = move |ev: leptos::ev::SubmitEvent| {
         ev.prevent_default();
-        run_search();
+        prev_offsets.set(Vec::new());
+        run_search_at(0);
     };
 
     let run_bash = move || {
@@ -519,19 +523,61 @@ pub fn ToolsView(
                                         }
                                         .into_any(),
                                         GrepState::Loaded(out) => {
-                                            let summary = format!(
-                                                "{} match(es) across {} file(s){}",
-                                                out.matches.len(),
-                                                out.files_searched,
-                                                if out.truncated { " (truncated)" } else { "" }
-                                            );
+                                            let cur_offset = out.offset;
+                                            let next_offset = out.next_offset;
+                                            let summary = if out.matches.is_empty() {
+                                                format!(
+                                                    "0 match(es) across {} file(s) (offset {})",
+                                                    out.files_searched, cur_offset
+                                                )
+                                            } else {
+                                                format!(
+                                                    "Matches {}-{} across {} file(s){}",
+                                                    cur_offset + 1,
+                                                    cur_offset + out.matches.len(),
+                                                    out.files_searched,
+                                                    if out.truncated { " (more available)" } else { "" }
+                                                )
+                                            };
+                                            let can_prev = !prev_offsets.get_untracked().is_empty();
                                             let matches = out.matches;
                                             view! {
                                                 <div class="grep-results-meta">
                                                     <span>{summary}</span>
-                                                    <span>
-                                                        {if out.recursive { "recursive_grep" } else { "grep" }}
-                                                    </span>
+                                                    <div class="verdict-row">
+                                                        <span>
+                                                            {if out.recursive { "recursive_grep" } else { "grep" }}
+                                                        </span>
+                                                        {can_prev.then(|| view! {
+                                                            <button
+                                                                type="button"
+                                                                class="nav-btn"
+                                                                on:click=move |_| {
+                                                                    let mut popped = None;
+                                                                    prev_offsets.update(|stack| {
+                                                                        popped = stack.pop();
+                                                                    });
+                                                                    if let Some(prev) = popped {
+                                                                        run_search_at(prev);
+                                                                    }
+                                                                }
+                                                            >
+                                                                "Prev"
+                                                            </button>
+                                                        })}
+                                                        {next_offset.map(|next| view! {
+                                                            <button
+                                                                type="button"
+                                                                class="nav-btn"
+                                                                on:click=move |_| {
+                                                                    prev_offsets.update(|stack| stack.push(cur_offset));
+                                                                    run_search_at(next);
+                                                                }
+                                                            >
+                                                                "Next"
+                                                            </button>
+                                                        })}
+                                                    </div>
                                                 </div>
                                                 {if matches.is_empty() {
                                                     view! {

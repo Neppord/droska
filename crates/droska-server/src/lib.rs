@@ -6,6 +6,9 @@ use std::sync::Arc;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use droska_agent::openai::{
+    OpenAiClient, OpenAiConfig, OpenAiRequesterRunner, OpenAiReviewRunner, OpenAiWizardExecutor,
+};
 use droska_agent::requester::{Qwen4RequesterRunner, SimRequester};
 use droska_agent::review::{Qwen4ReviewRunner, SimReviewer};
 use droska_agent::shared_model::SharedQwen4;
@@ -30,15 +33,39 @@ struct AppState {
     sim_loop: Arc<SimEventLoop>,
 }
 
-/// Shared local-Qwen4 tool registry, reviewer, and requester runtime.
-pub struct Qwen4Runtime {
+/// Shared tool registry, reviewer, and requester runtime (local Qwen4 or remote OpenAI).
+pub struct AgentRuntime {
     pub registry: Arc<ToolRegistry>,
     pub reviewer: Arc<dyn SimReviewer>,
     pub requester: Arc<dyn SimRequester>,
 }
 
-/// Build the shared local-Qwen4 runtime backed by a single lazy-loaded [`SharedQwen4`].
-pub fn build_qwen4_runtime(initial_dir: PathBuf) -> Qwen4Runtime {
+/// Build the shared runtime using an OpenAI endpoint when configured, or local Qwen4 otherwise.
+pub fn build_agent_runtime(initial_dir: PathBuf, openai: Option<OpenAiConfig>) -> AgentRuntime {
+    if let Some(cfg) = openai {
+        let client = Arc::new(OpenAiClient::new(cfg));
+        let wizard = Arc::new(OpenAiWizardExecutor::new(
+            initial_dir,
+            Arc::clone(&client),
+            None,
+            None,
+        ));
+        let reviewer: Arc<dyn SimReviewer> =
+            Arc::new(OpenAiReviewRunner::new(Arc::clone(&client), None, None));
+        let registry = Arc::new(ToolRegistry::with_builtin_tools(Some(wizard)));
+        let requester: Arc<dyn SimRequester> = Arc::new(OpenAiRequesterRunner::new(
+            client,
+            Arc::clone(&registry),
+            None,
+            None,
+        ));
+        return AgentRuntime {
+            registry,
+            reviewer,
+            requester,
+        };
+    }
+
     const DEFAULT_REASONING_EFFORT: ReasoningEffort = ReasoningEffort::Low;
     const DEFAULT_MAX_TOKENS: usize = 512;
     const DEFAULT_TEMPERATURE: f32 = 0.0;
@@ -65,7 +92,7 @@ pub fn build_qwen4_runtime(initial_dir: PathBuf) -> Qwen4Runtime {
         DEFAULT_MAX_TOKENS,
         DEFAULT_TEMPERATURE,
     ));
-    Qwen4Runtime {
+    AgentRuntime {
         registry,
         reviewer,
         requester,
@@ -1176,6 +1203,8 @@ mod tests {
                     fixed_strings: true,
                     show_hidden: false,
                     max_matches: None,
+                    offset: 0,
+                    max_output_bytes: None,
                 }),
             },
         )
@@ -1198,6 +1227,8 @@ mod tests {
                     fixed_strings: true,
                     show_hidden: false,
                     max_matches: None,
+                    offset: 0,
+                    max_output_bytes: None,
                 }),
             },
         )
@@ -1220,6 +1251,8 @@ mod tests {
                     fixed_strings: true,
                     show_hidden: false,
                     max_matches: None,
+                    offset: 0,
+                    max_output_bytes: None,
                 }),
             },
         )
@@ -2467,7 +2500,7 @@ mod tests {
         use droska_agent::requester::{
             PrerequisiteDiscoveryOutput, SimRequester, run_requester_with_backend,
         };
-        use droska_agent::review::{ReviewBackend, ReviewOutcome};
+        use droska_agent::review::{ReviewBackend, ReviewOutcome, ToolResultMessage};
         use droska_agent::woot::{WootBackend, execute_wizard_tool_with_backend};
         use droska_infer::tokenizer::{ParsedAssistantResponse, ToolCall as InferToolCall};
         use droska_protocol::{
@@ -2504,9 +2537,9 @@ mod tests {
                 })
             }
 
-            fn continue_with_tool_output(
+            fn continue_with_tool_results(
                 &mut self,
-                _: &str,
+                _: &[ToolResultMessage],
                 _: &mut dyn FnMut(&str),
             ) -> Result<ParsedAssistantResponse, droska_agent::error::AgentError> {
                 unreachable!("unexpected follow-up requester turn")
@@ -2668,7 +2701,7 @@ mod tests {
             PrerequisiteDiscoveryOutput, SimRequester, run_prerequisite_discovery_with_backend,
             run_requester_with_backend,
         };
-        use droska_agent::review::{ReviewBackend, ReviewOutcome};
+        use droska_agent::review::{ReviewBackend, ReviewOutcome, ToolResultMessage};
         use droska_agent::woot::{WootBackend, execute_wizard_tool_with_backend};
         use droska_infer::tokenizer::{ParsedAssistantResponse, ToolCall as InferToolCall};
         use droska_protocol::{
@@ -2694,15 +2727,15 @@ mod tests {
                 Ok(self.0.pop_front().expect("missing start_turn response"))
             }
 
-            fn continue_with_tool_output(
+            fn continue_with_tool_results(
                 &mut self,
-                _: &str,
+                _: &[ToolResultMessage],
                 _: &mut dyn FnMut(&str),
             ) -> Result<ParsedAssistantResponse, AgentError> {
                 Ok(self
                     .0
                     .pop_front()
-                    .expect("missing continue_with_tool_output response"))
+                    .expect("missing continue_with_tool_results response"))
             }
         }
 
@@ -2968,6 +3001,140 @@ mod tests {
         assert!(dir.path.join("prereq1.txt").exists());
         assert!(dir.path.join("prereq2.txt").exists());
         assert!(dir.path.join("goal.txt").exists());
+        assert_eq!(droska_tools::sim::worktree_status(&dir.path).unwrap(), "");
+    }
+
+    #[tokio::test]
+    async fn mikado_goal_completes_end_to_end_via_mock_openai_endpoint() {
+        use droska_protocol::{MikadoCreateGoalArgs, MikadoLoopState, MikadoNodeStatus};
+
+        let dir = TempDir::new_git("mikado-mock-openai");
+        let root = dir.path.to_string_lossy().into_owned();
+        let repo_for_mock = dir.path.clone();
+
+        let mock_app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(payload): Json<serde_json::Value>| {
+                let repo_path = repo_for_mock.clone();
+                async move {
+                    let tool_names: Vec<&str> = payload["tools"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|t| t["function"]["name"].as_str())
+                        .collect();
+
+                    let (call_id, name, arguments) = if tool_names.contains(&"open_sim_ticket") {
+                        (
+                            "call_req_1",
+                            "open_sim_ticket",
+                            serde_json::json!({
+                                "subject": "Create AGENTS.md",
+                                "rationale": "Attempt solving Mikado goal via touch_file.",
+                                "tool": "touch_file",
+                                "args": { "path": "AGENTS.md" },
+                                "predicted_outcome": "AGENTS.md exists and is empty."
+                            })
+                            .to_string(),
+                        )
+                    } else if tool_names.contains(&"keep") {
+                        assert!(repo_path.join("AGENTS.md").exists());
+                        (
+                            "call_rev_1",
+                            "keep",
+                            serde_json::json!({
+                                "observed_outcome": "AGENTS.md exists cleanly."
+                            })
+                            .to_string(),
+                        )
+                    } else {
+                        (
+                            "call_wiz_1",
+                            "bash",
+                            serde_json::json!({
+                                "command": "touch -- AGENTS.md"
+                            })
+                            .to_string(),
+                        )
+                    };
+
+                    Json(serde_json::json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": null,
+                                "tool_calls": [{
+                                    "id": call_id,
+                                    "type": "function",
+                                    "function": {
+                                        "name": name,
+                                        "arguments": arguments,
+                                    }
+                                }]
+                            }
+                        }]
+                    }))
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mock_srv = tokio::spawn(async move {
+            axum::serve(listener, mock_app).await.unwrap();
+        });
+
+        let runtime = build_agent_runtime(
+            dir.path.clone(),
+            Some(OpenAiConfig {
+                api_base: format!("http://{addr}/v1"),
+                model: "mock-openai".to_owned(),
+                api_key: None,
+            }),
+        );
+        let (app, loop_handle) = router_with_event_loop(
+            dir.path.join("dist"),
+            dir.path.clone(),
+            None,
+            runtime.registry,
+            Some(runtime.reviewer),
+            Some(runtime.requester),
+        );
+
+        let create_resp = post_mikado(
+            &app,
+            &MikadoRequest {
+                role: Role::Human,
+                action: MikadoAction::CreateGoal(MikadoCreateGoalArgs {
+                    root: root.clone(),
+                    description: "Create empty AGENTS.md in repository root.".to_owned(),
+                }),
+            },
+        )
+        .await;
+        let goal_id = match create_resp.result {
+            MikadoResult::Ok {
+                output: MikadoOutput::CreateGoal(g),
+            } => g.goal_id,
+            other => panic!("unexpected CreateGoal: {other:?}"),
+        };
+
+        let completed = wait_for_mikado_state(&app, &root, &goal_id, |state| {
+            matches!(state, MikadoLoopState::Completed { .. })
+        })
+        .await;
+        loop_handle.abort();
+        mock_srv.abort();
+
+        assert_eq!(
+            completed.loop_state,
+            MikadoLoopState::Completed {
+                goal_id: goal_id.clone(),
+            }
+        );
+        assert_eq!(completed.nodes[0].status, MikadoNodeStatus::Done);
+        assert_eq!(completed.nodes[0].sim_tickets.len(), 1);
+        assert_eq!(fs::read_to_string(dir.path.join("AGENTS.md")).unwrap(), "");
         assert_eq!(droska_tools::sim::worktree_status(&dir.path).unwrap(), "");
     }
 }

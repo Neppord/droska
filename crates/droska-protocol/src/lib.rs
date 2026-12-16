@@ -246,6 +246,10 @@ pub struct GrepArgs {
     pub show_hidden: bool,
     #[serde(default)]
     pub max_matches: Option<usize>,
+    #[serde(default)]
+    pub offset: usize,
+    #[serde(default)]
+    pub max_output_bytes: Option<usize>,
 }
 
 /// Single line match returned by `grep` or `recursive_grep`.
@@ -264,6 +268,10 @@ pub struct GrepOutput {
     pub pattern: String,
     pub recursive: bool,
     pub files_searched: usize,
+    #[serde(default)]
+    pub offset: usize,
+    #[serde(default)]
+    pub next_offset: Option<usize>,
     pub matches: Vec<GrepMatch>,
     pub truncated: bool,
 }
@@ -1110,11 +1118,15 @@ mod tests {
                 fixed_strings: true,
                 show_hidden: false,
                 max_matches: Some(25),
+                offset: 5,
+                max_output_bytes: Some(8192),
             }),
         };
         assert_eq!(rec_req.call.name(), "recursive_grep");
         let rec_val = serde_json::to_value(&rec_req).unwrap();
         assert_eq!(rec_val["call"]["tool"], "recursive_grep");
+        assert_eq!(rec_val["call"]["args"]["offset"], 5);
+        assert_eq!(rec_val["call"]["args"]["max_output_bytes"], 8192);
         assert_eq!(
             serde_json::from_value::<ToolRequest>(rec_val).unwrap(),
             rec_req
@@ -1128,13 +1140,15 @@ mod tests {
                     pattern: "TODO".to_owned(),
                     recursive: true,
                     files_searched: 3,
+                    offset: 5,
+                    next_offset: Some(6),
                     matches: vec![GrepMatch {
                         path: "/tmp/repo/src/lib.rs".to_owned(),
                         line_number: 12,
                         column: 4,
                         line: "// TODO: wire registry".to_owned(),
                     }],
-                    truncated: false,
+                    truncated: true,
                 }),
             },
         };

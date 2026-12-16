@@ -15,6 +15,7 @@ use droska_protocol::{
 use droska_tools::{DEFAULT_BASH_TIMEOUT_MS, ToolRegistry, WizardExecutor, WizardToolRequest, sim};
 
 use crate::error::AgentError;
+use crate::openai::{OpenAiChatBackend, OpenAiClient, OpenAiConfig};
 use crate::shared_model::SharedQwen4;
 
 const DEFAULT_TOP_K: usize = 20;
@@ -32,6 +33,7 @@ pub struct WootConfig {
     pub root: PathBuf,
     pub ticket_id: Option<String>,
     pub model_dir: Option<PathBuf>,
+    pub openai: Option<OpenAiConfig>,
     pub reasoning_effort: ReasoningEffort,
     pub max_tokens: usize,
     pub temperature: f32,
@@ -175,7 +177,7 @@ pub fn build_wizard_tool_user_prompt(root: &str, req: &WizardToolRequest<'_>) ->
     )
 }
 
-fn agent_err_to_tool_err(err: AgentError) -> ToolError {
+pub(crate) fn agent_err_to_tool_err(err: AgentError) -> ToolError {
     match err {
         AgentError::Tool(tool_err) => tool_err,
         AgentError::InvalidArgs(message) | AgentError::ContractViolation(message) => ToolError {
@@ -801,6 +803,19 @@ pub fn run_woot(
                 );
             }
 
+            if let Some(oa_cfg) = &cfg.openai {
+                let client = Arc::new(OpenAiClient::new(oa_cfg.clone()));
+                let mut backend =
+                    OpenAiChatBackend::new(client, Some(cfg.max_tokens), Some(cfg.temperature));
+                return handle_open(
+                    &repo_root,
+                    &root_str,
+                    &ticket,
+                    &mut backend,
+                    on_chunk,
+                );
+            }
+
             let model_dir = match &cfg.model_dir {
                 Some(dir) => dir.clone(),
                 None => resolve_hf_snapshot(DEFAULT_MODEL_REPO)?,
@@ -1363,6 +1378,7 @@ mod tests {
             root: dir.clone(),
             ticket_id: Some(opened.id),
             model_dir: None,
+            openai: None,
             reasoning_effort: ReasoningEffort::Low,
             max_tokens: 128,
             temperature: 0.0,
@@ -1419,6 +1435,7 @@ mod tests {
             root: dir.clone(),
             ticket_id: Some(opened.id),
             model_dir: Some(PathBuf::from("/nonexistent-never-loaded")),
+            openai: None,
             reasoning_effort: ReasoningEffort::Low,
             max_tokens: 128,
             temperature: 0.0,
@@ -1540,6 +1557,7 @@ mod tests {
             root: dir.clone(),
             ticket_id: Some(opened.id),
             model_dir: None,
+            openai: None,
             reasoning_effort: ReasoningEffort::Low,
             max_tokens: 128,
             temperature: 0.0,

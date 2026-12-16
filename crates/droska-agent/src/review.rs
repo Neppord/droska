@@ -14,6 +14,7 @@ use droska_tools::sim::{self, ActionDiff};
 use droska_tools::{DEFAULT_BASH_TIMEOUT_MS, ToolRegistry};
 
 use crate::error::AgentError;
+use crate::openai::{OpenAiChatBackend, OpenAiClient, OpenAiConfig};
 use crate::shared_model::SharedQwen4;
 use crate::woot::finalize_revert;
 
@@ -35,9 +36,17 @@ pub struct ReviewConfig {
     pub root: PathBuf,
     pub ticket_id: Option<String>,
     pub model_dir: Option<PathBuf>,
+    pub openai: Option<OpenAiConfig>,
     pub reasoning_effort: ReasoningEffort,
     pub max_tokens: usize,
     pub temperature: f32,
+}
+
+/// One serialized tool execution result paired back to its optional model call ID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolResultMessage {
+    pub call_id: Option<String>,
+    pub content: String,
 }
 
 /// Outcome produced after verifying one `awaiting_verification` SIM ticket.
@@ -70,9 +79,9 @@ pub trait ReviewBackend {
         on_chunk: &mut dyn FnMut(&str),
     ) -> Result<ParsedAssistantResponse, AgentError>;
 
-    fn continue_with_tool_output(
+    fn continue_with_tool_results(
         &mut self,
-        tool_output: &str,
+        results: &[ToolResultMessage],
         on_chunk: &mut dyn FnMut(&str),
     ) -> Result<ParsedAssistantResponse, AgentError>;
 }
@@ -138,11 +147,25 @@ impl ReviewBackend for Qwen4ReviewBackend<'_> {
             .parse_generated_turn(&turn.generated_ids, self.effort)?)
     }
 
-    fn continue_with_tool_output(
+    fn continue_with_tool_results(
         &mut self,
-        tool_output: &str,
+        results: &[ToolResultMessage],
         on_chunk: &mut dyn FnMut(&str),
     ) -> Result<ParsedAssistantResponse, AgentError> {
+        let combined;
+        let tool_output = if results.len() == 1 {
+            &results[0].content
+        } else {
+            let values: Vec<serde_json::Value> = results
+                .iter()
+                .map(|r| {
+                    serde_json::from_str::<serde_json::Value>(&r.content)
+                        .unwrap_or_else(|_| serde_json::Value::String(r.content.clone()))
+                })
+                .collect();
+            combined = serde_json::to_string_pretty(&values)?;
+            &combined
+        };
         let suffix_ids = self
             .tokenizer
             .encode_tool_turn_suffix(tool_output, self.effort)?;
@@ -511,21 +534,22 @@ fn run_review_turns(
             );
         }
 
-        let results: Vec<serde_json::Value> = tool_calls
-            .iter()
-            .map(|call| invoke_review_tool(&registry, root_str, call))
-            .collect();
-        let serialized = if results.len() == 1 {
-            serde_json::to_string_pretty(&results[0])
-        } else {
-            serde_json::to_string_pretty(&results)
-        };
-        let tool_output = match serialized {
-            Ok(s) => s,
-            Err(err) => return (Err(err.into()), turn),
-        };
+        let tool_names: Vec<&str> = tool_calls.iter().map(|c| c.name.as_str()).collect();
+        eprintln!("[review] executing tool(s): {}", tool_names.join(", "));
+        let mut results = Vec::with_capacity(tool_calls.len());
+        for call in tool_calls {
+            let val = invoke_review_tool(&registry, root_str, call);
+            let content = match serde_json::to_string_pretty(&val) {
+                Ok(s) => s,
+                Err(err) => return (Err(err.into()), turn),
+            };
+            results.push(ToolResultMessage {
+                call_id: call.id.clone(),
+                content,
+            });
+        }
 
-        parsed = match backend.continue_with_tool_output(&tool_output, on_chunk) {
+        parsed = match backend.continue_with_tool_results(&results, on_chunk) {
             Ok(resp) => resp,
             Err(err) => return (Err(err), turn + 1),
         };
@@ -725,13 +749,27 @@ impl SimReviewer for Qwen4ReviewRunner {
     }
 }
 
-/// Drive a single Reviewer cycle, validating ticket and clean tree before loading local Qwen4.
+/// Drive a single Reviewer cycle, validating ticket and clean tree before running local Qwen4 or OpenAI.
 pub fn run_review(
     cfg: &ReviewConfig,
     on_chunk: &mut dyn FnMut(&str),
 ) -> Result<ReviewOutcome, AgentError> {
     let (repo_root, root_str, ticket, diff) =
         prepare_review_inputs(&cfg.root, cfg.ticket_id.as_deref())?;
+
+    if let Some(oa_cfg) = &cfg.openai {
+        let client = Arc::new(OpenAiClient::new(oa_cfg.clone()));
+        let mut backend =
+            OpenAiChatBackend::new(client, Some(cfg.max_tokens), Some(cfg.temperature));
+        return drive_review_with_prepared(
+            &repo_root,
+            &root_str,
+            &ticket,
+            &diff,
+            &mut backend,
+            on_chunk,
+        );
+    }
 
     let shared = SharedQwen4::new(cfg.model_dir.clone());
     let (tokenizer, model) = shared.get_or_load()?;
@@ -831,12 +869,17 @@ mod tests {
                 .ok_or_else(|| AgentError::ContractViolation("no more scripted responses".into()))
         }
 
-        fn continue_with_tool_output(
+        fn continue_with_tool_results(
             &mut self,
-            tool_output: &str,
+            results: &[ToolResultMessage],
             _: &mut dyn FnMut(&str),
         ) -> Result<ParsedAssistantResponse, AgentError> {
-            self.seen_tool_outputs.push(tool_output.to_owned());
+            let joined = results
+                .iter()
+                .map(|r| r.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            self.seen_tool_outputs.push(joined);
             self.responses
                 .pop_front()
                 .ok_or_else(|| AgentError::ContractViolation("no more scripted responses".into()))

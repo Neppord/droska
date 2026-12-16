@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::process;
 
 use droska_agent::error::AgentError;
+use droska_agent::openai::{OpenAiCliFlags, OpenAiConfig};
 use droska_agent::review::{ReviewConfig, ReviewOutcome, run_review};
 use droska_agent::woot::{WootConfig, WootOutcome, run_woot};
 use droska_infer::tokenizer::ReasoningEffort;
@@ -14,6 +15,7 @@ struct CliArgs {
     root: PathBuf,
     ticket_id: Option<String>,
     model_dir: Option<PathBuf>,
+    openai: Option<OpenAiConfig>,
     reasoning_effort: ReasoningEffort,
     max_tokens: usize,
     temperature: f32,
@@ -23,11 +25,18 @@ fn parse_cli_args(mut args: impl Iterator<Item = String>) -> Result<CliArgs, Age
     let mut root = PathBuf::from(".");
     let mut ticket_id = None;
     let mut model_dir = None;
+    let mut openai_flags = OpenAiCliFlags::default();
     let mut reasoning_effort = ReasoningEffort::Low;
     let mut max_tokens = DEFAULT_MAX_TOKENS;
     let mut temperature = 0.0_f32;
 
     while let Some(arg) = args.next() {
+        if openai_flags
+            .try_consume(&arg, &mut args)
+            .map_err(AgentError::InvalidArgs)?
+        {
+            continue;
+        }
         match arg.as_str() {
             "--root" => {
                 let val = args.next().ok_or_else(|| {
@@ -77,10 +86,13 @@ fn parse_cli_args(mut args: impl Iterator<Item = String>) -> Result<CliArgs, Age
         }
     }
 
+    let openai = openai_flags.resolve()?;
+
     Ok(CliArgs {
         root,
         ticket_id,
         model_dir,
+        openai,
         reasoning_effort,
         max_tokens,
         temperature,
@@ -91,7 +103,7 @@ fn run() -> Result<(), AgentError> {
     let mut args = env::args().skip(1);
     let Some(subcmd) = args.next() else {
         return Err(AgentError::InvalidArgs(
-            "usage: droska-agent <woot|review> [--root PATH] [--ticket ID] [--model-dir PATH] [--reasoning-effort off|low|high|xhigh] [--max-tokens N] [--temperature F]"
+            "usage: droska-agent <woot|review> [--root PATH] [--ticket ID] [--model-dir PATH] [--api-base URL --model NAME [--api-key KEY]] [--reasoning-effort off|low|high|xhigh] [--max-tokens N] [--temperature F]"
                 .into(),
         ));
     };
@@ -105,6 +117,7 @@ fn run() -> Result<(), AgentError> {
                 root: parsed.root,
                 ticket_id: parsed.ticket_id,
                 model_dir: parsed.model_dir,
+                openai: parsed.openai,
                 reasoning_effort: parsed.reasoning_effort,
                 max_tokens: parsed.max_tokens,
                 temperature: parsed.temperature,
@@ -136,6 +149,7 @@ fn run() -> Result<(), AgentError> {
                 root: parsed.root,
                 ticket_id: parsed.ticket_id,
                 model_dir: parsed.model_dir,
+                openai: parsed.openai,
                 reasoning_effort: parsed.reasoning_effort,
                 max_tokens: parsed.max_tokens,
                 temperature: parsed.temperature,
