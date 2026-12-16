@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,6 +23,9 @@ pub const ENV_OPENAI_API_KEY: &str = "OPENAI_API_KEY";
 
 const OPENAI_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_HTTP_ERR_BODY_BYTES: usize = 1024;
+const MAX_RATE_LIMIT_RETRIES: usize = 4;
+const DEFAULT_RETRY_BASE_DELAY: Duration = Duration::from_secs(2);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
 
 /// Configuration for an OpenAI-compatible Chat Completions inference endpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,10 +153,23 @@ impl OpenAiCliFlags {
 pub struct OpenAiClient {
     config: OpenAiConfig,
     agent: ureq::Agent,
+    retry_base_delay: Duration,
+}
+
+struct CompletionRequest<'a> {
+    messages: &'a [Value],
+    tools: &'a [Value],
+    max_tokens: Option<usize>,
+    temperature: Option<f32>,
+    turn_idx: usize,
 }
 
 impl OpenAiClient {
     pub fn new(config: OpenAiConfig) -> Self {
+        Self::with_retry_base_delay(config, DEFAULT_RETRY_BASE_DELAY)
+    }
+
+    fn with_retry_base_delay(config: OpenAiConfig, retry_base_delay: Duration) -> Self {
         let agent_cfg = ureq::Agent::config_builder()
             .timeout_global(Some(OPENAI_TIMEOUT))
             .http_status_as_error(false)
@@ -159,6 +177,7 @@ impl OpenAiClient {
         Self {
             config,
             agent: agent_cfg.into(),
+            retry_base_delay,
         }
     }
 
@@ -166,23 +185,30 @@ impl OpenAiClient {
         &self.config
     }
 
-    fn chat_completion(
+    fn retry_delay(&self, attempt: usize, retry_after: Option<Duration>) -> Duration {
+        retry_after.unwrap_or_else(|| {
+            self.retry_base_delay
+                .saturating_mul(1u32 << attempt.min(10))
+                .min(MAX_RETRY_DELAY)
+        })
+    }
+
+    fn chat_completion_turn(
         &self,
-        messages: &[Value],
-        tools: &[Value],
-        max_tokens: Option<usize>,
-        temperature: Option<f32>,
-    ) -> Result<Value, AgentError> {
+        request: &CompletionRequest<'_>,
+        on_chunk: &mut dyn FnMut(&str),
+    ) -> Result<(ParsedAssistantResponse, Value, Vec<String>), AgentError> {
         let mut body = Map::new();
         body.insert("model".to_owned(), Value::String(self.config.model.clone()));
-        body.insert("messages".to_owned(), Value::Array(messages.to_vec()));
-        if !tools.is_empty() {
-            body.insert("tools".to_owned(), Value::Array(tools.to_vec()));
+        body.insert("messages".to_owned(), Value::Array(request.messages.to_vec()));
+        body.insert("stream".to_owned(), Value::Bool(true));
+        if !request.tools.is_empty() {
+            body.insert("tools".to_owned(), Value::Array(request.tools.to_vec()));
         }
-        if let Some(limit) = max_tokens {
+        if let Some(limit) = request.max_tokens {
             body.insert("max_tokens".to_owned(), Value::from(limit as u64));
         }
-        if let Some(temp) = temperature {
+        if let Some(temp) = request.temperature {
             let num = serde_json::Number::from_f64(f64::from(temp)).ok_or_else(|| {
                 AgentError::InvalidArgs(format!("invalid OpenAI temperature value: {temp}"))
             })?;
@@ -191,32 +217,149 @@ impl OpenAiClient {
 
         let payload = serde_json::to_vec(&Value::Object(body))?;
         let url = self.config.chat_completions_url();
-        let mut req = self
-            .agent
-            .post(&url)
-            .header("Content-Type", "application/json");
-        if let Some(api_key) = &self.config.api_key {
-            req = req.header("Authorization", &format!("Bearer {api_key}"));
+
+        for attempt in 0..=MAX_RATE_LIMIT_RETRIES {
+            let mut req = self
+                .agent
+                .post(&url)
+                .header("Content-Type", "application/json")
+                .header("X-Response-Format", "openai");
+            if let Some(api_key) = &self.config.api_key {
+                req = req.header("Authorization", &format!("Bearer {api_key}"));
+            }
+
+            let mut resp = req
+                .send(&payload[..])
+                .map_err(|err| AgentError::Http(format!("POST {url} failed: {err}")))?;
+            let status = resp.status().as_u16();
+            let retry_after = parse_retry_after(resp.headers().get("retry-after"));
+            let is_sse = resp
+                .body()
+                .mime_type()
+                .is_some_and(|m| m.eq_ignore_ascii_case("text/event-stream"));
+
+            if !(200..300).contains(&status) {
+                let raw_body = resp.body_mut().read_to_string().map_err(|err| {
+                    AgentError::Http(format!("failed reading response body from {url}: {err}"))
+                })?;
+                if attempt < MAX_RATE_LIMIT_RETRIES && is_retryable_http_status(status, &raw_body) {
+                    let delay = self.retry_delay(attempt, retry_after);
+                    eprintln!(
+                        "[openai] rate-limited (HTTP {status}, attempt {}/{}); retrying in {:?}...",
+                        attempt + 1,
+                        MAX_RATE_LIMIT_RETRIES,
+                        delay
+                    );
+                    std::thread::sleep(delay);
+                    continue;
+                }
+                let snippet = truncate_utf8_prefix(&raw_body, MAX_HTTP_ERR_BODY_BYTES);
+                return Err(AgentError::Http(format!(
+                    "POST {url} returned HTTP {status}: {snippet}"
+                )));
+            }
+
+            if is_sse {
+                match read_sse_completion(
+                    resp.body_mut().as_reader(),
+                    &url,
+                    request.turn_idx,
+                    on_chunk,
+                ) {
+                    SseOutcome::Done(result) => return Ok(result),
+                    SseOutcome::RetryableError(_msg) if attempt < MAX_RATE_LIMIT_RETRIES => {
+                        let delay = self.retry_delay(attempt, retry_after);
+                        eprintln!(
+                            "[openai] rate-limited (HTTP {status} SSE, attempt {}/{}); retrying in {:?}...",
+                            attempt + 1,
+                            MAX_RATE_LIMIT_RETRIES,
+                            delay
+                        );
+                        std::thread::sleep(delay);
+                        continue;
+                    }
+                    SseOutcome::RetryableError(msg) => return Err(AgentError::Http(msg)),
+                    SseOutcome::FatalError(err) => return Err(err),
+                }
+            }
+
+            let raw_body = resp.body_mut().read_to_string().map_err(|err| {
+                AgentError::Http(format!("failed reading response body from {url}: {err}"))
+            })?;
+            let resp_json = serde_json::from_str::<Value>(&raw_body).map_err(|err| {
+                AgentError::Http(format!("invalid JSON response from {url}: {err}"))
+            })?;
+            if let Some(err_val) = resp_json.get("error").filter(|v| !v.is_null()) {
+                let (err_msg, retryable) = extract_error_message(err_val);
+                if attempt < MAX_RATE_LIMIT_RETRIES && retryable {
+                    let delay = self.retry_delay(attempt, retry_after);
+                    eprintln!(
+                        "[openai] rate-limited (HTTP {status} error payload, attempt {}/{}); retrying in {:?}...",
+                        attempt + 1,
+                        MAX_RATE_LIMIT_RETRIES,
+                        delay
+                    );
+                    std::thread::sleep(delay);
+                    continue;
+                }
+                return Err(AgentError::Http(format!(
+                    "POST {url} returned error: {err_msg}"
+                )));
+            }
+
+            let (parsed, assistant_msg, call_ids) =
+                parse_choice_message(&resp_json, request.turn_idx)?;
+            emit_parsed_trace(&parsed, on_chunk);
+            return Ok((parsed, assistant_msg, call_ids));
         }
 
-        let mut resp = req
-            .send(&payload[..])
-            .map_err(|err| AgentError::Http(format!("POST {url} failed: {err}")))?;
-        let status = resp.status().as_u16();
-        let raw_body = resp.body_mut().read_to_string().map_err(|err| {
-            AgentError::Http(format!("failed reading response body from {url}: {err}"))
-        })?;
+        unreachable!("retry loop always returns on final attempt")
+    }
+}
 
-        if !(200..300).contains(&status) {
-            let snippet = truncate_utf8_prefix(&raw_body, MAX_HTTP_ERR_BODY_BYTES);
-            return Err(AgentError::Http(format!(
-                "POST {url} returned HTTP {status}: {snippet}"
-            )));
-        }
+fn is_rate_limit_message(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "429",
+        "rate-limit",
+        "rate limit",
+        "rate_limit",
+        "too many requests",
+        "overloaded",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
 
-        serde_json::from_str::<Value>(&raw_body).map_err(|err| {
-            AgentError::Http(format!("invalid JSON response from {url}: {err}"))
-        })
+fn is_retryable_http_status(status: u16, body: &str) -> bool {
+    status == 429
+        || status == 503
+        || ((status == 500 || status == 502 || status == 504) && is_rate_limit_message(body))
+}
+
+fn parse_retry_after(header_val: Option<&ureq::http::HeaderValue>) -> Option<Duration> {
+    header_val
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|secs| Duration::from_secs(secs).min(MAX_RETRY_DELAY))
+}
+
+fn extract_error_message(err_val: &Value) -> (String, bool) {
+    let raw = err_val
+        .get("message")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned)
+        .unwrap_or_else(|| err_val.to_string());
+    let retryable = is_rate_limit_message(&raw);
+    let snippet = truncate_utf8_prefix(&raw, MAX_HTTP_ERR_BODY_BYTES).to_owned();
+    (snippet, retryable)
+}
+
+fn unwrap_response_data(val: &Value) -> &Value {
+    if val.get("choices").is_some_and(|v| !v.is_null()) {
+        val
+    } else {
+        val.get("data").unwrap_or(val)
     }
 }
 
@@ -253,11 +396,98 @@ fn parse_tool_arguments(raw_args: Option<&Value>, tool_name: &str) -> Result<Val
     }
 }
 
+#[derive(Default)]
+struct BuiltToolCalls {
+    parsed: Vec<InferToolCall>,
+    history: Vec<Value>,
+    ids: Vec<String>,
+}
+
+impl BuiltToolCalls {
+    fn push(
+        &mut self,
+        raw_id: Option<&str>,
+        name: &str,
+        raw_args: Option<&Value>,
+        turn_idx: usize,
+        idx: usize,
+    ) -> Result<(), AgentError> {
+        let arguments = parse_tool_arguments(raw_args, name)?;
+        let call_id = raw_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("call_{turn_idx}_{idx}"));
+
+        let args_json_str = serde_json::to_string(&arguments)?;
+        self.history.push(serde_json::json!({
+            "id": call_id,
+            "type": "function",
+            "function": {
+                "name": name,
+                "arguments": args_json_str,
+            }
+        }));
+        self.ids.push(call_id.clone());
+        self.parsed.push(InferToolCall {
+            id: Some(call_id),
+            name: name.to_owned(),
+            arguments,
+        });
+        Ok(())
+    }
+}
+
+fn finalize_assistant_turn(
+    reasoning_raw: Option<String>,
+    content_raw: Option<String>,
+    tool_calls: BuiltToolCalls,
+) -> (ParsedAssistantResponse, Value, Vec<String>) {
+    let reasoning_content = reasoning_raw
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let content = content_raw
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let mut assistant_msg = Map::new();
+    assistant_msg.insert("role".to_owned(), Value::String("assistant".to_owned()));
+    match content_raw {
+        Some(text) => {
+            assistant_msg.insert("content".to_owned(), Value::String(text));
+        }
+        None if tool_calls.history.is_empty() => {
+            assistant_msg.insert("content".to_owned(), Value::String(String::new()));
+        }
+        None => {
+            assistant_msg.insert("content".to_owned(), Value::Null);
+        }
+    }
+    if !tool_calls.history.is_empty() {
+        assistant_msg.insert("tool_calls".to_owned(), Value::Array(tool_calls.history));
+    }
+
+    (
+        ParsedAssistantResponse {
+            reasoning_content,
+            content,
+            tool_calls: tool_calls.parsed,
+        },
+        Value::Object(assistant_msg),
+        tool_calls.ids,
+    )
+}
+
 fn parse_choice_message(
     response_json: &Value,
     turn_idx: usize,
 ) -> Result<(ParsedAssistantResponse, Value, Vec<String>), AgentError> {
-    let msg = response_json
+    let root = unwrap_response_data(response_json);
+    let msg = root
         .get("choices")
         .and_then(|v| v.as_array())
         .and_then(|arr| arr.first())
@@ -269,23 +499,23 @@ fn parse_choice_message(
             ))
         })?;
 
-    let reasoning_content = msg
+    let reasoning_raw = msg
         .get("reasoning_content")
         .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            msg.get("reasoning")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+        })
         .map(str::to_owned);
 
-    let content_raw = msg.get("content").and_then(|v| v.as_str());
-    let content = content_raw
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let content_raw = msg
+        .get("content")
+        .and_then(|v| v.as_str())
         .map(str::to_owned);
 
-    let mut parsed_calls = Vec::new();
-    let mut history_calls = Vec::new();
-    let mut call_ids = Vec::new();
-
+    let mut tool_calls = BuiltToolCalls::default();
     if let Some(raw_calls) = msg.get("tool_calls").and_then(|v| v.as_array()) {
         for (idx, tc_val) in raw_calls.iter().enumerate() {
             let tc_obj = tc_val.as_object().ok_or_else(|| {
@@ -310,61 +540,296 @@ fn parse_choice_message(
                     AgentError::ContractViolation(format!(
                         "OpenAI tool_calls[{idx}].function.name must be a non-empty string"
                     ))
-                })?
-                .to_owned();
-            let arguments = parse_tool_arguments(func_obj.get("arguments"), &name)?;
-            let call_id = tc_obj
-                .get("id")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("call_{turn_idx}_{idx}"));
+                })?;
+            let raw_id = tc_obj.get("id").and_then(|v| v.as_str());
+            tool_calls.push(raw_id, name, func_obj.get("arguments"), turn_idx, idx)?;
+        }
+    }
 
-            let args_json_str = serde_json::to_string(&arguments)?;
-            history_calls.push(serde_json::json!({
-                "id": call_id,
-                "type": "function",
-                "function": {
-                    "name": name,
-                    "arguments": args_json_str,
+    Ok(finalize_assistant_turn(reasoning_raw, content_raw, tool_calls))
+}
+
+#[derive(Default)]
+struct StreamingToolCall {
+    id: Option<String>,
+    name: String,
+    arguments: String,
+}
+
+enum SseOutcome {
+    Done((ParsedAssistantResponse, Value, Vec<String>)),
+    RetryableError(String),
+    FatalError(AgentError),
+}
+
+enum SseStep {
+    Continue,
+    Done,
+    RetryableError(String),
+    FatalError(AgentError),
+}
+
+struct SseAccumulator {
+    reasoning_buf: String,
+    content_buf: String,
+    in_thinking: bool,
+    saw_choice: bool,
+    emitted_any_output: bool,
+    tool_calls: BTreeMap<usize, StreamingToolCall>,
+}
+
+impl SseAccumulator {
+    fn new() -> Self {
+        Self {
+            reasoning_buf: String::new(),
+            content_buf: String::new(),
+            in_thinking: false,
+            saw_choice: false,
+            emitted_any_output: false,
+            tool_calls: BTreeMap::new(),
+        }
+    }
+
+    fn process_event(
+        &mut self,
+        payload: &str,
+        url: &str,
+        on_chunk: &mut dyn FnMut(&str),
+    ) -> SseStep {
+        let trimmed = payload.trim();
+        if trimmed.is_empty() {
+            return SseStep::Continue;
+        }
+        if trimmed == "[DONE]" {
+            return SseStep::Done;
+        }
+
+        let event_json: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(err) => {
+                return SseStep::FatalError(AgentError::Http(format!(
+                    "invalid JSON SSE chunk from {url}: {err}"
+                )));
+            }
+        };
+
+        if let Some(err_val) = event_json.get("error").filter(|v| !v.is_null()) {
+            let (err_text, retryable) = extract_error_message(err_val);
+            let msg = format!("SSE error from {url}: {err_text}");
+            if !self.emitted_any_output && !self.saw_choice && retryable {
+                return SseStep::RetryableError(msg);
+            }
+            return SseStep::FatalError(AgentError::Http(msg));
+        }
+
+        let root = unwrap_response_data(&event_json);
+        let Some(choices) = root.get("choices").and_then(|v| v.as_array()) else {
+            return SseStep::Continue;
+        };
+        if choices.is_empty() {
+            return SseStep::Continue;
+        }
+        self.saw_choice = true;
+
+        let Some(delta) = choices[0].get("delta").and_then(|v| v.as_object()) else {
+            return SseStep::Continue;
+        };
+
+        if let Some(piece) = delta
+            .get("reasoning_content")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                delta
+                    .get("reasoning")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+            })
+        {
+            if !self.in_thinking {
+                on_chunk("<think>\n");
+                self.in_thinking = true;
+                self.emitted_any_output = true;
+            }
+            on_chunk(piece);
+            self.reasoning_buf.push_str(piece);
+        }
+
+        if let Some(piece) = delta
+            .get("content")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            if self.in_thinking {
+                on_chunk("\n</think>\n");
+                self.in_thinking = false;
+            }
+            on_chunk(piece);
+            self.content_buf.push_str(piece);
+            self.emitted_any_output = true;
+        }
+
+        if let Some(tc_deltas) = delta.get("tool_calls").and_then(|v| v.as_array()) {
+            for (pos, tc_val) in tc_deltas.iter().enumerate() {
+                let Some(tc_obj) = tc_val.as_object() else {
+                    return SseStep::FatalError(AgentError::ContractViolation(format!(
+                        "OpenAI SSE tool_calls[{pos}] must be an object, got {tc_val}"
+                    )));
+                };
+                let slot = tc_obj
+                    .get("index")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize)
+                    .unwrap_or_else(|| {
+                        let has_id = tc_obj
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|s| !s.trim().is_empty());
+                        if !has_id && !self.tool_calls.is_empty() && tc_deltas.len() == 1 {
+                            *self.tool_calls.keys().last().unwrap()
+                        } else {
+                            self.tool_calls
+                                .keys()
+                                .last()
+                                .map_or(pos, |last| (last + 1).max(pos))
+                        }
+                    });
+
+                let entry = self.tool_calls.entry(slot).or_default();
+                if let Some(id) = tc_obj
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    entry.id = Some(id.to_owned());
                 }
-            }));
-            call_ids.push(call_id.clone());
-            parsed_calls.push(InferToolCall {
-                id: Some(call_id),
-                name,
-                arguments,
-            });
+                if let Some(func_obj) = tc_obj.get("function").and_then(|v| v.as_object()) {
+                    if let Some(name_chunk) = func_obj
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                    {
+                        entry.name.push_str(name_chunk);
+                    }
+                    if let Some(args_chunk) = func_obj.get("arguments").and_then(|v| v.as_str()) {
+                        entry.arguments.push_str(args_chunk);
+                    }
+                }
+            }
+        }
+
+        SseStep::Continue
+    }
+
+    fn finish(self, turn_idx: usize, on_chunk: &mut dyn FnMut(&str)) -> SseOutcome {
+        if !self.saw_choice {
+            return SseOutcome::FatalError(AgentError::ContractViolation(
+                "OpenAI SSE stream ended without any choices".to_owned(),
+            ));
+        }
+
+        if self.in_thinking {
+            on_chunk("\n</think>\n");
+        }
+        if !self.content_buf.is_empty() && !self.content_buf.ends_with('\n') {
+            on_chunk("\n");
+        }
+
+        let mut built_calls = BuiltToolCalls::default();
+        for (seq_idx, (_slot, tc)) in self.tool_calls.into_iter().enumerate() {
+            let name = tc.name.trim();
+            if name.is_empty() {
+                return SseOutcome::FatalError(AgentError::ContractViolation(format!(
+                    "OpenAI SSE tool_calls[{seq_idx}].function.name must be a non-empty string"
+                )));
+            }
+            let raw_args = Value::String(tc.arguments);
+            if let Err(err) =
+                built_calls.push(tc.id.as_deref(), name, Some(&raw_args), turn_idx, seq_idx)
+            {
+                return SseOutcome::FatalError(err);
+            }
+        }
+
+        for call in &built_calls.parsed {
+            let args = serde_json::to_string(&call.arguments).unwrap_or_else(|_| "{}".to_owned());
+            on_chunk(&format!("[tool_call] {}({args})\n", call.name));
+        }
+
+        let reasoning_raw = (!self.reasoning_buf.is_empty()).then_some(self.reasoning_buf);
+        let content_raw = (!self.content_buf.is_empty()).then_some(self.content_buf);
+        SseOutcome::Done(finalize_assistant_turn(
+            reasoning_raw,
+            content_raw,
+            built_calls,
+        ))
+    }
+}
+
+fn read_sse_completion(
+    reader: impl Read,
+    url: &str,
+    turn_idx: usize,
+    on_chunk: &mut dyn FnMut(&str),
+) -> SseOutcome {
+    let mut buf_reader = BufReader::new(reader);
+    let mut acc = SseAccumulator::new();
+    let mut line = String::new();
+    let mut event_data = String::new();
+
+    loop {
+        line.clear();
+        match buf_reader.read_line(&mut line) {
+            Ok(0) => {
+                if !event_data.is_empty() {
+                    match acc.process_event(&event_data, url, on_chunk) {
+                        SseStep::Continue | SseStep::Done => {}
+                        SseStep::RetryableError(msg) => return SseOutcome::RetryableError(msg),
+                        SseStep::FatalError(err) => return SseOutcome::FatalError(err),
+                    }
+                }
+                break;
+            }
+            Ok(_) => {
+                let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+                if trimmed.is_empty() {
+                    if !event_data.is_empty() {
+                        let done = match acc.process_event(&event_data, url, on_chunk) {
+                            SseStep::Continue => false,
+                            SseStep::Done => true,
+                            SseStep::RetryableError(msg) => {
+                                return SseOutcome::RetryableError(msg);
+                            }
+                            SseStep::FatalError(err) => return SseOutcome::FatalError(err),
+                        };
+                        event_data.clear();
+                        if done {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                if trimmed.starts_with(':') {
+                    continue;
+                }
+                if let Some(rest) = trimmed.strip_prefix("data:") {
+                    let piece = rest.strip_prefix(' ').unwrap_or(rest);
+                    if !event_data.is_empty() {
+                        event_data.push('\n');
+                    }
+                    event_data.push_str(piece);
+                }
+            }
+            Err(err) => {
+                return SseOutcome::FatalError(AgentError::Http(format!(
+                    "failed reading SSE stream from {url}: {err}"
+                )));
+            }
         }
     }
 
-    let mut assistant_msg = Map::new();
-    assistant_msg.insert("role".to_owned(), Value::String("assistant".to_owned()));
-    match content_raw {
-        Some(text) => {
-            assistant_msg.insert("content".to_owned(), Value::String(text.to_owned()));
-        }
-        None if history_calls.is_empty() => {
-            assistant_msg.insert("content".to_owned(), Value::String(String::new()));
-        }
-        None => {
-            assistant_msg.insert("content".to_owned(), Value::Null);
-        }
-    }
-    if !history_calls.is_empty() {
-        assistant_msg.insert("tool_calls".to_owned(), Value::Array(history_calls));
-    }
-
-    Ok((
-        ParsedAssistantResponse {
-            reasoning_content,
-            content,
-            tool_calls: parsed_calls,
-        },
-        Value::Object(assistant_msg),
-        call_ids,
-    ))
+    acc.finish(turn_idx, on_chunk)
 }
 
 fn emit_parsed_trace(parsed: &ParsedAssistantResponse, on_chunk: &mut dyn FnMut(&str)) {
@@ -419,14 +884,14 @@ impl OpenAiChatBackend {
     ) -> Result<ParsedAssistantResponse, AgentError> {
         let turn_idx = self.turn_counter;
         self.turn_counter += 1;
-        let resp_json = self.client.chat_completion(
-            &self.messages,
-            &self.tools,
-            self.max_tokens,
-            self.temperature,
-        )?;
-        let (parsed, assistant_msg, call_ids) = parse_choice_message(&resp_json, turn_idx)?;
-        emit_parsed_trace(&parsed, on_chunk);
+        let req = CompletionRequest {
+            messages: &self.messages,
+            tools: &self.tools,
+            max_tokens: self.max_tokens,
+            temperature: self.temperature,
+            turn_idx,
+        };
+        let (parsed, assistant_msg, call_ids) = self.client.chat_completion_turn(&req, on_chunk)?;
         self.messages.push(assistant_msg);
         self.last_tool_call_ids = call_ids;
         Ok(parsed)
@@ -867,108 +1332,140 @@ mod tests {
         (request_line, headers_str, body)
     }
 
-    fn write_http_response(stream: &mut std::net::TcpStream, status: &str, body: &Value) {
-        let json = serde_json::to_string(body).unwrap();
-        let resp = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
-            json.len()
+    struct MockHttpResponse {
+        status: &'static str,
+        content_type: &'static str,
+        body: String,
+    }
+
+    impl MockHttpResponse {
+        fn json(status: &'static str, body: Value) -> Self {
+            Self {
+                status,
+                content_type: "application/json",
+                body: serde_json::to_string(&body).unwrap(),
+            }
+        }
+
+        fn sse(events: &[&str]) -> Self {
+            Self {
+                status: "200 OK",
+                content_type: "text/event-stream; charset=utf-8",
+                body: events.concat(),
+            }
+        }
+    }
+
+    fn write_mock_response(stream: &mut std::net::TcpStream, resp: &MockHttpResponse) {
+        let header = format!(
+            "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            resp.status,
+            resp.content_type,
+            resp.body.len(),
+            resp.body
         );
-        stream.write_all(resp.as_bytes()).unwrap();
+        stream.write_all(header.as_bytes()).unwrap();
         stream.flush().unwrap();
     }
 
-    #[test]
-    fn openai_backend_executes_woot_and_multi_turn_parallel_tool_calls_against_mock_http() {
+    type RecordedRequests = Arc<Mutex<Vec<(String, String, Value)>>>;
+
+    fn spawn_mock_server(
+        responses: Vec<MockHttpResponse>,
+    ) -> (std::net::SocketAddr, RecordedRequests, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let recorded = Arc::new(Mutex::new(Vec::<(String, String, Value)>::new()));
         let recorded_srv = Arc::clone(&recorded);
-
-        let srv_handle = thread::spawn(move || {
-            let scripted = vec![
-                (
-                    "200 OK",
-                    serde_json::json!({
-                        "choices": [{
-                            "message": {
-                                "role": "assistant",
-                                "content": null,
-                                "tool_calls": [{
-                                    "id": "call_woot_1",
-                                    "type": "function",
-                                    "function": {
-                                        "name": "bash",
-                                        "arguments": "{\"command\":\"touch AGENTS.md\"}"
-                                    }
-                                }]
-                            }
-                        }]
-                    }),
-                ),
-                (
-                    "200 OK",
-                    serde_json::json!({
-                        "choices": [{
-                            "message": {
-                                "role": "assistant",
-                                "reasoning_content": "Need two reads first",
-                                "content": null,
-                                "tool_calls": [
-                                    {
-                                        "id": "call_p1",
-                                        "type": "function",
-                                        "function": {
-                                            "name": "list_dir",
-                                            "arguments": "{\"path\":\"/repo\",\"show_hidden\":false}"
-                                        }
-                                    },
-                                    {
-                                        "id": "call_p2",
-                                        "type": "function",
-                                        "function": {
-                                            "name": "read_file",
-                                            "arguments": "{\"path\":\"/repo/README.md\"}"
-                                        }
-                                    }
-                                ]
-                            }
-                        }]
-                    }),
-                ),
-                (
-                    "200 OK",
-                    serde_json::json!({
-                        "choices": [{
-                            "message": {
-                                "role": "assistant",
-                                "content": "Verified!",
-                                "tool_calls": [{
-                                    "id": "call_keep",
-                                    "type": "function",
-                                    "function": {
-                                        "name": "keep",
-                                        "arguments": "{\"observed_outcome\":\"all checks passed\"}"
-                                    }
-                                }]
-                            }
-                        }]
-                    }),
-                ),
-                (
-                    "401 Unauthorized",
-                    serde_json::json!({
-                        "error": { "message": "bad token" }
-                    }),
-                ),
-            ];
-
-            for (status, body) in scripted {
+        let handle = thread::spawn(move || {
+            for resp in responses {
                 let (mut stream, _) = listener.accept().unwrap();
                 let req = read_http_request(&mut stream);
                 recorded_srv.lock().unwrap().push(req);
-                write_http_response(&mut stream, status, &body);
+                write_mock_response(&mut stream, &resp);
             }
         });
+        (addr, recorded, handle)
+    }
+
+    #[test]
+    fn openai_backend_executes_woot_and_multi_turn_parallel_tool_calls_against_mock_http() {
+        let (addr, recorded, srv_handle) = spawn_mock_server(vec![
+            MockHttpResponse::json(
+                "200 OK",
+                serde_json::json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": null,
+                            "tool_calls": [{
+                                "id": "call_woot_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "bash",
+                                    "arguments": "{\"command\":\"touch AGENTS.md\"}"
+                                }
+                            }]
+                        }
+                    }]
+                }),
+            ),
+            MockHttpResponse::json(
+                "200 OK",
+                serde_json::json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "reasoning_content": "Need two reads first",
+                            "content": null,
+                            "tool_calls": [
+                                {
+                                    "id": "call_p1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "list_dir",
+                                        "arguments": "{\"path\":\"/repo\",\"show_hidden\":false}"
+                                    }
+                                },
+                                {
+                                    "id": "call_p2",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "read_file",
+                                        "arguments": "{\"path\":\"/repo/README.md\"}"
+                                    }
+                                }
+                            ]
+                        }
+                    }]
+                }),
+            ),
+            MockHttpResponse::json(
+                "200 OK",
+                serde_json::json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": "Verified!",
+                            "tool_calls": [{
+                                "id": "call_keep",
+                                "type": "function",
+                                "function": {
+                                    "name": "keep",
+                                    "arguments": "{\"observed_outcome\":\"all checks passed\"}"
+                                }
+                            }]
+                        }
+                    }]
+                }),
+            ),
+            MockHttpResponse::json(
+                "401 Unauthorized",
+                serde_json::json!({
+                    "error": { "message": "bad token" }
+                }),
+            ),
+        ]);
 
         let client = Arc::new(OpenAiClient::new(OpenAiConfig {
             api_base: format!("http://{addr}/v1"),
@@ -1039,6 +1536,8 @@ mod tests {
         assert_eq!(captured.len(), 4);
         assert!(captured[0].0.starts_with("POST /v1/chat/completions "));
         assert!(captured[0].1.to_lowercase().contains("authorization: bearer secret-key"));
+        assert!(captured[0].1.to_lowercase().contains("x-response-format: openai"));
+        assert_eq!(captured[0].2["stream"], true);
         assert_eq!(captured[0].2["max_tokens"], 256);
         assert!(captured[0].2["temperature"].as_f64().unwrap().abs() < 1e-6);
 
@@ -1056,5 +1555,239 @@ mod tests {
 
         // No-key client omitted Authorization header.
         assert!(!captured[3].1.to_lowercase().contains("authorization:"));
+    }
+
+    #[test]
+    fn openai_backend_streams_sse_reasoning_content_and_parallel_tool_calls() {
+        let (addr, recorded, srv_handle) = spawn_mock_server(vec![
+            MockHttpResponse::sse(&[
+                ": OPENROUTER PROCESSING\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning\":\"Think \"}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"first.\"}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello \"}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"world\"}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_r0\",\"type\":\"function\",\"function\":{\"name\":\"list_dir\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_r1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"Cargo.toml\\\"}\"}}]}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\".\\\",\\\"show_hidden\\\":false}\"}}]}}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"total_tokens\":42}}\n\n",
+                "data: [DONE]\n\n",
+            ]),
+            MockHttpResponse::sse(&[
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"All \"}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done!\"}}]}\n\n",
+                "data: [DONE]\n\n",
+            ]),
+        ]);
+
+        let client = Arc::new(OpenAiClient::new(OpenAiConfig {
+            api_base: format!("http://{addr}/v1"),
+            model: "stream-model".to_owned(),
+            api_key: Some("tok".to_owned()),
+        }));
+        let mut backend = OpenAiChatBackend::new(client, None, None);
+
+        let mut streamed_turn0 = Vec::new();
+        let turn0 = backend
+            .start_turn("sys", "usr", &[], &mut |c| {
+                streamed_turn0.push(c.to_owned())
+            })
+            .unwrap();
+
+        assert_eq!(turn0.reasoning_content.as_deref(), Some("Think first."));
+        assert_eq!(turn0.content.as_deref(), Some("Hello world"));
+        assert_eq!(turn0.tool_calls.len(), 2);
+        assert_eq!(turn0.tool_calls[0].id.as_deref(), Some("call_r0"));
+        assert_eq!(turn0.tool_calls[0].name, "list_dir");
+        assert_eq!(
+            turn0.tool_calls[0].arguments,
+            serde_json::json!({ "path": ".", "show_hidden": false })
+        );
+        assert_eq!(turn0.tool_calls[1].id.as_deref(), Some("call_r1"));
+        assert_eq!(turn0.tool_calls[1].name, "read_file");
+        assert_eq!(
+            turn0.tool_calls[1].arguments,
+            serde_json::json!({ "path": "Cargo.toml" })
+        );
+        assert_eq!(
+            &streamed_turn0[..7],
+            &[
+                "<think>\n",
+                "Think ",
+                "first.",
+                "\n</think>\n",
+                "Hello ",
+                "world",
+                "\n",
+            ]
+        );
+        assert!(streamed_turn0[7].starts_with("[tool_call] list_dir("));
+        assert!(streamed_turn0[8].starts_with("[tool_call] read_file("));
+
+        let mut streamed_turn1 = Vec::new();
+        let turn1 = backend
+            .continue_with_tool_results(
+                &[
+                    ToolResultMessage {
+                        call_id: turn0.tool_calls[0].id.clone(),
+                        content: "{\"entries\":[\"Cargo.toml\"]}".to_owned(),
+                    },
+                    ToolResultMessage {
+                        call_id: turn0.tool_calls[1].id.clone(),
+                        content: "[workspace]".to_owned(),
+                    },
+                ],
+                &mut |c| streamed_turn1.push(c.to_owned()),
+            )
+            .unwrap();
+        assert_eq!(turn1.content.as_deref(), Some("All done!"));
+        assert!(turn1.tool_calls.is_empty());
+        assert_eq!(streamed_turn1, vec!["All ", "done!", "\n"]);
+
+        srv_handle.join().unwrap();
+
+        let captured = recorded.lock().unwrap();
+        assert_eq!(captured.len(), 2);
+        let msgs = captured[1].2["messages"].as_array().unwrap();
+        assert_eq!(msgs[2]["role"], "assistant");
+        assert_eq!(msgs[2]["content"], "Hello world");
+        assert_eq!(msgs[2]["tool_calls"][0]["id"], "call_r0");
+        assert_eq!(msgs[2]["tool_calls"][1]["id"], "call_r1");
+        assert_eq!(msgs[3]["role"], "tool");
+        assert_eq!(msgs[3]["tool_call_id"], "call_r0");
+        assert_eq!(msgs[4]["role"], "tool");
+        assert_eq!(msgs[4]["tool_call_id"], "call_r1");
+    }
+
+    #[test]
+    fn openai_backend_unwraps_cline_data_envelope_and_reasoning_field() {
+        let (addr, _recorded, srv_handle) = spawn_mock_server(vec![MockHttpResponse::json(
+            "200 OK",
+            serde_json::json!({
+                "success": true,
+                "data": {
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "reasoning": "cline thought",
+                            "content": "done",
+                            "tool_calls": [{
+                                "id": "call_cline_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "keep",
+                                    "arguments": "{\"observed_outcome\":\"ok\"}"
+                                }
+                            }]
+                        }
+                    }]
+                }
+            }),
+        )]);
+
+        let client = Arc::new(OpenAiClient::new(OpenAiConfig {
+            api_base: format!("http://{addr}/api/v1"),
+            model: "~z-ai/glm-latest:free".to_owned(),
+            api_key: Some("sk-cline-test".to_owned()),
+        }));
+        let mut backend = OpenAiChatBackend::new(client, None, None);
+        let mut emitted = String::new();
+        let parsed = backend
+            .start_turn("sys", "usr", &[], &mut |c| emitted.push_str(c))
+            .unwrap();
+
+        assert_eq!(parsed.reasoning_content.as_deref(), Some("cline thought"));
+        assert_eq!(parsed.content.as_deref(), Some("done"));
+        assert_eq!(parsed.tool_calls.len(), 1);
+        assert_eq!(parsed.tool_calls[0].id.as_deref(), Some("call_cline_1"));
+        assert_eq!(parsed.tool_calls[0].name, "keep");
+        assert!(emitted.starts_with("<think>\ncline thought\n</think>\ndone\n"));
+
+        srv_handle.join().unwrap();
+    }
+
+    #[test]
+    fn openai_backend_retries_transient_rate_limits_and_fails_fast_on_non_retryable() {
+        // 1. Sequence: HTTP 429 -> Cline wrapped 500(429) -> SSE 200 stream_initialization_failed(429) -> SSE 200 success.
+        let (addr, recorded, srv_handle) = spawn_mock_server(vec![
+            MockHttpResponse::json(
+                "429 Too Many Requests",
+                serde_json::json!({ "error": { "message": "rate limit exceeded" } }),
+            ),
+            MockHttpResponse::json(
+                "500 Internal Server Error",
+                serde_json::json!({
+                    "error": "inference request failed: request failed with status 429: temporarily rate-limited upstream"
+                }),
+            ),
+            MockHttpResponse::sse(&[
+                "data: {\"error\":{\"code\":\"stream_initialization_failed\",\"message\":\"request failed with status 429: overloaded\"}}\n\n",
+                "data: [DONE]\n\n",
+            ]),
+            MockHttpResponse::sse(&[
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"recovered\"}}]}\n\n",
+                "data: [DONE]\n\n",
+            ]),
+        ]);
+
+        let retry_client = Arc::new(OpenAiClient::with_retry_base_delay(
+            OpenAiConfig {
+                api_base: format!("http://{addr}/api/v1"),
+                model: "~z-ai/glm-latest:free".to_owned(),
+                api_key: None,
+            },
+            Duration::from_millis(1),
+        ));
+        let mut backend = OpenAiChatBackend::new(retry_client, None, None);
+        let mut recovered_chunks = String::new();
+        let resp = backend
+            .start_turn("s", "u", &[], &mut |c| recovered_chunks.push_str(c))
+            .unwrap();
+        assert_eq!(resp.content.as_deref(), Some("recovered"));
+        assert_eq!(recovered_chunks, "recovered\n");
+        srv_handle.join().unwrap();
+        assert_eq!(recorded.lock().unwrap().len(), 4);
+
+        // 2. Non-retryable HTTP 402 fails fast without retrying.
+        let (addr_402, rec_402, srv_402) = spawn_mock_server(vec![MockHttpResponse::json(
+            "402 Payment Required",
+            serde_json::json!({ "error": { "message": "Add usage credits" } }),
+        )]);
+        let client_402 = Arc::new(OpenAiClient::with_retry_base_delay(
+            OpenAiConfig {
+                api_base: format!("http://{addr_402}/v1"),
+                model: "m".to_owned(),
+                api_key: None,
+            },
+            Duration::from_millis(1),
+        ));
+        let mut backend_402 = OpenAiChatBackend::new(client_402, None, None);
+        let err_402 = backend_402.start_turn("s", "u", &[], &mut |_| {}).unwrap_err();
+        assert!(err_402.to_string().contains("HTTP 402"));
+        srv_402.join().unwrap();
+        assert_eq!(rec_402.lock().unwrap().len(), 1);
+
+        // 3. Mid-stream SSE error after content was emitted fails fast without retrying.
+        let (addr_mid, rec_mid, srv_mid) = spawn_mock_server(vec![MockHttpResponse::sse(&[
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"partial\"}}]}\n\n",
+            "data: {\"error\":{\"message\":\"429 midstream disconnect\"}}\n\n",
+            "data: [DONE]\n\n",
+        ])]);
+        let client_mid = Arc::new(OpenAiClient::with_retry_base_delay(
+            OpenAiConfig {
+                api_base: format!("http://{addr_mid}/v1"),
+                model: "m".to_owned(),
+                api_key: None,
+            },
+            Duration::from_millis(1),
+        ));
+        let mut backend_mid = OpenAiChatBackend::new(client_mid, None, None);
+        let mut partial = String::new();
+        let err_mid = backend_mid
+            .start_turn("s", "u", &[], &mut |c| partial.push_str(c))
+            .unwrap_err();
+        assert!(err_mid.to_string().contains("429 midstream disconnect"));
+        assert_eq!(partial, "partial");
+        srv_mid.join().unwrap();
+        assert_eq!(rec_mid.lock().unwrap().len(), 1);
     }
 }
