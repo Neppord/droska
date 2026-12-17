@@ -165,8 +165,8 @@ impl SimEventLoop {
         }) {
             let tc = t.tool_call.as_ref().expect("Open selection checked tool_call");
             let backend_label = match self.registry.descriptor(&tc.tool).map(|d| d.backend) {
-                Some(ToolBackendKind::Wizard) => "wizard",
-                Some(ToolBackendKind::Archmage) => "archmage",
+                Some(ToolBackendKind::SingleShotWizard) => "single-shot wizard",
+                Some(ToolBackendKind::MultiShotWizard) => "multi-shot wizard",
                 _ => "rust",
             };
             return Some((

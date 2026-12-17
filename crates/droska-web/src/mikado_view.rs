@@ -1684,8 +1684,8 @@ pub fn MikadoView(
                                                                     .map(|tool| {
                                                                         let kind_label = match tool.backend {
                                                                             ToolBackendKind::Rust => "rust",
-                                                                            ToolBackendKind::Wizard => "wizard",
-                                                                            ToolBackendKind::Archmage => "archmage",
+                                                                            ToolBackendKind::SingleShotWizard => "single-shot wizard",
+                                                                            ToolBackendKind::MultiShotWizard => "multi-shot wizard",
                                                                         };
                                                                         let option_label = format!("{} ({kind_label})", tool.name);
                                                                         view! { <option value=tool.name>{option_label}</option> }

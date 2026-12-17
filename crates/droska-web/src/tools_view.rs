@@ -193,13 +193,17 @@ pub fn ToolsView(
                                 let name = tool.name.clone();
                                 let backend_label = match tool.backend {
                                     ToolBackendKind::Rust => "rust",
-                                    ToolBackendKind::Wizard => "wizard",
-                                    ToolBackendKind::Archmage => "archmage",
+                                    ToolBackendKind::SingleShotWizard => "single-shot wizard",
+                                    ToolBackendKind::MultiShotWizard => "multi-shot wizard",
                                 };
                                 let backend_cls = match tool.backend {
                                     ToolBackendKind::Rust => "tool-badge tool-badge-rust",
-                                    ToolBackendKind::Wizard => "tool-badge tool-badge-wizard",
-                                    ToolBackendKind::Archmage => "tool-badge tool-badge-archmage",
+                                    ToolBackendKind::SingleShotWizard => {
+                                        "tool-badge tool-badge-single-shot-wizard"
+                                    }
+                                    ToolBackendKind::MultiShotWizard => {
+                                        "tool-badge tool-badge-multi-shot-wizard"
+                                    }
                                 };
                                 let tags = tool.tags.clone();
                                 let allowed_tools = tool.allowed_tools.clone();

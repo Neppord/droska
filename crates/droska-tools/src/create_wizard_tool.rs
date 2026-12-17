@@ -204,10 +204,12 @@ fn render_wizard_tool_source(
     instructions: &str,
 ) -> String {
     let register_fn = match backend {
-        ToolBackendKind::Wizard => "register_wizard",
-        ToolBackendKind::Archmage => "register_archmage",
+        ToolBackendKind::SingleShotWizard => "register_single_shot_wizard",
+        ToolBackendKind::MultiShotWizard => "register_multi_shot_wizard",
         ToolBackendKind::Rust => {
-            unreachable!("render_wizard_tool_source only renders Wizard or Archmage tools")
+            unreachable!(
+                "render_wizard_tool_source only renders SingleShotWizard or MultiShotWizard tools"
+            )
         }
     };
     let schema_expr = format_json_macro_expr(parameters, 8);
@@ -367,20 +369,20 @@ fn create_generated_tool(
     })
 }
 
-/// Generate a new compiled single-command Wizard-backed tool module under `crates/droska-tools/src/wizards/`.
-pub fn create_wizard_tool(
+/// Generate a new compiled single-shot Wizard-backed tool module under `crates/droska-tools/src/wizards/`.
+pub fn create_single_shot_wizard_tool(
     ctx: RustToolContext<'_>,
     args: &CreateWizardToolArgs,
 ) -> Result<CreateWizardToolOutput, ToolError> {
-    create_generated_tool(ToolBackendKind::Wizard, ctx, args)
+    create_generated_tool(ToolBackendKind::SingleShotWizard, ctx, args)
 }
 
-/// Generate a new compiled multi-step Archmage tool module under `crates/droska-tools/src/wizards/`.
-pub fn create_archmage_tool(
+/// Generate a new compiled multi-shot Wizard-backed tool module under `crates/droska-tools/src/wizards/`.
+pub fn create_multi_shot_wizard_tool(
     ctx: RustToolContext<'_>,
     args: &CreateWizardToolArgs,
 ) -> Result<CreateWizardToolOutput, ToolError> {
-    create_generated_tool(ToolBackendKind::Archmage, ctx, args)
+    create_generated_tool(ToolBackendKind::MultiShotWizard, ctx, args)
 }
 
 #[cfg(test)]
@@ -420,7 +422,7 @@ mod tests {
         let dir = temp_repo_with_wizards();
         let reg = ToolRegistry::with_builtin_tools(None);
 
-        let rename_out = create_wizard_tool(
+        let rename_out = create_single_shot_wizard_tool(
             make_ctx(&reg, Some(&dir)),
             &CreateWizardToolArgs {
                 name: "rename_file".to_owned(),
@@ -452,7 +454,7 @@ mod tests {
                 "use droska_protocol::ToolError;\n\n",
                 "use crate::ToolRegistry;\n\n",
                 "pub fn register(registry: &mut ToolRegistry) -> Result<(), ToolError> {\n",
-                "    registry.register_wizard(\n",
+                "    registry.register_single_shot_wizard(\n",
                 "        \"rename_file\",\n",
                 "        \"Rename or move a file.\",\n",
                 "        serde_json::json!({\n",
@@ -492,7 +494,7 @@ mod tests {
             )
         );
 
-        create_wizard_tool(
+        create_single_shot_wizard_tool(
             make_ctx(&reg, Some(&dir)),
             &CreateWizardToolArgs {
                 name: "append_line".to_owned(),
@@ -533,7 +535,7 @@ mod tests {
         let dir = temp_repo_with_wizards();
         let reg = ToolRegistry::with_builtin_tools(None);
 
-        create_wizard_tool(
+        create_single_shot_wizard_tool(
             make_ctx(&reg, Some(&dir)),
             &CreateWizardToolArgs {
                 name: "tricky_strings".to_owned(),
@@ -581,7 +583,7 @@ mod tests {
         for bad_name in [
             "", "RenameFile", "1bad", "a-b", "../x", "mod", "type", "match", "async",
         ] {
-            let err = create_wizard_tool(
+            let err = create_single_shot_wizard_tool(
                 make_ctx(&reg, Some(&dir)),
                 &CreateWizardToolArgs {
                     name: bad_name.to_owned(),
@@ -598,10 +600,10 @@ mod tests {
         for existing in [
             "bash",
             "touch_file",
-            "create_wizard_tool",
-            "create_archmage_tool",
+            "create_single_shot_wizard_tool",
+            "create_multi_shot_wizard_tool",
         ] {
-            let err = create_wizard_tool(
+            let err = create_single_shot_wizard_tool(
                 make_ctx(&reg, Some(&dir)),
                 &CreateWizardToolArgs {
                     name: existing.to_owned(),
@@ -618,7 +620,7 @@ mod tests {
         // Duplicate on-disk file even if not yet compiled into registry
         let existing_file = dir.join("crates/droska-tools/src/wizards/on_disk_only.rs");
         fs::write(&existing_file, "// stub\n").unwrap();
-        let dup_disk = create_wizard_tool(
+        let dup_disk = create_single_shot_wizard_tool(
             make_ctx(&reg, Some(&dir)),
             &CreateWizardToolArgs {
                 name: "on_disk_only".to_owned(),
@@ -633,7 +635,7 @@ mod tests {
 
         // Empty description / instructions
         for (desc, inst) in [("   ", "ok"), ("ok", " \n ")] {
-            let err = create_wizard_tool(
+            let err = create_single_shot_wizard_tool(
                 make_ctx(&reg, Some(&dir)),
                 &CreateWizardToolArgs {
                     name: "valid_tool".to_owned(),
@@ -656,7 +658,7 @@ mod tests {
             serde_json::json!({ "type": "object", "required": ["missing"] }),
             serde_json::json!({ "type": "object", "properties": { "a": {} }, "required": ["missing"] }),
         ] {
-            let err = create_wizard_tool(
+            let err = create_single_shot_wizard_tool(
                 make_ctx(&reg, Some(&dir)),
                 &CreateWizardToolArgs {
                     name: "valid_tool".to_owned(),
@@ -676,7 +678,7 @@ mod tests {
             (vec!["  ".to_owned()], ToolErrorCode::InvalidInput),
             (vec!["does_not_exist".to_owned()], ToolErrorCode::NotFound),
         ] {
-            let err = create_wizard_tool(
+            let err = create_single_shot_wizard_tool(
                 make_ctx(&reg, Some(&dir)),
                 &CreateWizardToolArgs {
                     name: "valid_tool".to_owned(),
@@ -698,7 +700,7 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&empty_dir);
         fs::create_dir_all(&empty_dir).unwrap();
-        let missing_tree = create_wizard_tool(
+        let missing_tree = create_single_shot_wizard_tool(
             make_ctx(&reg, Some(&empty_dir)),
             &CreateWizardToolArgs {
                 name: "valid_tool".to_owned(),
@@ -716,11 +718,11 @@ mod tests {
     }
 
     #[test]
-    fn create_archmage_tool_generates_register_archmage_module_and_updates_mod() {
+    fn create_multi_shot_wizard_tool_generates_register_module_and_updates_mod() {
         let dir = temp_repo_with_wizards();
         let reg = ToolRegistry::with_builtin_tools(None);
 
-        let out = create_archmage_tool(
+        let out = create_multi_shot_wizard_tool(
             make_ctx(&reg, Some(&dir)),
             &CreateWizardToolArgs {
                 name: "add_cli_command".to_owned(),
@@ -747,7 +749,7 @@ mod tests {
         let tool_src =
             fs::read_to_string(dir.join("crates/droska-tools/src/wizards/add_cli_command.rs"))
                 .unwrap();
-        assert!(tool_src.contains("registry.register_archmage("));
+        assert!(tool_src.contains("registry.register_multi_shot_wizard("));
         assert!(tool_src.contains("\"list_dir\".to_owned()"));
         assert!(tool_src.contains("\"read_file\".to_owned()"));
         assert!(tool_src.contains("\"bash\".to_owned()"));

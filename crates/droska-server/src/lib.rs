@@ -1024,8 +1024,8 @@ mod tests {
         assert_eq!(all_names, sorted_all);
         for core_builtin in [
             "bash",
-            "create_archmage_tool",
-            "create_wizard_tool",
+            "create_multi_shot_wizard_tool",
+            "create_single_shot_wizard_tool",
             "delete_lines",
             "grep",
             "list_dir",
@@ -1055,26 +1055,30 @@ mod tests {
         assert_eq!(rec_desc.tags, vec![ToolTag::Read]);
         assert!(!rec_desc.requires_sim_ticket);
 
-        let create_wiz_desc = all_catalog.tools.iter().find(|t| t.name == "create_wizard_tool").unwrap();
-        assert_eq!(create_wiz_desc.backend, ToolBackendKind::Rust);
-        assert_eq!(create_wiz_desc.tags, vec![ToolTag::Read, ToolTag::Write]);
-        assert!(create_wiz_desc.requires_sim_ticket);
-
-        let create_arch_desc = all_catalog
+        let create_single_desc = all_catalog
             .tools
             .iter()
-            .find(|t| t.name == "create_archmage_tool")
+            .find(|t| t.name == "create_single_shot_wizard_tool")
             .unwrap();
-        assert_eq!(create_arch_desc.backend, ToolBackendKind::Rust);
-        assert_eq!(create_arch_desc.tags, vec![ToolTag::Read, ToolTag::Write]);
-        assert!(create_arch_desc.requires_sim_ticket);
+        assert_eq!(create_single_desc.backend, ToolBackendKind::Rust);
+        assert_eq!(create_single_desc.tags, vec![ToolTag::Read, ToolTag::Write]);
+        assert!(create_single_desc.requires_sim_ticket);
+
+        let create_multi_desc = all_catalog
+            .tools
+            .iter()
+            .find(|t| t.name == "create_multi_shot_wizard_tool")
+            .unwrap();
+        assert_eq!(create_multi_desc.backend, ToolBackendKind::Rust);
+        assert_eq!(create_multi_desc.tags, vec![ToolTag::Read, ToolTag::Write]);
+        assert!(create_multi_desc.requires_sim_ticket);
 
         let touch_desc = all_catalog
             .tools
             .iter()
             .find(|t| t.name == "touch_file")
             .unwrap();
-        assert_eq!(touch_desc.backend, ToolBackendKind::Wizard);
+        assert_eq!(touch_desc.backend, ToolBackendKind::SingleShotWizard);
         assert_eq!(touch_desc.tags, vec![ToolTag::Read, ToolTag::Write]);
         assert_eq!(touch_desc.allowed_tools, vec!["bash"]);
         assert!(touch_desc.requires_sim_ticket);
@@ -1084,7 +1088,7 @@ mod tests {
             .iter()
             .find(|t| t.name == "delete_lines")
             .unwrap();
-        assert_eq!(del_desc.backend, ToolBackendKind::Wizard);
+        assert_eq!(del_desc.backend, ToolBackendKind::SingleShotWizard);
         assert_eq!(del_desc.tags, vec![ToolTag::Read, ToolTag::Write]);
         assert_eq!(del_desc.allowed_tools, vec!["bash"]);
         assert!(del_desc.requires_sim_ticket);
@@ -1140,8 +1144,8 @@ mod tests {
             );
         }
         for denied in [
-            "create_archmage_tool",
-            "create_wizard_tool",
+            "create_multi_shot_wizard_tool",
+            "create_single_shot_wizard_tool",
             "touch_file",
             "delete_lines",
         ] {
@@ -1168,8 +1172,8 @@ mod tests {
         let woot_names: Vec<String> = woot_catalog.tools.iter().map(|t| t.name.clone()).collect();
         for expected_write in [
             "bash",
-            "create_archmage_tool",
-            "create_wizard_tool",
+            "create_multi_shot_wizard_tool",
+            "create_single_shot_wizard_tool",
             "delete_lines",
             "touch_file",
         ] {
@@ -1298,7 +1302,7 @@ mod tests {
 
         let dir = TempDir::new("wiz-http");
         let mut reg = ToolRegistry::with_builtin_tools(Some(Arc::new(EchoWizard)));
-        reg.register_wizard(
+        reg.register_single_shot_wizard(
             "wiz_read",
             "Read-only wizard inspection",
             serde_json::json!({"type": "object"}),
@@ -1306,7 +1310,7 @@ mod tests {
             "Inspect only",
         )
         .unwrap();
-        reg.register_wizard(
+        reg.register_single_shot_wizard(
             "wiz_edit",
             "Write-mode wizard edit",
             serde_json::json!({"type": "object"}),
@@ -1314,9 +1318,9 @@ mod tests {
             "Edit workspace",
         )
         .unwrap();
-        reg.register_archmage(
-            "arch_inspect_edit",
-            "Multi-step archmage edit",
+        reg.register_multi_shot_wizard(
+            "multi_inspect_edit",
+            "Multi-shot wizard edit",
             serde_json::json!({"type": "object"}),
             vec!["read_file".to_owned(), "bash".to_owned()],
             "Inspect first, then edit workspace",
@@ -1338,21 +1342,21 @@ mod tests {
         let cat_bytes = cat_resp.into_body().collect().await.unwrap().to_bytes();
         let catalog: ToolCatalog = serde_json::from_slice(&cat_bytes).unwrap();
         let wiz_read = catalog.tools.iter().find(|t| t.name == "wiz_read").unwrap();
-        assert_eq!(wiz_read.backend, ToolBackendKind::Wizard);
+        assert_eq!(wiz_read.backend, ToolBackendKind::SingleShotWizard);
         assert_eq!(wiz_read.tags, vec![ToolTag::Read]);
         assert!(!wiz_read.requires_sim_ticket);
         let wiz_edit = catalog.tools.iter().find(|t| t.name == "wiz_edit").unwrap();
-        assert_eq!(wiz_edit.backend, ToolBackendKind::Wizard);
+        assert_eq!(wiz_edit.backend, ToolBackendKind::SingleShotWizard);
         assert_eq!(wiz_edit.tags, vec![ToolTag::Read, ToolTag::Write]);
         assert!(wiz_edit.requires_sim_ticket);
-        let arch_edit = catalog
+        let multi_edit = catalog
             .tools
             .iter()
-            .find(|t| t.name == "arch_inspect_edit")
+            .find(|t| t.name == "multi_inspect_edit")
             .unwrap();
-        assert_eq!(arch_edit.backend, ToolBackendKind::Archmage);
-        assert_eq!(arch_edit.tags, vec![ToolTag::Read, ToolTag::Write]);
-        assert!(arch_edit.requires_sim_ticket);
+        assert_eq!(multi_edit.backend, ToolBackendKind::MultiShotWizard);
+        assert_eq!(multi_edit.tags, vec![ToolTag::Read, ToolTag::Write]);
+        assert!(multi_edit.requires_sim_ticket);
 
         // Role::Requester can invoke custom read-only wizard tool
         let ok_body = serde_json::json!({
@@ -1537,7 +1541,7 @@ mod tests {
 
     #[tokio::test]
     async fn sim_open_with_wizard_tool_auto_executes_via_registry_executor() {
-        use droska_agent::woot::{WootBackend, execute_wizard_tool_with_backend};
+        use droska_agent::woot::{WootBackend, execute_single_shot_wizard_tool_with_backend};
         use droska_infer::tokenizer::{ParsedAssistantResponse, ToolCall as InferToolCall};
 
         struct ScriptedBash(String);
@@ -1570,7 +1574,7 @@ mod tests {
                 let cwd = req.cwd.expect("wizard request must receive repo cwd");
                 let mut backend =
                     ScriptedBash("test -f notes.txt && sed -i '2,3d' -- notes.txt".to_owned());
-                execute_wizard_tool_with_backend(cwd, req, &mut backend, &mut |_| {})
+                execute_single_shot_wizard_tool_with_backend(cwd, req, &mut backend, &mut |_| {})
             }
         }
 
@@ -1640,7 +1644,7 @@ mod tests {
             &ticket.id,
             &SimExecutionStatus::Completed {
                 phase: SimWorkPhase::ExecutingTool,
-                label: "delete_lines (wizard)".to_owned(),
+                label: "delete_lines (single-shot wizard)".to_owned(),
             },
         )
         .await;
@@ -1651,7 +1655,7 @@ mod tests {
             exec_status,
             SimExecutionStatus::Completed {
                 phase: SimWorkPhase::ExecutingTool,
-                label: "delete_lines (wizard)".to_owned(),
+                label: "delete_lines (single-shot wizard)".to_owned(),
             }
         );
         assert_eq!(fs::read_to_string(&target).unwrap(), "l1\nl4\n");
@@ -1727,7 +1731,7 @@ mod tests {
     #[tokio::test]
     async fn event_loop_runs_full_wizard_and_reviewer_cycle() {
         use droska_agent::review::ReviewOutcome;
-        use droska_agent::woot::{WootBackend, execute_wizard_tool_with_backend};
+        use droska_agent::woot::{WootBackend, execute_single_shot_wizard_tool_with_backend};
         use droska_infer::tokenizer::{ParsedAssistantResponse, ToolCall as InferToolCall};
 
         struct ScriptedBash(String);
@@ -1759,7 +1763,7 @@ mod tests {
             ) -> Result<serde_json::Value, droska_protocol::ToolError> {
                 let mut backend =
                     ScriptedBash("test -f lines.txt && sed -i '2,3d' -- lines.txt".to_owned());
-                execute_wizard_tool_with_backend(
+                execute_single_shot_wizard_tool_with_backend(
                     req.cwd.unwrap(),
                     req,
                     &mut backend,
@@ -2111,9 +2115,10 @@ mod tests {
             &SimAction::Open(SimOpenArgs {
                 root: root.clone(),
                 subject: "Create rename_file wizard tool".to_owned(),
-                rationale: "Generate rename_file wizard module via create_wizard_tool.".to_owned(),
+                rationale: "Generate rename_file wizard module via create_single_shot_wizard_tool."
+                    .to_owned(),
                 tool_call: Some(droska_protocol::SimToolCall {
-                    tool: "create_wizard_tool".to_owned(),
+                    tool: "create_single_shot_wizard_tool".to_owned(),
                     args: serde_json::json!({
                         "name": "rename_file",
                         "description": "Rename or move an existing file.",
@@ -2151,7 +2156,9 @@ mod tests {
         let rename_path = wizards_dir.join("rename_file.rs");
         assert!(rename_path.is_file());
         let rename_src = fs::read_to_string(&rename_path).unwrap();
-        assert!(rename_src.contains("registry.register_wizard(\n        \"rename_file\","));
+        assert!(
+            rename_src.contains("registry.register_single_shot_wizard(\n        \"rename_file\",")
+        );
 
         let updated_mod = fs::read_to_string(&mod_path).unwrap();
         assert!(updated_mod.contains("mod rename_file;"));
@@ -2534,7 +2541,7 @@ mod tests {
             PrerequisiteDiscoveryOutput, SimRequester, run_requester_with_backend,
         };
         use droska_agent::review::{ReviewBackend, ReviewOutcome, ToolResultMessage};
-        use droska_agent::woot::{WootBackend, execute_wizard_tool_with_backend};
+        use droska_agent::woot::{WootBackend, execute_single_shot_wizard_tool_with_backend};
         use droska_infer::tokenizer::{ParsedAssistantResponse, ToolCall as InferToolCall};
         use droska_protocol::{
             MikadoCreateGoalArgs, MikadoLoopState, MikadoNodeStatus, MikadoStartExperimentOutput,
@@ -2642,7 +2649,7 @@ mod tests {
                 req: &WizardToolRequest<'_>,
             ) -> Result<serde_json::Value, droska_protocol::ToolError> {
                 let mut backend = ScriptedBash("touch -- AGENTS.md".to_owned());
-                execute_wizard_tool_with_backend(
+                execute_single_shot_wizard_tool_with_backend(
                     req.cwd.unwrap(),
                     req,
                     &mut backend,
@@ -2735,7 +2742,7 @@ mod tests {
             run_requester_with_backend,
         };
         use droska_agent::review::{ReviewBackend, ReviewOutcome, ToolResultMessage};
-        use droska_agent::woot::{WootBackend, execute_wizard_tool_with_backend};
+        use droska_agent::woot::{WootBackend, execute_single_shot_wizard_tool_with_backend};
         use droska_infer::tokenizer::{ParsedAssistantResponse, ToolCall as InferToolCall};
         use droska_protocol::{
             MikadoCreateGoalArgs, MikadoGetArgs, MikadoLoopState, MikadoNodeStatus,
@@ -2897,7 +2904,7 @@ mod tests {
             ) -> Result<serde_json::Value, droska_protocol::ToolError> {
                 let path = req.args["path"].as_str().unwrap();
                 let mut backend = ScriptedBash(format!("touch -- {path}"));
-                execute_wizard_tool_with_backend(
+                execute_single_shot_wizard_tool_with_backend(
                     req.cwd.unwrap(),
                     req,
                     &mut backend,

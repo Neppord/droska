@@ -11,7 +11,7 @@ use serde::de::DeserializeOwned;
 
 use crate::{bash, create_wizard_tool, grep, list_dir, read_file};
 
-/// Invocation request delivered to a configured [`WizardExecutor`] for Wizard-backed or Archmage-backed tools.
+/// Invocation request delivered to a configured [`WizardExecutor`] for SingleShotWizard or MultiShotWizard tools.
 #[derive(Clone, Copy)]
 pub struct WizardToolRequest<'a> {
     pub descriptor: &'a ToolDescriptor,
@@ -52,8 +52,8 @@ pub struct WizardToolSpec {
 #[derive(Clone)]
 pub enum ToolImplementation {
     Rust(RustToolHandler),
-    Wizard(WizardToolSpec),
-    Archmage(WizardToolSpec),
+    SingleShotWizard(WizardToolSpec),
+    MultiShotWizard(WizardToolSpec),
 }
 
 struct RegisteredTool {
@@ -134,10 +134,12 @@ impl ToolRegistry {
             instructions: instructions.into(),
         };
         let implementation = match kind {
-            ToolBackendKind::Wizard => ToolImplementation::Wizard(spec),
-            ToolBackendKind::Archmage => ToolImplementation::Archmage(spec),
+            ToolBackendKind::SingleShotWizard => ToolImplementation::SingleShotWizard(spec),
+            ToolBackendKind::MultiShotWizard => ToolImplementation::MultiShotWizard(spec),
             ToolBackendKind::Rust => {
-                unreachable!("register_wizard_with_kind only supports Wizard and Archmage")
+                unreachable!(
+                    "register_wizard_with_kind only supports SingleShotWizard and MultiShotWizard"
+                )
             }
         };
         self.register(
@@ -151,7 +153,7 @@ impl ToolRegistry {
     }
 
     /// Register a single-shot Wizard-backed tool under `name`, inheriting capability tags from `allowed_tools`.
-    pub fn register_wizard(
+    pub fn register_single_shot_wizard(
         &mut self,
         name: impl Into<String>,
         description: impl Into<String>,
@@ -160,7 +162,7 @@ impl ToolRegistry {
         instructions: impl Into<String>,
     ) -> Result<(), ToolError> {
         self.register_wizard_with_kind(
-            ToolBackendKind::Wizard,
+            ToolBackendKind::SingleShotWizard,
             name,
             description,
             parameters,
@@ -169,8 +171,8 @@ impl ToolRegistry {
         )
     }
 
-    /// Register a multi-step Archmage tool under `name`, inheriting capability tags from `allowed_tools`.
-    pub fn register_archmage(
+    /// Register a multi-shot Wizard-backed tool under `name`, inheriting capability tags from `allowed_tools`.
+    pub fn register_multi_shot_wizard(
         &mut self,
         name: impl Into<String>,
         description: impl Into<String>,
@@ -179,7 +181,7 @@ impl ToolRegistry {
         instructions: impl Into<String>,
     ) -> Result<(), ToolError> {
         self.register_wizard_with_kind(
-            ToolBackendKind::Archmage,
+            ToolBackendKind::MultiShotWizard,
             name,
             description,
             parameters,
@@ -242,8 +244,8 @@ impl ToolRegistry {
 
         let backend = match &implementation {
             ToolImplementation::Rust(_) => ToolBackendKind::Rust,
-            ToolImplementation::Wizard(_) => ToolBackendKind::Wizard,
-            ToolImplementation::Archmage(_) => ToolBackendKind::Archmage,
+            ToolImplementation::SingleShotWizard(_) => ToolBackendKind::SingleShotWizard,
+            ToolImplementation::MultiShotWizard(_) => ToolBackendKind::MultiShotWizard,
         };
         let requires_sim_ticket = canonical_tags.contains(&ToolTag::Write);
 
@@ -269,7 +271,8 @@ impl ToolRegistry {
 
     pub fn wizard_spec(&self, name: &str) -> Option<&WizardToolSpec> {
         self.tools.get(name).and_then(|t| match &t.implementation {
-            ToolImplementation::Wizard(spec) | ToolImplementation::Archmage(spec) => Some(spec),
+            ToolImplementation::SingleShotWizard(spec)
+            | ToolImplementation::MultiShotWizard(spec) => Some(spec),
             ToolImplementation::Rust(_) => None,
         })
     }
@@ -362,7 +365,8 @@ impl ToolRegistry {
                 },
                 args,
             ),
-            ToolImplementation::Wizard(spec) | ToolImplementation::Archmage(spec) => {
+            ToolImplementation::SingleShotWizard(spec)
+            | ToolImplementation::MultiShotWizard(spec) => {
                 let executor = self.wizard.as_ref().ok_or_else(|| ToolError {
                     code: ToolErrorCode::InvalidData,
                     message: format!(
@@ -381,7 +385,7 @@ impl ToolRegistry {
         }
     }
 
-    /// Invoke an explicitly allowed subtool on behalf of an Archmage tool execution.
+    /// Invoke an explicitly allowed subtool on behalf of a MultiShotWizard tool execution.
     pub fn invoke_allowed_subtool(
         &self,
         parent_tool_name: &str,
@@ -529,7 +533,7 @@ impl ToolRegistry {
             typed_handler(|_, args: BashArgs| bash::run_bash(&args)),
         )?;
 
-        self.register_wizard(
+        self.register_single_shot_wizard(
             "touch_file",
             "Create an empty file at the specified path (or update its timestamp if it already exists).",
             serde_json::json!({
@@ -543,7 +547,7 @@ impl ToolRegistry {
             "Create an empty file at the requested `path` (e.g. `touch -- <path>`). Do not modify, delete, or create any other files.",
         )?;
 
-        self.register_wizard(
+        self.register_single_shot_wizard(
             "delete_lines",
             "Delete an inclusive 1-based line range from an existing file.",
             serde_json::json!({
@@ -590,22 +594,22 @@ impl ToolRegistry {
         };
 
         self.register_rust(
-            "create_wizard_tool",
-            "Create a new Wizard-backed tool as compiled Rust source under crates/droska-tools/src/wizards/.",
-            creator_schema("Existing registered tools (e.g. [\"bash\"]) that the Wizard is allowed to invoke."),
+            "create_single_shot_wizard_tool",
+            "Create a new single-shot Wizard tool (executes strictly one command) as compiled Rust source under crates/droska-tools/src/wizards/.",
+            creator_schema("Existing registered tools (e.g. [\"bash\"]) that the single-shot Wizard is allowed to invoke."),
             vec![ToolTag::Read, ToolTag::Write],
             typed_ctx_handler(|ctx, args: CreateWizardToolArgs| {
-                create_wizard_tool::create_wizard_tool(ctx, &args)
+                create_wizard_tool::create_single_shot_wizard_tool(ctx, &args)
             }),
         )?;
 
         self.register_rust(
-            "create_archmage_tool",
-            "Create a new multi-step Archmage tool (allowed to inspect state and run multiple commands using only its declared allowed_tools) as compiled Rust source under crates/droska-tools/src/wizards/.",
-            creator_schema("Existing registered tools (e.g. [\"list_dir\", \"read_file\", \"grep\", \"recursive_grep\", \"bash\"]) that the Archmage is allowed to invoke."),
+            "create_multi_shot_wizard_tool",
+            "Create a new multi-shot Wizard tool (allowed to inspect state and run multiple commands using only its declared allowed_tools) as compiled Rust source under crates/droska-tools/src/wizards/.",
+            creator_schema("Existing registered tools (e.g. [\"list_dir\", \"read_file\", \"grep\", \"recursive_grep\", \"bash\"]) that the multi-shot Wizard is allowed to invoke."),
             vec![ToolTag::Read, ToolTag::Write],
             typed_ctx_handler(|ctx, args: CreateWizardToolArgs| {
-                create_wizard_tool::create_archmage_tool(ctx, &args)
+                create_wizard_tool::create_multi_shot_wizard_tool(ctx, &args)
             }),
         )?;
 
@@ -689,7 +693,7 @@ mod tests {
         )
         .unwrap();
 
-        reg.register_wizard(
+        reg.register_single_shot_wizard(
             "custom_ro_wizard",
             "Read-only Wizard helper",
             serde_json::json!({"type": "object"}),
@@ -707,7 +711,7 @@ mod tests {
         )
         .unwrap();
 
-        reg.register_wizard(
+        reg.register_single_shot_wizard(
             "custom_write_wizard",
             "Write-mode Wizard helper",
             serde_json::json!({"type": "object"}),
@@ -718,46 +722,46 @@ mod tests {
 
         // Check capability inheritance and metadata derivation
         let ro_wiz = reg.descriptor("custom_ro_wizard").unwrap();
-        assert_eq!(ro_wiz.backend, ToolBackendKind::Wizard);
+        assert_eq!(ro_wiz.backend, ToolBackendKind::SingleShotWizard);
         assert_eq!(ro_wiz.tags, vec![ToolTag::Read]);
         assert_eq!(ro_wiz.allowed_tools, vec!["grep"]);
         assert!(ro_wiz.is_read_only());
         assert!(!ro_wiz.requires_sim_ticket);
 
         let wr_wiz = reg.descriptor("custom_write_wizard").unwrap();
-        assert_eq!(wr_wiz.backend, ToolBackendKind::Wizard);
+        assert_eq!(wr_wiz.backend, ToolBackendKind::SingleShotWizard);
         assert_eq!(wr_wiz.tags, vec![ToolTag::Read, ToolTag::Write]);
         assert_eq!(wr_wiz.allowed_tools, vec!["bash"]);
         assert!(wr_wiz.is_write());
         assert!(wr_wiz.requires_sim_ticket);
 
         let touch_desc = reg.descriptor("touch_file").unwrap();
-        assert_eq!(touch_desc.backend, ToolBackendKind::Wizard);
+        assert_eq!(touch_desc.backend, ToolBackendKind::SingleShotWizard);
         assert_eq!(touch_desc.tags, vec![ToolTag::Read, ToolTag::Write]);
         assert_eq!(touch_desc.allowed_tools, vec!["bash"]);
         assert!(touch_desc.is_write());
         assert!(touch_desc.requires_sim_ticket);
 
         let delete_desc = reg.descriptor("delete_lines").unwrap();
-        assert_eq!(delete_desc.backend, ToolBackendKind::Wizard);
+        assert_eq!(delete_desc.backend, ToolBackendKind::SingleShotWizard);
         assert_eq!(delete_desc.tags, vec![ToolTag::Read, ToolTag::Write]);
         assert_eq!(delete_desc.allowed_tools, vec!["bash"]);
         assert!(delete_desc.is_write());
         assert!(delete_desc.requires_sim_ticket);
 
-        let create_wiz_desc = reg.descriptor("create_wizard_tool").unwrap();
-        assert_eq!(create_wiz_desc.backend, ToolBackendKind::Rust);
-        assert_eq!(create_wiz_desc.tags, vec![ToolTag::Read, ToolTag::Write]);
-        assert!(!create_wiz_desc.is_read_only());
-        assert!(create_wiz_desc.is_write());
-        assert!(create_wiz_desc.requires_sim_ticket);
+        let create_single_desc = reg.descriptor("create_single_shot_wizard_tool").unwrap();
+        assert_eq!(create_single_desc.backend, ToolBackendKind::Rust);
+        assert_eq!(create_single_desc.tags, vec![ToolTag::Read, ToolTag::Write]);
+        assert!(!create_single_desc.is_read_only());
+        assert!(create_single_desc.is_write());
+        assert!(create_single_desc.requires_sim_ticket);
 
-        let create_arch_desc = reg.descriptor("create_archmage_tool").unwrap();
-        assert_eq!(create_arch_desc.backend, ToolBackendKind::Rust);
-        assert_eq!(create_arch_desc.tags, vec![ToolTag::Read, ToolTag::Write]);
-        assert!(!create_arch_desc.is_read_only());
-        assert!(create_arch_desc.is_write());
-        assert!(create_arch_desc.requires_sim_ticket);
+        let create_multi_desc = reg.descriptor("create_multi_shot_wizard_tool").unwrap();
+        assert_eq!(create_multi_desc.backend, ToolBackendKind::Rust);
+        assert_eq!(create_multi_desc.tags, vec![ToolTag::Read, ToolTag::Write]);
+        assert!(!create_multi_desc.is_read_only());
+        assert!(create_multi_desc.is_write());
+        assert!(create_multi_desc.requires_sim_ticket);
 
         let ro_list: Vec<String> = reg
             .read_only_descriptors()
@@ -771,8 +775,8 @@ mod tests {
         assert!(!ro_list.contains(&"custom_write_wizard".to_owned()));
         assert!(!ro_list.contains(&"touch_file".to_owned()));
         assert!(!ro_list.contains(&"delete_lines".to_owned()));
-        assert!(!ro_list.contains(&"create_wizard_tool".to_owned()));
-        assert!(!ro_list.contains(&"create_archmage_tool".to_owned()));
+        assert!(!ro_list.contains(&"create_single_shot_wizard_tool".to_owned()));
+        assert!(!ro_list.contains(&"create_multi_shot_wizard_tool".to_owned()));
 
         // Read-only Rust & Wizard tools automatically work for Human, Requester, Verifier without SIM ticket
         for role in [Role::Human, Role::Requester, Role::Verifier] {
@@ -805,8 +809,8 @@ mod tests {
         // Requester is denied all write tools (Rust and Wizard)
         for write_tool in [
             "bash",
-            "create_wizard_tool",
-            "create_archmage_tool",
+            "create_single_shot_wizard_tool",
+            "create_multi_shot_wizard_tool",
             "touch_file",
             "delete_lines",
             "custom_write_rust",
@@ -820,8 +824,8 @@ mod tests {
         // Verifier is allowed `bash` for verification, but denied other write tools
         assert!(reg.is_allowed(Role::Verifier, "bash"));
         for write_tool in [
-            "create_wizard_tool",
-            "create_archmage_tool",
+            "create_single_shot_wizard_tool",
+            "create_multi_shot_wizard_tool",
             "touch_file",
             "delete_lines",
             "custom_write_rust",
@@ -888,8 +892,8 @@ mod tests {
         assert_eq!(names, sorted_names);
         for core_builtin in [
             "bash",
-            "create_archmage_tool",
-            "create_wizard_tool",
+            "create_multi_shot_wizard_tool",
+            "create_single_shot_wizard_tool",
             "delete_lines",
             "grep",
             "list_dir",
@@ -905,7 +909,7 @@ mod tests {
         assert!(!names.iter().any(|name| name.starts_with("sim_")));
         assert!(!names.iter().any(|name| name.starts_with("mikado_")));
 
-        let create_desc = reg.descriptor("create_wizard_tool").unwrap();
+        let create_desc = reg.descriptor("create_single_shot_wizard_tool").unwrap();
         assert_eq!(create_desc.backend, ToolBackendKind::Rust);
         assert_eq!(create_desc.tags, vec![ToolTag::Read, ToolTag::Write]);
         assert!(create_desc.requires_sim_ticket);
@@ -1028,7 +1032,7 @@ mod tests {
         );
 
         assert_eq!(
-            reg.register_wizard(
+            reg.register_single_shot_wizard(
                 "no_allowed",
                 "empty allowed_tools",
                 serde_json::json!({}),
@@ -1041,7 +1045,7 @@ mod tests {
         );
 
         assert_eq!(
-            reg.register_wizard(
+            reg.register_single_shot_wizard(
                 "unknown_allowed",
                 "references unknown tool",
                 serde_json::json!({}),
@@ -1055,10 +1059,10 @@ mod tests {
     }
 
     #[test]
-    fn register_archmage_and_subtool_allowlist_enforcement() {
+    fn register_multi_shot_wizard_and_subtool_allowlist_enforcement() {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "droska-archmage-subtool-{}-{id}",
+            "droska-multishot-subtool-{}-{id}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1071,7 +1075,7 @@ mod tests {
         });
         let mut reg = ToolRegistry::with_builtin_tools(Some(wizard));
 
-        reg.register_archmage(
+        reg.register_multi_shot_wizard(
             "inspect_then_edit",
             "Inspect files and edit with bash.",
             serde_json::json!({ "type": "object" }),
@@ -1081,7 +1085,7 @@ mod tests {
         .unwrap();
 
         let desc = reg.descriptor("inspect_then_edit").unwrap();
-        assert_eq!(desc.backend, ToolBackendKind::Archmage);
+        assert_eq!(desc.backend, ToolBackendKind::MultiShotWizard);
         assert_eq!(desc.tags, vec![ToolTag::Read, ToolTag::Write]);
         assert_eq!(desc.allowed_tools, vec!["read_file", "bash"]);
         assert!(desc.requires_sim_ticket);

@@ -152,12 +152,12 @@ pub fn initial_values(
                 let default_text = match (tool_name, field.name.as_str()) {
                     ("bash", "cwd") => repo_root.to_owned(),
                     ("bash", "timeout_ms") => "30000".to_owned(),
-                    ("create_wizard_tool", "allowed_tools") => "[\"bash\"]".to_owned(),
-                    ("create_archmage_tool", "allowed_tools") => {
+                    ("create_single_shot_wizard_tool", "allowed_tools") => "[\"bash\"]".to_owned(),
+                    ("create_multi_shot_wizard_tool", "allowed_tools") => {
                         "[\"list_dir\", \"read_file\", \"grep\", \"recursive_grep\", \"bash\"]"
                             .to_owned()
                     }
-                    ("create_wizard_tool" | "create_archmage_tool", "parameters") => {
+                    ("create_single_shot_wizard_tool" | "create_multi_shot_wizard_tool", "parameters") => {
                         "{\n  \"type\": \"object\",\n  \"properties\": {},\n  \"required\": []\n}"
                             .to_owned()
                     }
@@ -439,7 +439,7 @@ mod tests {
         assert_eq!(fields[2].kind, ParamKind::Json);
         assert_eq!(fields[3].kind, ParamKind::Json);
 
-        let mut values = initial_values("create_wizard_tool", &fields, "/repo");
+        let mut values = initial_values("create_single_shot_wizard_tool", &fields, "/repo");
         assert_eq!(
             values.get("allowed_tools"),
             Some(&FieldValue::Text("[\"bash\"]".to_owned()))
@@ -478,15 +478,15 @@ mod tests {
             })
         );
 
-        let arch_values = initial_values("create_archmage_tool", &fields, "/repo");
+        let multi_values = initial_values("create_multi_shot_wizard_tool", &fields, "/repo");
         assert_eq!(
-            arch_values.get("allowed_tools"),
+            multi_values.get("allowed_tools"),
             Some(&FieldValue::Text(
                 "[\"list_dir\", \"read_file\", \"grep\", \"recursive_grep\", \"bash\"]".to_owned()
             ))
         );
         assert_eq!(
-            arch_values.get("parameters"),
+            multi_values.get("parameters"),
             Some(&FieldValue::Text(
                 "{\n  \"type\": \"object\",\n  \"properties\": {},\n  \"required\": []\n}"
                     .to_owned()

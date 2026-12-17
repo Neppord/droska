@@ -15,7 +15,10 @@ use crate::requester::{
     run_requester_with_backend,
 };
 use crate::review::{ReviewBackend, ReviewOutcome, SimReviewer, ToolResultMessage, run_review_with_backend};
-use crate::woot::{WootBackend, execute_archmage_tool_with_backend, execute_wizard_tool_with_backend};
+use crate::woot::{
+    WootBackend, execute_multi_shot_wizard_tool_with_backend,
+    execute_single_shot_wizard_tool_with_backend,
+};
 
 pub const ENV_OPENAI_BASE_URL: &str = "OPENAI_BASE_URL";
 pub const ENV_OPENAI_MODEL: &str = "OPENAI_MODEL";
@@ -995,8 +998,8 @@ impl WizardExecutor for OpenAiWizardExecutor {
     fn execute_wizard_tool(&self, req: &WizardToolRequest<'_>) -> Result<Value, ToolError> {
         let cwd = req.cwd.unwrap_or(&self.root);
         let label = match req.descriptor.backend {
-            ToolBackendKind::Wizard => "wizard/openai",
-            ToolBackendKind::Archmage => "archmage/openai",
+            ToolBackendKind::SingleShotWizard => "single-shot-wizard/openai",
+            ToolBackendKind::MultiShotWizard => "multi-shot-wizard/openai",
             ToolBackendKind::Rust => {
                 unreachable!("Rust-backed tool must not be dispatched to WizardExecutor")
             }
@@ -1013,11 +1016,21 @@ impl WizardExecutor for OpenAiWizardExecutor {
             self.temperature,
         );
         let res = match req.descriptor.backend {
-            ToolBackendKind::Wizard => {
-                execute_wizard_tool_with_backend(cwd, req, &mut backend, &mut stderr_chunk)
+            ToolBackendKind::SingleShotWizard => {
+                execute_single_shot_wizard_tool_with_backend(
+                    cwd,
+                    req,
+                    &mut backend,
+                    &mut stderr_chunk,
+                )
             }
-            ToolBackendKind::Archmage => {
-                execute_archmage_tool_with_backend(cwd, req, &mut backend, &mut stderr_chunk)
+            ToolBackendKind::MultiShotWizard => {
+                execute_multi_shot_wizard_tool_with_backend(
+                    cwd,
+                    req,
+                    &mut backend,
+                    &mut stderr_chunk,
+                )
             }
             ToolBackendKind::Rust => {
                 unreachable!("Rust-backed tool must not be dispatched to WizardExecutor")

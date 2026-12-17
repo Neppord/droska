@@ -21,8 +21,8 @@ use crate::shared_model::SharedQwen4;
 
 const DEFAULT_TOP_K: usize = 20;
 const DEFAULT_TOP_P: f32 = 0.95;
-pub const DEFAULT_ARCHMAGE_MAX_TURNS: usize = 12;
-const MAX_ARCHMAGE_TOOL_RESULT_BYTES: usize = 24 * 1024;
+pub const DEFAULT_MULTI_SHOT_WIZARD_MAX_TURNS: usize = 12;
+const MAX_MULTI_SHOT_WIZARD_TOOL_RESULT_BYTES: usize = 24 * 1024;
 
 pub const WOOT_SYSTEM_PROMPT: &str = "\
 You are executing a single edit action as an atomic tool. \
@@ -30,8 +30,8 @@ You have access to ONLY one tool: `bash`. \
 You may make strictly ONE `bash` call total — do not inspect files first and edit later; \
 perform the entire requested action in that single `bash` call.";
 
-pub const ARCHMAGE_SYSTEM_PROMPT: &str = "\
-You are an Archmage executing a named multi-step tool in droska. \
+pub const MULTI_SHOT_WIZARD_SYSTEM_PROMPT: &str = "\
+You are a multi-shot wizard executing a named multi-step tool in droska. \
 You may ONLY invoke tools provided in your tool schema list. \
 Inspect workspace state as needed, perform the requested task according to the tool's instructions and JSON arguments, and then finish by replying with a concise objective summary without calling any tools.";
 
@@ -234,8 +234,8 @@ fn generate_single_bash_command(
     Ok(command)
 }
 
-/// Execute a registered Wizard-backed tool via a single `bash` call, enforcing allowed_tools.
-pub fn execute_wizard_tool_with_backend(
+/// Execute a registered single-shot Wizard tool via a single `bash` call, enforcing allowed_tools.
+pub fn execute_single_shot_wizard_tool_with_backend(
     root: &Path,
     req: &WizardToolRequest<'_>,
     backend: &mut dyn WootBackend,
@@ -290,8 +290,10 @@ fn truncate_utf8_prefix(text: &str, max_bytes: usize) -> &str {
     &text[..end]
 }
 
-/// Build the OpenAI-style schemas exposed to an Archmage tool (strictly restricted to `allowed_tools`).
-pub fn archmage_tool_schemas(req: &WizardToolRequest<'_>) -> Result<Vec<serde_json::Value>, ToolError> {
+/// Build the OpenAI-style schemas exposed to a MultiShotWizard tool (strictly restricted to `allowed_tools`).
+pub fn multi_shot_wizard_tool_schemas(
+    req: &WizardToolRequest<'_>,
+) -> Result<Vec<serde_json::Value>, ToolError> {
     let mut tools = Vec::with_capacity(req.descriptor.allowed_tools.len());
     for tool_name in &req.descriptor.allowed_tools {
         if tool_name == "bash" {
@@ -321,7 +323,7 @@ pub fn archmage_tool_schemas(req: &WizardToolRequest<'_>) -> Result<Vec<serde_js
         let desc = req.registry.descriptor(tool_name).ok_or_else(|| ToolError {
             code: ToolErrorCode::NotFound,
             message: format!(
-                "unknown tool '{}' in allowed_tools for Archmage '{}'",
+                "unknown tool '{}' in allowed_tools for MultiShotWizard '{}'",
                 tool_name, req.descriptor.name
             ),
         })?;
@@ -337,7 +339,7 @@ pub fn archmage_tool_schemas(req: &WizardToolRequest<'_>) -> Result<Vec<serde_js
     Ok(tools)
 }
 
-fn normalize_archmage_subtool_args(
+fn normalize_multi_shot_wizard_subtool_args(
     tool_name: &str,
     args: &serde_json::Value,
     root_str: &str,
@@ -367,53 +369,54 @@ fn normalize_archmage_subtool_args(
     out
 }
 
-/// Execute a multi-step Archmage tool using `backend`, strictly enforcing `req.descriptor.allowed_tools`.
-pub fn execute_archmage_tool_with_backend(
+/// Execute a multi-shot Wizard tool using `backend`, strictly enforcing `req.descriptor.allowed_tools`.
+pub fn execute_multi_shot_wizard_tool_with_backend(
     root: &Path,
     req: &WizardToolRequest<'_>,
     backend: &mut dyn ReviewBackend,
     on_chunk: &mut dyn FnMut(&str),
 ) -> Result<serde_json::Value, ToolError> {
-    let tools = archmage_tool_schemas(req)?;
+    let tools = multi_shot_wizard_tool_schemas(req)?;
     let root_str = root.to_string_lossy().into_owned();
     let user_prompt = build_wizard_tool_user_prompt(&root_str, req);
 
     let mut parsed = backend
-        .start_turn(ARCHMAGE_SYSTEM_PROMPT, &user_prompt, &tools, on_chunk)
+        .start_turn(MULTI_SHOT_WIZARD_SYSTEM_PROMPT, &user_prompt, &tools, on_chunk)
         .map_err(agent_err_to_tool_err)?;
     let mut steps = Vec::new();
 
-    for turn in 1..=DEFAULT_ARCHMAGE_MAX_TURNS {
+    for turn in 1..=DEFAULT_MULTI_SHOT_WIZARD_MAX_TURNS {
         if parsed.tool_calls.is_empty() {
             let summary = parsed.content.unwrap_or_default();
             if steps.is_empty() && summary.trim().is_empty() {
                 return Err(agent_err_to_tool_err(AgentError::ContractViolation(
                     format!(
-                        "Archmage tool '{}' stopped without executing any tool or producing a summary",
+                        "MultiShotWizard tool '{}' stopped without executing any tool or producing a summary",
                         req.descriptor.name
                     ),
                 )));
             }
             return Ok(serde_json::json!({
-                "backend": "archmage",
+                "backend": "multi_shot_wizard",
                 "turns": turn,
                 "steps": steps,
                 "summary": summary,
             }));
         }
 
-        if turn == DEFAULT_ARCHMAGE_MAX_TURNS {
+        if turn == DEFAULT_MULTI_SHOT_WIZARD_MAX_TURNS {
             return Err(agent_err_to_tool_err(AgentError::ContractViolation(
                 format!(
-                    "Archmage tool '{}' exceeded {} turns without finishing",
-                    req.descriptor.name, DEFAULT_ARCHMAGE_MAX_TURNS
+                    "MultiShotWizard tool '{}' exceeded {} turns without finishing",
+                    req.descriptor.name, DEFAULT_MULTI_SHOT_WIZARD_MAX_TURNS
                 ),
             )));
         }
 
         let mut results = Vec::with_capacity(parsed.tool_calls.len());
         for call in &parsed.tool_calls {
-            let norm_args = normalize_archmage_subtool_args(&call.name, &call.arguments, &root_str);
+            let norm_args =
+                normalize_multi_shot_wizard_subtool_args(&call.name, &call.arguments, &root_str);
             let mut step = serde_json::Map::new();
             step.insert("tool".to_owned(), serde_json::Value::String(call.name.clone()));
             step.insert("args".to_owned(), norm_args.clone());
@@ -452,13 +455,13 @@ pub fn execute_archmage_tool_with_backend(
 
             let raw_json = serde_json::to_string_pretty(&payload).map_err(|err| ToolError {
                 code: ToolErrorCode::IoError,
-                message: format!("failed to serialize Archmage tool result: {err}"),
+                message: format!("failed to serialize multi-shot wizard tool result: {err}"),
             })?;
-            let content = if raw_json.len() > MAX_ARCHMAGE_TOOL_RESULT_BYTES {
+            let content = if raw_json.len() > MAX_MULTI_SHOT_WIZARD_TOOL_RESULT_BYTES {
                 format!(
                     "{}\n...[truncated to {} bytes]",
-                    truncate_utf8_prefix(&raw_json, MAX_ARCHMAGE_TOOL_RESULT_BYTES),
-                    MAX_ARCHMAGE_TOOL_RESULT_BYTES
+                    truncate_utf8_prefix(&raw_json, MAX_MULTI_SHOT_WIZARD_TOOL_RESULT_BYTES),
+                    MAX_MULTI_SHOT_WIZARD_TOOL_RESULT_BYTES
                 )
             } else {
                 raw_json
@@ -474,7 +477,9 @@ pub fn execute_archmage_tool_with_backend(
             .map_err(agent_err_to_tool_err)?;
     }
 
-    unreachable!("Archmage turn loop always returns within 1..=DEFAULT_ARCHMAGE_MAX_TURNS")
+    unreachable!(
+        "MultiShotWizard turn loop always returns within 1..=DEFAULT_MULTI_SHOT_WIZARD_MAX_TURNS"
+    )
 }
 
 /// Lazy-loaded local Qwen4 executor implementing [`WizardExecutor`] for Wizard-backed tools.
@@ -527,8 +532,8 @@ impl WizardExecutor for Qwen4WizardExecutor {
     ) -> Result<serde_json::Value, ToolError> {
         let cwd = req.cwd.unwrap_or(&self.root);
         let label = match req.descriptor.backend {
-            ToolBackendKind::Wizard => "wizard",
-            ToolBackendKind::Archmage => "archmage",
+            ToolBackendKind::SingleShotWizard => "single-shot-wizard",
+            ToolBackendKind::MultiShotWizard => "multi-shot-wizard",
             ToolBackendKind::Rust => {
                 unreachable!("Rust-backed tool must not be dispatched to WizardExecutor")
             }
@@ -546,7 +551,7 @@ impl WizardExecutor for Qwen4WizardExecutor {
             let _ = err.flush();
         };
         let res = match req.descriptor.backend {
-            ToolBackendKind::Wizard => {
+            ToolBackendKind::SingleShotWizard => {
                 let mut backend = Qwen4WootBackend::new(
                     model,
                     tokenizer,
@@ -554,9 +559,9 @@ impl WizardExecutor for Qwen4WizardExecutor {
                     self.max_tokens,
                     self.temperature,
                 );
-                execute_wizard_tool_with_backend(cwd, req, &mut backend, &mut on_chunk)
+                execute_single_shot_wizard_tool_with_backend(cwd, req, &mut backend, &mut on_chunk)
             }
-            ToolBackendKind::Archmage => {
+            ToolBackendKind::MultiShotWizard => {
                 let mut backend = Qwen4ReviewBackend::new(
                     model,
                     tokenizer,
@@ -565,7 +570,7 @@ impl WizardExecutor for Qwen4WizardExecutor {
                     self.temperature,
                 )
                 .map_err(agent_err_to_tool_err)?;
-                execute_archmage_tool_with_backend(cwd, req, &mut backend, &mut on_chunk)
+                execute_multi_shot_wizard_tool_with_backend(cwd, req, &mut backend, &mut on_chunk)
             }
             ToolBackendKind::Rust => {
                 unreachable!("Rust-backed tool must not be dispatched to WizardExecutor")
@@ -910,7 +915,7 @@ fn handle_open(
     }
 
     match desc.backend {
-        ToolBackendKind::Wizard => {
+        ToolBackendKind::SingleShotWizard => {
             let spec = registry
                 .wizard_spec(&sim_tc.tool)
                 .expect("wizard tool must have spec");
@@ -941,8 +946,8 @@ fn handle_open(
                 on_chunk,
             )
         }
-        ToolBackendKind::Archmage => Err(AgentError::ContractViolation(format!(
-            "archmage tool '{}' requires multi-turn execution via WizardExecutor / run_woot",
+        ToolBackendKind::MultiShotWizard => Err(AgentError::ContractViolation(format!(
+            "multi-shot wizard tool '{}' requires multi-turn execution via WizardExecutor / run_woot",
             desc.name
         ))),
         ToolBackendKind::Rust => {
@@ -1037,7 +1042,7 @@ pub fn run_woot(
                     .descriptor(&tc.tool)
                     .map(|d| d.backend)
             });
-            if tool_backend == Some(ToolBackendKind::Archmage) {
+            if tool_backend == Some(ToolBackendKind::MultiShotWizard) {
                 let exec: Arc<dyn WizardExecutor> = match &cfg.openai {
                     Some(oa_cfg) => Arc::new(OpenAiWizardExecutor::new(
                         repo_root.clone(),
@@ -1059,17 +1064,17 @@ pub fn run_woot(
                 let tc = ticket
                     .tool_call
                     .as_ref()
-                    .expect("archmage tool_call verified");
+                    .expect("multi-shot wizard tool_call verified");
                 return Ok(WootOutcome::Executed {
                     ticket: updated,
-                    bash_command: format!("archmage:{}", tc.tool),
+                    bash_command: format!("multi_shot_wizard:{}", tc.tool),
                     bash_exit_code: 0,
                     diff_stat,
                 });
             }
 
-            let needs_llm =
-                ticket.tool_call.is_none() || tool_backend == Some(ToolBackendKind::Wizard);
+            let needs_llm = ticket.tool_call.is_none()
+                || tool_backend == Some(ToolBackendKind::SingleShotWizard);
             if !needs_llm {
                 let mut unused = UnusedRustBackend;
                 return handle_open(
@@ -1509,7 +1514,12 @@ mod tests {
                 req: &WizardToolRequest<'_>,
             ) -> Result<serde_json::Value, ToolError> {
                 let mut guard = self.backend.lock().unwrap();
-                execute_wizard_tool_with_backend(&self.root, req, &mut *guard, &mut |_| {})
+                execute_single_shot_wizard_tool_with_backend(
+                    &self.root,
+                    req,
+                    &mut *guard,
+                    &mut |_| {},
+                )
             }
         }
 
@@ -1521,7 +1531,7 @@ mod tests {
         });
         let mut reg_ro = ToolRegistry::with_builtin_tools(Some(exec_ro));
         reg_ro
-            .register_wizard(
+            .register_single_shot_wizard(
                 "wiz_grep_only",
                 "Read-only wizard helper backed by grep",
                 serde_json::json!({"type": "object"}),
@@ -1870,7 +1880,7 @@ mod tests {
                 let cwd = req.cwd.expect("wizard request must receive repo cwd");
                 *self.seen_cwd.lock().unwrap() = Some(cwd.to_path_buf());
                 let mut guard = self.backend.lock().unwrap();
-                execute_wizard_tool_with_backend(cwd, req, &mut *guard, &mut |_| {})
+                execute_single_shot_wizard_tool_with_backend(cwd, req, &mut *guard, &mut |_| {})
             }
         }
 
@@ -1999,26 +2009,26 @@ mod tests {
     }
 
     #[test]
-    fn archmage_executes_multi_turn_allowed_tools_and_keeps_sim_blind() {
+    fn multi_shot_wizard_executes_multi_turn_allowed_tools_and_keeps_sim_blind() {
         use std::sync::Arc;
         use droska_infer::tokenizer::ToolCall as InferToolCall;
 
-        struct ScriptedArchmageExecutor {
+        struct ScriptedMultiShotExecutor {
             backend: Mutex<ScriptedReviewBackend>,
         }
 
-        impl WizardExecutor for ScriptedArchmageExecutor {
+        impl WizardExecutor for ScriptedMultiShotExecutor {
             fn execute_wizard_tool(
                 &self,
                 req: &WizardToolRequest<'_>,
             ) -> Result<serde_json::Value, ToolError> {
-                let cwd = req.cwd.expect("archmage must receive cwd");
+                let cwd = req.cwd.expect("multi-shot wizard must receive cwd");
                 let mut guard = self.backend.lock().unwrap();
-                execute_archmage_tool_with_backend(cwd, req, &mut *guard, &mut |_| {})
+                execute_multi_shot_wizard_tool_with_backend(cwd, req, &mut *guard, &mut |_| {})
             }
         }
 
-        let (dir, root, _) = init_repo("archmage-multi");
+        let (dir, root, _) = init_repo("multishot-multi");
         let target = dir.join("config.txt");
         fs::write(&target, "before=1\n").unwrap();
         for git_args in [
@@ -2036,7 +2046,7 @@ mod tests {
             );
         }
 
-        let exec = Arc::new(ScriptedArchmageExecutor {
+        let exec = Arc::new(ScriptedMultiShotExecutor {
             backend: Mutex::new(ScriptedReviewBackend::new(vec![
                 ParsedAssistantResponse {
                     reasoning_content: None,
@@ -2069,7 +2079,7 @@ mod tests {
         });
 
         let mut reg = ToolRegistry::with_builtin_tools(Some(exec.clone()));
-        reg.register_archmage(
+        reg.register_multi_shot_wizard(
             "inspect_and_update",
             "Read a file then update it via bash.",
             serde_json::json!({
@@ -2123,17 +2133,17 @@ mod tests {
         assert!(guard.seen_tool_results[1][0].content.contains("\"exit_code\": 0"));
 
         let summary = executed.execution_summary.as_deref().unwrap();
-        assert!(summary.contains("\"backend\": \"archmage\""));
+        assert!(summary.contains("\"backend\": \"multi_shot_wizard\""));
         assert!(summary.contains("Updated config.txt"));
 
-        // Verify deterministic revert removes the Archmage's action commit cleanly.
+        // Verify deterministic revert removes the MultiShotWizard's action commit cleanly.
         sim::dispatch(
             Role::Verifier,
             &SimAction::RequestRevert(SimRequestRevertArgs {
                 root,
                 id: opened.id.clone(),
-                observed_outcome: "Test archmage revert".to_owned(),
-                failure_hypothesis: "Exercise archmage revert".to_owned(),
+                observed_outcome: "Test multi-shot wizard revert".to_owned(),
+                failure_hypothesis: "Exercise multi-shot wizard revert".to_owned(),
             }),
         )
         .unwrap();
@@ -2144,7 +2154,7 @@ mod tests {
     }
 
     #[test]
-    fn archmage_enforces_strict_allowlist_and_lets_model_self_correct() {
+    fn multi_shot_wizard_enforces_strict_allowlist_and_lets_model_self_correct() {
         use std::sync::Arc;
         use droska_infer::tokenizer::ToolCall as InferToolCall;
 
@@ -2157,16 +2167,16 @@ mod tests {
                 &self,
                 req: &WizardToolRequest<'_>,
             ) -> Result<serde_json::Value, ToolError> {
-                let cwd = req.cwd.expect("archmage must receive cwd");
+                let cwd = req.cwd.expect("multi-shot wizard must receive cwd");
                 let mut guard = self.backend.lock().unwrap();
-                execute_archmage_tool_with_backend(cwd, req, &mut *guard, &mut |_| {})
+                execute_multi_shot_wizard_tool_with_backend(cwd, req, &mut *guard, &mut |_| {})
             }
         }
 
-        let (dir, _, _) = init_repo("archmage-allowlist");
+        let (dir, _, _) = init_repo("multishot-allowlist");
         let file = dir.join("note.txt");
         let forbidden = dir.join("should_not_exist.txt");
-        fs::write(&file, "hello archmage\n").unwrap();
+        fs::write(&file, "hello multi-shot\n").unwrap();
 
         let exec = Arc::new(ScriptedStrictExecutor {
             backend: Mutex::new(ScriptedReviewBackend::new(vec![
@@ -2201,9 +2211,9 @@ mod tests {
         });
 
         let mut reg = ToolRegistry::with_builtin_tools(Some(exec.clone()));
-        reg.register_archmage(
-            "read_only_archmage",
-            "Read-only archmage limited to read_file.",
+        reg.register_multi_shot_wizard(
+            "read_only_multi_shot",
+            "Read-only multi-shot wizard limited to read_file.",
             serde_json::json!({ "type": "object" }),
             vec!["read_file".to_owned()],
             "Only call read_file.",
@@ -2211,10 +2221,10 @@ mod tests {
         .unwrap();
 
         let out = reg
-            .invoke_json_in(Role::Requester, "read_only_archmage", serde_json::json!({}), Some(&dir))
+            .invoke_json_in(Role::Requester, "read_only_multi_shot", serde_json::json!({}), Some(&dir))
             .unwrap();
         assert!(!forbidden.exists(), "disallowed bash must never execute");
-        assert_eq!(out["backend"], "archmage");
+        assert_eq!(out["backend"], "multi_shot_wizard");
         assert_eq!(out["turns"], 3);
         assert_eq!(out["steps"][0]["status"], "err");
         assert_eq!(out["steps"][1]["status"], "ok");

@@ -1008,13 +1008,13 @@ body {
   border-color: rgba(88, 166, 255, 0.35);
 }
 
-.tool-badge-wizard {
+.tool-badge-single-shot-wizard {
   color: #d2a8ff;
   background: rgba(210, 168, 255, 0.14);
   border-color: rgba(210, 168, 255, 0.35);
 }
 
-.tool-badge-archmage {
+.tool-badge-multi-shot-wizard {
   color: #f0b429;
   background: rgba(240, 180, 41, 0.14);
   border-color: rgba(240, 180, 41, 0.35);

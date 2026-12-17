@@ -20,7 +20,7 @@ pub const REQUESTER_SYSTEM_PROMPT: &str = "\
 You are the `Requester` for a droska Mikado leaf node. \
 Create a single naive SIM experiment ticket that directly attempts to solve the active Mikado node. \
 Do NOT try to break the work into a plan beforehand: inspect what you need using read-only workspace tools (`list_dir`, `read_file`, `grep`, `recursive_grep`), then emit strictly ONE `open_sim_ticket` tool call attaching one of the allowed non-`bash` write tools. \
-Raw `bash` is strictly forbidden — pick a named write tool matching the edit, or define a missing tool using `create_wizard_tool` (single-command atomic edit) or `create_archmage_tool` (multi-step tool that inspects workspace state and runs multiple allowed tools). \
+Raw `bash` is strictly forbidden — pick a named write tool matching the edit, or define a missing tool using `create_single_shot_wizard_tool` (single-command atomic edit) or `create_multi_shot_wizard_tool` (multi-step tool that inspects workspace state and runs multiple allowed tools). \
 Never mix workspace tool calls and `open_sim_ticket` in the same turn.";
 
 pub const PREREQUISITE_DISCOVERY_SYSTEM_PROMPT: &str = "\
@@ -308,7 +308,7 @@ pub fn build_prerequisite_discovery_user_prompt(
         "Working directory: {root}{lineage}\n\
          Blocked Node ({}):\n{}{existing_block}\n\n\
          Reverted SIM Experiment Details:\n{}\n\n\
-         Available Non-Bash Write Tools for Future Leaf SIM Tickets (note: `create_wizard_tool` defines a single-command wizard tool and `create_archmage_tool` defines a multi-step Archmage tool):\n{}",
+         Available Non-Bash Write Tools for Future Leaf SIM Tickets (note: `create_single_shot_wizard_tool` defines a single-shot wizard tool and `create_multi_shot_wizard_tool` defines a multi-shot wizard tool):\n{}",
         node.id,
         node.description,
         ticket_details.join("\n"),
@@ -1040,8 +1040,8 @@ mod tests {
             .iter()
             .filter_map(|v| v.as_str())
             .collect();
-        assert!(enum_vals.contains(&"create_wizard_tool"));
-        assert!(enum_vals.contains(&"create_archmage_tool"));
+        assert!(enum_vals.contains(&"create_single_shot_wizard_tool"));
+        assert!(enum_vals.contains(&"create_multi_shot_wizard_tool"));
         assert!(enum_vals.contains(&"delete_lines"));
         assert!(enum_vals.contains(&"touch_file"));
         assert!(!enum_vals.contains(&"bash"));

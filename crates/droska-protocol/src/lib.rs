@@ -41,8 +41,8 @@ pub enum ToolTag {
 #[serde(rename_all = "snake_case")]
 pub enum ToolBackendKind {
     Rust,
-    Wizard,
-    Archmage,
+    SingleShotWizard,
+    MultiShotWizard,
 }
 
 /// Public schema and capability descriptor for a registered tool.
@@ -83,8 +83,8 @@ pub enum ToolCall {
     ReadFile(ReadFileArgs),
     Grep(GrepArgs),
     RecursiveGrep(GrepArgs),
-    CreateWizardTool(CreateWizardToolArgs),
-    CreateArchmageTool(CreateWizardToolArgs),
+    CreateSingleShotWizardTool(CreateWizardToolArgs),
+    CreateMultiShotWizardTool(CreateWizardToolArgs),
 }
 
 impl ToolCall {
@@ -96,8 +96,8 @@ impl ToolCall {
             Self::ReadFile(_) => "read_file",
             Self::Grep(_) => "grep",
             Self::RecursiveGrep(_) => "recursive_grep",
-            Self::CreateWizardTool(_) => "create_wizard_tool",
-            Self::CreateArchmageTool(_) => "create_archmage_tool",
+            Self::CreateSingleShotWizardTool(_) => "create_single_shot_wizard_tool",
+            Self::CreateMultiShotWizardTool(_) => "create_multi_shot_wizard_tool",
         }
     }
 }
@@ -118,8 +118,8 @@ pub enum ToolOutput {
     ReadFile(ReadFileOutput),
     Grep(GrepOutput),
     RecursiveGrep(GrepOutput),
-    CreateWizardTool(CreateWizardToolOutput),
-    CreateArchmageTool(CreateWizardToolOutput),
+    CreateSingleShotWizardTool(CreateWizardToolOutput),
+    CreateMultiShotWizardTool(CreateWizardToolOutput),
 }
 
 /// Structured error categories returned by tools.
@@ -280,7 +280,7 @@ pub struct GrepOutput {
     pub truncated: bool,
 }
 
-/// Arguments for the `create_wizard_tool` tool.
+/// Arguments for `create_single_shot_wizard_tool` and `create_multi_shot_wizard_tool`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateWizardToolArgs {
     pub name: String,
@@ -290,7 +290,7 @@ pub struct CreateWizardToolArgs {
     pub instructions: String,
 }
 
-/// Output produced by `create_wizard_tool`.
+/// Output produced by `create_single_shot_wizard_tool` and `create_multi_shot_wizard_tool`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateWizardToolOutput {
     pub name: String,
@@ -1180,7 +1180,7 @@ mod tests {
             description: "Create empty file".to_owned(),
             parameters: serde_json::json!({"type": "object"}),
             tags: vec![ToolTag::Read, ToolTag::Write],
-            backend: ToolBackendKind::Wizard,
+            backend: ToolBackendKind::SingleShotWizard,
             allowed_tools: vec!["bash".to_owned()],
             requires_sim_ticket: true,
         };
@@ -1193,7 +1193,7 @@ mod tests {
         let cat_val = serde_json::to_value(&catalog).unwrap();
         assert_eq!(cat_val["tools"][0]["tags"][0], "read");
         assert_eq!(cat_val["tools"][0]["backend"], "rust");
-        assert_eq!(cat_val["tools"][1]["backend"], "wizard");
+        assert_eq!(cat_val["tools"][1]["backend"], "single_shot_wizard");
         assert_eq!(cat_val["tools"][1]["allowed_tools"][0], "bash");
         assert_eq!(
             serde_json::from_value::<ToolCatalog>(cat_val).unwrap(),
@@ -1222,10 +1222,10 @@ mod tests {
     }
 
     #[test]
-    fn create_wizard_tool_request_and_response_roundtrip() {
+    fn create_single_shot_wizard_tool_request_and_response_roundtrip() {
         let req = ToolRequest {
             role: Role::Human,
-            call: ToolCall::CreateWizardTool(CreateWizardToolArgs {
+            call: ToolCall::CreateSingleShotWizardTool(CreateWizardToolArgs {
                 name: "rename_file".to_owned(),
                 description: "Rename or move a file.".to_owned(),
                 parameters: serde_json::json!({
@@ -1240,9 +1240,9 @@ mod tests {
                 instructions: "Move `from` to `to` using mv.".to_owned(),
             }),
         };
-        assert_eq!(req.call.name(), "create_wizard_tool");
+        assert_eq!(req.call.name(), "create_single_shot_wizard_tool");
         let req_val = serde_json::to_value(&req).unwrap();
-        assert_eq!(req_val["call"]["tool"], "create_wizard_tool");
+        assert_eq!(req_val["call"]["tool"], "create_single_shot_wizard_tool");
         assert_eq!(
             serde_json::from_value::<ToolRequest>(req_val).unwrap(),
             req
@@ -1251,7 +1251,7 @@ mod tests {
         let resp = ToolResponse {
             role: Role::WootWizard,
             result: ToolResult::Ok {
-                output: ToolOutput::CreateWizardTool(CreateWizardToolOutput {
+                output: ToolOutput::CreateSingleShotWizardTool(CreateWizardToolOutput {
                     name: "rename_file".to_owned(),
                     tool_file: "/repo/crates/droska-tools/src/wizards/rename_file.rs".to_owned(),
                     mod_file: "/repo/crates/droska-tools/src/wizards/mod.rs".to_owned(),
@@ -1259,7 +1259,10 @@ mod tests {
             },
         };
         let resp_val = serde_json::to_value(&resp).unwrap();
-        assert_eq!(resp_val["result"]["output"]["tool"], "create_wizard_tool");
+        assert_eq!(
+            resp_val["result"]["output"]["tool"],
+            "create_single_shot_wizard_tool"
+        );
         assert_eq!(
             serde_json::from_value::<ToolResponse>(resp_val).unwrap(),
             resp
@@ -1267,19 +1270,20 @@ mod tests {
     }
 
     #[test]
-    fn archmage_backend_kind_and_create_archmage_tool_roundtrip() {
+    fn multi_shot_wizard_backend_kind_and_create_multi_shot_wizard_tool_roundtrip() {
         assert_eq!(
-            serde_json::to_value(ToolBackendKind::Archmage).unwrap(),
-            serde_json::json!("archmage")
+            serde_json::to_value(ToolBackendKind::MultiShotWizard).unwrap(),
+            serde_json::json!("multi_shot_wizard")
         );
         assert_eq!(
-            serde_json::from_value::<ToolBackendKind>(serde_json::json!("archmage")).unwrap(),
-            ToolBackendKind::Archmage
+            serde_json::from_value::<ToolBackendKind>(serde_json::json!("multi_shot_wizard"))
+                .unwrap(),
+            ToolBackendKind::MultiShotWizard
         );
 
         let req = ToolRequest {
             role: Role::Human,
-            call: ToolCall::CreateArchmageTool(CreateWizardToolArgs {
+            call: ToolCall::CreateMultiShotWizardTool(CreateWizardToolArgs {
                 name: "add_cli_option".to_owned(),
                 description: "Add a CLI option or command to droska.".to_owned(),
                 parameters: serde_json::json!({
@@ -1297,9 +1301,9 @@ mod tests {
                 instructions: "Inspect existing CLI parsing, then update it cleanly.".to_owned(),
             }),
         };
-        assert_eq!(req.call.name(), "create_archmage_tool");
+        assert_eq!(req.call.name(), "create_multi_shot_wizard_tool");
         let req_val = serde_json::to_value(&req).unwrap();
-        assert_eq!(req_val["call"]["tool"], "create_archmage_tool");
+        assert_eq!(req_val["call"]["tool"], "create_multi_shot_wizard_tool");
         assert_eq!(
             serde_json::from_value::<ToolRequest>(req_val).unwrap(),
             req
@@ -1308,7 +1312,7 @@ mod tests {
         let resp = ToolResponse {
             role: Role::WootWizard,
             result: ToolResult::Ok {
-                output: ToolOutput::CreateArchmageTool(CreateWizardToolOutput {
+                output: ToolOutput::CreateMultiShotWizardTool(CreateWizardToolOutput {
                     name: "add_cli_option".to_owned(),
                     tool_file: "/repo/crates/droska-tools/src/wizards/add_cli_option.rs"
                         .to_owned(),
@@ -1317,7 +1321,10 @@ mod tests {
             },
         };
         let resp_val = serde_json::to_value(&resp).unwrap();
-        assert_eq!(resp_val["result"]["output"]["tool"], "create_archmage_tool");
+        assert_eq!(
+            resp_val["result"]["output"]["tool"],
+            "create_multi_shot_wizard_tool"
+        );
         assert_eq!(
             serde_json::from_value::<ToolResponse>(resp_val).unwrap(),
             resp
