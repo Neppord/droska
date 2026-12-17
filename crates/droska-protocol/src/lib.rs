@@ -42,6 +42,7 @@ pub enum ToolTag {
 pub enum ToolBackendKind {
     Rust,
     Wizard,
+    Archmage,
 }
 
 /// Public schema and capability descriptor for a registered tool.
@@ -83,6 +84,7 @@ pub enum ToolCall {
     Grep(GrepArgs),
     RecursiveGrep(GrepArgs),
     CreateWizardTool(CreateWizardToolArgs),
+    CreateArchmageTool(CreateWizardToolArgs),
 }
 
 impl ToolCall {
@@ -95,6 +97,7 @@ impl ToolCall {
             Self::Grep(_) => "grep",
             Self::RecursiveGrep(_) => "recursive_grep",
             Self::CreateWizardTool(_) => "create_wizard_tool",
+            Self::CreateArchmageTool(_) => "create_archmage_tool",
         }
     }
 }
@@ -116,6 +119,7 @@ pub enum ToolOutput {
     Grep(GrepOutput),
     RecursiveGrep(GrepOutput),
     CreateWizardTool(CreateWizardToolOutput),
+    CreateArchmageTool(CreateWizardToolOutput),
 }
 
 /// Structured error categories returned by tools.
@@ -1256,6 +1260,64 @@ mod tests {
         };
         let resp_val = serde_json::to_value(&resp).unwrap();
         assert_eq!(resp_val["result"]["output"]["tool"], "create_wizard_tool");
+        assert_eq!(
+            serde_json::from_value::<ToolResponse>(resp_val).unwrap(),
+            resp
+        );
+    }
+
+    #[test]
+    fn archmage_backend_kind_and_create_archmage_tool_roundtrip() {
+        assert_eq!(
+            serde_json::to_value(ToolBackendKind::Archmage).unwrap(),
+            serde_json::json!("archmage")
+        );
+        assert_eq!(
+            serde_json::from_value::<ToolBackendKind>(serde_json::json!("archmage")).unwrap(),
+            ToolBackendKind::Archmage
+        );
+
+        let req = ToolRequest {
+            role: Role::Human,
+            call: ToolCall::CreateArchmageTool(CreateWizardToolArgs {
+                name: "add_cli_option".to_owned(),
+                description: "Add a CLI option or command to droska.".to_owned(),
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "command": { "type": "string" }
+                    },
+                    "required": ["command"]
+                }),
+                allowed_tools: vec![
+                    "list_dir".to_owned(),
+                    "read_file".to_owned(),
+                    "bash".to_owned(),
+                ],
+                instructions: "Inspect existing CLI parsing, then update it cleanly.".to_owned(),
+            }),
+        };
+        assert_eq!(req.call.name(), "create_archmage_tool");
+        let req_val = serde_json::to_value(&req).unwrap();
+        assert_eq!(req_val["call"]["tool"], "create_archmage_tool");
+        assert_eq!(
+            serde_json::from_value::<ToolRequest>(req_val).unwrap(),
+            req
+        );
+
+        let resp = ToolResponse {
+            role: Role::WootWizard,
+            result: ToolResult::Ok {
+                output: ToolOutput::CreateArchmageTool(CreateWizardToolOutput {
+                    name: "add_cli_option".to_owned(),
+                    tool_file: "/repo/crates/droska-tools/src/wizards/add_cli_option.rs"
+                        .to_owned(),
+                    mod_file: "/repo/crates/droska-tools/src/wizards/mod.rs".to_owned(),
+                }),
+            },
+        };
+        let resp_val = serde_json::to_value(&resp).unwrap();
+        assert_eq!(resp_val["result"]["output"]["tool"], "create_archmage_tool");
         assert_eq!(
             serde_json::from_value::<ToolResponse>(resp_val).unwrap(),
             resp

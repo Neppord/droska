@@ -11,14 +11,15 @@ use serde::de::DeserializeOwned;
 
 use crate::{bash, create_wizard_tool, grep, list_dir, read_file};
 
-/// Invocation request delivered to a configured [`WizardExecutor`] for Wizard-backed tools.
-#[derive(Debug, Clone, Copy)]
+/// Invocation request delivered to a configured [`WizardExecutor`] for Wizard-backed or Archmage-backed tools.
+#[derive(Clone, Copy)]
 pub struct WizardToolRequest<'a> {
     pub descriptor: &'a ToolDescriptor,
     pub instructions: &'a str,
     pub args: &'a serde_json::Value,
     pub role: Role,
     pub cwd: Option<&'a Path>,
+    pub registry: &'a ToolRegistry,
 }
 
 /// Runtime backend capable of executing a Wizard-backed tool.
@@ -52,6 +53,7 @@ pub struct WizardToolSpec {
 pub enum ToolImplementation {
     Rust(RustToolHandler),
     Wizard(WizardToolSpec),
+    Archmage(WizardToolSpec),
 }
 
 struct RegisteredTool {
@@ -82,16 +84,10 @@ impl ToolRegistry {
         reg
     }
 
-    /// Register a native Rust tool handler under `name` with policy `tags`.
-    /// Register a Wizard-backed tool under `name`, inheriting capability tags from `allowed_tools`.
-    pub fn register_wizard(
-        &mut self,
-        name: impl Into<String>,
-        description: impl Into<String>,
-        parameters: serde_json::Value,
+    fn resolve_allowed_tools_and_tags(
+        &self,
         allowed_tools: Vec<String>,
-        instructions: impl Into<String>,
-    ) -> Result<(), ToolError> {
+    ) -> Result<(Vec<String>, Vec<ToolTag>), ToolError> {
         let mut unique_allowed = Vec::with_capacity(allowed_tools.len());
         let mut inherited_tags = Vec::new();
         for raw in allowed_tools {
@@ -121,16 +117,74 @@ impl ToolRegistry {
                 message: "wizard tool must specify at least one allowed tool".to_owned(),
             });
         }
+        Ok((unique_allowed, inherited_tags))
+    }
 
+    fn register_wizard_with_kind(
+        &mut self,
+        kind: ToolBackendKind,
+        name: impl Into<String>,
+        description: impl Into<String>,
+        parameters: serde_json::Value,
+        allowed_tools: Vec<String>,
+        instructions: impl Into<String>,
+    ) -> Result<(), ToolError> {
+        let (unique_allowed, inherited_tags) = self.resolve_allowed_tools_and_tags(allowed_tools)?;
+        let spec = WizardToolSpec {
+            instructions: instructions.into(),
+        };
+        let implementation = match kind {
+            ToolBackendKind::Wizard => ToolImplementation::Wizard(spec),
+            ToolBackendKind::Archmage => ToolImplementation::Archmage(spec),
+            ToolBackendKind::Rust => {
+                unreachable!("register_wizard_with_kind only supports Wizard and Archmage")
+            }
+        };
         self.register(
             name.into(),
             description.into(),
             parameters,
             inherited_tags,
             unique_allowed,
-            ToolImplementation::Wizard(WizardToolSpec {
-                instructions: instructions.into(),
-            }),
+            implementation,
+        )
+    }
+
+    /// Register a single-shot Wizard-backed tool under `name`, inheriting capability tags from `allowed_tools`.
+    pub fn register_wizard(
+        &mut self,
+        name: impl Into<String>,
+        description: impl Into<String>,
+        parameters: serde_json::Value,
+        allowed_tools: Vec<String>,
+        instructions: impl Into<String>,
+    ) -> Result<(), ToolError> {
+        self.register_wizard_with_kind(
+            ToolBackendKind::Wizard,
+            name,
+            description,
+            parameters,
+            allowed_tools,
+            instructions,
+        )
+    }
+
+    /// Register a multi-step Archmage tool under `name`, inheriting capability tags from `allowed_tools`.
+    pub fn register_archmage(
+        &mut self,
+        name: impl Into<String>,
+        description: impl Into<String>,
+        parameters: serde_json::Value,
+        allowed_tools: Vec<String>,
+        instructions: impl Into<String>,
+    ) -> Result<(), ToolError> {
+        self.register_wizard_with_kind(
+            ToolBackendKind::Archmage,
+            name,
+            description,
+            parameters,
+            allowed_tools,
+            instructions,
         )
     }
 
@@ -189,6 +243,7 @@ impl ToolRegistry {
         let backend = match &implementation {
             ToolImplementation::Rust(_) => ToolBackendKind::Rust,
             ToolImplementation::Wizard(_) => ToolBackendKind::Wizard,
+            ToolImplementation::Archmage(_) => ToolBackendKind::Archmage,
         };
         let requires_sim_ticket = canonical_tags.contains(&ToolTag::Write);
 
@@ -214,7 +269,7 @@ impl ToolRegistry {
 
     pub fn wizard_spec(&self, name: &str) -> Option<&WizardToolSpec> {
         self.tools.get(name).and_then(|t| match &t.implementation {
-            ToolImplementation::Wizard(spec) => Some(spec),
+            ToolImplementation::Wizard(spec) | ToolImplementation::Archmage(spec) => Some(spec),
             ToolImplementation::Rust(_) => None,
         })
     }
@@ -307,7 +362,7 @@ impl ToolRegistry {
                 },
                 args,
             ),
-            ToolImplementation::Wizard(spec) => {
+            ToolImplementation::Wizard(spec) | ToolImplementation::Archmage(spec) => {
                 let executor = self.wizard.as_ref().ok_or_else(|| ToolError {
                     code: ToolErrorCode::InvalidData,
                     message: format!(
@@ -320,9 +375,46 @@ impl ToolRegistry {
                     args: &args,
                     role,
                     cwd,
+                    registry: self,
                 })
             }
         }
+    }
+
+    /// Invoke an explicitly allowed subtool on behalf of an Archmage tool execution.
+    pub fn invoke_allowed_subtool(
+        &self,
+        parent_tool_name: &str,
+        subtool_name: &str,
+        args: serde_json::Value,
+        cwd: Option<&Path>,
+    ) -> Result<serde_json::Value, ToolError> {
+        let parent = self.tools.get(parent_tool_name).ok_or_else(|| ToolError {
+            code: ToolErrorCode::NotFound,
+            message: format!("unknown tool: {parent_tool_name}"),
+        })?;
+        if subtool_name == parent_tool_name {
+            return Err(ToolError {
+                code: ToolErrorCode::PermissionDenied,
+                message: format!(
+                    "tool '{parent_tool_name}' cannot recursively invoke itself"
+                ),
+            });
+        }
+        if !parent
+            .descriptor
+            .allowed_tools
+            .iter()
+            .any(|t| t == subtool_name)
+        {
+            return Err(ToolError {
+                code: ToolErrorCode::PermissionDenied,
+                message: format!(
+                    "tool '{subtool_name}' is not in allowed_tools for '{parent_tool_name}'"
+                ),
+            });
+        }
+        self.invoke_json_in(Role::Human, subtool_name, args, cwd)
     }
 
     /// Invoke a strongly-typed [`ToolCall`] through the canonical registry path.
@@ -467,15 +559,13 @@ impl ToolRegistry {
             "Verify `path` is an existing regular file and `start_line <= end_line` (1-based, inclusive), then delete lines `start_line` through `end_line` inclusive from that file (e.g. `test -f <path> && sed -i '<start_line>,<end_line>d' -- <path>`). Do not modify, create, or delete any other files.",
         )?;
 
-        self.register_rust(
-            "create_wizard_tool",
-            "Create a new Wizard-backed tool as compiled Rust source under crates/droska-tools/src/wizards/.",
+        let creator_schema = |allowed_desc: &str| {
             serde_json::json!({
                 "type": "object",
                 "properties": {
                     "name": {
                         "type": "string",
-                        "description": "ASCII snake_case identifier for the new Wizard tool."
+                        "description": "ASCII snake_case identifier for the new tool."
                     },
                     "description": {
                         "type": "string",
@@ -488,18 +578,34 @@ impl ToolRegistry {
                     "allowed_tools": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Existing registered tools (e.g. [\"bash\"]) that the Wizard is allowed to invoke."
+                        "description": allowed_desc
                     },
                     "instructions": {
                         "type": "string",
-                        "description": "Prompt instructions telling the Wizard how to carry out the tool."
+                        "description": "Prompt instructions telling the tool how to carry out its task."
                     }
                 },
                 "required": ["name", "description", "parameters", "allowed_tools", "instructions"]
-            }),
+            })
+        };
+
+        self.register_rust(
+            "create_wizard_tool",
+            "Create a new Wizard-backed tool as compiled Rust source under crates/droska-tools/src/wizards/.",
+            creator_schema("Existing registered tools (e.g. [\"bash\"]) that the Wizard is allowed to invoke."),
             vec![ToolTag::Read, ToolTag::Write],
             typed_ctx_handler(|ctx, args: CreateWizardToolArgs| {
                 create_wizard_tool::create_wizard_tool(ctx, &args)
+            }),
+        )?;
+
+        self.register_rust(
+            "create_archmage_tool",
+            "Create a new multi-step Archmage tool (allowed to inspect state and run multiple commands using only its declared allowed_tools) as compiled Rust source under crates/droska-tools/src/wizards/.",
+            creator_schema("Existing registered tools (e.g. [\"list_dir\", \"read_file\", \"grep\", \"recursive_grep\", \"bash\"]) that the Archmage is allowed to invoke."),
+            vec![ToolTag::Read, ToolTag::Write],
+            typed_ctx_handler(|ctx, args: CreateWizardToolArgs| {
+                create_wizard_tool::create_archmage_tool(ctx, &args)
             }),
         )?;
 
@@ -646,6 +752,13 @@ mod tests {
         assert!(create_wiz_desc.is_write());
         assert!(create_wiz_desc.requires_sim_ticket);
 
+        let create_arch_desc = reg.descriptor("create_archmage_tool").unwrap();
+        assert_eq!(create_arch_desc.backend, ToolBackendKind::Rust);
+        assert_eq!(create_arch_desc.tags, vec![ToolTag::Read, ToolTag::Write]);
+        assert!(!create_arch_desc.is_read_only());
+        assert!(create_arch_desc.is_write());
+        assert!(create_arch_desc.requires_sim_ticket);
+
         let ro_list: Vec<String> = reg
             .read_only_descriptors()
             .into_iter()
@@ -659,6 +772,7 @@ mod tests {
         assert!(!ro_list.contains(&"touch_file".to_owned()));
         assert!(!ro_list.contains(&"delete_lines".to_owned()));
         assert!(!ro_list.contains(&"create_wizard_tool".to_owned()));
+        assert!(!ro_list.contains(&"create_archmage_tool".to_owned()));
 
         // Read-only Rust & Wizard tools automatically work for Human, Requester, Verifier without SIM ticket
         for role in [Role::Human, Role::Requester, Role::Verifier] {
@@ -692,6 +806,7 @@ mod tests {
         for write_tool in [
             "bash",
             "create_wizard_tool",
+            "create_archmage_tool",
             "touch_file",
             "delete_lines",
             "custom_write_rust",
@@ -706,6 +821,7 @@ mod tests {
         assert!(reg.is_allowed(Role::Verifier, "bash"));
         for write_tool in [
             "create_wizard_tool",
+            "create_archmage_tool",
             "touch_file",
             "delete_lines",
             "custom_write_rust",
@@ -772,6 +888,7 @@ mod tests {
         assert_eq!(names, sorted_names);
         for core_builtin in [
             "bash",
+            "create_archmage_tool",
             "create_wizard_tool",
             "delete_lines",
             "grep",
@@ -935,5 +1052,75 @@ mod tests {
             .code,
             ToolErrorCode::NotFound
         );
+    }
+
+    #[test]
+    fn register_archmage_and_subtool_allowlist_enforcement() {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "droska-archmage-subtool-{}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("sample.txt");
+        std::fs::write(&file, "alpha\n").unwrap();
+
+        let wizard = Arc::new(CountingWizard {
+            calls: AtomicUsize::new(0),
+        });
+        let mut reg = ToolRegistry::with_builtin_tools(Some(wizard));
+
+        reg.register_archmage(
+            "inspect_then_edit",
+            "Inspect files and edit with bash.",
+            serde_json::json!({ "type": "object" }),
+            vec!["read_file".to_owned(), "bash".to_owned()],
+            "Read first, then run bash.",
+        )
+        .unwrap();
+
+        let desc = reg.descriptor("inspect_then_edit").unwrap();
+        assert_eq!(desc.backend, ToolBackendKind::Archmage);
+        assert_eq!(desc.tags, vec![ToolTag::Read, ToolTag::Write]);
+        assert_eq!(desc.allowed_tools, vec!["read_file", "bash"]);
+        assert!(desc.requires_sim_ticket);
+        assert!(reg.wizard_spec("inspect_then_edit").is_some());
+
+        // Allowed subtool works via invoke_allowed_subtool even though WootWizard cannot directly invoke read_file.
+        let read_out = reg
+            .invoke_allowed_subtool(
+                "inspect_then_edit",
+                "read_file",
+                serde_json::json!({ "path": file.to_string_lossy() }),
+                Some(&dir),
+            )
+            .unwrap();
+        assert_eq!(read_out["content"], "alpha");
+
+        // Undeclared subtool is denied.
+        let denied = reg
+            .invoke_allowed_subtool(
+                "inspect_then_edit",
+                "grep",
+                serde_json::json!({ "pattern": "alpha", "path": dir.to_string_lossy() }),
+                Some(&dir),
+            )
+            .unwrap_err();
+        assert_eq!(denied.code, ToolErrorCode::PermissionDenied);
+        assert!(denied.message.contains("not in allowed_tools"));
+
+        // Self-invocation is denied.
+        let self_denied = reg
+            .invoke_allowed_subtool(
+                "inspect_then_edit",
+                "inspect_then_edit",
+                serde_json::json!({}),
+                Some(&dir),
+            )
+            .unwrap_err();
+        assert_eq!(self_denied.code, ToolErrorCode::PermissionDenied);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

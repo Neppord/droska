@@ -133,6 +133,8 @@ mod tests {
         assert!(!builtin_registry().is_allowed(Role::Verifier, "touch_file"));
         assert!(!builtin_registry().is_allowed(Role::Verifier, "create_wizard_tool"));
         assert!(!builtin_registry().is_allowed(Role::Requester, "create_wizard_tool"));
+        assert!(!builtin_registry().is_allowed(Role::Verifier, "create_archmage_tool"));
+        assert!(!builtin_registry().is_allowed(Role::Requester, "create_archmage_tool"));
 
         // WootWizard is denied ReadFile, ListDir, Grep, RecursiveGrep, and SIM open/keep/request_revert
         let read_call = ToolCall::ReadFile(ReadFileArgs {

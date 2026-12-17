@@ -2,7 +2,9 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
-use droska_protocol::{CreateWizardToolArgs, CreateWizardToolOutput, ToolError, ToolErrorCode};
+use droska_protocol::{
+    CreateWizardToolArgs, CreateWizardToolOutput, ToolBackendKind, ToolError, ToolErrorCode,
+};
 
 use crate::{RustToolContext, ToolRegistry};
 
@@ -194,12 +196,20 @@ fn format_json_macro_expr(value: &serde_json::Value, indent: usize) -> String {
 }
 
 fn render_wizard_tool_source(
+    backend: ToolBackendKind,
     name: &str,
     description: &str,
     parameters: &serde_json::Value,
     allowed_tools: &[String],
     instructions: &str,
 ) -> String {
+    let register_fn = match backend {
+        ToolBackendKind::Wizard => "register_wizard",
+        ToolBackendKind::Archmage => "register_archmage",
+        ToolBackendKind::Rust => {
+            unreachable!("render_wizard_tool_source only renders Wizard or Archmage tools")
+        }
+    };
     let schema_expr = format_json_macro_expr(parameters, 8);
     let allowed_expr: String = allowed_tools
         .iter()
@@ -211,7 +221,7 @@ fn render_wizard_tool_source(
         "use droska_protocol::ToolError;\n\n\
          use crate::ToolRegistry;\n\n\
          pub fn register(registry: &mut ToolRegistry) -> Result<(), ToolError> {{\n\
-         \x20   registry.register_wizard(\n\
+         \x20   registry.{register_fn}(\n\
          \x20       {name:?},\n\
          \x20       {description:?},\n\
          \x20       serde_json::json!({schema_expr}),\n\
@@ -279,8 +289,8 @@ fn collect_wizard_modules(wizards_dir: &Path) -> Result<Vec<String>, ToolError> 
     Ok(modules)
 }
 
-/// Generate a new compiled Wizard-backed tool module under `crates/droska-tools/src/wizards/`.
-pub fn create_wizard_tool(
+fn create_generated_tool(
+    backend: ToolBackendKind,
     ctx: RustToolContext<'_>,
     args: &CreateWizardToolArgs,
 ) -> Result<CreateWizardToolOutput, ToolError> {
@@ -330,6 +340,7 @@ pub fn create_wizard_tool(
     }
 
     let tool_source = render_wizard_tool_source(
+        backend,
         &name,
         description,
         &args.parameters,
@@ -354,6 +365,22 @@ pub fn create_wizard_tool(
         tool_file: tool_path.to_string_lossy().into_owned(),
         mod_file: mod_path.to_string_lossy().into_owned(),
     })
+}
+
+/// Generate a new compiled single-command Wizard-backed tool module under `crates/droska-tools/src/wizards/`.
+pub fn create_wizard_tool(
+    ctx: RustToolContext<'_>,
+    args: &CreateWizardToolArgs,
+) -> Result<CreateWizardToolOutput, ToolError> {
+    create_generated_tool(ToolBackendKind::Wizard, ctx, args)
+}
+
+/// Generate a new compiled multi-step Archmage tool module under `crates/droska-tools/src/wizards/`.
+pub fn create_archmage_tool(
+    ctx: RustToolContext<'_>,
+    args: &CreateWizardToolArgs,
+) -> Result<CreateWizardToolOutput, ToolError> {
+    create_generated_tool(ToolBackendKind::Archmage, ctx, args)
 }
 
 #[cfg(test)]
@@ -568,7 +595,12 @@ mod tests {
             assert_eq!(err.code, ToolErrorCode::InvalidInput, "name={bad_name:?}");
         }
 
-        for existing in ["bash", "touch_file", "create_wizard_tool"] {
+        for existing in [
+            "bash",
+            "touch_file",
+            "create_wizard_tool",
+            "create_archmage_tool",
+        ] {
             let err = create_wizard_tool(
                 make_ctx(&reg, Some(&dir)),
                 &CreateWizardToolArgs {
@@ -681,5 +713,50 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&empty_dir);
+    }
+
+    #[test]
+    fn create_archmage_tool_generates_register_archmage_module_and_updates_mod() {
+        let dir = temp_repo_with_wizards();
+        let reg = ToolRegistry::with_builtin_tools(None);
+
+        let out = create_archmage_tool(
+            make_ctx(&reg, Some(&dir)),
+            &CreateWizardToolArgs {
+                name: "add_cli_command".to_owned(),
+                description: "Inspect droska CLI and add a subcommand or option.".to_owned(),
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "command": { "type": "string" }
+                    },
+                    "required": ["command"]
+                }),
+                allowed_tools: vec![
+                    "list_dir".to_owned(),
+                    "read_file".to_owned(),
+                    "grep".to_owned(),
+                    "bash".to_owned(),
+                ],
+                instructions: "Read crates/droska-server/src/bin/droska.rs first, then update CLI parsing and tests via bash.".to_owned(),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(out.name, "add_cli_command");
+        let tool_src =
+            fs::read_to_string(dir.join("crates/droska-tools/src/wizards/add_cli_command.rs"))
+                .unwrap();
+        assert!(tool_src.contains("registry.register_archmage("));
+        assert!(tool_src.contains("\"list_dir\".to_owned()"));
+        assert!(tool_src.contains("\"read_file\".to_owned()"));
+        assert!(tool_src.contains("\"bash\".to_owned()"));
+
+        let mod_src =
+            fs::read_to_string(dir.join("crates/droska-tools/src/wizards/mod.rs")).unwrap();
+        assert!(mod_src.contains("mod add_cli_command;"));
+        assert!(mod_src.contains("add_cli_command::register(registry)?;"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

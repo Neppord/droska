@@ -194,10 +194,12 @@ pub fn ToolsView(
                                 let backend_label = match tool.backend {
                                     ToolBackendKind::Rust => "rust",
                                     ToolBackendKind::Wizard => "wizard",
+                                    ToolBackendKind::Archmage => "archmage",
                                 };
                                 let backend_cls = match tool.backend {
                                     ToolBackendKind::Rust => "tool-badge tool-badge-rust",
                                     ToolBackendKind::Wizard => "tool-badge tool-badge-wizard",
+                                    ToolBackendKind::Archmage => "tool-badge tool-badge-archmage",
                                 };
                                 let tags = tool.tags.clone();
                                 let allowed_tools = tool.allowed_tools.clone();

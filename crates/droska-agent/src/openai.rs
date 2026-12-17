@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use droska_infer::tokenizer::{ParsedAssistantResponse, ToolCall as InferToolCall};
-use droska_protocol::{MikadoStartExperimentOutput, ToolError};
+use droska_protocol::{MikadoStartExperimentOutput, ToolBackendKind, ToolError};
 use droska_tools::{ToolRegistry, WizardExecutor, WizardToolRequest, sim};
 use serde_json::{Map, Value};
 
@@ -15,7 +15,7 @@ use crate::requester::{
     run_requester_with_backend,
 };
 use crate::review::{ReviewBackend, ReviewOutcome, SimReviewer, ToolResultMessage, run_review_with_backend};
-use crate::woot::{WootBackend, agent_err_to_tool_err, execute_wizard_tool_with_backend};
+use crate::woot::{WootBackend, execute_archmage_tool_with_backend, execute_wizard_tool_with_backend};
 
 pub const ENV_OPENAI_BASE_URL: &str = "OPENAI_BASE_URL";
 pub const ENV_OPENAI_MODEL: &str = "OPENAI_MODEL";
@@ -994,8 +994,15 @@ impl OpenAiWizardExecutor {
 impl WizardExecutor for OpenAiWizardExecutor {
     fn execute_wizard_tool(&self, req: &WizardToolRequest<'_>) -> Result<Value, ToolError> {
         let cwd = req.cwd.unwrap_or(&self.root);
+        let label = match req.descriptor.backend {
+            ToolBackendKind::Wizard => "wizard/openai",
+            ToolBackendKind::Archmage => "archmage/openai",
+            ToolBackendKind::Rust => {
+                unreachable!("Rust-backed tool must not be dispatched to WizardExecutor")
+            }
+        };
         eprintln!(
-            "[wizard/openai] executing '{}' ({}) in {}",
+            "[{label}] executing '{}' ({}) in {}",
             req.descriptor.name,
             self.client.config().model,
             cwd.display()
@@ -1005,18 +1012,19 @@ impl WizardExecutor for OpenAiWizardExecutor {
             self.max_tokens,
             self.temperature,
         );
-        let res = execute_wizard_tool_with_backend(cwd, req, &mut backend, &mut stderr_chunk);
-        eprintln!();
-        match res {
-            Ok(val) => Ok(val),
-            Err(err) => {
-                let err_str = err.message.clone();
-                Err(agent_err_to_tool_err(AgentError::Tool(ToolError {
-                    code: err.code,
-                    message: err_str,
-                })))
+        let res = match req.descriptor.backend {
+            ToolBackendKind::Wizard => {
+                execute_wizard_tool_with_backend(cwd, req, &mut backend, &mut stderr_chunk)
             }
-        }
+            ToolBackendKind::Archmage => {
+                execute_archmage_tool_with_backend(cwd, req, &mut backend, &mut stderr_chunk)
+            }
+            ToolBackendKind::Rust => {
+                unreachable!("Rust-backed tool must not be dispatched to WizardExecutor")
+            }
+        };
+        eprintln!();
+        res
     }
 }
 

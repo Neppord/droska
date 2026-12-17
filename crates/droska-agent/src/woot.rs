@@ -15,17 +15,25 @@ use droska_protocol::{
 use droska_tools::{DEFAULT_BASH_TIMEOUT_MS, ToolRegistry, WizardExecutor, WizardToolRequest, sim};
 
 use crate::error::AgentError;
-use crate::openai::{OpenAiChatBackend, OpenAiClient, OpenAiConfig};
+use crate::openai::{OpenAiChatBackend, OpenAiClient, OpenAiConfig, OpenAiWizardExecutor};
+use crate::review::{Qwen4ReviewBackend, ReviewBackend, ToolResultMessage};
 use crate::shared_model::SharedQwen4;
 
 const DEFAULT_TOP_K: usize = 20;
 const DEFAULT_TOP_P: f32 = 0.95;
+pub const DEFAULT_ARCHMAGE_MAX_TURNS: usize = 12;
+const MAX_ARCHMAGE_TOOL_RESULT_BYTES: usize = 24 * 1024;
 
 pub const WOOT_SYSTEM_PROMPT: &str = "\
 You are executing a single edit action as an atomic tool. \
 You have access to ONLY one tool: `bash`. \
 You may make strictly ONE `bash` call total — do not inspect files first and edit later; \
 perform the entire requested action in that single `bash` call.";
+
+pub const ARCHMAGE_SYSTEM_PROMPT: &str = "\
+You are an Archmage executing a named multi-step tool in droska. \
+You may ONLY invoke tools provided in your tool schema list. \
+Inspect workspace state as needed, perform the requested task according to the tool's instructions and JSON arguments, and then finish by replying with a concise objective summary without calling any tools.";
 
 /// Configuration for running one WoOT SIM ticket cycle.
 #[derive(Debug, Clone)]
@@ -271,6 +279,204 @@ pub fn execute_wizard_tool_with_backend(
     Ok(value)
 }
 
+fn truncate_utf8_prefix(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// Build the OpenAI-style schemas exposed to an Archmage tool (strictly restricted to `allowed_tools`).
+pub fn archmage_tool_schemas(req: &WizardToolRequest<'_>) -> Result<Vec<serde_json::Value>, ToolError> {
+    let mut tools = Vec::with_capacity(req.descriptor.allowed_tools.len());
+    for tool_name in &req.descriptor.allowed_tools {
+        if tool_name == "bash" {
+            tools.push(serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "bash",
+                    "description": "Execute a shell command in the workspace.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "command": {
+                                "type": "string",
+                                "description": "The bash command to execute."
+                            },
+                            "cwd": {
+                                "type": "string",
+                                "description": "Optional working directory (defaults to the workspace root)."
+                            }
+                        },
+                        "required": ["command"]
+                    }
+                }
+            }));
+            continue;
+        }
+        let desc = req.registry.descriptor(tool_name).ok_or_else(|| ToolError {
+            code: ToolErrorCode::NotFound,
+            message: format!(
+                "unknown tool '{}' in allowed_tools for Archmage '{}'",
+                tool_name, req.descriptor.name
+            ),
+        })?;
+        tools.push(serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": desc.name,
+                "description": desc.description,
+                "parameters": desc.parameters,
+            }
+        }));
+    }
+    Ok(tools)
+}
+
+fn normalize_archmage_subtool_args(
+    tool_name: &str,
+    args: &serde_json::Value,
+    root_str: &str,
+) -> serde_json::Value {
+    let mut out = args.clone();
+    if tool_name == "bash"
+        && let Some(obj) = out.as_object_mut()
+    {
+        let cwd_missing = obj
+            .get("cwd")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .is_none_or(str::is_empty);
+        if cwd_missing {
+            obj.insert(
+                "cwd".to_owned(),
+                serde_json::Value::String(root_str.to_owned()),
+            );
+        }
+        if obj.get("timeout_ms").is_none_or(|v| v.is_null()) {
+            obj.insert(
+                "timeout_ms".to_owned(),
+                serde_json::json!(DEFAULT_BASH_TIMEOUT_MS),
+            );
+        }
+    }
+    out
+}
+
+/// Execute a multi-step Archmage tool using `backend`, strictly enforcing `req.descriptor.allowed_tools`.
+pub fn execute_archmage_tool_with_backend(
+    root: &Path,
+    req: &WizardToolRequest<'_>,
+    backend: &mut dyn ReviewBackend,
+    on_chunk: &mut dyn FnMut(&str),
+) -> Result<serde_json::Value, ToolError> {
+    let tools = archmage_tool_schemas(req)?;
+    let root_str = root.to_string_lossy().into_owned();
+    let user_prompt = build_wizard_tool_user_prompt(&root_str, req);
+
+    let mut parsed = backend
+        .start_turn(ARCHMAGE_SYSTEM_PROMPT, &user_prompt, &tools, on_chunk)
+        .map_err(agent_err_to_tool_err)?;
+    let mut steps = Vec::new();
+
+    for turn in 1..=DEFAULT_ARCHMAGE_MAX_TURNS {
+        if parsed.tool_calls.is_empty() {
+            let summary = parsed.content.unwrap_or_default();
+            if steps.is_empty() && summary.trim().is_empty() {
+                return Err(agent_err_to_tool_err(AgentError::ContractViolation(
+                    format!(
+                        "Archmage tool '{}' stopped without executing any tool or producing a summary",
+                        req.descriptor.name
+                    ),
+                )));
+            }
+            return Ok(serde_json::json!({
+                "backend": "archmage",
+                "turns": turn,
+                "steps": steps,
+                "summary": summary,
+            }));
+        }
+
+        if turn == DEFAULT_ARCHMAGE_MAX_TURNS {
+            return Err(agent_err_to_tool_err(AgentError::ContractViolation(
+                format!(
+                    "Archmage tool '{}' exceeded {} turns without finishing",
+                    req.descriptor.name, DEFAULT_ARCHMAGE_MAX_TURNS
+                ),
+            )));
+        }
+
+        let mut results = Vec::with_capacity(parsed.tool_calls.len());
+        for call in &parsed.tool_calls {
+            let norm_args = normalize_archmage_subtool_args(&call.name, &call.arguments, &root_str);
+            let mut step = serde_json::Map::new();
+            step.insert("tool".to_owned(), serde_json::Value::String(call.name.clone()));
+            step.insert("args".to_owned(), norm_args.clone());
+
+            let payload = match req.registry.invoke_allowed_subtool(
+                &req.descriptor.name,
+                &call.name,
+                norm_args,
+                Some(root),
+            ) {
+                Ok(output) => {
+                    step.insert("status".to_owned(), serde_json::Value::String("ok".to_owned()));
+                    if let Some(code) = output.get("exit_code").and_then(|v| v.as_i64()) {
+                        step.insert("exit_code".to_owned(), serde_json::Value::from(code));
+                    }
+                    serde_json::json!({
+                        "tool": call.name,
+                        "status": "ok",
+                        "output": output,
+                    })
+                }
+                Err(error) => {
+                    step.insert("status".to_owned(), serde_json::Value::String("err".to_owned()));
+                    step.insert(
+                        "error".to_owned(),
+                        serde_json::to_value(&error).unwrap_or(serde_json::Value::Null),
+                    );
+                    serde_json::json!({
+                        "tool": call.name,
+                        "status": "err",
+                        "error": error,
+                    })
+                }
+            };
+            steps.push(serde_json::Value::Object(step));
+
+            let raw_json = serde_json::to_string_pretty(&payload).map_err(|err| ToolError {
+                code: ToolErrorCode::IoError,
+                message: format!("failed to serialize Archmage tool result: {err}"),
+            })?;
+            let content = if raw_json.len() > MAX_ARCHMAGE_TOOL_RESULT_BYTES {
+                format!(
+                    "{}\n...[truncated to {} bytes]",
+                    truncate_utf8_prefix(&raw_json, MAX_ARCHMAGE_TOOL_RESULT_BYTES),
+                    MAX_ARCHMAGE_TOOL_RESULT_BYTES
+                )
+            } else {
+                raw_json
+            };
+            results.push(ToolResultMessage {
+                call_id: call.id.clone(),
+                content,
+            });
+        }
+
+        parsed = backend
+            .continue_with_tool_results(&results, on_chunk)
+            .map_err(agent_err_to_tool_err)?;
+    }
+
+    unreachable!("Archmage turn loop always returns within 1..=DEFAULT_ARCHMAGE_MAX_TURNS")
+}
+
 /// Lazy-loaded local Qwen4 executor implementing [`WizardExecutor`] for Wizard-backed tools.
 pub struct Qwen4WizardExecutor {
     root: PathBuf,
@@ -320,33 +526,59 @@ impl WizardExecutor for Qwen4WizardExecutor {
         req: &WizardToolRequest<'_>,
     ) -> Result<serde_json::Value, ToolError> {
         let cwd = req.cwd.unwrap_or(&self.root);
+        let label = match req.descriptor.backend {
+            ToolBackendKind::Wizard => "wizard",
+            ToolBackendKind::Archmage => "archmage",
+            ToolBackendKind::Rust => {
+                unreachable!("Rust-backed tool must not be dispatched to WizardExecutor")
+            }
+        };
         eprintln!(
-            "[wizard] executing '{}' in {}",
+            "[{label}] executing '{}' in {}",
             req.descriptor.name,
             cwd.display()
         );
         let (tokenizer, model) = self.model.get_or_load().map_err(agent_err_to_tool_err)?;
-        let mut backend = Qwen4WootBackend::new(
-            model,
-            tokenizer,
-            self.reasoning_effort,
-            self.max_tokens,
-            self.temperature,
-        );
-        let res = execute_wizard_tool_with_backend(cwd, req, &mut backend, &mut |chunk| {
+        let mut on_chunk = |chunk: &str| {
             use std::io::Write;
             let mut err = std::io::stderr().lock();
             let _ = err.write_all(chunk.as_bytes());
             let _ = err.flush();
-        });
+        };
+        let res = match req.descriptor.backend {
+            ToolBackendKind::Wizard => {
+                let mut backend = Qwen4WootBackend::new(
+                    model,
+                    tokenizer,
+                    self.reasoning_effort,
+                    self.max_tokens,
+                    self.temperature,
+                );
+                execute_wizard_tool_with_backend(cwd, req, &mut backend, &mut on_chunk)
+            }
+            ToolBackendKind::Archmage => {
+                let mut backend = Qwen4ReviewBackend::new(
+                    model,
+                    tokenizer,
+                    self.reasoning_effort,
+                    self.max_tokens,
+                    self.temperature,
+                )
+                .map_err(agent_err_to_tool_err)?;
+                execute_archmage_tool_with_backend(cwd, req, &mut backend, &mut on_chunk)
+            }
+            ToolBackendKind::Rust => {
+                unreachable!("Rust-backed tool must not be dispatched to WizardExecutor")
+            }
+        };
         eprintln!();
         match &res {
             Ok(out) => eprintln!(
-                "[wizard] completed '{}' (exit_code={})",
+                "[{label}] completed '{}' (exit_code={})",
                 req.descriptor.name,
                 out.get("exit_code").and_then(|v| v.as_i64()).unwrap_or(0)
             ),
-            Err(err) => eprintln!("[wizard] failed '{}': {}", req.descriptor.name, err.message),
+            Err(err) => eprintln!("[{label}] failed '{}': {}", req.descriptor.name, err.message),
         }
         res
     }
@@ -456,6 +688,15 @@ pub fn execute_sim_tool_call(
     root: &Path,
     ticket: &SimTicket,
 ) -> Result<SimTicket, AgentError> {
+    let (updated, _) = execute_sim_tool_call_with_stat(registry, root, ticket)?;
+    Ok(updated)
+}
+
+fn execute_sim_tool_call_with_stat(
+    registry: &ToolRegistry,
+    root: &Path,
+    ticket: &SimTicket,
+) -> Result<(SimTicket, String), AgentError> {
     if ticket.status != SimStatus::Open {
         return Err(AgentError::ContractViolation(format!(
             "ticket {} has status {:?}; expected open for tool execution",
@@ -476,10 +717,9 @@ pub fn execute_sim_tool_call(
     )?;
 
     let root_str = repo_root.to_string_lossy().into_owned();
-    let (updated, _) = commit_and_mark_executed(&repo_root, &root_str, ticket, |diff_stat| {
+    commit_and_mark_executed(&repo_root, &root_str, ticket, |diff_stat| {
         format_sim_tool_execution_summary(&sim_tc.tool, &sim_tc.args, &output, diff_stat)
-    })?;
-    Ok(updated)
+    })
 }
 
 fn select_ticket(root: &str, ticket_id: Option<&str>) -> Result<SimTicket, AgentError> {
@@ -689,6 +929,7 @@ fn handle_open(
                 args: &sim_tc.args,
                 role: Role::WootWizard,
                 cwd: Some(repo_root),
+                registry: &registry,
             };
             let user_prompt = build_wizard_tool_user_prompt(root_str, &req);
             execute_bash_prompt_and_mark_executed(
@@ -700,6 +941,10 @@ fn handle_open(
                 on_chunk,
             )
         }
+        ToolBackendKind::Archmage => Err(AgentError::ContractViolation(format!(
+            "archmage tool '{}' requires multi-turn execution via WizardExecutor / run_woot",
+            desc.name
+        ))),
         ToolBackendKind::Rust => {
             require_clean_before_action(repo_root)?;
             let output = registry.invoke_json_in(
@@ -787,11 +1032,44 @@ pub fn run_woot(
     match ticket.status {
         SimStatus::RevertRequested => handle_revert(&repo_root, &root_str, &ticket),
         SimStatus::Open => {
-            let needs_llm = ticket.tool_call.as_ref().is_none_or(|tc| {
+            let tool_backend = ticket.tool_call.as_ref().and_then(|tc| {
                 ToolRegistry::with_builtin_tools(None)
                     .descriptor(&tc.tool)
-                    .is_some_and(|d| d.backend == ToolBackendKind::Wizard)
+                    .map(|d| d.backend)
             });
+            if tool_backend == Some(ToolBackendKind::Archmage) {
+                let exec: Arc<dyn WizardExecutor> = match &cfg.openai {
+                    Some(oa_cfg) => Arc::new(OpenAiWizardExecutor::new(
+                        repo_root.clone(),
+                        Arc::new(OpenAiClient::new(oa_cfg.clone())),
+                        Some(cfg.max_tokens),
+                        Some(cfg.temperature),
+                    )),
+                    None => Arc::new(Qwen4WizardExecutor::new(
+                        repo_root.clone(),
+                        cfg.model_dir.clone(),
+                        cfg.reasoning_effort,
+                        cfg.max_tokens,
+                        cfg.temperature,
+                    )),
+                };
+                let reg = ToolRegistry::with_builtin_tools(Some(exec));
+                let (updated, diff_stat) =
+                    execute_sim_tool_call_with_stat(&reg, &repo_root, &ticket)?;
+                let tc = ticket
+                    .tool_call
+                    .as_ref()
+                    .expect("archmage tool_call verified");
+                return Ok(WootOutcome::Executed {
+                    ticket: updated,
+                    bash_command: format!("archmage:{}", tc.tool),
+                    bash_exit_code: 0,
+                    diff_stat,
+                });
+            }
+
+            let needs_llm =
+                ticket.tool_call.is_none() || tool_backend == Some(ToolBackendKind::Wizard);
             if !needs_llm {
                 let mut unused = UnusedRustBackend;
                 return handle_open(
@@ -1669,6 +1947,282 @@ mod tests {
         let log_str = String::from_utf8_lossy(&log_out.stdout);
         assert!(log_str.contains("Droska-Sim-Phase: action"));
         assert!(log_str.contains("Droska-Sim-Phase: executed"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    struct ScriptedReviewBackend {
+        turns: std::collections::VecDeque<ParsedAssistantResponse>,
+        seen_system: String,
+        seen_user: String,
+        seen_tools: Vec<serde_json::Value>,
+        seen_tool_results: Vec<Vec<ToolResultMessage>>,
+    }
+
+    impl ScriptedReviewBackend {
+        fn new(turns: Vec<ParsedAssistantResponse>) -> Self {
+            Self {
+                turns: std::collections::VecDeque::from(turns),
+                seen_system: String::new(),
+                seen_user: String::new(),
+                seen_tools: Vec::new(),
+                seen_tool_results: Vec::new(),
+            }
+        }
+    }
+
+    impl ReviewBackend for ScriptedReviewBackend {
+        fn start_turn(
+            &mut self,
+            system_prompt: &str,
+            user_prompt: &str,
+            tools: &[serde_json::Value],
+            _on_chunk: &mut dyn FnMut(&str),
+        ) -> Result<ParsedAssistantResponse, AgentError> {
+            self.seen_system = system_prompt.to_owned();
+            self.seen_user = user_prompt.to_owned();
+            self.seen_tools = tools.to_vec();
+            Ok(self.turns.pop_front().expect("unexpected start_turn"))
+        }
+
+        fn continue_with_tool_results(
+            &mut self,
+            results: &[ToolResultMessage],
+            _on_chunk: &mut dyn FnMut(&str),
+        ) -> Result<ParsedAssistantResponse, AgentError> {
+            self.seen_tool_results.push(results.to_vec());
+            Ok(self
+                .turns
+                .pop_front()
+                .expect("unexpected continue_with_tool_results"))
+        }
+    }
+
+    #[test]
+    fn archmage_executes_multi_turn_allowed_tools_and_keeps_sim_blind() {
+        use std::sync::Arc;
+        use droska_infer::tokenizer::ToolCall as InferToolCall;
+
+        struct ScriptedArchmageExecutor {
+            backend: Mutex<ScriptedReviewBackend>,
+        }
+
+        impl WizardExecutor for ScriptedArchmageExecutor {
+            fn execute_wizard_tool(
+                &self,
+                req: &WizardToolRequest<'_>,
+            ) -> Result<serde_json::Value, ToolError> {
+                let cwd = req.cwd.expect("archmage must receive cwd");
+                let mut guard = self.backend.lock().unwrap();
+                execute_archmage_tool_with_backend(cwd, req, &mut *guard, &mut |_| {})
+            }
+        }
+
+        let (dir, root, _) = init_repo("archmage-multi");
+        let target = dir.join("config.txt");
+        fs::write(&target, "before=1\n").unwrap();
+        for git_args in [
+            vec!["add", "config.txt"],
+            vec!["commit", "-q", "-m", "add config.txt"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(&dir)
+                    .args(git_args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+
+        let exec = Arc::new(ScriptedArchmageExecutor {
+            backend: Mutex::new(ScriptedReviewBackend::new(vec![
+                ParsedAssistantResponse {
+                    reasoning_content: None,
+                    content: None,
+                    tool_calls: vec![InferToolCall {
+                        id: Some("c1".to_owned()),
+                        name: "read_file".to_owned(),
+                        arguments: serde_json::json!({
+                            "path": target.to_string_lossy()
+                        }),
+                    }],
+                },
+                ParsedAssistantResponse {
+                    reasoning_content: None,
+                    content: None,
+                    tool_calls: vec![InferToolCall {
+                        id: Some("c2".to_owned()),
+                        name: "bash".to_owned(),
+                        arguments: serde_json::json!({
+                            "command": "printf 'after=2\\n' > config.txt"
+                        }),
+                    }],
+                },
+                ParsedAssistantResponse {
+                    reasoning_content: None,
+                    content: Some("Updated config.txt from before=1 to after=2.".to_owned()),
+                    tool_calls: Vec::new(),
+                },
+            ])),
+        });
+
+        let mut reg = ToolRegistry::with_builtin_tools(Some(exec.clone()));
+        reg.register_archmage(
+            "inspect_and_update",
+            "Read a file then update it via bash.",
+            serde_json::json!({
+                "type": "object",
+                "properties": { "path": { "type": "string" } },
+                "required": ["path"]
+            }),
+            vec!["read_file".to_owned(), "bash".to_owned()],
+            "Inspect the target file with read_file before updating it.",
+        )
+        .unwrap();
+
+        let opened = match sim::dispatch(
+            Role::Human,
+            &SimAction::Open(SimOpenArgs {
+                root: root.clone(),
+                subject: "SECRET SUBJECT SHOULD BE HIDDEN".to_owned(),
+                rationale: "SECRET RATIONALE SHOULD BE HIDDEN".to_owned(),
+                tool_call: Some(SimToolCall {
+                    tool: "inspect_and_update".to_owned(),
+                    args: serde_json::json!({ "path": "config.txt" }),
+                }),
+                predicted_outcome: "SECRET PREDICTED OUTCOME".to_owned(),
+                parents: None,
+                model: None,
+            }),
+        )
+        .unwrap()
+        {
+            SimOutput::Open(t) => t,
+            other => panic!("unexpected Open output: {other:?}"),
+        };
+
+        let executed = execute_sim_tool_call(&reg, &dir, &opened).unwrap();
+        assert_eq!(executed.status, SimStatus::AwaitingVerification);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "after=2\n");
+
+        let guard = exec.backend.lock().unwrap();
+        let schema_names: Vec<&str> = guard
+            .seen_tools
+            .iter()
+            .filter_map(|s| s["function"]["name"].as_str())
+            .collect();
+        assert_eq!(schema_names, vec!["read_file", "bash"]);
+        assert!(guard.seen_user.contains("inspect_and_update"));
+        assert!(!guard.seen_user.contains("SECRET SUBJECT"));
+        assert!(!guard.seen_user.contains("SECRET RATIONALE"));
+        assert!(!guard.seen_user.contains("SECRET PREDICTED"));
+        assert_eq!(guard.seen_tool_results.len(), 2);
+        assert!(guard.seen_tool_results[0][0].content.contains("before=1"));
+        assert!(guard.seen_tool_results[1][0].content.contains("\"exit_code\": 0"));
+
+        let summary = executed.execution_summary.as_deref().unwrap();
+        assert!(summary.contains("\"backend\": \"archmage\""));
+        assert!(summary.contains("Updated config.txt"));
+
+        // Verify deterministic revert removes the Archmage's action commit cleanly.
+        sim::dispatch(
+            Role::Verifier,
+            &SimAction::RequestRevert(SimRequestRevertArgs {
+                root,
+                id: opened.id.clone(),
+                observed_outcome: "Test archmage revert".to_owned(),
+                failure_hypothesis: "Exercise archmage revert".to_owned(),
+            }),
+        )
+        .unwrap();
+        finalize_revert(&dir, &dir.to_string_lossy(), &opened.id).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "before=1\n");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn archmage_enforces_strict_allowlist_and_lets_model_self_correct() {
+        use std::sync::Arc;
+        use droska_infer::tokenizer::ToolCall as InferToolCall;
+
+        struct ScriptedStrictExecutor {
+            backend: Mutex<ScriptedReviewBackend>,
+        }
+
+        impl WizardExecutor for ScriptedStrictExecutor {
+            fn execute_wizard_tool(
+                &self,
+                req: &WizardToolRequest<'_>,
+            ) -> Result<serde_json::Value, ToolError> {
+                let cwd = req.cwd.expect("archmage must receive cwd");
+                let mut guard = self.backend.lock().unwrap();
+                execute_archmage_tool_with_backend(cwd, req, &mut *guard, &mut |_| {})
+            }
+        }
+
+        let (dir, _, _) = init_repo("archmage-allowlist");
+        let file = dir.join("note.txt");
+        let forbidden = dir.join("should_not_exist.txt");
+        fs::write(&file, "hello archmage\n").unwrap();
+
+        let exec = Arc::new(ScriptedStrictExecutor {
+            backend: Mutex::new(ScriptedReviewBackend::new(vec![
+                ParsedAssistantResponse {
+                    reasoning_content: None,
+                    content: None,
+                    tool_calls: vec![InferToolCall {
+                        id: Some("bad1".to_owned()),
+                        name: "bash".to_owned(),
+                        arguments: serde_json::json!({
+                            "command": format!("touch {}", forbidden.display())
+                        }),
+                    }],
+                },
+                ParsedAssistantResponse {
+                    reasoning_content: None,
+                    content: None,
+                    tool_calls: vec![InferToolCall {
+                        id: Some("ok1".to_owned()),
+                        name: "read_file".to_owned(),
+                        arguments: serde_json::json!({
+                            "path": file.to_string_lossy()
+                        }),
+                    }],
+                },
+                ParsedAssistantResponse {
+                    reasoning_content: None,
+                    content: Some("Inspected note.txt cleanly.".to_owned()),
+                    tool_calls: Vec::new(),
+                },
+            ])),
+        });
+
+        let mut reg = ToolRegistry::with_builtin_tools(Some(exec.clone()));
+        reg.register_archmage(
+            "read_only_archmage",
+            "Read-only archmage limited to read_file.",
+            serde_json::json!({ "type": "object" }),
+            vec!["read_file".to_owned()],
+            "Only call read_file.",
+        )
+        .unwrap();
+
+        let out = reg
+            .invoke_json_in(Role::Requester, "read_only_archmage", serde_json::json!({}), Some(&dir))
+            .unwrap();
+        assert!(!forbidden.exists(), "disallowed bash must never execute");
+        assert_eq!(out["backend"], "archmage");
+        assert_eq!(out["turns"], 3);
+        assert_eq!(out["steps"][0]["status"], "err");
+        assert_eq!(out["steps"][1]["status"], "ok");
+        assert_eq!(out["summary"], "Inspected note.txt cleanly.");
+
+        let guard = exec.backend.lock().unwrap();
+        assert!(guard.seen_tool_results[0][0].content.contains("permission_denied"));
+        assert!(guard.seen_tool_results[0][0].content.contains("not in allowed_tools"));
 
         let _ = fs::remove_dir_all(&dir);
     }

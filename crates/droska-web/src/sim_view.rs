@@ -795,6 +795,7 @@ pub fn SimView(
                                                     let backend_label = match tool.backend {
                                                         ToolBackendKind::Rust => "rust",
                                                         ToolBackendKind::Wizard => "wizard",
+                                                        ToolBackendKind::Archmage => "archmage",
                                                     };
                                                     let label = format!("{} ({backend_label})", tool.name);
                                                     let val = tool.name;

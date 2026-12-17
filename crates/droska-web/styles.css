@@ -1014,6 +1014,12 @@ body {
   border-color: rgba(210, 168, 255, 0.35);
 }
 
+.tool-badge-archmage {
+  color: #f0b429;
+  background: rgba(240, 180, 41, 0.14);
+  border-color: rgba(240, 180, 41, 0.35);
+}
+
 .tool-badge-ro {
   color: #56d364;
   background: rgba(86, 211, 100, 0.14);

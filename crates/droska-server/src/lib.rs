@@ -1024,6 +1024,7 @@ mod tests {
         assert_eq!(all_names, sorted_all);
         for core_builtin in [
             "bash",
+            "create_archmage_tool",
             "create_wizard_tool",
             "delete_lines",
             "grep",
@@ -1054,14 +1055,19 @@ mod tests {
         assert_eq!(rec_desc.tags, vec![ToolTag::Read]);
         assert!(!rec_desc.requires_sim_ticket);
 
-        let create_wiz_desc = all_catalog
-            .tools
-            .iter()
-            .find(|t| t.name == "create_wizard_tool")
-            .unwrap();
+        let create_wiz_desc = all_catalog.tools.iter().find(|t| t.name == "create_wizard_tool").unwrap();
         assert_eq!(create_wiz_desc.backend, ToolBackendKind::Rust);
         assert_eq!(create_wiz_desc.tags, vec![ToolTag::Read, ToolTag::Write]);
         assert!(create_wiz_desc.requires_sim_ticket);
+
+        let create_arch_desc = all_catalog
+            .tools
+            .iter()
+            .find(|t| t.name == "create_archmage_tool")
+            .unwrap();
+        assert_eq!(create_arch_desc.backend, ToolBackendKind::Rust);
+        assert_eq!(create_arch_desc.tags, vec![ToolTag::Read, ToolTag::Write]);
+        assert!(create_arch_desc.requires_sim_ticket);
 
         let touch_desc = all_catalog
             .tools
@@ -1133,7 +1139,12 @@ mod tests {
                 "missing verifier tool: {expected}"
             );
         }
-        for denied in ["create_wizard_tool", "touch_file", "delete_lines"] {
+        for denied in [
+            "create_archmage_tool",
+            "create_wizard_tool",
+            "touch_file",
+            "delete_lines",
+        ] {
             assert!(
                 !ver_names.iter().any(|name| name == denied),
                 "unexpected write tool for verifier: {denied}"
@@ -1155,7 +1166,13 @@ mod tests {
         let woot_catalog: ToolCatalog = serde_json::from_slice(&woot_bytes).unwrap();
         assert!(woot_catalog.tools.iter().all(|t| t.is_write()));
         let woot_names: Vec<String> = woot_catalog.tools.iter().map(|t| t.name.clone()).collect();
-        for expected_write in ["bash", "create_wizard_tool", "delete_lines", "touch_file"] {
+        for expected_write in [
+            "bash",
+            "create_archmage_tool",
+            "create_wizard_tool",
+            "delete_lines",
+            "touch_file",
+        ] {
             assert!(
                 woot_names.iter().any(|name| name == expected_write),
                 "missing woot_wizard write tool: {expected_write}"
@@ -1297,6 +1314,14 @@ mod tests {
             "Edit workspace",
         )
         .unwrap();
+        reg.register_archmage(
+            "arch_inspect_edit",
+            "Multi-step archmage edit",
+            serde_json::json!({"type": "object"}),
+            vec!["read_file".to_owned(), "bash".to_owned()],
+            "Inspect first, then edit workspace",
+        )
+        .unwrap();
 
         let app = router_with_registry(dir.path.join("dist"), dir.path.clone(), None, Arc::new(reg));
 
@@ -1320,6 +1345,14 @@ mod tests {
         assert_eq!(wiz_edit.backend, ToolBackendKind::Wizard);
         assert_eq!(wiz_edit.tags, vec![ToolTag::Read, ToolTag::Write]);
         assert!(wiz_edit.requires_sim_ticket);
+        let arch_edit = catalog
+            .tools
+            .iter()
+            .find(|t| t.name == "arch_inspect_edit")
+            .unwrap();
+        assert_eq!(arch_edit.backend, ToolBackendKind::Archmage);
+        assert_eq!(arch_edit.tags, vec![ToolTag::Read, ToolTag::Write]);
+        assert!(arch_edit.requires_sim_ticket);
 
         // Role::Requester can invoke custom read-only wizard tool
         let ok_body = serde_json::json!({
