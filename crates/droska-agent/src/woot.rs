@@ -16,12 +16,16 @@ use droska_tools::{DEFAULT_BASH_TIMEOUT_MS, ToolRegistry, WizardExecutor, Wizard
 
 use crate::error::AgentError;
 use crate::openai::{OpenAiChatBackend, OpenAiClient, OpenAiConfig, OpenAiWizardExecutor};
-use crate::review::{Qwen4ReviewBackend, ReviewBackend, ToolResultMessage, attach_final_turn_warning};
+use crate::review::{
+    Qwen4ReviewBackend, ReviewBackend, ToolResultMessage, attach_final_turn_warning,
+    turn_budget_exhausted_result,
+};
 use crate::shared_model::SharedQwen4;
 
 const DEFAULT_TOP_K: usize = 20;
 const DEFAULT_TOP_P: f32 = 0.95;
 pub const DEFAULT_MULTI_SHOT_WIZARD_MAX_TURNS: usize = 12;
+pub const MULTI_SHOT_WIZARD_MAX_TOOL_TURNS: usize = 10;
 const MAX_MULTI_SHOT_WIZARD_TOOL_RESULT_BYTES: usize = 24 * 1024;
 
 pub const WOOT_SYSTEM_PROMPT: &str = "\
@@ -413,73 +417,91 @@ pub fn execute_multi_shot_wizard_tool_with_backend(
             )));
         }
 
-        let call_count = parsed.tool_calls.len();
-        let mut results = Vec::with_capacity(call_count);
-        for (idx, call) in parsed.tool_calls.iter().enumerate() {
-            let norm_args =
-                normalize_multi_shot_wizard_subtool_args(&call.name, &call.arguments, &root_str);
-            let mut step = serde_json::Map::new();
-            step.insert("tool".to_owned(), serde_json::Value::String(call.name.clone()));
-            step.insert("args".to_owned(), norm_args.clone());
-
-            let mut payload = match req.registry.invoke_allowed_subtool(
-                &req.descriptor.name,
-                &call.name,
-                norm_args,
-                Some(root),
-            ) {
-                Ok(output) => {
-                    step.insert("status".to_owned(), serde_json::Value::String("ok".to_owned()));
-                    if let Some(code) = output.get("exit_code").and_then(|v| v.as_i64()) {
-                        step.insert("exit_code".to_owned(), serde_json::Value::from(code));
-                    }
-                    serde_json::json!({
-                        "tool": call.name,
-                        "status": "ok",
-                        "output": output,
-                    })
-                }
-                Err(error) => {
-                    step.insert("status".to_owned(), serde_json::Value::String("err".to_owned()));
-                    step.insert(
-                        "error".to_owned(),
-                        serde_json::to_value(&error).unwrap_or(serde_json::Value::Null),
-                    );
-                    serde_json::json!({
-                        "tool": call.name,
-                        "status": "err",
-                        "error": error,
-                    })
-                }
-            };
-            steps.push(serde_json::Value::Object(step));
-
-            if turn + 1 == DEFAULT_MULTI_SHOT_WIZARD_MAX_TURNS && idx + 1 == call_count {
-                attach_final_turn_warning(
-                    &mut payload,
+        let mut results = Vec::with_capacity(parsed.tool_calls.len());
+        if turn > MULTI_SHOT_WIZARD_MAX_TOOL_TURNS {
+            for call in &parsed.tool_calls {
+                let payload = turn_budget_exhausted_result(
+                    &call.name,
                     format!(
-                        "Final turn next ({DEFAULT_MULTI_SHOT_WIZARD_MAX_TURNS}/{DEFAULT_MULTI_SHOT_WIZARD_MAX_TURNS}): finish now by replying with a concise objective summary without calling any tools."
+                        "Tool budget exhausted (turn {turn}/{DEFAULT_MULTI_SHOT_WIZARD_MAX_TURNS}). Do NOT call any more tools; reply now with a concise objective summary."
                     ),
                 );
+                let content = serde_json::to_string_pretty(&payload).map_err(|err| ToolError {
+                    code: ToolErrorCode::IoError,
+                    message: format!("failed to serialize multi-shot wizard tool result: {err}"),
+                })?;
+                results.push(ToolResultMessage {
+                    call_id: call.id.clone(),
+                    content,
+                });
             }
+        } else {
+            for call in &parsed.tool_calls {
+                let norm_args =
+                    normalize_multi_shot_wizard_subtool_args(&call.name, &call.arguments, &root_str);
+                let mut step = serde_json::Map::new();
+                step.insert("tool".to_owned(), serde_json::Value::String(call.name.clone()));
+                step.insert("args".to_owned(), norm_args.clone());
 
-            let raw_json = serde_json::to_string_pretty(&payload).map_err(|err| ToolError {
-                code: ToolErrorCode::IoError,
-                message: format!("failed to serialize multi-shot wizard tool result: {err}"),
-            })?;
-            let content = if raw_json.len() > MAX_MULTI_SHOT_WIZARD_TOOL_RESULT_BYTES {
-                format!(
-                    "{}\n...[truncated to {} bytes]",
-                    truncate_utf8_prefix(&raw_json, MAX_MULTI_SHOT_WIZARD_TOOL_RESULT_BYTES),
-                    MAX_MULTI_SHOT_WIZARD_TOOL_RESULT_BYTES
-                )
-            } else {
-                raw_json
-            };
-            results.push(ToolResultMessage {
-                call_id: call.id.clone(),
-                content,
-            });
+                let mut payload = match req.registry.invoke_allowed_subtool(
+                    &req.descriptor.name,
+                    &call.name,
+                    norm_args,
+                    Some(root),
+                ) {
+                    Ok(output) => {
+                        step.insert("status".to_owned(), serde_json::Value::String("ok".to_owned()));
+                        if let Some(code) = output.get("exit_code").and_then(|v| v.as_i64()) {
+                            step.insert("exit_code".to_owned(), serde_json::Value::from(code));
+                        }
+                        serde_json::json!({
+                            "tool": call.name,
+                            "status": "ok",
+                            "output": output,
+                        })
+                    }
+                    Err(error) => {
+                        step.insert("status".to_owned(), serde_json::Value::String("err".to_owned()));
+                        step.insert(
+                            "error".to_owned(),
+                            serde_json::to_value(&error).unwrap_or(serde_json::Value::Null),
+                        );
+                        serde_json::json!({
+                            "tool": call.name,
+                            "status": "err",
+                            "error": error,
+                        })
+                    }
+                };
+                steps.push(serde_json::Value::Object(step));
+
+                if turn == MULTI_SHOT_WIZARD_MAX_TOOL_TURNS {
+                    attach_final_turn_warning(
+                        &mut payload,
+                        format!(
+                            "Tool budget reached ({MULTI_SHOT_WIZARD_MAX_TOOL_TURNS}/{MULTI_SHOT_WIZARD_MAX_TOOL_TURNS}): finish on the next turn by replying with a concise objective summary without calling any tools."
+                        ),
+                    );
+                }
+
+                let raw_json = serde_json::to_string_pretty(&payload).map_err(|err| ToolError {
+                    code: ToolErrorCode::IoError,
+                    message: format!("failed to serialize multi-shot wizard tool result: {err}"),
+                })?;
+                let content = if raw_json.len() > MAX_MULTI_SHOT_WIZARD_TOOL_RESULT_BYTES {
+                    format!(
+                        "{}\n...[truncated to {} bytes]",
+                        truncate_utf8_prefix(&raw_json, MAX_MULTI_SHOT_WIZARD_TOOL_RESULT_BYTES),
+                        MAX_MULTI_SHOT_WIZARD_TOOL_RESULT_BYTES
+                    )
+                } else {
+                    raw_json
+                };
+                results.push(ToolResultMessage {
+                    call_id: call.id.clone(),
+                    content,
+                });
+            }
         }
 
         parsed = backend
@@ -2248,7 +2270,7 @@ mod tests {
     }
 
     #[test]
-    fn multi_shot_wizard_warns_on_penultimate_turn_and_finishes_on_final_turn() {
+    fn multi_shot_wizard_enforces_tool_budget_and_finishes_with_summary() {
         use std::sync::Arc;
         use droska_infer::tokenizer::ToolCall as InferToolCall;
 
@@ -2267,11 +2289,11 @@ mod tests {
             }
         }
 
-        let (dir, _, _) = init_repo("multishot-warn");
+        let (dir, _, _) = init_repo("multishot-budget");
         let file = dir.join("note.txt");
         fs::write(&file, "hello warning\n").unwrap();
 
-        let mut turns: Vec<ParsedAssistantResponse> = (1..DEFAULT_MULTI_SHOT_WIZARD_MAX_TURNS)
+        let mut turns: Vec<ParsedAssistantResponse> = (0..MULTI_SHOT_WIZARD_MAX_TOOL_TURNS + 1)
             .map(|idx| ParsedAssistantResponse {
                 reasoning_content: None,
                 content: None,
@@ -2286,7 +2308,7 @@ mod tests {
             .collect();
         turns.push(ParsedAssistantResponse {
             reasoning_content: None,
-            content: Some("Finished reading note.txt on the final turn.".to_owned()),
+            content: Some("Finished reading note.txt after budget refusal.".to_owned()),
             tool_calls: Vec::new(),
         });
 
@@ -2296,7 +2318,7 @@ mod tests {
         let mut reg = ToolRegistry::with_builtin_tools(Some(exec.clone()));
         reg.register_multi_shot_wizard(
             "read_only_warn_wizard",
-            "Read-only multi-shot wizard testing final turn warning.",
+            "Read-only multi-shot wizard testing tool budget refusal.",
             serde_json::json!({ "type": "object" }),
             vec!["read_file".to_owned()],
             "Read note.txt then summarize.",
@@ -2311,29 +2333,34 @@ mod tests {
                 Some(&dir),
             )
             .unwrap();
-        assert_eq!(out["turns"], DEFAULT_MULTI_SHOT_WIZARD_MAX_TURNS);
-        assert_eq!(out["summary"], "Finished reading note.txt on the final turn.");
+        assert_eq!(out["turns"], MULTI_SHOT_WIZARD_MAX_TOOL_TURNS + 2);
+        assert_eq!(
+            out["steps"].as_array().unwrap().len(),
+            MULTI_SHOT_WIZARD_MAX_TOOL_TURNS
+        );
+        assert_eq!(
+            out["summary"],
+            "Finished reading note.txt after budget refusal."
+        );
 
         let guard = exec.backend.lock().unwrap();
         assert_eq!(
             guard.seen_tool_results.len(),
-            DEFAULT_MULTI_SHOT_WIZARD_MAX_TURNS - 1
+            MULTI_SHOT_WIZARD_MAX_TOOL_TURNS + 1
         );
-        for res in &guard.seen_tool_results[..DEFAULT_MULTI_SHOT_WIZARD_MAX_TURNS - 2] {
+        for res in &guard.seen_tool_results[..MULTI_SHOT_WIZARD_MAX_TOOL_TURNS - 1] {
             assert!(
                 !res[0].content.contains("final_turn_warning"),
-                "unexpected warning before penultimate turn: {}",
+                "unexpected warning before tool budget limit: {}",
                 res[0].content
             );
         }
-        assert!(
-            guard
-                .seen_tool_results
-                .last()
-                .unwrap()[0]
-                .content
-                .contains("final_turn_warning")
-        );
+        assert!(guard.seen_tool_results[MULTI_SHOT_WIZARD_MAX_TOOL_TURNS - 1][0]
+            .content
+            .contains("final_turn_warning"));
+        assert!(guard.seen_tool_results[MULTI_SHOT_WIZARD_MAX_TOOL_TURNS][0]
+            .content
+            .contains("turn_budget_exhausted"));
 
         let _ = fs::remove_dir_all(&dir);
     }

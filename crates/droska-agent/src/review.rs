@@ -19,6 +19,7 @@ use crate::shared_model::SharedQwen4;
 use crate::woot::finalize_revert;
 
 pub const DEFAULT_REVIEW_MAX_TURNS: usize = 16;
+pub const REVIEW_MAX_TOOL_TURNS: usize = 12;
 const MAX_DIFF_BYTES: usize = 16 * 1024;
 const DEFAULT_TOP_K: usize = 20;
 const DEFAULT_TOP_P: f32 = 0.95;
@@ -28,6 +29,7 @@ You are the Reviewer (Verifier) for a droska SIM ticket. \
 Inspect the SIM ticket, execution summary, and git action diff, then verify whether the Predicted Outcome actually holds cleanly with no unintended side effects. \
 You have read-only workspace tools (`list_dir`, `read_file`, `grep`, `recursive_grep`) as well as `bash` to run tests or the application under development. \
 CRITICAL: Keep the source directory clean — do NOT create, edit, or delete tracked or non-gitignored files. If any source or non-ignored file is left dirty when review finishes, the review and ticket are invalidated and reverted automatically. \
+Keep verification focused (you have a strict tool turn budget) and emit `keep` or `revert` as soon as you have verified the Predicted Outcome. \
 When you finish verifying, emit strictly one verdict tool call: `keep` (if the predicted outcome holds cleanly) or `revert` (if it failed or had side effects).";
 
 /// Configuration for running one Reviewer cycle.
@@ -436,6 +438,18 @@ pub(crate) fn attach_final_turn_warning(payload: &mut serde_json::Value, warning
         .insert("final_turn_warning".to_owned(), serde_json::Value::String(warning));
 }
 
+/// Build a compact JSON error payload refusing further tool execution once inspection budget is spent.
+pub(crate) fn turn_budget_exhausted_result(tool_name: &str, message: String) -> serde_json::Value {
+    serde_json::json!({
+        "tool": tool_name,
+        "status": "err",
+        "error": {
+            "code": "turn_budget_exhausted",
+            "message": message,
+        }
+    })
+}
+
 fn invoke_review_tool(
     registry: &ToolRegistry,
     root_str: &str,
@@ -543,27 +557,49 @@ fn run_review_turns(
         }
 
         let tool_names: Vec<&str> = tool_calls.iter().map(|c| c.name.as_str()).collect();
-        eprintln!("[review] executing tool(s): {}", tool_names.join(", "));
-        let call_count = tool_calls.len();
-        let mut results = Vec::with_capacity(call_count);
-        for (idx, call) in tool_calls.into_iter().enumerate() {
-            let mut val = invoke_review_tool(&registry, root_str, call);
-            if turn + 1 == DEFAULT_REVIEW_MAX_TURNS && idx + 1 == call_count {
-                attach_final_turn_warning(
-                    &mut val,
+        let mut results = Vec::with_capacity(tool_calls.len());
+        if turn > REVIEW_MAX_TOOL_TURNS {
+            eprintln!(
+                "[review] tool budget exhausted on turn {turn}/{DEFAULT_REVIEW_MAX_TURNS}; refusing tool(s): {}",
+                tool_names.join(", ")
+            );
+            for call in tool_calls {
+                let val = turn_budget_exhausted_result(
+                    &call.name,
                     format!(
-                        "Final turn next ({DEFAULT_REVIEW_MAX_TURNS}/{DEFAULT_REVIEW_MAX_TURNS}): you MUST call `keep` or `revert` now without calling any other tools."
+                        "Verification tool budget exhausted (turn {turn}/{DEFAULT_REVIEW_MAX_TURNS}). Do NOT call workspace tools again; emit `keep` or `revert` immediately."
                     ),
                 );
+                let content = match serde_json::to_string_pretty(&val) {
+                    Ok(s) => s,
+                    Err(err) => return (Err(err.into()), turn),
+                };
+                results.push(ToolResultMessage {
+                    call_id: call.id.clone(),
+                    content,
+                });
             }
-            let content = match serde_json::to_string_pretty(&val) {
-                Ok(s) => s,
-                Err(err) => return (Err(err.into()), turn),
-            };
-            results.push(ToolResultMessage {
-                call_id: call.id.clone(),
-                content,
-            });
+        } else {
+            eprintln!("[review] executing tool(s): {}", tool_names.join(", "));
+            for call in tool_calls {
+                let mut val = invoke_review_tool(&registry, root_str, call);
+                if turn == REVIEW_MAX_TOOL_TURNS {
+                    attach_final_turn_warning(
+                        &mut val,
+                        format!(
+                            "Verification tool budget reached ({REVIEW_MAX_TOOL_TURNS}/{REVIEW_MAX_TOOL_TURNS}): do NOT call more workspace tools. Emit `keep` or `revert` on the next turn."
+                        ),
+                    );
+                }
+                let content = match serde_json::to_string_pretty(&val) {
+                    Ok(s) => s,
+                    Err(err) => return (Err(err.into()), turn),
+                };
+                results.push(ToolResultMessage {
+                    call_id: call.id.clone(),
+                    content,
+                });
+            }
         }
 
         parsed = match backend.continue_with_tool_results(&results, on_chunk) {
@@ -1247,11 +1283,11 @@ mod tests {
     }
 
     #[test]
-    fn review_warns_on_penultimate_turn_and_accepts_verdict_on_final_turn() {
+    fn review_enforces_tool_budget_and_recovers_with_verdict() {
         let (dir, _, _, ticket) =
-            init_executed_repo("penultimate-warn", "printf 'hello droska\\n' > hello.txt");
+            init_executed_repo("tool-budget", "printf 'hello droska\\n' > hello.txt");
 
-        let mut turns: Vec<ParsedAssistantResponse> = (1..DEFAULT_REVIEW_MAX_TURNS)
+        let mut turns: Vec<ParsedAssistantResponse> = (0..REVIEW_MAX_TOOL_TURNS)
             .map(|_| {
                 resp_call(
                     "read_file",
@@ -1260,8 +1296,12 @@ mod tests {
             })
             .collect();
         turns.push(resp_call(
+            "bash",
+            serde_json::json!({ "command": "touch stray_should_not_run.txt" }),
+        ));
+        turns.push(resp_call(
             "keep",
-            serde_json::json!({ "observed_outcome": "hello.txt verified on final turn." }),
+            serde_json::json!({ "observed_outcome": "hello.txt verified after budget refusal." }),
         ));
 
         let mut backend = ScriptedReviewBackend::new(turns);
@@ -1270,25 +1310,21 @@ mod tests {
         match outcome {
             ReviewOutcome::Kept { ticket: kept, turns } => {
                 assert_eq!(kept.status, SimStatus::Kept);
-                assert_eq!(turns, DEFAULT_REVIEW_MAX_TURNS);
+                assert_eq!(turns, REVIEW_MAX_TOOL_TURNS + 2);
             }
             other => panic!("expected Kept, got {other:?}"),
         }
 
-        assert_eq!(backend.seen_tool_outputs.len(), DEFAULT_REVIEW_MAX_TURNS - 1);
-        for output in &backend.seen_tool_outputs[..DEFAULT_REVIEW_MAX_TURNS - 2] {
+        assert!(!dir.join("stray_should_not_run.txt").exists());
+        assert_eq!(backend.seen_tool_outputs.len(), REVIEW_MAX_TOOL_TURNS + 1);
+        for output in &backend.seen_tool_outputs[..REVIEW_MAX_TOOL_TURNS - 1] {
             assert!(
                 !output.contains("final_turn_warning"),
-                "unexpected warning before penultimate turn: {output}"
+                "unexpected warning before tool budget limit: {output}"
             );
         }
-        assert!(
-            backend
-                .seen_tool_outputs
-                .last()
-                .unwrap()
-                .contains("final_turn_warning")
-        );
+        assert!(backend.seen_tool_outputs[REVIEW_MAX_TOOL_TURNS - 1].contains("final_turn_warning"));
+        assert!(backend.seen_tool_outputs[REVIEW_MAX_TOOL_TURNS].contains("turn_budget_exhausted"));
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -291,12 +291,20 @@ fn collect_wizard_modules(wizards_dir: &Path) -> Result<Vec<String>, ToolError> 
     Ok(modules)
 }
 
-fn create_generated_tool(
-    backend: ToolBackendKind,
-    ctx: RustToolContext<'_>,
+/// Validated, trimmed arguments ready to generate a compiled Wizard-backed tool module.
+pub struct ValidatedWizardToolArgs {
+    pub name: String,
+    pub description: String,
+    pub instructions: String,
+    pub allowed_tools: Vec<String>,
+}
+
+/// Validate the registry- and schema-level arguments for creating a Wizard-backed tool.
+pub fn validate_create_wizard_tool_args(
+    registry: &ToolRegistry,
     args: &CreateWizardToolArgs,
-) -> Result<CreateWizardToolOutput, ToolError> {
-    let name = validate_tool_name(&args.name, ctx.registry)?;
+) -> Result<ValidatedWizardToolArgs, ToolError> {
+    let name = validate_tool_name(&args.name, registry)?;
 
     let description = args.description.trim();
     if description.is_empty() {
@@ -309,7 +317,22 @@ fn create_generated_tool(
     }
 
     validate_parameters_schema(&args.parameters)?;
-    let allowed_tools = validate_allowed_tools(&args.allowed_tools, ctx.registry)?;
+    let allowed_tools = validate_allowed_tools(&args.allowed_tools, registry)?;
+
+    Ok(ValidatedWizardToolArgs {
+        name,
+        description: description.to_owned(),
+        instructions: instructions.to_owned(),
+        allowed_tools,
+    })
+}
+
+fn create_generated_tool(
+    backend: ToolBackendKind,
+    ctx: RustToolContext<'_>,
+    args: &CreateWizardToolArgs,
+) -> Result<CreateWizardToolOutput, ToolError> {
+    let validated = validate_create_wizard_tool_args(ctx.registry, args)?;
 
     let base_dir = match ctx.cwd {
         Some(cwd) => cwd.to_path_buf(),
@@ -330,7 +353,7 @@ fn create_generated_tool(
         });
     }
 
-    let tool_path = wizards_dir.join(format!("{name}.rs"));
+    let tool_path = wizards_dir.join(format!("{}.rs", validated.name));
     if tool_path.exists() {
         return Err(ToolError {
             code: ToolErrorCode::Conflict,
@@ -343,11 +366,11 @@ fn create_generated_tool(
 
     let tool_source = render_wizard_tool_source(
         backend,
-        &name,
-        description,
+        &validated.name,
+        &validated.description,
         &args.parameters,
-        &allowed_tools,
-        instructions,
+        &validated.allowed_tools,
+        &validated.instructions,
     );
     fs::write(&tool_path, tool_source).map_err(|err| crate::map_io_error(err, &tool_path))?;
 
@@ -363,7 +386,7 @@ fn create_generated_tool(
     }
 
     Ok(CreateWizardToolOutput {
-        name,
+        name: validated.name,
         tool_file: tool_path.to_string_lossy().into_owned(),
         mod_file: mod_path.to_string_lossy().into_owned(),
     })

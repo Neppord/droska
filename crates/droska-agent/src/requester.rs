@@ -3,29 +3,35 @@ use std::sync::Arc;
 
 use droska_infer::tokenizer::ReasoningEffort;
 use droska_protocol::{
-    Actor, MikadoAction, MikadoAddPrerequisitesArgs, MikadoGetArgs, MikadoGoalGraph,
-    MikadoLoopState, MikadoNode, MikadoNodeStatus, MikadoOutput, MikadoPrerequisiteSpec,
-    MikadoStartExperimentArgs, MikadoStartExperimentOutput, Role, SimAction, SimGetArgs,
-    SimOutput, SimStatus, SimTicket, SimToolCall, ToolDescriptor,
+    Actor, CreateWizardToolArgs, MikadoAction, MikadoAddPrerequisitesArgs, MikadoGetArgs,
+    MikadoGoalGraph, MikadoLoopState, MikadoNode, MikadoNodeStatus, MikadoOutput,
+    MikadoPrerequisiteSpec, MikadoStartExperimentArgs, MikadoStartExperimentOutput, Role,
+    SimAction, SimGetArgs, SimOutput, SimStatus, SimTicket, SimToolCall, ToolDescriptor,
 };
 use droska_tools::{ToolRegistry, mikado, sim};
 
 use crate::error::AgentError;
-use crate::review::{Qwen4ReviewBackend, ReviewBackend, ToolResultMessage, attach_final_turn_warning};
+use crate::review::{
+    Qwen4ReviewBackend, ReviewBackend, ToolResultMessage, attach_final_turn_warning,
+    turn_budget_exhausted_result,
+};
 use crate::shared_model::SharedQwen4;
 
 pub const DEFAULT_REQUESTER_MAX_TURNS: usize = 16;
+pub const REQUESTER_MAX_INSPECTION_TURNS: usize = 10;
 
 pub const REQUESTER_SYSTEM_PROMPT: &str = "\
 You are the `Requester` for a droska Mikado leaf node. \
 Create a single naive SIM experiment ticket that directly attempts to solve the active Mikado node. \
 Do NOT try to break the work into a plan beforehand: inspect what you need using read-only workspace tools (`list_dir`, `read_file`, `grep`, `recursive_grep`), then emit strictly ONE `open_sim_ticket` tool call attaching one of the allowed non-`bash` write tools. \
+Keep inspection brief (you have a strict inspection turn budget; typically 2-5 read turns suffice): do not audit droska's internal engine files when the tool schemas in the prompt already define the contract — a SIM ticket is a fast, reversible experiment, so emit `open_sim_ticket` promptly once you have enough context. \
 Raw `bash` is strictly forbidden — pick a named write tool matching the edit, or define a missing tool using `create_single_shot_wizard_tool` (single-command atomic edit) or `create_multi_shot_wizard_tool` (multi-step tool that inspects workspace state and runs multiple allowed tools). \
 Never mix workspace tool calls and `open_sim_ticket` in the same turn.";
 
 pub const PREREQUISITE_DISCOVERY_SYSTEM_PROMPT: &str = "\
 You are the `Requester` for a droska Mikado node whose direct SIM experiment failed and was reverted. \
 Inspect the reverted SIM ticket (especially Observed Outcome and Failure Hypothesis) and investigate the repository using read-only workspace tools (`list_dir`, `read_file`, `grep`, `recursive_grep`). \
+Keep inspection brief (you have a strict inspection turn budget) and emit `add_prerequisites` as soon as you identify the concrete blocking prerequisites. \
 Then emit strictly ONE `add_prerequisites` tool call containing one or more smaller, concrete prerequisite child nodes (each with a non-empty `description`) that unblock this node when solved in order. \
 Do not repeat already-completed prerequisites, and never mix workspace tool calls and `add_prerequisites` in the same turn.";
 
@@ -389,6 +395,7 @@ fn schema_allows_null(prop: Option<&serde_json::Value>) -> bool {
 fn parse_and_validate_ticket_proposal(
     raw_args: &serde_json::Value,
     write_tools: &[ToolDescriptor],
+    registry: &ToolRegistry,
 ) -> Result<TicketProposal, String> {
     let obj = raw_args
         .as_object()
@@ -438,6 +445,16 @@ fn parse_and_validate_ticket_proposal(
                 ));
             }
         }
+    }
+
+    if matches!(
+        tool.as_str(),
+        "create_single_shot_wizard_tool" | "create_multi_shot_wizard_tool"
+    ) {
+        let create_args: CreateWizardToolArgs = serde_json::from_value(args_val.clone())
+            .map_err(|err| format!("invalid args for tool '{tool}': {err}"))?;
+        droska_tools::validate_create_wizard_tool_args(registry, &create_args)
+            .map_err(|err| err.message)?;
     }
 
     Ok(TicketProposal {
@@ -564,23 +581,41 @@ fn run_terminal_requester_turns<T>(
         }
 
         let tool_names: Vec<&str> = read_calls.iter().map(|c| c.name.as_str()).collect();
-        eprintln!("[requester] executing read tool(s): {}", tool_names.join(", "));
-        let call_count = read_calls.len();
-        let mut results = Vec::with_capacity(call_count);
-        for (idx, call) in read_calls.into_iter().enumerate() {
-            let mut val = invoke_requester_read_tool(registry, repo_root, call);
-            if turn + 1 == DEFAULT_REQUESTER_MAX_TURNS && idx + 1 == call_count {
-                attach_final_turn_warning(
-                    &mut val,
+        let mut results = Vec::with_capacity(read_calls.len());
+        if turn > REQUESTER_MAX_INSPECTION_TURNS {
+            eprintln!(
+                "[requester] inspection budget exhausted on turn {turn}/{DEFAULT_REQUESTER_MAX_TURNS}; refusing read tool(s): {}",
+                tool_names.join(", ")
+            );
+            for call in read_calls {
+                let val = turn_budget_exhausted_result(
+                    &call.name,
                     format!(
-                        "Final turn next ({DEFAULT_REQUESTER_MAX_TURNS}/{DEFAULT_REQUESTER_MAX_TURNS}): you MUST call `{terminal_tool_name}` now without calling any read tools."
+                        "Read-only inspection budget exhausted (turn {turn}/{DEFAULT_REQUESTER_MAX_TURNS}). Do NOT call read tools again; emit `{terminal_tool_name}` immediately."
                     ),
                 );
+                results.push(ToolResultMessage {
+                    call_id: call.id.clone(),
+                    content: serde_json::to_string_pretty(&val)?,
+                });
             }
-            results.push(ToolResultMessage {
-                call_id: call.id.clone(),
-                content: serde_json::to_string_pretty(&val)?,
-            });
+        } else {
+            eprintln!("[requester] executing read tool(s): {}", tool_names.join(", "));
+            for call in read_calls {
+                let mut val = invoke_requester_read_tool(registry, repo_root, call);
+                if turn == REQUESTER_MAX_INSPECTION_TURNS {
+                    attach_final_turn_warning(
+                        &mut val,
+                        format!(
+                            "Inspection budget reached ({REQUESTER_MAX_INSPECTION_TURNS}/{REQUESTER_MAX_INSPECTION_TURNS}): do NOT call read tools again. Emit `{terminal_tool_name}` on the next turn."
+                        ),
+                    );
+                }
+                results.push(ToolResultMessage {
+                    call_id: call.id.clone(),
+                    content: serde_json::to_string_pretty(&val)?,
+                });
+            }
         }
         parsed = backend.continue_with_tool_results(&results, on_chunk)?;
     }
@@ -667,7 +702,7 @@ pub fn run_requester_with_backend(
             schemas: &schemas,
             terminal_tool_name: "open_sim_ticket",
         },
-        |raw| parse_and_validate_ticket_proposal(raw, &write_tools),
+        |raw| parse_and_validate_ticket_proposal(raw, &write_tools, registry),
         backend,
         on_chunk,
     )?;
@@ -1147,8 +1182,8 @@ mod tests {
     }
 
     #[test]
-    fn requester_warns_on_penultimate_turn_and_accepts_ticket_on_final_turn() {
-        let dir = temp_git_repo("penultimate-warn");
+    fn requester_enforces_inspection_budget_and_recovers_with_ticket() {
+        let dir = temp_git_repo("inspection-budget");
         let root = dir.to_string_lossy().into_owned();
         let goal = match mikado::dispatch(
             Role::Human,
@@ -1163,7 +1198,7 @@ mod tests {
             other => panic!("expected CreateGoal, got {other:?}"),
         };
 
-        let mut turns: Vec<ParsedAssistantResponse> = (1..DEFAULT_REQUESTER_MAX_TURNS)
+        let mut turns: Vec<ParsedAssistantResponse> = (0..REQUESTER_MAX_INSPECTION_TURNS + 1)
             .map(|_| {
                 resp_call(
                     "read_file",
@@ -1177,7 +1212,7 @@ mod tests {
             "open_sim_ticket",
             serde_json::json!({
                 "subject": "Create empty AGENTS.md",
-                "rationale": "Finish on final turn after inspection.",
+                "rationale": "Finish cleanly after inspection budget refusal.",
                 "tool": "touch_file",
                 "args": { "path": "AGENTS.md" },
                 "predicted_outcome": "AGENTS.md exists as an empty file."
@@ -1199,20 +1234,105 @@ mod tests {
         assert_eq!(out.ticket.status, SimStatus::Open);
         assert_eq!(
             backend.seen_tool_outputs.len(),
-            DEFAULT_REQUESTER_MAX_TURNS - 1
+            REQUESTER_MAX_INSPECTION_TURNS + 1
         );
-        for output in &backend.seen_tool_outputs[..DEFAULT_REQUESTER_MAX_TURNS - 2] {
+        for output in &backend.seen_tool_outputs[..REQUESTER_MAX_INSPECTION_TURNS - 1] {
             assert!(
                 !output.contains("final_turn_warning"),
-                "unexpected warning before penultimate turn: {output}"
+                "unexpected warning before inspection budget limit: {output}"
             );
         }
         assert!(
-            backend
-                .seen_tool_outputs
-                .last()
-                .unwrap()
+            backend.seen_tool_outputs[REQUESTER_MAX_INSPECTION_TURNS - 1]
                 .contains("final_turn_warning")
+        );
+        let refused = &backend.seen_tool_outputs[REQUESTER_MAX_INSPECTION_TURNS];
+        assert!(refused.contains("turn_budget_exhausted"));
+        assert!(!refused.contains("line1"), "read_file must not execute when refused");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn requester_validates_create_wizard_tool_args_and_self_corrects() {
+        let dir = temp_git_repo("wizard-validate");
+        let root = dir.to_string_lossy().into_owned();
+        let goal = match mikado::dispatch(
+            Role::Human,
+            &MikadoAction::CreateGoal(MikadoCreateGoalArgs {
+                root,
+                description: "Create a wizard tool that can update CLI options.".to_owned(),
+            }),
+        )
+        .unwrap()
+        {
+            MikadoOutput::CreateGoal(g) => g,
+            other => panic!("expected CreateGoal, got {other:?}"),
+        };
+
+        let reg = ToolRegistry::with_builtin_tools(None);
+        let mut backend = ScriptedRequesterBackend::new(vec![
+            resp_call(
+                "open_sim_ticket",
+                serde_json::json!({
+                    "subject": "Create CLI option wizard with bad allowed_tools",
+                    "rationale": "Test validation before opening ticket.",
+                    "tool": "create_multi_shot_wizard_tool",
+                    "args": {
+                        "name": "add_cli_flag",
+                        "description": "Add a flag to droska CLI.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": { "flag": { "type": "string" } },
+                            "required": ["flag"]
+                        },
+                        "allowed_tools": ["nonexistent_tool"],
+                        "instructions": "Inspect CLI and add the flag."
+                    },
+                    "predicted_outcome": "Wizard module created."
+                }),
+            ),
+            resp_call(
+                "open_sim_ticket",
+                serde_json::json!({
+                    "subject": "Create CLI option wizard",
+                    "rationale": "Use valid allowed_tools.",
+                    "tool": "create_multi_shot_wizard_tool",
+                    "args": {
+                        "name": "add_cli_flag",
+                        "description": "Add a flag to droska CLI.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": { "flag": { "type": "string" } },
+                            "required": ["flag"]
+                        },
+                        "allowed_tools": ["read_file", "bash"],
+                        "instructions": "Inspect CLI and add the flag."
+                    },
+                    "predicted_outcome": "Wizard module add_cli_flag.rs is created."
+                }),
+            ),
+        ]);
+
+        let out = run_requester_with_backend(
+            &reg,
+            &dir,
+            &goal.goal_id,
+            &goal.goal_id,
+            &mut backend,
+            &mut |_| {},
+        )
+        .unwrap();
+
+        assert_eq!(backend.seen_tool_outputs.len(), 1);
+        assert!(
+            backend.seen_tool_outputs[0].contains("unknown tool in allowed_tools"),
+            "unexpected validation output: {}",
+            backend.seen_tool_outputs[0]
+        );
+        assert_eq!(
+            out.ticket.tool_call.unwrap().tool,
+            "create_multi_shot_wizard_tool"
         );
 
         let _ = fs::remove_dir_all(&dir);
