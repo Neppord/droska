@@ -26,7 +26,7 @@ pub const ENV_OPENAI_API_KEY: &str = "OPENAI_API_KEY";
 
 const OPENAI_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_HTTP_ERR_BODY_BYTES: usize = 1024;
-const MAX_RATE_LIMIT_RETRIES: usize = 4;
+const MAX_RATE_LIMIT_RETRIES: usize = 100;
 const DEFAULT_RETRY_BASE_DELAY: Duration = Duration::from_secs(2);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
 
@@ -246,7 +246,9 @@ impl OpenAiClient {
                     AgentError::Http(format!("failed reading response body from {url}: {err}"))
                 })?;
                 if attempt < MAX_RATE_LIMIT_RETRIES && is_retryable_http_status(status, &raw_body) {
-                    let delay = self.retry_delay(attempt, retry_after);
+                    let effective_retry_after =
+                        retry_after.or_else(|| parse_retry_after_from_body(&raw_body));
+                    let delay = self.retry_delay(attempt, effective_retry_after);
                     eprintln!(
                         "[openai] rate-limited (HTTP {status}, attempt {}/{}); retrying in {:?}...",
                         attempt + 1,
@@ -270,8 +272,10 @@ impl OpenAiClient {
                     on_chunk,
                 ) {
                     SseOutcome::Done(result) => return Ok(result),
-                    SseOutcome::RetryableError(_msg) if attempt < MAX_RATE_LIMIT_RETRIES => {
-                        let delay = self.retry_delay(attempt, retry_after);
+                    SseOutcome::RetryableError(err_text) if attempt < MAX_RATE_LIMIT_RETRIES => {
+                        let effective_retry_after =
+                            retry_after.or_else(|| parse_retry_after_from_body(&err_text));
+                        let delay = self.retry_delay(attempt, effective_retry_after);
                         eprintln!(
                             "[openai] rate-limited (HTTP {status} SSE, attempt {}/{}); retrying in {:?}...",
                             attempt + 1,
@@ -295,7 +299,9 @@ impl OpenAiClient {
             if let Some(err_val) = resp_json.get("error").filter(|v| !v.is_null()) {
                 let (err_msg, retryable) = extract_error_message(err_val);
                 if attempt < MAX_RATE_LIMIT_RETRIES && retryable {
-                    let delay = self.retry_delay(attempt, retry_after);
+                    let effective_retry_after =
+                        retry_after.or_else(|| parse_retry_after_from_body(&err_msg));
+                    let delay = self.retry_delay(attempt, effective_retry_after);
                     eprintln!(
                         "[openai] rate-limited (HTTP {status} error payload, attempt {}/{}); retrying in {:?}...",
                         attempt + 1,
@@ -345,6 +351,27 @@ fn parse_retry_after(header_val: Option<&ureq::http::HeaderValue>) -> Option<Dur
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<u64>().ok())
         .map(|secs| Duration::from_secs(secs).min(MAX_RETRY_DELAY))
+}
+
+fn parse_retry_after_from_body(text: &str) -> Option<Duration> {
+    let mut search_from = 0;
+    while let Some(rel) = text[search_from..].find("retry_after_seconds") {
+        let after_key = &text[search_from + rel + "retry_after_seconds".len()..];
+        let trimmed = after_key.trim_start_matches(['\\', '"']).trim_start();
+        if let Some(after_colon) = trimmed.strip_prefix(':') {
+            let val = after_colon.trim_start().trim_start_matches(['\\', '"']);
+            let digits_len = val.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if digits_len > 0
+                && let Ok(secs) = val[..digits_len].parse::<u64>()
+            {
+                return Some(
+                    Duration::from_secs(secs).clamp(Duration::from_secs(1), MAX_RETRY_DELAY),
+                );
+            }
+        }
+        search_from += rel + "retry_after_seconds".len();
+    }
+    None
 }
 
 fn extract_error_message(err_val: &Value) -> (String, bool) {
@@ -1810,5 +1837,32 @@ mod tests {
         assert_eq!(partial, "partial");
         srv_mid.join().unwrap();
         assert_eq!(rec_mid.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn parse_retry_after_from_body_extracts_and_clamps_embedded_seconds() {
+        assert_eq!(
+            parse_retry_after_from_body(
+                r#"{"metadata":{"retry_after_seconds":5,"retry_after_seconds_raw":5}}"#
+            ),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(
+            parse_retry_after_from_body(r#"\"retry_after_seconds\" : \"12\""#),
+            Some(Duration::from_secs(12))
+        );
+        assert_eq!(
+            parse_retry_after_from_body(r#"{"retry_after_seconds": 0}"#),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(
+            parse_retry_after_from_body(r#"{"retry_after_seconds": 120}"#),
+            Some(MAX_RETRY_DELAY)
+        );
+        assert_eq!(
+            parse_retry_after_from_body(r#"{"retry_after_seconds_raw": 5}"#),
+            None
+        );
+        assert_eq!(parse_retry_after_from_body("overloaded"), None);
     }
 }
