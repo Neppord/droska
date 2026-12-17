@@ -1,6 +1,6 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use droska_protocol::{
     BashArgs, CreateWizardToolArgs, GrepArgs, ListDirArgs, ReadFileArgs, Role, ToolBackendKind,
@@ -9,6 +9,9 @@ use droska_protocol::{
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+use crate::create_wizard_tool::{
+    LoadedWizardTool, WIZARDS_DIR_NAME, load_wizard_tools_from_dir, resolve_wizards_root,
+};
 use crate::{bash, create_wizard_tool, grep, list_dir, read_file};
 
 /// Invocation request delivered to a configured [`WizardExecutor`] for SingleShotWizard or MultiShotWizard tools.
@@ -56,27 +59,175 @@ pub enum ToolImplementation {
     MultiShotWizard(WizardToolSpec),
 }
 
+#[derive(Clone)]
 struct RegisteredTool {
     descriptor: ToolDescriptor,
     implementation: ToolImplementation,
 }
 
+struct RegistryState {
+    tools: BTreeMap<String, RegisteredTool>,
+    dynamic_wizards: BTreeSet<String>,
+}
+
 /// Central catalog and policy-enforcing dispatcher for both Rust and Wizard-backed tools.
 pub struct ToolRegistry {
-    tools: BTreeMap<String, RegisteredTool>,
+    state: RwLock<RegistryState>,
     wizard: Option<Arc<dyn WizardExecutor>>,
+}
+
+fn is_allowed_descriptor(role: Role, desc: &ToolDescriptor) -> bool {
+    if role == Role::Human || (role == Role::Verifier && desc.name == "bash") {
+        return true;
+    }
+    if desc.is_write() {
+        return matches!(role, Role::WootWizard);
+    }
+    if desc.is_read_only() {
+        return matches!(role, Role::Requester | Role::Verifier);
+    }
+    false
+}
+
+fn resolve_allowed_tools_and_tags_in(
+    tools: &BTreeMap<String, RegisteredTool>,
+    allowed_tools: Vec<String>,
+) -> Result<(Vec<String>, Vec<ToolTag>), ToolError> {
+    let mut unique_allowed = Vec::with_capacity(allowed_tools.len());
+    let mut inherited_tags = Vec::new();
+    for raw in allowed_tools {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(ToolError {
+                code: ToolErrorCode::InvalidInput,
+                message: "allowed_tools entries must not be empty".to_owned(),
+            });
+        }
+        if !unique_allowed.iter().any(|existing: &String| existing == trimmed) {
+            let target = tools.get(trimmed).ok_or_else(|| ToolError {
+                code: ToolErrorCode::NotFound,
+                message: format!("unknown tool in allowed_tools: {trimmed}"),
+            })?;
+            for &tag in &target.descriptor.tags {
+                if !inherited_tags.contains(&tag) {
+                    inherited_tags.push(tag);
+                }
+            }
+            unique_allowed.push(trimmed.to_owned());
+        }
+    }
+    if unique_allowed.is_empty() {
+        return Err(ToolError {
+            code: ToolErrorCode::InvalidInput,
+            message: "wizard tool must specify at least one allowed tool".to_owned(),
+        });
+    }
+    Ok((unique_allowed, inherited_tags))
+}
+
+fn insert_registered_tool(
+    tools: &mut BTreeMap<String, RegisteredTool>,
+    name: String,
+    description: String,
+    parameters: serde_json::Value,
+    tags: Vec<ToolTag>,
+    allowed_tools: Vec<String>,
+    implementation: ToolImplementation,
+) -> Result<(), ToolError> {
+    let name = name.trim().to_owned();
+    if name.is_empty() {
+        return Err(ToolError {
+            code: ToolErrorCode::InvalidInput,
+            message: "tool name must not be empty".to_owned(),
+        });
+    }
+    if tools.contains_key(&name) {
+        return Err(ToolError {
+            code: ToolErrorCode::Conflict,
+            message: format!("duplicate tool registration: {name}"),
+        });
+    }
+    if tags.is_empty() {
+        return Err(ToolError {
+            code: ToolErrorCode::InvalidInput,
+            message: format!("tool '{name}' must specify at least one capability tag"),
+        });
+    }
+
+    let canonical_tags: Vec<ToolTag> = [ToolTag::Read, ToolTag::Write]
+        .into_iter()
+        .filter(|tag| tags.contains(tag))
+        .collect();
+
+    let backend = match &implementation {
+        ToolImplementation::Rust(_) => ToolBackendKind::Rust,
+        ToolImplementation::SingleShotWizard(_) => ToolBackendKind::SingleShotWizard,
+        ToolImplementation::MultiShotWizard(_) => ToolBackendKind::MultiShotWizard,
+    };
+    let requires_sim_ticket = canonical_tags.contains(&ToolTag::Write);
+
+    let descriptor = ToolDescriptor {
+        name: name.clone(),
+        description,
+        parameters,
+        tags: canonical_tags,
+        backend,
+        allowed_tools,
+        requires_sim_ticket,
+    };
+
+    tools.insert(
+        name,
+        RegisteredTool {
+            descriptor,
+            implementation,
+        },
+    );
+    Ok(())
+}
+
+fn register_wizard_in_map(
+    tools: &mut BTreeMap<String, RegisteredTool>,
+    kind: ToolBackendKind,
+    name: String,
+    description: String,
+    parameters: serde_json::Value,
+    allowed_tools: Vec<String>,
+    instructions: String,
+) -> Result<(), ToolError> {
+    let (unique_allowed, inherited_tags) = resolve_allowed_tools_and_tags_in(tools, allowed_tools)?;
+    let spec = WizardToolSpec { instructions };
+    let implementation = match kind {
+        ToolBackendKind::SingleShotWizard => ToolImplementation::SingleShotWizard(spec),
+        ToolBackendKind::MultiShotWizard => ToolImplementation::MultiShotWizard(spec),
+        ToolBackendKind::Rust => {
+            unreachable!("register_wizard_in_map only supports SingleShotWizard and MultiShotWizard")
+        }
+    };
+    insert_registered_tool(
+        tools,
+        name,
+        description,
+        parameters,
+        inherited_tags,
+        unique_allowed,
+        implementation,
+    )
 }
 
 impl ToolRegistry {
     /// Create an empty registry with an optional [`WizardExecutor`].
     pub fn new(wizard: Option<Arc<dyn WizardExecutor>>) -> Self {
         Self {
-            tools: BTreeMap::new(),
+            state: RwLock::new(RegistryState {
+                tools: BTreeMap::new(),
+                dynamic_wizards: BTreeSet::new(),
+            }),
             wizard,
         }
     }
 
-    /// Create a registry pre-populated with all built-in Rust tools.
+    /// Create a registry pre-populated with fixed built-in Rust and Wizard tools (isolated from `.wizards/`).
     pub fn with_builtin_tools(wizard: Option<Arc<dyn WizardExecutor>>) -> Self {
         let mut reg = Self::new(wizard);
         reg.register_builtins()
@@ -84,72 +235,14 @@ impl ToolRegistry {
         reg
     }
 
-    fn resolve_allowed_tools_and_tags(
-        &self,
-        allowed_tools: Vec<String>,
-    ) -> Result<(Vec<String>, Vec<ToolTag>), ToolError> {
-        let mut unique_allowed = Vec::with_capacity(allowed_tools.len());
-        let mut inherited_tags = Vec::new();
-        for raw in allowed_tools {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                return Err(ToolError {
-                    code: ToolErrorCode::InvalidInput,
-                    message: "allowed_tools entries must not be empty".to_owned(),
-                });
-            }
-            if !unique_allowed.iter().any(|existing: &String| existing == trimmed) {
-                let target = self.tools.get(trimmed).ok_or_else(|| ToolError {
-                    code: ToolErrorCode::NotFound,
-                    message: format!("unknown tool in allowed_tools: {trimmed}"),
-                })?;
-                for &tag in &target.descriptor.tags {
-                    if !inherited_tags.contains(&tag) {
-                        inherited_tags.push(tag);
-                    }
-                }
-                unique_allowed.push(trimmed.to_owned());
-            }
-        }
-        if unique_allowed.is_empty() {
-            return Err(ToolError {
-                code: ToolErrorCode::InvalidInput,
-                message: "wizard tool must specify at least one allowed tool".to_owned(),
-            });
-        }
-        Ok((unique_allowed, inherited_tags))
-    }
-
-    fn register_wizard_with_kind(
-        &mut self,
-        kind: ToolBackendKind,
-        name: impl Into<String>,
-        description: impl Into<String>,
-        parameters: serde_json::Value,
-        allowed_tools: Vec<String>,
-        instructions: impl Into<String>,
-    ) -> Result<(), ToolError> {
-        let (unique_allowed, inherited_tags) = self.resolve_allowed_tools_and_tags(allowed_tools)?;
-        let spec = WizardToolSpec {
-            instructions: instructions.into(),
-        };
-        let implementation = match kind {
-            ToolBackendKind::SingleShotWizard => ToolImplementation::SingleShotWizard(spec),
-            ToolBackendKind::MultiShotWizard => ToolImplementation::MultiShotWizard(spec),
-            ToolBackendKind::Rust => {
-                unreachable!(
-                    "register_wizard_with_kind only supports SingleShotWizard and MultiShotWizard"
-                )
-            }
-        };
-        self.register(
-            name.into(),
-            description.into(),
-            parameters,
-            inherited_tags,
-            unique_allowed,
-            implementation,
-        )
+    /// Create a built-in registry and load repository `.wizards/*.md` tool definitions from `root`.
+    pub fn with_builtin_tools_for_repo(
+        root: &Path,
+        wizard: Option<Arc<dyn WizardExecutor>>,
+    ) -> Result<Self, ToolError> {
+        let reg = Self::with_builtin_tools(wizard);
+        reg.reload_wizards(root)?;
+        Ok(reg)
     }
 
     /// Register a single-shot Wizard-backed tool under `name`, inheriting capability tags from `allowed_tools`.
@@ -161,13 +254,15 @@ impl ToolRegistry {
         allowed_tools: Vec<String>,
         instructions: impl Into<String>,
     ) -> Result<(), ToolError> {
-        self.register_wizard_with_kind(
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        register_wizard_in_map(
+            &mut guard.tools,
             ToolBackendKind::SingleShotWizard,
-            name,
-            description,
+            name.into(),
+            description.into(),
             parameters,
             allowed_tools,
-            instructions,
+            instructions.into(),
         )
     }
 
@@ -180,13 +275,15 @@ impl ToolRegistry {
         allowed_tools: Vec<String>,
         instructions: impl Into<String>,
     ) -> Result<(), ToolError> {
-        self.register_wizard_with_kind(
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        register_wizard_in_map(
+            &mut guard.tools,
             ToolBackendKind::MultiShotWizard,
-            name,
-            description,
+            name.into(),
+            description.into(),
             parameters,
             allowed_tools,
-            instructions,
+            instructions.into(),
         )
     }
 
@@ -198,7 +295,9 @@ impl ToolRegistry {
         tags: Vec<ToolTag>,
         handler: RustToolHandler,
     ) -> Result<(), ToolError> {
-        self.register(
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        insert_registered_tool(
+            &mut guard.tools,
             name.into(),
             description.into(),
             parameters,
@@ -208,93 +307,119 @@ impl ToolRegistry {
         )
     }
 
-    fn register(
-        &mut self,
-        name: String,
-        description: String,
-        parameters: serde_json::Value,
-        tags: Vec<ToolTag>,
-        allowed_tools: Vec<String>,
-        implementation: ToolImplementation,
-    ) -> Result<(), ToolError> {
-        let name = name.trim().to_owned();
-        if name.is_empty() {
-            return Err(ToolError {
-                code: ToolErrorCode::InvalidInput,
-                message: "tool name must not be empty".to_owned(),
-            });
-        }
-        if self.tools.contains_key(&name) {
-            return Err(ToolError {
-                code: ToolErrorCode::Conflict,
-                message: format!("duplicate tool registration: {name}"),
-            });
-        }
-        if tags.is_empty() {
-            return Err(ToolError {
-                code: ToolErrorCode::InvalidInput,
-                message: format!("tool '{name}' must specify at least one capability tag"),
-            });
-        }
+    /// Atomically reload `.wizards/*.md` definitions under `root`, replacing previously reloaded wizard tools.
+    pub fn reload_wizards(&self, root: &Path) -> Result<usize, ToolError> {
+        let wizards_dir = resolve_wizards_root(root).join(WIZARDS_DIR_NAME);
+        let loaded = load_wizard_tools_from_dir(&wizards_dir)?;
+        let loaded_count = loaded.len();
 
-        let canonical_tags: Vec<ToolTag> = [ToolTag::Read, ToolTag::Write]
-            .into_iter()
-            .filter(|tag| tags.contains(tag))
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let mut next_tools: BTreeMap<String, RegisteredTool> = guard
+            .tools
+            .iter()
+            .filter(|(name, _)| !guard.dynamic_wizards.contains(*name))
+            .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
 
-        let backend = match &implementation {
-            ToolImplementation::Rust(_) => ToolBackendKind::Rust,
-            ToolImplementation::SingleShotWizard(_) => ToolBackendKind::SingleShotWizard,
-            ToolImplementation::MultiShotWizard(_) => ToolBackendKind::MultiShotWizard,
-        };
-        let requires_sim_ticket = canonical_tags.contains(&ToolTag::Write);
+        for wizard in &loaded {
+            if next_tools.contains_key(&wizard.name) {
+                return Err(ToolError {
+                    code: ToolErrorCode::Conflict,
+                    message: format!(
+                        "dynamic wizard tool '{}' conflicts with existing built-in tool",
+                        wizard.name
+                    ),
+                });
+            }
+        }
 
-        let descriptor = ToolDescriptor {
-            name: name.clone(),
-            description,
-            parameters,
-            tags: canonical_tags,
-            backend,
-            allowed_tools,
-            requires_sim_ticket,
-        };
+        let mut next_dynamic = BTreeSet::new();
+        let mut pending: Vec<LoadedWizardTool> = loaded;
+        while !pending.is_empty() {
+            let mut remaining = Vec::new();
+            let mut progressed = false;
 
-        self.tools.insert(
-            name,
-            RegisteredTool {
-                descriptor,
-                implementation,
-            },
-        );
-        Ok(())
+            for wizard in pending {
+                if wizard
+                    .allowed_tools
+                    .iter()
+                    .all(|tool| next_tools.contains_key(tool))
+                {
+                    let name = wizard.name;
+                    register_wizard_in_map(
+                        &mut next_tools,
+                        wizard.backend,
+                        name.clone(),
+                        wizard.description,
+                        wizard.parameters,
+                        wizard.allowed_tools,
+                        wizard.instructions,
+                    )?;
+                    next_dynamic.insert(name);
+                    progressed = true;
+                } else {
+                    remaining.push(wizard);
+                }
+            }
+
+            if !progressed {
+                let first = &remaining[0];
+                let missing = first
+                    .allowed_tools
+                    .iter()
+                    .find(|tool| !next_tools.contains_key(*tool))
+                    .map(String::as_str)
+                    .unwrap_or("unknown");
+                return Err(ToolError {
+                    code: ToolErrorCode::NotFound,
+                    message: format!(
+                        "unknown tool '{}' in allowed_tools for wizard '{}'",
+                        missing, first.name
+                    ),
+                });
+            }
+
+            pending = remaining;
+        }
+
+        guard.tools = next_tools;
+        guard.dynamic_wizards = next_dynamic;
+        Ok(loaded_count)
     }
 
-    pub fn wizard_spec(&self, name: &str) -> Option<&WizardToolSpec> {
-        self.tools.get(name).and_then(|t| match &t.implementation {
+    pub fn wizard_spec(&self, name: &str) -> Option<WizardToolSpec> {
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+        guard.tools.get(name).and_then(|t| match &t.implementation {
             ToolImplementation::SingleShotWizard(spec)
-            | ToolImplementation::MultiShotWizard(spec) => Some(spec),
+            | ToolImplementation::MultiShotWizard(spec) => Some(spec.clone()),
             ToolImplementation::Rust(_) => None,
         })
     }
 
-    pub fn descriptor(&self, name: &str) -> Option<&ToolDescriptor> {
-        self.tools.get(name).map(|t| &t.descriptor)
+    pub fn descriptor(&self, name: &str) -> Option<ToolDescriptor> {
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+        guard.tools.get(name).map(|t| t.descriptor.clone())
     }
 
     pub fn descriptors(&self) -> Vec<ToolDescriptor> {
-        self.tools.values().map(|t| t.descriptor.clone()).collect()
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+        guard.tools.values().map(|t| t.descriptor.clone()).collect()
     }
 
     pub fn descriptors_for_role(&self, role: Role) -> Vec<ToolDescriptor> {
-        self.tools
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .tools
             .values()
-            .filter(|t| self.is_allowed(role, &t.descriptor.name))
+            .filter(|t| is_allowed_descriptor(role, &t.descriptor))
             .map(|t| t.descriptor.clone())
             .collect()
     }
 
     pub fn read_only_descriptors(&self) -> Vec<ToolDescriptor> {
-        self.tools
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .tools
             .values()
             .filter(|t| t.descriptor.is_read_only())
             .map(|t| t.descriptor.clone())
@@ -303,20 +428,11 @@ impl ToolRegistry {
 
     /// Enforce tag-driven capability gating for `role` and `tool_name`.
     pub fn is_allowed(&self, role: Role, tool_name: &str) -> bool {
-        let Some(registered) = self.tools.get(tool_name) else {
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let Some(registered) = guard.tools.get(tool_name) else {
             return false;
         };
-        if role == Role::Human || (role == Role::Verifier && tool_name == "bash") {
-            return true;
-        }
-        let desc = &registered.descriptor;
-        if desc.is_write() {
-            return matches!(role, Role::WootWizard);
-        }
-        if desc.is_read_only() {
-            return matches!(role, Role::Requester | Role::Verifier);
-        }
-        false
+        is_allowed_descriptor(role, &registered.descriptor)
     }
 
     /// Invoke a registered tool by name using a JSON argument payload.
@@ -337,12 +453,19 @@ impl ToolRegistry {
         args: serde_json::Value,
         cwd: Option<&Path>,
     ) -> Result<serde_json::Value, ToolError> {
-        let registered = self.tools.get(tool_name).ok_or_else(|| ToolError {
-            code: ToolErrorCode::NotFound,
-            message: format!("unknown tool: {tool_name}"),
-        })?;
+        let registered = {
+            let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+            guard
+                .tools
+                .get(tool_name)
+                .cloned()
+                .ok_or_else(|| ToolError {
+                    code: ToolErrorCode::NotFound,
+                    message: format!("unknown tool: {tool_name}"),
+                })?
+        };
 
-        if !self.is_allowed(role, tool_name) {
+        if !is_allowed_descriptor(role, &registered.descriptor) {
             let message = if registered.descriptor.is_write() {
                 format!(
                     "role {role:?} is not permitted to invoke write tool '{tool_name}' (requires write mode / SIM ticket)"
@@ -393,30 +516,33 @@ impl ToolRegistry {
         args: serde_json::Value,
         cwd: Option<&Path>,
     ) -> Result<serde_json::Value, ToolError> {
-        let parent = self.tools.get(parent_tool_name).ok_or_else(|| ToolError {
-            code: ToolErrorCode::NotFound,
-            message: format!("unknown tool: {parent_tool_name}"),
-        })?;
-        if subtool_name == parent_tool_name {
-            return Err(ToolError {
-                code: ToolErrorCode::PermissionDenied,
-                message: format!(
-                    "tool '{parent_tool_name}' cannot recursively invoke itself"
-                ),
-            });
-        }
-        if !parent
-            .descriptor
-            .allowed_tools
-            .iter()
-            .any(|t| t == subtool_name)
         {
-            return Err(ToolError {
-                code: ToolErrorCode::PermissionDenied,
-                message: format!(
-                    "tool '{subtool_name}' is not in allowed_tools for '{parent_tool_name}'"
-                ),
-            });
+            let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+            let parent = guard.tools.get(parent_tool_name).ok_or_else(|| ToolError {
+                code: ToolErrorCode::NotFound,
+                message: format!("unknown tool: {parent_tool_name}"),
+            })?;
+            if subtool_name == parent_tool_name {
+                return Err(ToolError {
+                    code: ToolErrorCode::PermissionDenied,
+                    message: format!(
+                        "tool '{parent_tool_name}' cannot recursively invoke itself"
+                    ),
+                });
+            }
+            if !parent
+                .descriptor
+                .allowed_tools
+                .iter()
+                .any(|t| t == subtool_name)
+            {
+                return Err(ToolError {
+                    code: ToolErrorCode::PermissionDenied,
+                    message: format!(
+                        "tool '{subtool_name}' is not in allowed_tools for '{parent_tool_name}'"
+                    ),
+                });
+            }
         }
         self.invoke_json_in(Role::Human, subtool_name, args, cwd)
     }
@@ -595,7 +721,7 @@ impl ToolRegistry {
 
         self.register_rust(
             "create_single_shot_wizard_tool",
-            "Create a new single-shot Wizard tool (executes strictly one command) as compiled Rust source under crates/droska-tools/src/wizards/.",
+            "Create a new single-shot Wizard tool (executes strictly one command) as Markdown with YAML frontmatter under .wizards/<name>.md and immediately reload the tool registry (no compilation).",
             creator_schema("Existing registered tools (e.g. [\"bash\"]) that the single-shot Wizard is allowed to invoke."),
             vec![ToolTag::Read, ToolTag::Write],
             typed_ctx_handler(|ctx, args: CreateWizardToolArgs| {
@@ -605,15 +731,13 @@ impl ToolRegistry {
 
         self.register_rust(
             "create_multi_shot_wizard_tool",
-            "Create a new multi-shot Wizard tool (allowed to inspect state and run multiple commands using only its declared allowed_tools) as compiled Rust source under crates/droska-tools/src/wizards/.",
+            "Create a new multi-shot Wizard tool (allowed to inspect state and run multiple commands using only its declared allowed_tools) as Markdown with YAML frontmatter under .wizards/<name>.md and immediately reload the tool registry (no compilation).",
             creator_schema("Existing registered tools (e.g. [\"list_dir\", \"read_file\", \"grep\", \"recursive_grep\", \"bash\"]) that the multi-shot Wizard is allowed to invoke."),
             vec![ToolTag::Read, ToolTag::Write],
             typed_ctx_handler(|ctx, args: CreateWizardToolArgs| {
                 create_wizard_tool::create_multi_shot_wizard_tool(ctx, &args)
             }),
         )?;
-
-        crate::wizards::register_all(self)?;
 
         Ok(())
     }
@@ -1124,6 +1248,74 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(self_denied.code, ToolErrorCode::PermissionDenied);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reload_wizards_loads_dependency_ordered_markdown_tools_and_preserves_state_on_error() {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "droska-reload-wizards-{}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let wizards_dir = dir.join(".wizards");
+        std::fs::create_dir_all(&wizards_dir).unwrap();
+
+        // Alphabetically earlier multi-shot wizard referencing a read-only single-shot wizard.
+        std::fs::write(
+            wizards_dir.join("aaa_outer_multi.md"),
+            "---\nname: aaa_outer_multi\nbackend: multi_shot_wizard\ndescription: Uses zzz_inner_ro.\nallowed_tools:\n  - zzz_inner_ro\nparameters:\n  type: object\n---\n\nInvoke zzz_inner_ro.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            wizards_dir.join("zzz_inner_ro.md"),
+            "---\nname: zzz_inner_ro\nbackend: single_shot_wizard\ndescription: Read-only helper.\nallowed_tools:\n  - grep\nparameters:\n  type: object\n---\n\nGrep repository.\n",
+        )
+        .unwrap();
+
+        let wizard = Arc::new(CountingWizard {
+            calls: AtomicUsize::new(0),
+        });
+        let reg = ToolRegistry::with_builtin_tools_for_repo(&dir, Some(wizard)).unwrap();
+
+        let outer = reg.descriptor("aaa_outer_multi").unwrap();
+        let inner = reg.descriptor("zzz_inner_ro").unwrap();
+        assert_eq!(outer.backend, ToolBackendKind::MultiShotWizard);
+        assert!(outer.is_read_only());
+        assert_eq!(inner.backend, ToolBackendKind::SingleShotWizard);
+        assert!(inner.is_read_only());
+        assert_eq!(
+            reg.invoke_json_in(Role::Requester, "aaa_outer_multi", serde_json::json!({}), Some(&dir))
+                .unwrap()["tool"],
+            "aaa_outer_multi"
+        );
+
+        // Removing zzz_inner_ro while aaa_outer_multi still references it fails atomically without dropping previous tools.
+        std::fs::remove_file(wizards_dir.join("zzz_inner_ro.md")).unwrap();
+        let missing_dep = reg.reload_wizards(&dir).unwrap_err();
+        assert_eq!(missing_dep.code, ToolErrorCode::NotFound);
+        assert!(reg.descriptor("aaa_outer_multi").is_some());
+        assert!(reg.descriptor("zzz_inner_ro").is_some());
+
+        // Built-in conflict also rolls back without altering current dynamic tools.
+        std::fs::write(
+            wizards_dir.join("bash.md"),
+            "---\nname: bash\nbackend: single_shot_wizard\ndescription: Conflict.\nallowed_tools:\n  - grep\nparameters:\n  type: object\n---\n\nNope.\n",
+        )
+        .unwrap();
+        let conflict = reg.reload_wizards(&dir).unwrap_err();
+        assert_eq!(conflict.code, ToolErrorCode::Conflict);
+        assert!(reg.descriptor("aaa_outer_multi").is_some());
+
+        // Removing all wizard files cleanly unloads previously reloaded tools.
+        std::fs::remove_file(wizards_dir.join("bash.md")).unwrap();
+        std::fs::remove_file(wizards_dir.join("aaa_outer_multi.md")).unwrap();
+        assert_eq!(reg.reload_wizards(&dir).unwrap(), 0);
+        assert!(reg.descriptor("aaa_outer_multi").is_none());
+        assert!(reg.descriptor("zzz_inner_ro").is_none());
+        assert!(reg.descriptor("touch_file").is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

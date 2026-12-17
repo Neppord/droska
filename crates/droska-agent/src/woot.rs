@@ -929,7 +929,7 @@ fn handle_open(
         );
     };
 
-    let registry = ToolRegistry::with_builtin_tools(None);
+    let registry = ToolRegistry::with_builtin_tools_for_repo(repo_root, None)?;
     let desc = registry.descriptor(&sim_tc.tool).ok_or_else(|| {
         AgentError::Tool(ToolError {
             code: ToolErrorCode::NotFound,
@@ -961,7 +961,7 @@ fn handle_open(
                 }));
             }
             let req = WizardToolRequest {
-                descriptor: desc,
+                descriptor: &desc,
                 instructions: &spec.instructions,
                 args: &sim_tc.args,
                 role: Role::WootWizard,
@@ -1069,11 +1069,12 @@ pub fn run_woot(
     match ticket.status {
         SimStatus::RevertRequested => handle_revert(&repo_root, &root_str, &ticket),
         SimStatus::Open => {
-            let tool_backend = ticket.tool_call.as_ref().and_then(|tc| {
-                ToolRegistry::with_builtin_tools(None)
+            let tool_backend = match &ticket.tool_call {
+                Some(tc) => ToolRegistry::with_builtin_tools_for_repo(&repo_root, None)?
                     .descriptor(&tc.tool)
-                    .map(|d| d.backend)
-            });
+                    .map(|d| d.backend),
+                None => None,
+            };
             if tool_backend == Some(ToolBackendKind::MultiShotWizard) {
                 let exec: Arc<dyn WizardExecutor> = match &cfg.openai {
                     Some(oa_cfg) => Arc::new(OpenAiWizardExecutor::new(
@@ -1090,7 +1091,7 @@ pub fn run_woot(
                         cfg.temperature,
                     )),
                 };
-                let reg = ToolRegistry::with_builtin_tools(Some(exec));
+                let reg = ToolRegistry::with_builtin_tools_for_repo(&repo_root, Some(exec))?;
                 let (updated, diff_stat) =
                     execute_sim_tool_call_with_stat(&reg, &repo_root, &ticket)?;
                 let tc = ticket

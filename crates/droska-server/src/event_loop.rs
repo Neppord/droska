@@ -105,7 +105,19 @@ impl SimEventLoop {
     /// Update the watched repository root (if inside git), clear any retry gate for `mutated_ticket_id`, and wake the loop.
     pub fn notify_repo(&self, root: &Path, mutated_ticket_id: Option<&str>) {
         if let Ok(repo_root) = sim::resolve_git_root(root) {
-            *self.watched_root.lock().unwrap_or_else(|e| e.into_inner()) = repo_root;
+            let switched = {
+                let mut watched = self.watched_root.lock().unwrap_or_else(|e| e.into_inner());
+                let changed = *watched != repo_root;
+                *watched = repo_root.clone();
+                changed
+            };
+            if switched && let Err(err) = self.registry.reload_wizards(&repo_root) {
+                eprintln!(
+                    "[sim-loop] failed reloading wizards for {}: {}",
+                    repo_root.display(),
+                    err.message
+                );
+            }
         }
         if let Some(id) = mutated_ticket_id {
             self.failed_keys
@@ -326,6 +338,14 @@ impl SimEventLoop {
 
             return match result {
                 Ok(()) => {
+                    if matches!(phase, SimWorkPhase::Reviewing | SimWorkPhase::Reverting)
+                        && let Err(err) = self.registry.reload_wizards(&repo_root)
+                    {
+                        eprintln!(
+                            "[sim-loop] failed reloading wizards after {phase:?}: {}",
+                            err.message
+                        );
+                    }
                     self.executions
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())

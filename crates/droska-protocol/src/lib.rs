@@ -295,7 +295,6 @@ pub struct CreateWizardToolArgs {
 pub struct CreateWizardToolOutput {
     pub name: String,
     pub tool_file: String,
-    pub mod_file: String,
 }
 
 /// Initial filesystem context returned by `GET /api/context`.
@@ -1253,8 +1252,7 @@ mod tests {
             result: ToolResult::Ok {
                 output: ToolOutput::CreateSingleShotWizardTool(CreateWizardToolOutput {
                     name: "rename_file".to_owned(),
-                    tool_file: "/repo/crates/droska-tools/src/wizards/rename_file.rs".to_owned(),
-                    mod_file: "/repo/crates/droska-tools/src/wizards/mod.rs".to_owned(),
+                    tool_file: "/repo/.wizards/rename_file.md".to_owned(),
                 }),
             },
         };
@@ -1314,9 +1312,7 @@ mod tests {
             result: ToolResult::Ok {
                 output: ToolOutput::CreateMultiShotWizardTool(CreateWizardToolOutput {
                     name: "add_cli_option".to_owned(),
-                    tool_file: "/repo/crates/droska-tools/src/wizards/add_cli_option.rs"
-                        .to_owned(),
-                    mod_file: "/repo/crates/droska-tools/src/wizards/mod.rs".to_owned(),
+                    tool_file: "/repo/.wizards/add_cli_option.md".to_owned(),
                 }),
             },
         };

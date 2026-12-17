@@ -1,20 +1,43 @@
-use std::fmt::Write as _;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use droska_protocol::{
     CreateWizardToolArgs, CreateWizardToolOutput, ToolBackendKind, ToolError, ToolErrorCode,
 };
+use serde::{Deserialize, Serialize};
 
-use crate::{RustToolContext, ToolRegistry};
+use crate::{RustToolContext, ToolRegistry, map_io_error};
 
-const RESERVED_KEYWORDS: &[&str] = &[
-    "abstract", "as", "async", "await", "become", "box", "break", "const", "continue", "crate",
-    "do", "dyn", "else", "enum", "extern", "false", "final", "fn", "for", "gen", "if", "impl",
-    "in", "let", "lib", "loop", "macro", "match", "mod", "move", "mut", "override", "priv", "pub",
-    "ref", "return", "self", "static", "struct", "super", "trait", "true", "try", "type",
-    "typeof", "unsafe", "unsized", "use", "virtual", "where", "while", "yield",
-];
+/// Repository directory storing Markdown + YAML frontmatter Wizard tool definitions.
+pub const WIZARDS_DIR_NAME: &str = ".wizards";
+
+/// Parsed Wizard tool definition loaded from `<repo_root>/.wizards/<name>.md`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LoadedWizardTool {
+    pub name: String,
+    pub backend: ToolBackendKind,
+    pub description: String,
+    pub allowed_tools: Vec<String>,
+    pub parameters: serde_json::Value,
+    pub instructions: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WizardFrontmatter {
+    name: String,
+    backend: ToolBackendKind,
+    description: String,
+    allowed_tools: Vec<String>,
+    parameters: serde_json::Value,
+}
+
+/// Validated, trimmed arguments ready to persist a `.wizards/<name>.md` tool definition.
+pub struct ValidatedWizardToolArgs {
+    pub name: String,
+    pub description: String,
+    pub instructions: String,
+    pub allowed_tools: Vec<String>,
+}
 
 fn invalid_input(message: impl Into<String>) -> ToolError {
     ToolError {
@@ -23,7 +46,18 @@ fn invalid_input(message: impl Into<String>) -> ToolError {
     }
 }
 
-fn validate_tool_name(raw_name: &str, registry: &ToolRegistry) -> Result<String, ToolError> {
+fn invalid_data(file_path: &Path, message: impl std::fmt::Display) -> ToolError {
+    ToolError {
+        code: ToolErrorCode::InvalidData,
+        message: format!("{}: {message}", file_path.display()),
+    }
+}
+
+pub(crate) fn resolve_wizards_root(root: &Path) -> PathBuf {
+    crate::sim::resolve_git_root(root).unwrap_or_else(|_| root.to_path_buf())
+}
+
+fn validate_wizard_name_syntax(raw_name: &str) -> Result<String, ToolError> {
     let name = raw_name.trim();
     let bytes = name.as_bytes();
     if bytes.is_empty()
@@ -35,17 +69,6 @@ fn validate_tool_name(raw_name: &str, registry: &ToolRegistry) -> Result<String,
         return Err(invalid_input(format!(
             "tool name '{name}' must be a non-empty ASCII snake_case identifier (starting with a-z)"
         )));
-    }
-    if RESERVED_KEYWORDS.contains(&name) {
-        return Err(invalid_input(format!(
-            "tool name '{name}' is a reserved Rust keyword or module name"
-        )));
-    }
-    if registry.descriptor(name).is_some() {
-        return Err(ToolError {
-            code: ToolErrorCode::Conflict,
-            message: format!("tool already registered: {name}"),
-        });
     }
     Ok(name.to_owned())
 }
@@ -102,10 +125,7 @@ fn validate_parameters_schema(parameters: &serde_json::Value) -> Result<(), Tool
     Ok(())
 }
 
-fn validate_allowed_tools(
-    raw_allowed: &[String],
-    registry: &ToolRegistry,
-) -> Result<Vec<String>, ToolError> {
+fn dedup_allowed_tools(raw_allowed: &[String]) -> Result<Vec<String>, ToolError> {
     let mut unique = Vec::with_capacity(raw_allowed.len());
     for raw in raw_allowed {
         let trimmed = raw.trim();
@@ -113,12 +133,6 @@ fn validate_allowed_tools(
             return Err(invalid_input("allowed_tools entries must not be empty"));
         }
         if !unique.iter().any(|existing: &String| existing == trimmed) {
-            if registry.descriptor(trimmed).is_none() {
-                return Err(ToolError {
-                    code: ToolErrorCode::NotFound,
-                    message: format!("unknown tool in allowed_tools: {trimmed}"),
-                });
-            }
             unique.push(trimmed.to_owned());
         }
     }
@@ -130,173 +144,20 @@ fn validate_allowed_tools(
     Ok(unique)
 }
 
-fn write_json_macro_expr(out: &mut String, value: &serde_json::Value, indent: usize) {
-    match value {
-        serde_json::Value::Null => out.push_str("null"),
-        serde_json::Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        serde_json::Value::Number(n) => {
-            let _ = write!(out, "{n}");
-        }
-        serde_json::Value::String(s) => {
-            let _ = write!(out, "{s:?}");
-        }
-        serde_json::Value::Array(items) => {
-            if items.is_empty() {
-                out.push_str("[]");
-                return;
-            }
-            out.push_str("[\n");
-            let child_indent = indent + 4;
-            for (idx, item) in items.iter().enumerate() {
-                for _ in 0..child_indent {
-                    out.push(' ');
-                }
-                write_json_macro_expr(out, item, child_indent);
-                if idx + 1 < items.len() {
-                    out.push(',');
-                }
-                out.push('\n');
-            }
-            for _ in 0..indent {
-                out.push(' ');
-            }
-            out.push(']');
-        }
-        serde_json::Value::Object(map) => {
-            if map.is_empty() {
-                out.push_str("{}");
-                return;
-            }
-            out.push_str("{\n");
-            let child_indent = indent + 4;
-            let len = map.len();
-            for (idx, (key, val)) in map.iter().enumerate() {
-                for _ in 0..child_indent {
-                    out.push(' ');
-                }
-                let _ = write!(out, "{key:?}: ");
-                write_json_macro_expr(out, val, child_indent);
-                if idx + 1 < len {
-                    out.push(',');
-                }
-                out.push('\n');
-            }
-            for _ in 0..indent {
-                out.push(' ');
-            }
-            out.push('}');
+fn validate_allowed_tools(
+    raw_allowed: &[String],
+    registry: &ToolRegistry,
+) -> Result<Vec<String>, ToolError> {
+    let unique = dedup_allowed_tools(raw_allowed)?;
+    for tool in &unique {
+        if registry.descriptor(tool).is_none() {
+            return Err(ToolError {
+                code: ToolErrorCode::NotFound,
+                message: format!("unknown tool in allowed_tools: {tool}"),
+            });
         }
     }
-}
-
-fn format_json_macro_expr(value: &serde_json::Value, indent: usize) -> String {
-    let mut out = String::new();
-    write_json_macro_expr(&mut out, value, indent);
-    out
-}
-
-fn render_wizard_tool_source(
-    backend: ToolBackendKind,
-    name: &str,
-    description: &str,
-    parameters: &serde_json::Value,
-    allowed_tools: &[String],
-    instructions: &str,
-) -> String {
-    let register_fn = match backend {
-        ToolBackendKind::SingleShotWizard => "register_single_shot_wizard",
-        ToolBackendKind::MultiShotWizard => "register_multi_shot_wizard",
-        ToolBackendKind::Rust => {
-            unreachable!(
-                "render_wizard_tool_source only renders SingleShotWizard or MultiShotWizard tools"
-            )
-        }
-    };
-    let schema_expr = format_json_macro_expr(parameters, 8);
-    let allowed_expr: String = allowed_tools
-        .iter()
-        .map(|tool| format!("{tool:?}.to_owned()"))
-        .collect::<Vec<_>>()
-        .join(", ");
-
-    format!(
-        "use droska_protocol::ToolError;\n\n\
-         use crate::ToolRegistry;\n\n\
-         pub fn register(registry: &mut ToolRegistry) -> Result<(), ToolError> {{\n\
-         \x20   registry.{register_fn}(\n\
-         \x20       {name:?},\n\
-         \x20       {description:?},\n\
-         \x20       serde_json::json!({schema_expr}),\n\
-         \x20       vec![{allowed_expr}],\n\
-         \x20       {instructions:?},\n\
-         \x20   )\n\
-         }}\n"
-    )
-}
-
-fn render_wizards_mod(modules: &[String]) -> String {
-    if modules.is_empty() {
-        return "use droska_protocol::ToolError;\n\n\
-                use crate::ToolRegistry;\n\n\
-                /// Register all generated Wizard-backed tools compiled into `droska-tools`.\n\
-                pub fn register_all(_registry: &mut ToolRegistry) -> Result<(), ToolError> {\n\
-                \x20   Ok(())\n\
-                }\n"
-            .to_owned();
-    }
-
-    let mut out = String::new();
-    for module in modules {
-        let _ = writeln!(out, "mod {module};");
-    }
-    out.push('\n');
-    out.push_str(
-        "use droska_protocol::ToolError;\n\n\
-         use crate::ToolRegistry;\n\n\
-         /// Register all generated Wizard-backed tools compiled into `droska-tools`.\n\
-         pub fn register_all(registry: &mut ToolRegistry) -> Result<(), ToolError> {\n",
-    );
-    for module in modules {
-        let _ = writeln!(out, "    {module}::register(registry)?;");
-    }
-    out.push_str("    Ok(())\n}\n");
-    out
-}
-
-fn collect_wizard_modules(wizards_dir: &Path) -> Result<Vec<String>, ToolError> {
-    let entries =
-        fs::read_dir(wizards_dir).map_err(|err| crate::map_io_error(err, wizards_dir))?;
-    let mut modules = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|err| crate::map_io_error(err, wizards_dir))?;
-        let path = entry.path();
-        let file_type = entry
-            .file_type()
-            .map_err(|err| crate::map_io_error(err, &path))?;
-        if !file_type.is_file() {
-            continue;
-        }
-        if path.extension().and_then(|ext| ext.to_str()) != Some("rs") {
-            continue;
-        }
-        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if stem == "mod" {
-            continue;
-        }
-        modules.push(stem.to_owned());
-    }
-    modules.sort();
-    Ok(modules)
-}
-
-/// Validated, trimmed arguments ready to generate a compiled Wizard-backed tool module.
-pub struct ValidatedWizardToolArgs {
-    pub name: String,
-    pub description: String,
-    pub instructions: String,
-    pub allowed_tools: Vec<String>,
+    Ok(unique)
 }
 
 /// Validate the registry- and schema-level arguments for creating a Wizard-backed tool.
@@ -304,7 +165,13 @@ pub fn validate_create_wizard_tool_args(
     registry: &ToolRegistry,
     args: &CreateWizardToolArgs,
 ) -> Result<ValidatedWizardToolArgs, ToolError> {
-    let name = validate_tool_name(&args.name, registry)?;
+    let name = validate_wizard_name_syntax(&args.name)?;
+    if registry.descriptor(&name).is_some() {
+        return Err(ToolError {
+            code: ToolErrorCode::Conflict,
+            message: format!("tool already registered: {name}"),
+        });
+    }
 
     let description = args.description.trim();
     if description.is_empty() {
@@ -327,6 +194,155 @@ pub fn validate_create_wizard_tool_args(
     })
 }
 
+fn render_wizard_markdown(wizard: &LoadedWizardTool) -> Result<String, ToolError> {
+    let frontmatter = WizardFrontmatter {
+        name: wizard.name.clone(),
+        backend: wizard.backend,
+        description: wizard.description.clone(),
+        allowed_tools: wizard.allowed_tools.clone(),
+        parameters: wizard.parameters.clone(),
+    };
+    let raw_yaml = serde_saphyr::to_string(&frontmatter).map_err(|err| ToolError {
+        code: ToolErrorCode::IoError,
+        message: format!("failed to serialize wizard frontmatter: {err}"),
+    })?;
+
+    let mut yaml = raw_yaml.trim_end_matches(['\r', '\n']);
+    if let Some(rest) = yaml
+        .strip_prefix("---\r\n")
+        .or_else(|| yaml.strip_prefix("---\n"))
+    {
+        yaml = rest;
+    }
+    if let Some(rest) = yaml
+        .strip_suffix("\r\n...")
+        .or_else(|| yaml.strip_suffix("\n..."))
+    {
+        yaml = rest;
+    }
+    let yaml = yaml.trim_end_matches(['\r', '\n']);
+
+    Ok(format!(
+        "---\n{yaml}\n---\n\n{}\n",
+        wizard.instructions.trim()
+    ))
+}
+
+fn parse_wizard_markdown(
+    expected_name: &str,
+    file_path: &Path,
+    raw: &str,
+) -> Result<LoadedWizardTool, ToolError> {
+    let lines: Vec<&str> = raw
+        .lines()
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect();
+
+    if lines.first().copied() != Some("---") {
+        return Err(invalid_data(
+            file_path,
+            "missing opening YAML frontmatter '---'",
+        ));
+    }
+
+    let Some(end_rel) = lines[1..].iter().position(|&line| line == "---") else {
+        return Err(invalid_data(
+            file_path,
+            "missing closing YAML frontmatter '---'",
+        ));
+    };
+    let close_idx = 1 + end_rel;
+    let yaml_str = lines[1..close_idx].join("\n");
+
+    let frontmatter: WizardFrontmatter =
+        serde_saphyr::from_str(&yaml_str).map_err(|err| invalid_data(file_path, err))?;
+
+    if frontmatter.name != expected_name {
+        return Err(invalid_data(
+            file_path,
+            format!(
+                "frontmatter name {:?} does not match filename name {:?}",
+                frontmatter.name, expected_name
+            ),
+        ));
+    }
+
+    let name = validate_wizard_name_syntax(&frontmatter.name)
+        .map_err(|err| invalid_data(file_path, err.message))?;
+
+    if !matches!(
+        frontmatter.backend,
+        ToolBackendKind::SingleShotWizard | ToolBackendKind::MultiShotWizard
+    ) {
+        return Err(invalid_data(
+            file_path,
+            format!("invalid wizard backend {:?}", frontmatter.backend),
+        ));
+    }
+
+    let description = frontmatter.description.trim();
+    if description.is_empty() {
+        return Err(invalid_data(file_path, "description must not be empty"));
+    }
+
+    validate_parameters_schema(&frontmatter.parameters)
+        .map_err(|err| invalid_data(file_path, err.message))?;
+    let allowed_tools = dedup_allowed_tools(&frontmatter.allowed_tools)
+        .map_err(|err| invalid_data(file_path, err.message))?;
+
+    let body = lines[close_idx + 1..].join("\n");
+    let instructions = body.trim();
+    if instructions.is_empty() {
+        return Err(invalid_data(
+            file_path,
+            "markdown body instructions must not be empty",
+        ));
+    }
+
+    Ok(LoadedWizardTool {
+        name,
+        backend: frontmatter.backend,
+        description: description.to_owned(),
+        allowed_tools,
+        parameters: frontmatter.parameters,
+        instructions: instructions.to_owned(),
+    })
+}
+
+pub(crate) fn load_wizard_tools_from_dir(
+    wizards_dir: &Path,
+) -> Result<Vec<LoadedWizardTool>, ToolError> {
+    if !wizards_dir.exists() {
+        return Ok(Vec::new());
+    }
+
+    let entries = fs::read_dir(wizards_dir).map_err(|err| map_io_error(err, wizards_dir))?;
+    let mut wizards = Vec::new();
+
+    for entry in entries {
+        let entry = entry.map_err(|err| map_io_error(err, wizards_dir))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let Some(expected_name) = name.strip_suffix(".md") else {
+            continue;
+        };
+        let path = entry.path();
+        if !fs::metadata(&path)
+            .map_err(|err| map_io_error(err, &path))?
+            .is_file()
+        {
+            continue;
+        }
+        let raw = fs::read_to_string(&path).map_err(|err| map_io_error(err, &path))?;
+        wizards.push(parse_wizard_markdown(expected_name, &path, &raw)?);
+    }
+
+    wizards.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(wizards)
+}
+
 fn create_generated_tool(
     backend: ToolBackendKind,
     ctx: RustToolContext<'_>,
@@ -341,46 +357,32 @@ fn create_generated_tool(
             message: format!("failed to resolve current directory: {err}"),
         })?,
     };
-    let wizards_dir = base_dir.join("crates/droska-tools/src/wizards");
-    let mod_path = wizards_dir.join("mod.rs");
-    if !wizards_dir.is_dir() || !mod_path.is_file() {
-        return Err(ToolError {
-            code: ToolErrorCode::NotFound,
-            message: format!(
-                "droska source directory not found: expected {}",
-                mod_path.display()
-            ),
-        });
-    }
-
-    let tool_path = wizards_dir.join(format!("{}.rs", validated.name));
+    let repo_root = resolve_wizards_root(&base_dir);
+    let wizards_dir = repo_root.join(WIZARDS_DIR_NAME);
+    let tool_path = wizards_dir.join(format!("{}.md", validated.name));
     if tool_path.exists() {
         return Err(ToolError {
             code: ToolErrorCode::Conflict,
             message: format!(
-                "wizard tool source file already exists: {}",
+                "wizard tool definition file already exists: {}",
                 tool_path.display()
             ),
         });
     }
 
-    let tool_source = render_wizard_tool_source(
+    fs::create_dir_all(&wizards_dir).map_err(|err| map_io_error(err, &wizards_dir))?;
+    let loaded = LoadedWizardTool {
+        name: validated.name.clone(),
         backend,
-        &validated.name,
-        &validated.description,
-        &args.parameters,
-        &validated.allowed_tools,
-        &validated.instructions,
-    );
-    fs::write(&tool_path, tool_source).map_err(|err| crate::map_io_error(err, &tool_path))?;
+        description: validated.description,
+        allowed_tools: validated.allowed_tools,
+        parameters: args.parameters.clone(),
+        instructions: validated.instructions,
+    };
+    let rendered = render_wizard_markdown(&loaded)?;
+    crate::sim::write_rendered_atomic(&wizards_dir, &validated.name, &tool_path, &rendered)?;
 
-    let mod_update = (|| -> Result<(), ToolError> {
-        let modules = collect_wizard_modules(&wizards_dir)?;
-        let mod_source = render_wizards_mod(&modules);
-        fs::write(&mod_path, mod_source).map_err(|err| crate::map_io_error(err, &mod_path))
-    })();
-
-    if let Err(err) = mod_update {
+    if let Err(err) = ctx.registry.reload_wizards(&repo_root) {
         let _ = fs::remove_file(&tool_path);
         return Err(err);
     }
@@ -388,11 +390,10 @@ fn create_generated_tool(
     Ok(CreateWizardToolOutput {
         name: validated.name,
         tool_file: tool_path.to_string_lossy().into_owned(),
-        mod_file: mod_path.to_string_lossy().into_owned(),
     })
 }
 
-/// Generate a new compiled single-shot Wizard-backed tool module under `crates/droska-tools/src/wizards/`.
+/// Create a new single-shot Wizard-backed tool definition under `.wizards/<name>.md` and reload the registry.
 pub fn create_single_shot_wizard_tool(
     ctx: RustToolContext<'_>,
     args: &CreateWizardToolArgs,
@@ -400,7 +401,7 @@ pub fn create_single_shot_wizard_tool(
     create_generated_tool(ToolBackendKind::SingleShotWizard, ctx, args)
 }
 
-/// Generate a new compiled multi-shot Wizard-backed tool module under `crates/droska-tools/src/wizards/`.
+/// Create a new multi-shot Wizard-backed tool definition under `.wizards/<name>.md` and reload the registry.
 pub fn create_multi_shot_wizard_tool(
     ctx: RustToolContext<'_>,
     args: &CreateWizardToolArgs,
@@ -411,24 +412,38 @@ pub fn create_multi_shot_wizard_tool(
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::process::Command;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use droska_protocol::Role;
+    use droska_protocol::{Role, ToolTag};
 
     use super::*;
 
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
-    fn temp_repo_with_wizards() -> PathBuf {
+    fn temp_repo(prefix: &str) -> PathBuf {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "droska-create-wizard-{}-{id}",
+            "droska-create-wizard-{prefix}-{}-{id}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
-        let wizards_dir = dir.join("crates/droska-tools/src/wizards");
-        fs::create_dir_all(&wizards_dir).unwrap();
-        fs::write(wizards_dir.join("mod.rs"), render_wizards_mod(&[])).unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        for git_args in [
+            vec!["init", "-q"],
+            vec!["config", "user.name", "Droska Wizard Test"],
+            vec!["config", "user.email", "wizard-test@droska.local"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(&dir)
+                    .args(git_args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
         dir
     }
 
@@ -441,8 +456,8 @@ mod tests {
     }
 
     #[test]
-    fn creates_wizard_tool_files_and_maintains_sorted_mod_rs() {
-        let dir = temp_repo_with_wizards();
+    fn creates_single_shot_markdown_wizard_files_and_auto_reloads_registry() {
+        let dir = temp_repo("single-md");
         let reg = ToolRegistry::with_builtin_tools(None);
 
         let rename_out = create_single_shot_wizard_tool(
@@ -464,99 +479,58 @@ mod tests {
         )
         .unwrap();
 
-        let rename_path = dir.join("crates/droska-tools/src/wizards/rename_file.rs");
-        let mod_path = dir.join("crates/droska-tools/src/wizards/mod.rs");
+        let rename_path = dir.join(".wizards/rename_file.md");
         assert_eq!(rename_out.name, "rename_file");
         assert_eq!(rename_out.tool_file, rename_path.to_string_lossy());
-        assert_eq!(rename_out.mod_file, mod_path.to_string_lossy());
+        assert!(rename_path.is_file());
 
-        let rename_src = fs::read_to_string(&rename_path).unwrap();
+        let raw = fs::read_to_string(&rename_path).unwrap();
+        let parsed = parse_wizard_markdown("rename_file", &rename_path, &raw).unwrap();
+        assert_eq!(parsed.backend, ToolBackendKind::SingleShotWizard);
+        assert_eq!(parsed.allowed_tools, vec!["bash"]);
+        assert_eq!(parsed.instructions, "Move `from` to `to` using mv.");
+
+        let desc = reg
+            .descriptor("rename_file")
+            .expect("create_single_shot_wizard_tool must auto-reload into registry");
+        assert_eq!(desc.backend, ToolBackendKind::SingleShotWizard);
+        assert_eq!(desc.tags, vec![ToolTag::Read, ToolTag::Write]);
+        assert!(desc.requires_sim_ticket);
         assert_eq!(
-            rename_src,
-            concat!(
-                "use droska_protocol::ToolError;\n\n",
-                "use crate::ToolRegistry;\n\n",
-                "pub fn register(registry: &mut ToolRegistry) -> Result<(), ToolError> {\n",
-                "    registry.register_single_shot_wizard(\n",
-                "        \"rename_file\",\n",
-                "        \"Rename or move a file.\",\n",
-                "        serde_json::json!({\n",
-                "            \"properties\": {\n",
-                "                \"from\": {\n",
-                "                    \"type\": \"string\"\n",
-                "                },\n",
-                "                \"to\": {\n",
-                "                    \"type\": \"string\"\n",
-                "                }\n",
-                "            },\n",
-                "            \"required\": [\n",
-                "                \"from\",\n",
-                "                \"to\"\n",
-                "            ],\n",
-                "            \"type\": \"object\"\n",
-                "        }),\n",
-                "        vec![\"bash\".to_owned()],\n",
-                "        \"Move `from` to `to` using mv.\",\n",
-                "    )\n",
-                "}\n",
-            )
-        );
-
-        let mod_after_first = fs::read_to_string(&mod_path).unwrap();
-        assert_eq!(
-            mod_after_first,
-            concat!(
-                "mod rename_file;\n\n",
-                "use droska_protocol::ToolError;\n\n",
-                "use crate::ToolRegistry;\n\n",
-                "/// Register all generated Wizard-backed tools compiled into `droska-tools`.\n",
-                "pub fn register_all(registry: &mut ToolRegistry) -> Result<(), ToolError> {\n",
-                "    rename_file::register(registry)?;\n",
-                "    Ok(())\n",
-                "}\n",
-            )
-        );
-
-        create_single_shot_wizard_tool(
-            make_ctx(&reg, Some(&dir)),
-            &CreateWizardToolArgs {
-                name: "append_line".to_owned(),
-                description: "Append a line to a file.".to_owned(),
-                parameters: serde_json::json!({
-                    "type": "object",
-                    "properties": {},
-                    "required": []
-                }),
-                allowed_tools: vec!["bash".to_owned()],
-                instructions: "Append the line using printf.".to_owned(),
-            },
-        )
-        .unwrap();
-
-        let mod_after_second = fs::read_to_string(&mod_path).unwrap();
-        assert_eq!(
-            mod_after_second,
-            concat!(
-                "mod append_line;\n",
-                "mod rename_file;\n\n",
-                "use droska_protocol::ToolError;\n\n",
-                "use crate::ToolRegistry;\n\n",
-                "/// Register all generated Wizard-backed tools compiled into `droska-tools`.\n",
-                "pub fn register_all(registry: &mut ToolRegistry) -> Result<(), ToolError> {\n",
-                "    append_line::register(registry)?;\n",
-                "    rename_file::register(registry)?;\n",
-                "    Ok(())\n",
-                "}\n",
-            )
+            reg.wizard_spec("rename_file").unwrap().instructions,
+            "Move `from` to `to` using mv."
         );
 
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn escapes_quotes_backslashes_newlines_and_control_chars_as_rust_literals() {
-        let dir = temp_repo_with_wizards();
+    fn roundtrips_tricky_strings_horizontal_rules_and_nullable_schema_types() {
+        let dir = temp_repo("tricky-md");
         let reg = ToolRegistry::with_builtin_tools(None);
+
+        let instructions = "\
+Line 1 with \"quotes\" and \\dir\\file
+---
+Line 2 with \x07 bell and `backticks`."
+            .to_owned();
+        let params = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "target": {
+                    "type": "string",
+                    "description": "Path with \"q\", \\bs\\,\nnl and \x07 ctrl."
+                },
+                "max_lines": {
+                    "type": ["integer", "null"],
+                    "minimum": 1
+                },
+                "dry_run": {
+                    "type": "boolean"
+                }
+            },
+            "required": ["target"]
+        });
 
         create_single_shot_wizard_tool(
             make_ctx(&reg, Some(&dir)),
@@ -564,38 +538,29 @@ mod tests {
                 name: "tricky_strings".to_owned(),
                 description: "Handle \"quotes\", \\backslashes\\,\nnewlines and \x07 bell."
                     .to_owned(),
-                parameters: serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "target": {
-                            "type": "string",
-                            "description": "Path with \"q\", \\bs\\,\nnl and \x07 ctrl."
-                        }
-                    },
-                    "required": ["target"]
-                }),
+                parameters: params.clone(),
                 allowed_tools: vec!["bash".to_owned()],
-                instructions: "Line 1 with \"quotes\" and \\dir\\file\nLine 2 with \x07 bell."
-                    .to_owned(),
+                instructions: instructions.clone(),
             },
         )
         .unwrap();
 
-        let src =
-            fs::read_to_string(dir.join("crates/droska-tools/src/wizards/tricky_strings.rs"))
-                .unwrap();
-        assert!(!src.contains("\\u0007"));
-        assert!(src.contains("\\u{7}"));
-        assert!(src.contains("\\\"quotes\\\""));
-        assert!(src.contains("\\\\backslashes\\\\"));
-        assert!(src.contains("\\nnewlines"));
+        let md_path = dir.join(".wizards/tricky_strings.md");
+        let raw = fs::read_to_string(&md_path).unwrap();
+        let parsed = parse_wizard_markdown("tricky_strings", &md_path, &raw).unwrap();
+        assert_eq!(parsed.parameters, params);
+        assert_eq!(parsed.instructions, instructions);
+        assert_eq!(
+            parsed.description,
+            "Handle \"quotes\", \\backslashes\\,\nnewlines and \x07 bell."
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn validation_rejects_bad_inputs_duplicates_and_missing_source_tree() {
-        let dir = temp_repo_with_wizards();
+    fn validation_rejects_bad_inputs_duplicates_and_corrupt_markdown() {
+        let dir = temp_repo("validate");
         let reg = ToolRegistry::with_builtin_tools(None);
         let valid_params = serde_json::json!({
             "type": "object",
@@ -603,9 +568,7 @@ mod tests {
             "required": ["path"]
         });
 
-        for bad_name in [
-            "", "RenameFile", "1bad", "a-b", "../x", "mod", "type", "match", "async",
-        ] {
+        for bad_name in ["", "RenameFile", "1bad", "a-b", "../x"] {
             let err = create_single_shot_wizard_tool(
                 make_ctx(&reg, Some(&dir)),
                 &CreateWizardToolArgs {
@@ -620,11 +583,26 @@ mod tests {
             assert_eq!(err.code, ToolErrorCode::InvalidInput, "name={bad_name:?}");
         }
 
+        // Names like `mod` or `type` are valid ASCII snake_case now that no Rust modules are generated.
+        create_single_shot_wizard_tool(
+            make_ctx(&reg, Some(&dir)),
+            &CreateWizardToolArgs {
+                name: "type".to_owned(),
+                description: "Keyword-named tool works in Markdown".to_owned(),
+                parameters: valid_params.clone(),
+                allowed_tools: vec!["bash".to_owned()],
+                instructions: "Run echo ok.".to_owned(),
+            },
+        )
+        .unwrap();
+        assert!(reg.descriptor("type").is_some());
+
         for existing in [
             "bash",
             "touch_file",
             "create_single_shot_wizard_tool",
             "create_multi_shot_wizard_tool",
+            "type",
         ] {
             let err = create_single_shot_wizard_tool(
                 make_ctx(&reg, Some(&dir)),
@@ -640,9 +618,11 @@ mod tests {
             assert_eq!(err.code, ToolErrorCode::Conflict, "name={existing:?}");
         }
 
-        // Duplicate on-disk file even if not yet compiled into registry
-        let existing_file = dir.join("crates/droska-tools/src/wizards/on_disk_only.rs");
-        fs::write(&existing_file, "// stub\n").unwrap();
+        // Duplicate on-disk file even if not yet loaded into registry
+        let wizards_dir = dir.join(".wizards");
+        fs::create_dir_all(&wizards_dir).unwrap();
+        fs::write(wizards_dir.join("on_disk_only.md"), "---\nname: on_disk_only\n---\n\nhi\n")
+            .unwrap();
         let dup_disk = create_single_shot_wizard_tool(
             make_ctx(&reg, Some(&dir)),
             &CreateWizardToolArgs {
@@ -655,6 +635,7 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(dup_disk.code, ToolErrorCode::Conflict);
+        let _ = fs::remove_file(wizards_dir.join("on_disk_only.md"));
 
         // Empty description / instructions
         for (desc, inst) in [("   ", "ok"), ("ok", " \n ")] {
@@ -715,40 +696,19 @@ mod tests {
             assert_eq!(err.code, expected_code);
         }
 
-        // Missing droska source tree in cwd
-        let empty_dir = std::env::temp_dir().join(format!(
-            "droska-empty-dir-{}-{}",
-            std::process::id(),
-            NEXT_ID.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = fs::remove_dir_all(&empty_dir);
-        fs::create_dir_all(&empty_dir).unwrap();
-        let missing_tree = create_single_shot_wizard_tool(
-            make_ctx(&reg, Some(&empty_dir)),
-            &CreateWizardToolArgs {
-                name: "valid_tool".to_owned(),
-                description: "desc".to_owned(),
-                parameters: valid_params,
-                allowed_tools: vec!["bash".to_owned()],
-                instructions: "inst".to_owned(),
-            },
-        )
-        .unwrap_err();
-        assert_eq!(missing_tree.code, ToolErrorCode::NotFound);
-
         let _ = fs::remove_dir_all(&dir);
-        let _ = fs::remove_dir_all(&empty_dir);
     }
 
     #[test]
-    fn create_multi_shot_wizard_tool_generates_register_module_and_updates_mod() {
-        let dir = temp_repo_with_wizards();
+    fn create_multi_shot_wizard_writes_markdown_and_reloads_without_touching_other_registries() {
+        let dir = temp_repo("multi-md");
         let reg = ToolRegistry::with_builtin_tools(None);
+        let unrelated = ToolRegistry::with_builtin_tools(None);
 
         let out = create_multi_shot_wizard_tool(
             make_ctx(&reg, Some(&dir)),
             &CreateWizardToolArgs {
-                name: "add_cli_command".to_owned(),
+                name: "example_cli_wizard".to_owned(),
                 description: "Inspect droska CLI and add a subcommand or option.".to_owned(),
                 parameters: serde_json::json!({
                     "type": "object",
@@ -768,19 +728,24 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(out.name, "add_cli_command");
-        let tool_src =
-            fs::read_to_string(dir.join("crates/droska-tools/src/wizards/add_cli_command.rs"))
-                .unwrap();
-        assert!(tool_src.contains("registry.register_multi_shot_wizard("));
-        assert!(tool_src.contains("\"list_dir\".to_owned()"));
-        assert!(tool_src.contains("\"read_file\".to_owned()"));
-        assert!(tool_src.contains("\"bash\".to_owned()"));
+        let md_path = dir.join(".wizards/example_cli_wizard.md");
+        assert_eq!(out.name, "example_cli_wizard");
+        assert_eq!(out.tool_file, md_path.to_string_lossy());
+        assert!(md_path.is_file());
 
-        let mod_src =
-            fs::read_to_string(dir.join("crates/droska-tools/src/wizards/mod.rs")).unwrap();
-        assert!(mod_src.contains("mod add_cli_command;"));
-        assert!(mod_src.contains("add_cli_command::register(registry)?;"));
+        let desc = reg
+            .descriptor("example_cli_wizard")
+            .expect("create_multi_shot_wizard_tool must auto-reload into calling registry");
+        assert_eq!(desc.backend, ToolBackendKind::MultiShotWizard);
+        assert_eq!(
+            desc.allowed_tools,
+            vec!["list_dir", "read_file", "grep", "bash"]
+        );
+        assert!(desc.requires_sim_ticket);
+        assert!(
+            unrelated.descriptor("example_cli_wizard").is_none(),
+            "built-in registry without repo reload must remain isolated"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

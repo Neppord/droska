@@ -7,7 +7,6 @@ mod read_file;
 mod registry;
 pub mod sim;
 mod sim_git;
-mod wizards;
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -16,7 +15,9 @@ use std::sync::OnceLock;
 use droska_protocol::{Role, ToolCall, ToolError, ToolErrorCode, ToolOutput};
 
 pub use bash::{DEFAULT_BASH_TIMEOUT_MS, MAX_BASH_STREAM_BYTES};
-pub use create_wizard_tool::{ValidatedWizardToolArgs, validate_create_wizard_tool_args};
+pub use create_wizard_tool::{
+    ValidatedWizardToolArgs, WIZARDS_DIR_NAME, validate_create_wizard_tool_args,
+};
 pub use grep::{
     DEFAULT_MAX_MATCHES, DEFAULT_MAX_OUTPUT_BYTES, MAX_GREP_LINE_BYTES, MAX_GREP_MATCHES,
     MAX_GREP_OUTPUT_BYTES,

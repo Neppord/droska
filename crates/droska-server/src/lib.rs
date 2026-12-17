@@ -40,12 +40,22 @@ pub struct AgentRuntime {
     pub requester: Arc<dyn SimRequester>,
 }
 
+fn load_repo_wizards(registry: &ToolRegistry, root: &std::path::Path) {
+    if let Err(err) = registry.reload_wizards(root) {
+        eprintln!(
+            "[droska] failed loading .wizards from {}: {}",
+            root.display(),
+            err.message
+        );
+    }
+}
+
 /// Build the shared runtime using an OpenAI endpoint when configured, or local Qwen4 otherwise.
 pub fn build_agent_runtime(initial_dir: PathBuf, openai: Option<OpenAiConfig>) -> AgentRuntime {
     if let Some(cfg) = openai {
         let client = Arc::new(OpenAiClient::new(cfg));
         let wizard = Arc::new(OpenAiWizardExecutor::new(
-            initial_dir,
+            initial_dir.clone(),
             Arc::clone(&client),
             None,
             None,
@@ -53,6 +63,7 @@ pub fn build_agent_runtime(initial_dir: PathBuf, openai: Option<OpenAiConfig>) -
         let reviewer: Arc<dyn SimReviewer> =
             Arc::new(OpenAiReviewRunner::new(Arc::clone(&client), None, None));
         let registry = Arc::new(ToolRegistry::with_builtin_tools(Some(wizard)));
+        load_repo_wizards(&registry, &initial_dir);
         let requester: Arc<dyn SimRequester> = Arc::new(OpenAiRequesterRunner::new(
             client,
             Arc::clone(&registry),
@@ -72,7 +83,7 @@ pub fn build_agent_runtime(initial_dir: PathBuf, openai: Option<OpenAiConfig>) -
 
     let shared_model = Arc::new(SharedQwen4::new(None));
     let wizard = Arc::new(Qwen4WizardExecutor::with_shared_model(
-        initial_dir,
+        initial_dir.clone(),
         Arc::clone(&shared_model),
         DEFAULT_REASONING_EFFORT,
         DEFAULT_MAX_TOKENS,
@@ -85,6 +96,7 @@ pub fn build_agent_runtime(initial_dir: PathBuf, openai: Option<OpenAiConfig>) -
         DEFAULT_TEMPERATURE,
     ));
     let registry = Arc::new(ToolRegistry::with_builtin_tools(Some(wizard)));
+    load_repo_wizards(&registry, &initial_dir);
     let requester: Arc<dyn SimRequester> = Arc::new(Qwen4RequesterRunner::new(
         shared_model,
         Arc::clone(&registry),
@@ -101,12 +113,9 @@ pub fn build_agent_runtime(initial_dir: PathBuf, openai: Option<OpenAiConfig>) -
 
 /// Builds the Axum router with built-in Rust tools serving the API and compiled WASM frontend.
 pub fn router(dist_dir: PathBuf, initial_dir: PathBuf, home_dir: Option<PathBuf>) -> Router {
-    router_with_registry(
-        dist_dir,
-        initial_dir,
-        home_dir,
-        Arc::new(ToolRegistry::with_builtin_tools(None)),
-    )
+    let registry = Arc::new(ToolRegistry::with_builtin_tools(None));
+    load_repo_wizards(&registry, &initial_dir);
+    router_with_registry(dist_dir, initial_dir, home_dir, registry)
 }
 
 /// Builds the Axum router using a custom Rust-or-Wizard [`ToolRegistry`].
@@ -2078,44 +2087,16 @@ mod tests {
         use crate::event_loop::LoopTick;
 
         let dir = TempDir::new_git("wizard-create-revert");
-        let wizards_dir = dir.path.join("crates/droska-tools/src/wizards");
-        fs::create_dir_all(&wizards_dir).unwrap();
-        let mod_path = wizards_dir.join("mod.rs");
-        let initial_mod = concat!(
-            "use droska_protocol::ToolError;\n\n",
-            "use crate::ToolRegistry;\n\n",
-            "/// Register all generated Wizard-backed tools compiled into `droska-tools`.\n",
-            "pub fn register_all(_registry: &mut ToolRegistry) -> Result<(), ToolError> {\n",
-            "    Ok(())\n",
-            "}\n",
-        );
-        fs::write(&mod_path, initial_mod).unwrap();
-
-        for git_args in [
-            vec!["add", "crates/droska-tools/src/wizards/mod.rs"],
-            vec!["commit", "-q", "-m", "add wizards mod.rs"],
-        ] {
-            assert!(
-                std::process::Command::new("git")
-                    .arg("-C")
-                    .arg(&dir.path)
-                    .args(git_args)
-                    .status()
-                    .unwrap()
-                    .success()
-            );
-        }
-
         let root = dir.path.to_string_lossy().into_owned();
         let reg = Arc::new(ToolRegistry::with_builtin_tools(None));
-        let loop_ctl = SimEventLoop::new(dir.path.clone(), reg, None, None);
+        let loop_ctl = SimEventLoop::new(dir.path.clone(), Arc::clone(&reg), None, None);
 
         let opened = match droska_tools::sim::dispatch(
             Role::Human,
             &SimAction::Open(SimOpenArgs {
                 root: root.clone(),
                 subject: "Create rename_file wizard tool".to_owned(),
-                rationale: "Generate rename_file wizard module via create_single_shot_wizard_tool."
+                rationale: "Generate rename_file wizard markdown via create_single_shot_wizard_tool."
                     .to_owned(),
                 tool_call: Some(droska_protocol::SimToolCall {
                     tool: "create_single_shot_wizard_tool".to_owned(),
@@ -2134,7 +2115,7 @@ mod tests {
                         "instructions": "Move `from` to `to` using mv."
                     }),
                 }),
-                predicted_outcome: "rename_file.rs is created and registered in mod.rs".to_owned(),
+                predicted_outcome: ".wizards/rename_file.md is created and hot-reloaded".to_owned(),
                 parents: None,
                 model: None,
             }),
@@ -2153,16 +2134,16 @@ mod tests {
             }
         );
 
-        let rename_path = wizards_dir.join("rename_file.rs");
+        let rename_path = dir.path.join(".wizards/rename_file.md");
         assert!(rename_path.is_file());
         let rename_src = fs::read_to_string(&rename_path).unwrap();
+        assert!(rename_src.contains("name: rename_file"));
+        assert!(rename_src.contains("backend: single_shot_wizard"));
+        assert!(rename_src.contains("Move `from` to `to` using mv."));
         assert!(
-            rename_src.contains("registry.register_single_shot_wizard(\n        \"rename_file\",")
+            reg.descriptor("rename_file").is_some(),
+            "wizard tool must be auto-reloaded after creation"
         );
-
-        let updated_mod = fs::read_to_string(&mod_path).unwrap();
-        assert!(updated_mod.contains("mod rename_file;"));
-        assert!(updated_mod.contains("    rename_file::register(registry)?;"));
 
         let awaiting = match droska_tools::sim::dispatch(
             Role::Human,
@@ -2199,7 +2180,10 @@ mod tests {
         );
 
         assert!(!rename_path.exists());
-        assert_eq!(fs::read_to_string(&mod_path).unwrap(), initial_mod);
+        assert!(
+            reg.descriptor("rename_file").is_none(),
+            "reverted wizard tool must be unloaded from registry"
+        );
 
         let reverted = match droska_tools::sim::dispatch(
             Role::Human,
@@ -2214,6 +2198,134 @@ mod tests {
             other => panic!("expected Get, got {other:?}"),
         };
         assert_eq!(reverted.status, SimStatus::Reverted);
+    }
+
+    #[test]
+    fn sim_event_loop_creates_reloads_and_executes_markdown_wizard_tool() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use crate::event_loop::LoopTick;
+
+        struct MarkerWizardExecutor {
+            invocations: AtomicUsize,
+        }
+
+        impl droska_tools::WizardExecutor for MarkerWizardExecutor {
+            fn execute_wizard_tool(
+                &self,
+                req: &droska_tools::WizardToolRequest<'_>,
+            ) -> Result<serde_json::Value, droska_protocol::ToolError> {
+                self.invocations.fetch_add(1, Ordering::Relaxed);
+                assert_eq!(req.descriptor.name, "add_marker");
+                let text = req.args["text"].as_str().unwrap();
+                req.registry.invoke_allowed_subtool(
+                    &req.descriptor.name,
+                    "bash",
+                    serde_json::json!({
+                        "command": format!("printf '%s\\n' '{text}' > marker.txt"),
+                        "cwd": req.cwd.unwrap().to_string_lossy(),
+                        "timeout_ms": 5000,
+                    }),
+                    req.cwd,
+                )
+            }
+        }
+
+        let dir = TempDir::new_git("wizard-create-and-exec");
+        let root = dir.path.to_string_lossy().into_owned();
+        let exec = Arc::new(MarkerWizardExecutor {
+            invocations: AtomicUsize::new(0),
+        });
+        let reg = Arc::new(ToolRegistry::with_builtin_tools(Some(exec.clone())));
+        let loop_ctl = SimEventLoop::new(dir.path.clone(), Arc::clone(&reg), None, None);
+
+        // Ticket 1 creates .wizards/add_marker.md in pure Rust without calling WizardExecutor.
+        let t1 = match droska_tools::sim::dispatch(
+            Role::Human,
+            &SimAction::Open(SimOpenArgs {
+                root: root.clone(),
+                subject: "Create add_marker multi-shot wizard".to_owned(),
+                rationale: "Define add_marker in .wizards/.".to_owned(),
+                tool_call: Some(droska_protocol::SimToolCall {
+                    tool: "create_multi_shot_wizard_tool".to_owned(),
+                    args: serde_json::json!({
+                        "name": "add_marker",
+                        "description": "Write marker.txt using bash.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": { "text": { "type": "string" } },
+                            "required": ["text"]
+                        },
+                        "allowed_tools": ["read_file", "bash"],
+                        "instructions": "Write args.text to marker.txt."
+                    }),
+                }),
+                predicted_outcome: "add_marker becomes callable without restart.".to_owned(),
+                parents: None,
+                model: None,
+            }),
+        )
+        .unwrap()
+        {
+            SimOutput::Open(t) => t,
+            other => panic!("expected Open, got {other:?}"),
+        };
+
+        assert_eq!(
+            loop_ctl.step_once(),
+            LoopTick::Processed {
+                ticket_id: t1.id.clone(),
+                phase: SimWorkPhase::ExecutingTool,
+            }
+        );
+        assert_eq!(exec.invocations.load(Ordering::Relaxed), 0);
+        assert!(dir.path.join(".wizards/add_marker.md").is_file());
+        let desc = reg.descriptor("add_marker").unwrap();
+        assert_eq!(desc.backend, droska_protocol::ToolBackendKind::MultiShotWizard);
+
+        droska_tools::sim::dispatch(
+            Role::Human,
+            &SimAction::Keep(SimKeepArgs {
+                root: root.clone(),
+                id: t1.id,
+                observed_outcome: "Wizard markdown created and reloaded cleanly.".to_owned(),
+            }),
+        )
+        .unwrap();
+
+        // Ticket 2 invokes `add_marker` immediately on the same running SimEventLoop & ToolRegistry.
+        let t2 = match droska_tools::sim::dispatch(
+            Role::Human,
+            &SimAction::Open(SimOpenArgs {
+                root,
+                subject: "Write marker via newly created add_marker wizard".to_owned(),
+                rationale: "Exercise hot-reloaded markdown wizard tool.".to_owned(),
+                tool_call: Some(droska_protocol::SimToolCall {
+                    tool: "add_marker".to_owned(),
+                    args: serde_json::json!({ "text": "hot-reload-ok" }),
+                }),
+                predicted_outcome: "marker.txt contains hot-reload-ok.".to_owned(),
+                parents: None,
+                model: None,
+            }),
+        )
+        .unwrap()
+        {
+            SimOutput::Open(t) => t,
+            other => panic!("expected Open, got {other:?}"),
+        };
+
+        assert_eq!(
+            loop_ctl.step_once(),
+            LoopTick::Processed {
+                ticket_id: t2.id,
+                phase: SimWorkPhase::ExecutingTool,
+            }
+        );
+        assert_eq!(exec.invocations.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            fs::read_to_string(dir.path.join("marker.txt")).unwrap(),
+            "hot-reload-ok\n"
+        );
     }
 
     async fn post_mikado(app: &Router, req: &MikadoRequest) -> MikadoResponse {
