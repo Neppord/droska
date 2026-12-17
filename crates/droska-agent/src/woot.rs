@@ -16,7 +16,7 @@ use droska_tools::{DEFAULT_BASH_TIMEOUT_MS, ToolRegistry, WizardExecutor, Wizard
 
 use crate::error::AgentError;
 use crate::openai::{OpenAiChatBackend, OpenAiClient, OpenAiConfig, OpenAiWizardExecutor};
-use crate::review::{Qwen4ReviewBackend, ReviewBackend, ToolResultMessage};
+use crate::review::{Qwen4ReviewBackend, ReviewBackend, ToolResultMessage, attach_final_turn_warning};
 use crate::shared_model::SharedQwen4;
 
 const DEFAULT_TOP_K: usize = 20;
@@ -413,15 +413,16 @@ pub fn execute_multi_shot_wizard_tool_with_backend(
             )));
         }
 
-        let mut results = Vec::with_capacity(parsed.tool_calls.len());
-        for call in &parsed.tool_calls {
+        let call_count = parsed.tool_calls.len();
+        let mut results = Vec::with_capacity(call_count);
+        for (idx, call) in parsed.tool_calls.iter().enumerate() {
             let norm_args =
                 normalize_multi_shot_wizard_subtool_args(&call.name, &call.arguments, &root_str);
             let mut step = serde_json::Map::new();
             step.insert("tool".to_owned(), serde_json::Value::String(call.name.clone()));
             step.insert("args".to_owned(), norm_args.clone());
 
-            let payload = match req.registry.invoke_allowed_subtool(
+            let mut payload = match req.registry.invoke_allowed_subtool(
                 &req.descriptor.name,
                 &call.name,
                 norm_args,
@@ -452,6 +453,15 @@ pub fn execute_multi_shot_wizard_tool_with_backend(
                 }
             };
             steps.push(serde_json::Value::Object(step));
+
+            if turn + 1 == DEFAULT_MULTI_SHOT_WIZARD_MAX_TURNS && idx + 1 == call_count {
+                attach_final_turn_warning(
+                    &mut payload,
+                    format!(
+                        "Final turn next ({DEFAULT_MULTI_SHOT_WIZARD_MAX_TURNS}/{DEFAULT_MULTI_SHOT_WIZARD_MAX_TURNS}): finish now by replying with a concise objective summary without calling any tools."
+                    ),
+                );
+            }
 
             let raw_json = serde_json::to_string_pretty(&payload).map_err(|err| ToolError {
                 code: ToolErrorCode::IoError,
@@ -2233,6 +2243,97 @@ mod tests {
         let guard = exec.backend.lock().unwrap();
         assert!(guard.seen_tool_results[0][0].content.contains("permission_denied"));
         assert!(guard.seen_tool_results[0][0].content.contains("not in allowed_tools"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_shot_wizard_warns_on_penultimate_turn_and_finishes_on_final_turn() {
+        use std::sync::Arc;
+        use droska_infer::tokenizer::ToolCall as InferToolCall;
+
+        struct ScriptedWarnExecutor {
+            backend: Mutex<ScriptedReviewBackend>,
+        }
+
+        impl WizardExecutor for ScriptedWarnExecutor {
+            fn execute_wizard_tool(
+                &self,
+                req: &WizardToolRequest<'_>,
+            ) -> Result<serde_json::Value, ToolError> {
+                let cwd = req.cwd.expect("multi-shot wizard must receive cwd");
+                let mut guard = self.backend.lock().unwrap();
+                execute_multi_shot_wizard_tool_with_backend(cwd, req, &mut *guard, &mut |_| {})
+            }
+        }
+
+        let (dir, _, _) = init_repo("multishot-warn");
+        let file = dir.join("note.txt");
+        fs::write(&file, "hello warning\n").unwrap();
+
+        let mut turns: Vec<ParsedAssistantResponse> = (1..DEFAULT_MULTI_SHOT_WIZARD_MAX_TURNS)
+            .map(|idx| ParsedAssistantResponse {
+                reasoning_content: None,
+                content: None,
+                tool_calls: vec![InferToolCall {
+                    id: Some(format!("c{idx}")),
+                    name: "read_file".to_owned(),
+                    arguments: serde_json::json!({
+                        "path": file.to_string_lossy()
+                    }),
+                }],
+            })
+            .collect();
+        turns.push(ParsedAssistantResponse {
+            reasoning_content: None,
+            content: Some("Finished reading note.txt on the final turn.".to_owned()),
+            tool_calls: Vec::new(),
+        });
+
+        let exec = Arc::new(ScriptedWarnExecutor {
+            backend: Mutex::new(ScriptedReviewBackend::new(turns)),
+        });
+        let mut reg = ToolRegistry::with_builtin_tools(Some(exec.clone()));
+        reg.register_multi_shot_wizard(
+            "read_only_warn_wizard",
+            "Read-only multi-shot wizard testing final turn warning.",
+            serde_json::json!({ "type": "object" }),
+            vec!["read_file".to_owned()],
+            "Read note.txt then summarize.",
+        )
+        .unwrap();
+
+        let out = reg
+            .invoke_json_in(
+                Role::Requester,
+                "read_only_warn_wizard",
+                serde_json::json!({}),
+                Some(&dir),
+            )
+            .unwrap();
+        assert_eq!(out["turns"], DEFAULT_MULTI_SHOT_WIZARD_MAX_TURNS);
+        assert_eq!(out["summary"], "Finished reading note.txt on the final turn.");
+
+        let guard = exec.backend.lock().unwrap();
+        assert_eq!(
+            guard.seen_tool_results.len(),
+            DEFAULT_MULTI_SHOT_WIZARD_MAX_TURNS - 1
+        );
+        for res in &guard.seen_tool_results[..DEFAULT_MULTI_SHOT_WIZARD_MAX_TURNS - 2] {
+            assert!(
+                !res[0].content.contains("final_turn_warning"),
+                "unexpected warning before penultimate turn: {}",
+                res[0].content
+            );
+        }
+        assert!(
+            guard
+                .seen_tool_results
+                .last()
+                .unwrap()[0]
+                .content
+                .contains("final_turn_warning")
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

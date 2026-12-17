@@ -11,10 +11,10 @@ use droska_protocol::{
 use droska_tools::{ToolRegistry, mikado, sim};
 
 use crate::error::AgentError;
-use crate::review::{Qwen4ReviewBackend, ReviewBackend, ToolResultMessage};
+use crate::review::{Qwen4ReviewBackend, ReviewBackend, ToolResultMessage, attach_final_turn_warning};
 use crate::shared_model::SharedQwen4;
 
-pub const DEFAULT_REQUESTER_MAX_TURNS: usize = 8;
+pub const DEFAULT_REQUESTER_MAX_TURNS: usize = 16;
 
 pub const REQUESTER_SYSTEM_PROMPT: &str = "\
 You are the `Requester` for a droska Mikado leaf node. \
@@ -196,6 +196,7 @@ pub fn build_requester_user_prompt(
     graph: &MikadoGoalGraph,
     node: &MikadoNode,
     write_tools: &[ToolDescriptor],
+    all_registered_tools: &[ToolDescriptor],
 ) -> String {
     let lineage = format_goal_lineage(graph, node);
 
@@ -210,6 +211,11 @@ pub fn build_requester_user_prompt(
     } else {
         format!("\n\nCompleted Prerequisites:\n{}", done_prereqs.join("\n"))
     };
+
+    let registered_names: Vec<String> = all_registered_tools
+        .iter()
+        .map(|d| format!("`{}`", d.name))
+        .collect();
 
     let tools_block: Vec<String> = write_tools
         .iter()
@@ -226,9 +232,11 @@ pub fn build_requester_user_prompt(
     format!(
         "Working directory: {root}{lineage}\n\
          Active Node ({}):\n{}{done_block}\n\n\
+         All Registered Tools (valid entries for wizard `allowed_tools`): {}\n\n\
          Allowed Non-Bash Write Tools for `open_sim_ticket`:\n\n{}",
         node.id,
         node.description,
+        registered_names.join(", "),
         tools_block.join("\n\n")
     )
 }
@@ -520,14 +528,23 @@ fn run_terminal_requester_turns<T>(
                     if turn == DEFAULT_REQUESTER_MAX_TURNS {
                         return Err(AgentError::ContractViolation(msg));
                     }
-                    let err_json = serde_json::to_string_pretty(&serde_json::json!({
+                    let mut err_val = serde_json::json!({
                         "tool": terminal_tool_name,
                         "status": "err",
                         "error": {
                             "code": "invalid_input",
                             "message": msg,
                         }
-                    }))?;
+                    });
+                    if turn + 1 == DEFAULT_REQUESTER_MAX_TURNS {
+                        attach_final_turn_warning(
+                            &mut err_val,
+                            format!(
+                                "Final turn next ({DEFAULT_REQUESTER_MAX_TURNS}/{DEFAULT_REQUESTER_MAX_TURNS}): fix the error and call `{terminal_tool_name}` now without calling any other tools."
+                            ),
+                        );
+                    }
+                    let err_json = serde_json::to_string_pretty(&err_val)?;
                     parsed = backend.continue_with_tool_results(
                         &[ToolResultMessage {
                             call_id: terminal_call.id.clone(),
@@ -548,9 +565,18 @@ fn run_terminal_requester_turns<T>(
 
         let tool_names: Vec<&str> = read_calls.iter().map(|c| c.name.as_str()).collect();
         eprintln!("[requester] executing read tool(s): {}", tool_names.join(", "));
-        let mut results = Vec::with_capacity(read_calls.len());
-        for call in read_calls {
-            let val = invoke_requester_read_tool(registry, repo_root, call);
+        let call_count = read_calls.len();
+        let mut results = Vec::with_capacity(call_count);
+        for (idx, call) in read_calls.into_iter().enumerate() {
+            let mut val = invoke_requester_read_tool(registry, repo_root, call);
+            if turn + 1 == DEFAULT_REQUESTER_MAX_TURNS && idx + 1 == call_count {
+                attach_final_turn_warning(
+                    &mut val,
+                    format!(
+                        "Final turn next ({DEFAULT_REQUESTER_MAX_TURNS}/{DEFAULT_REQUESTER_MAX_TURNS}): you MUST call `{terminal_tool_name}` now without calling any read tools."
+                    ),
+                );
+            }
             results.push(ToolResultMessage {
                 call_id: call.id.clone(),
                 content: serde_json::to_string_pretty(&val)?,
@@ -628,8 +654,10 @@ pub fn run_requester_with_backend(
         ));
     }
 
+    let all_tools = registry.descriptors();
     let schemas = requester_tool_schemas(registry);
-    let user_prompt = build_requester_user_prompt(&root_str, &graph, node, &write_tools);
+    let user_prompt =
+        build_requester_user_prompt(&root_str, &graph, node, &write_tools, &all_tools);
     let proposal = run_terminal_requester_turns(
         registry,
         &repo_root,
@@ -1108,6 +1136,84 @@ mod tests {
             }
         );
         assert!(backend.seen_tool_outputs[0].contains("line1"));
+        assert!(
+            backend.seen_user_prompts[0]
+                .contains("All Registered Tools (valid entries for wizard `allowed_tools`):")
+        );
+        assert!(backend.seen_user_prompts[0].contains("`bash`"));
+        assert!(backend.seen_user_prompts[0].contains("`read_file`"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn requester_warns_on_penultimate_turn_and_accepts_ticket_on_final_turn() {
+        let dir = temp_git_repo("penultimate-warn");
+        let root = dir.to_string_lossy().into_owned();
+        let goal = match mikado::dispatch(
+            Role::Human,
+            &MikadoAction::CreateGoal(MikadoCreateGoalArgs {
+                root,
+                description: "Create empty AGENTS.md after inspecting the repo.".to_owned(),
+            }),
+        )
+        .unwrap()
+        {
+            MikadoOutput::CreateGoal(g) => g,
+            other => panic!("expected CreateGoal, got {other:?}"),
+        };
+
+        let mut turns: Vec<ParsedAssistantResponse> = (1..DEFAULT_REQUESTER_MAX_TURNS)
+            .map(|_| {
+                resp_call(
+                    "read_file",
+                    serde_json::json!({
+                        "path": dir.join("notes.txt").to_string_lossy()
+                    }),
+                )
+            })
+            .collect();
+        turns.push(resp_call(
+            "open_sim_ticket",
+            serde_json::json!({
+                "subject": "Create empty AGENTS.md",
+                "rationale": "Finish on final turn after inspection.",
+                "tool": "touch_file",
+                "args": { "path": "AGENTS.md" },
+                "predicted_outcome": "AGENTS.md exists as an empty file."
+            }),
+        ));
+
+        let reg = ToolRegistry::with_builtin_tools(None);
+        let mut backend = ScriptedRequesterBackend::new(turns);
+        let out = run_requester_with_backend(
+            &reg,
+            &dir,
+            &goal.goal_id,
+            &goal.goal_id,
+            &mut backend,
+            &mut |_| {},
+        )
+        .unwrap();
+
+        assert_eq!(out.ticket.status, SimStatus::Open);
+        assert_eq!(
+            backend.seen_tool_outputs.len(),
+            DEFAULT_REQUESTER_MAX_TURNS - 1
+        );
+        for output in &backend.seen_tool_outputs[..DEFAULT_REQUESTER_MAX_TURNS - 2] {
+            assert!(
+                !output.contains("final_turn_warning"),
+                "unexpected warning before penultimate turn: {output}"
+            );
+        }
+        assert!(
+            backend
+                .seen_tool_outputs
+                .last()
+                .unwrap()
+                .contains("final_turn_warning")
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

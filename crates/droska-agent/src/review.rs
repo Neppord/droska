@@ -18,7 +18,7 @@ use crate::openai::{OpenAiChatBackend, OpenAiClient, OpenAiConfig};
 use crate::shared_model::SharedQwen4;
 use crate::woot::finalize_revert;
 
-pub const DEFAULT_REVIEW_MAX_TURNS: usize = 8;
+pub const DEFAULT_REVIEW_MAX_TURNS: usize = 16;
 const MAX_DIFF_BYTES: usize = 16 * 1024;
 const DEFAULT_TOP_K: usize = 20;
 const DEFAULT_TOP_P: f32 = 0.95;
@@ -428,6 +428,14 @@ fn prepare_review_inputs(
     Ok((repo_root, root_str, ticket, diff))
 }
 
+/// Attach an urgent final-turn warning onto a JSON object tool result payload.
+pub(crate) fn attach_final_turn_warning(payload: &mut serde_json::Value, warning: String) {
+    payload
+        .as_object_mut()
+        .expect("tool result payload must be a JSON object")
+        .insert("final_turn_warning".to_owned(), serde_json::Value::String(warning));
+}
+
 fn invoke_review_tool(
     registry: &ToolRegistry,
     root_str: &str,
@@ -536,9 +544,18 @@ fn run_review_turns(
 
         let tool_names: Vec<&str> = tool_calls.iter().map(|c| c.name.as_str()).collect();
         eprintln!("[review] executing tool(s): {}", tool_names.join(", "));
-        let mut results = Vec::with_capacity(tool_calls.len());
-        for call in tool_calls {
-            let val = invoke_review_tool(&registry, root_str, call);
+        let call_count = tool_calls.len();
+        let mut results = Vec::with_capacity(call_count);
+        for (idx, call) in tool_calls.into_iter().enumerate() {
+            let mut val = invoke_review_tool(&registry, root_str, call);
+            if turn + 1 == DEFAULT_REVIEW_MAX_TURNS && idx + 1 == call_count {
+                attach_final_turn_warning(
+                    &mut val,
+                    format!(
+                        "Final turn next ({DEFAULT_REVIEW_MAX_TURNS}/{DEFAULT_REVIEW_MAX_TURNS}): you MUST call `keep` or `revert` now without calling any other tools."
+                    ),
+                );
+            }
             let content = match serde_json::to_string_pretty(&val) {
                 Ok(s) => s,
                 Err(err) => return (Err(err.into()), turn),
@@ -1225,6 +1242,53 @@ mod tests {
         ));
         assert!(dir.join("target/check/out.log").is_file());
         assert_eq!(sim::worktree_status(&dir).unwrap(), "");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn review_warns_on_penultimate_turn_and_accepts_verdict_on_final_turn() {
+        let (dir, _, _, ticket) =
+            init_executed_repo("penultimate-warn", "printf 'hello droska\\n' > hello.txt");
+
+        let mut turns: Vec<ParsedAssistantResponse> = (1..DEFAULT_REVIEW_MAX_TURNS)
+            .map(|_| {
+                resp_call(
+                    "read_file",
+                    serde_json::json!({ "path": dir.join("hello.txt").to_string_lossy() }),
+                )
+            })
+            .collect();
+        turns.push(resp_call(
+            "keep",
+            serde_json::json!({ "observed_outcome": "hello.txt verified on final turn." }),
+        ));
+
+        let mut backend = ScriptedReviewBackend::new(turns);
+        let outcome =
+            run_review_with_backend(&dir, Some(&ticket.id), &mut backend, &mut |_| {}).unwrap();
+        match outcome {
+            ReviewOutcome::Kept { ticket: kept, turns } => {
+                assert_eq!(kept.status, SimStatus::Kept);
+                assert_eq!(turns, DEFAULT_REVIEW_MAX_TURNS);
+            }
+            other => panic!("expected Kept, got {other:?}"),
+        }
+
+        assert_eq!(backend.seen_tool_outputs.len(), DEFAULT_REVIEW_MAX_TURNS - 1);
+        for output in &backend.seen_tool_outputs[..DEFAULT_REVIEW_MAX_TURNS - 2] {
+            assert!(
+                !output.contains("final_turn_warning"),
+                "unexpected warning before penultimate turn: {output}"
+            );
+        }
+        assert!(
+            backend
+                .seen_tool_outputs
+                .last()
+                .unwrap()
+                .contains("final_turn_warning")
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
