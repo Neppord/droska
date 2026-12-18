@@ -1,0 +1,520 @@
+//! Core training, LoRA finetuning, optimizer (`AdamW`, `MuonAll`), and RL (`GRPO`) primitives.
+
+/// Numerically stable `log_softmax(logits)[target]` for a single token step.
+#[inline]
+pub fn log_softmax_at(logits: &[f32], target: usize) -> f32 {
+    debug_assert!(target < logits.len());
+    let max_val = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let sum_exp: f32 = logits.iter().map(|&v| (v - max_val).exp()).sum();
+    (logits[target] - max_val) - sum_exp.ln()
+}
+
+/// Fused cross-entropy loss and gradient w.r.t. `logits` (`[seq_len * vocab_size]`).
+///
+/// Any position with `targets[t] == ignore_index` (e.g., prompt or tool-output tokens) is masked
+/// out of both the loss average and the gradient.
+pub fn cross_entropy_loss_and_grad(
+    logits: &[f32],
+    targets: &[u32],
+    vocab_size: usize,
+    ignore_index: u32,
+) -> (f32, Vec<f32>) {
+    let seq_len = targets.len();
+    assert_eq!(logits.len(), seq_len * vocab_size);
+
+    let active_count = targets.iter().filter(|&&t| t != ignore_index).count();
+    let mut grad = vec![0.0_f32; logits.len()];
+    if active_count == 0 {
+        return (0.0, grad);
+    }
+
+    let inv_n = 1.0 / (active_count as f32);
+    let mut total_loss = 0.0_f32;
+
+    for (t, &target) in targets.iter().enumerate() {
+        if target == ignore_index {
+            continue;
+        }
+        let target_idx = target as usize;
+        assert!(target_idx < vocab_size, "target {target_idx} >= vocab_size {vocab_size}");
+        let row = &logits[t * vocab_size..(t + 1) * vocab_size];
+        let g_row = &mut grad[t * vocab_size..(t + 1) * vocab_size];
+
+        let max_val = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut sum_exp = 0.0_f32;
+        for (dst, &v) in g_row.iter_mut().zip(row.iter()) {
+            let e = (v - max_val).exp();
+            *dst = e;
+            sum_exp += e;
+        }
+        let inv_sum = sum_exp.recip();
+        total_loss += -((row[target_idx] - max_val) - sum_exp.ln());
+
+        for g in g_row.iter_mut() {
+            *g = (*g * inv_sum) * inv_n;
+        }
+        g_row[target_idx] -= inv_n;
+    }
+
+    (total_loss * inv_n, grad)
+}
+
+/// Global L2 gradient norm clipping in place; returns the pre-clip norm.
+pub fn clip_grad_norm(grads: &mut [&mut [f32]], max_norm: f32) -> f32 {
+    let mut sum_sq = 0.0_f64;
+    for g in grads.iter() {
+        for &v in g.iter() {
+            sum_sq += (v as f64) * (v as f64);
+        }
+    }
+    let norm = sum_sq.sqrt() as f32;
+    if norm > max_norm && norm > 0.0 {
+        let scale = max_norm / norm;
+        for g in grads.iter_mut() {
+            for v in g.iter_mut() {
+                *v *= scale;
+            }
+        }
+    }
+    norm
+}
+
+/// Linear warmup followed by cosine decay learning-rate schedule.
+#[derive(Debug, Clone, Copy)]
+pub struct CosineWarmupSchedule {
+    pub base_lr: f32,
+    pub min_lr: f32,
+    pub warmup_steps: usize,
+    pub total_steps: usize,
+}
+
+impl CosineWarmupSchedule {
+    pub fn lr_at(&self, step: usize) -> f32 {
+        if self.warmup_steps > 0 && step < self.warmup_steps {
+            return self.base_lr * ((step + 1) as f32 / self.warmup_steps as f32);
+        }
+        if step >= self.total_steps {
+            return self.min_lr;
+        }
+        let decay_steps = self.total_steps.saturating_sub(self.warmup_steps).max(1);
+        let progress = (step.saturating_sub(self.warmup_steps) as f32) / (decay_steps as f32);
+        let cosine = 0.5 * (1.0 + (std::f32::consts::PI * progress).cos());
+        self.min_lr + (self.base_lr - self.min_lr) * cosine
+    }
+}
+
+/// Trainable low-rank adapter (`y += scale * B @ (A @ x)`) for parameter-efficient finetuning & RL.
+#[derive(Debug, Clone)]
+pub struct LoraLinear {
+    pub in_dim: usize,
+    pub out_dim: usize,
+    pub rank: usize,
+    pub scale: f32,
+    /// `A[rank, in_dim]`
+    pub a: Vec<f32>,
+    /// `B[out_dim, rank]` (zero-initialized so initial adapter output is 0)
+    pub b: Vec<f32>,
+    pub grad_a: Vec<f32>,
+    pub grad_b: Vec<f32>,
+}
+
+impl LoraLinear {
+    pub fn new(in_dim: usize, out_dim: usize, rank: usize, alpha: f32, seed: u64) -> Self {
+        assert!(rank > 0 && in_dim > 0 && out_dim > 0);
+        let mut state = if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed };
+        let bound = (1.0 / (in_dim as f32)).sqrt();
+        let mut a = Vec::with_capacity(rank * in_dim);
+        for _ in 0..(rank * in_dim) {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            let u = ((state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64)
+                * (1.0 / ((1u64 << 53) as f64));
+            a.push(((u as f32) * 2.0 - 1.0) * bound);
+        }
+        Self {
+            in_dim,
+            out_dim,
+            rank,
+            scale: alpha / (rank as f32),
+            a,
+            b: vec![0.0_f32; out_dim * rank],
+            grad_a: vec![0.0_f32; rank * in_dim],
+            grad_b: vec![0.0_f32; out_dim * rank],
+        }
+    }
+
+    pub fn zero_grad(&mut self) {
+        self.grad_a.fill(0.0);
+        self.grad_b.fill(0.0);
+    }
+
+    /// Add `scale * B @ (A @ x)` into `out` and return intermediate `h = A @ x` (`[rank]`) for backward.
+    pub fn forward_add(&self, x: &[f32], out: &mut [f32]) -> Vec<f32> {
+        assert_eq!(x.len(), self.in_dim);
+        assert_eq!(out.len(), self.out_dim);
+        let mut h = vec![0.0_f32; self.rank];
+        for r in 0..self.rank {
+            let a_row = &self.a[r * self.in_dim..(r + 1) * self.in_dim];
+            h[r] = a_row.iter().zip(x.iter()).map(|(&av, &xv)| av * xv).sum();
+        }
+        for o in 0..self.out_dim {
+            let b_row = &self.b[o * self.rank..(o + 1) * self.rank];
+            let dot: f32 = b_row.iter().zip(h.iter()).map(|(&bv, &hv)| bv * hv).sum();
+            out[o] += self.scale * dot;
+        }
+        h
+    }
+
+    /// Accumulate `grad_a` and `grad_b` from `(x, h, d_out)` and return `d_x` (`[in_dim]`).
+    pub fn backward(&mut self, x: &[f32], h: &[f32], d_out: &[f32]) -> Vec<f32> {
+        assert_eq!(x.len(), self.in_dim);
+        assert_eq!(h.len(), self.rank);
+        assert_eq!(d_out.len(), self.out_dim);
+
+        // grad_b[o, r] += scale * d_out[o] * h[r]
+        // d_h[r] = scale * sum_o d_out[o] * b[o, r]
+        let mut d_h = vec![0.0_f32; self.rank];
+        for o in 0..self.out_dim {
+            let s_do = self.scale * d_out[o];
+            let b_row = &self.b[o * self.rank..(o + 1) * self.rank];
+            let gb_row = &mut self.grad_b[o * self.rank..(o + 1) * self.rank];
+            for r in 0..self.rank {
+                gb_row[r] += s_do * h[r];
+                d_h[r] += s_do * b_row[r];
+            }
+        }
+
+        // grad_a[r, i] += d_h[r] * x[i]
+        // d_x[i] = sum_r d_h[r] * a[r, i]
+        let mut d_x = vec![0.0_f32; self.in_dim];
+        for r in 0..self.rank {
+            let dh = d_h[r];
+            let a_row = &self.a[r * self.in_dim..(r + 1) * self.in_dim];
+            let ga_row = &mut self.grad_a[r * self.in_dim..(r + 1) * self.in_dim];
+            for i in 0..self.in_dim {
+                ga_row[i] += dh * x[i];
+                d_x[i] += dh * a_row[i];
+            }
+        }
+        d_x
+    }
+}
+
+/// Decoupled AdamW optimizer state for a single parameter tensor.
+#[derive(Debug, Clone)]
+pub struct AdamWState {
+    pub m: Vec<f32>,
+    pub v: Vec<f32>,
+    pub step: u64,
+}
+
+impl AdamWState {
+    pub fn new(len: usize) -> Self {
+        Self {
+            m: vec![0.0; len],
+            v: vec![0.0; len],
+            step: 0,
+        }
+    }
+
+    pub fn step_update(
+        &mut self,
+        params: &mut [f32],
+        grads: &[f32],
+        lr: f32,
+        beta1: f32,
+        beta2: f32,
+        eps: f32,
+        weight_decay: f32,
+    ) {
+        assert_eq!(params.len(), grads.len());
+        assert_eq!(params.len(), self.m.len());
+        self.step += 1;
+        let bc1 = 1.0 - beta1.powi(self.step as i32);
+        let bc2 = 1.0 - beta2.powi(self.step as i32);
+        let step_size = lr / bc1;
+
+        for i in 0..params.len() {
+            let g = grads[i];
+            self.m[i] = beta1 * self.m[i] + (1.0 - beta1) * g;
+            self.v[i] = beta2 * self.v[i] + (1.0 - beta2) * g * g;
+            let denom = (self.v[i] / bc2).sqrt() + eps;
+            params[i] -= lr * weight_decay * params[i] + step_size * (self.m[i] / denom);
+        }
+    }
+}
+
+/// Muon optimizer state for a 2D matrix `[rows, cols]` using Newton-Schulz orthogonalization.
+#[derive(Debug, Clone)]
+pub struct MuonState {
+    pub rows: usize,
+    pub cols: usize,
+    pub momentum_buf: Vec<f32>,
+}
+
+impl MuonState {
+    pub fn new(rows: usize, cols: usize) -> Self {
+        Self {
+            rows,
+            cols,
+            momentum_buf: vec![0.0; rows * cols],
+        }
+    }
+
+    /// Perform one Muon update with Nesterov momentum + `ns_steps` Newton-Schulz iterations.
+    pub fn step_update(
+        &mut self,
+        params: &mut [f32],
+        grads: &[f32],
+        lr: f32,
+        momentum: f32,
+        weight_decay: f32,
+        ns_steps: usize,
+    ) {
+        assert_eq!(params.len(), self.rows * self.cols);
+        assert_eq!(grads.len(), self.rows * self.cols);
+
+        let mut u = vec![0.0_f32; self.rows * self.cols];
+        for i in 0..params.len() {
+            self.momentum_buf[i] = momentum * self.momentum_buf[i] + grads[i];
+            u[i] = grads[i] + momentum * self.momentum_buf[i];
+        }
+
+        let ortho = newton_schulz_orthogonalize(&u, self.rows, self.cols, ns_steps);
+        let aspect_scale = ((self.rows as f32) / (self.cols as f32)).max(1.0).sqrt();
+        let eff_lr = lr * aspect_scale;
+
+        for i in 0..params.len() {
+            params[i] -= lr * weight_decay * params[i] + eff_lr * ortho[i];
+        }
+    }
+}
+
+/// Quintic Newton-Schulz iteration (`X <- a X + b (X X^T) X + c (X X^T)^2 X`) for Muon.
+fn newton_schulz_orthogonalize(g: &[f32], rows: usize, cols: usize, steps: usize) -> Vec<f32> {
+    let norm: f32 = g.iter().map(|&v| v * v).sum::<f32>().sqrt();
+    if norm <= 1e-12 {
+        return vec![0.0; rows * cols];
+    }
+    let inv_norm = norm.recip();
+    let transpose = rows > cols;
+    let (m, n) = if transpose { (cols, rows) } else { (rows, cols) };
+
+    let mut x = vec![0.0_f32; m * n];
+    if transpose {
+        for r in 0..rows {
+            for c in 0..cols {
+                x[c * rows + r] = g[r * cols + c] * inv_norm;
+            }
+        }
+    } else {
+        for i in 0..(rows * cols) {
+            x[i] = g[i] * inv_norm;
+        }
+    }
+
+    const A: f32 = 3.4445;
+    const B: f32 = -4.7750;
+    const C: f32 = 2.0315;
+
+    let mut gram = vec![0.0_f32; m * m];
+    let mut gram2 = vec![0.0_f32; m * m];
+    let mut next_x = vec![0.0_f32; m * n];
+
+    for _ in 0..steps.max(1) {
+        // gram = X @ X^T  [m, m]
+        for i in 0..m {
+            for j in 0..m {
+                let mut s = 0.0_f32;
+                for k in 0..n {
+                    s += x[i * n + k] * x[j * n + k];
+                }
+                gram[i * m + j] = s;
+            }
+        }
+        // gram2 = gram @ gram  [m, m]
+        for i in 0..m {
+            for j in 0..m {
+                let mut s = 0.0_f32;
+                for k in 0..m {
+                    s += gram[i * m + k] * gram[k * m + j];
+                }
+                gram2[i * m + j] = s;
+            }
+        }
+        // next_x = (a*I + b*gram + c*gram2) @ X
+        for i in 0..m {
+            for k in 0..n {
+                let mut s = A * x[i * n + k];
+                for j in 0..m {
+                    let coeff = B * gram[i * m + j] + C * gram2[i * m + j];
+                    s += coeff * x[j * n + k];
+                }
+                next_x[i * n + k] = s;
+            }
+        }
+        std::mem::swap(&mut x, &mut next_x);
+    }
+
+    if transpose {
+        let mut out = vec![0.0_f32; rows * cols];
+        for r in 0..rows {
+            for c in 0..cols {
+                out[r * cols + c] = x[c * rows + r];
+            }
+        }
+        out
+    } else {
+        x
+    }
+}
+
+/// Compute GRPO group-relative normalized advantages `(r_i - mean) / (std + eps)`.
+pub fn compute_grpo_advantages(rewards: &[f32]) -> Vec<f32> {
+    if rewards.is_empty() {
+        return Vec::new();
+    }
+    let n = rewards.len() as f32;
+    let mean = rewards.iter().sum::<f32>() / n;
+    let var = rewards.iter().map(|&r| (r - mean) * (r - mean)).sum::<f32>() / n;
+    let inv_std = (var.sqrt() + 1e-6).recip();
+    rewards.iter().map(|&r| (r - mean) * inv_std).collect()
+}
+
+/// GRPO clipped policy-gradient loss + KL penalty and gradient w.r.t. `new_logprobs`.
+///
+/// Minimizing this loss maximizes `min(ratio * A, clip(ratio, 1-eps, 1+eps) * A) - kl_beta * KL`.
+pub fn grpo_policy_loss_and_grad(
+    new_logprobs: &[f32],
+    old_logprobs: &[f32],
+    ref_logprobs: &[f32],
+    advantages: &[f32],
+    clip_eps: f32,
+    kl_beta: f32,
+) -> (f32, Vec<f32>) {
+    let n = new_logprobs.len();
+    assert_eq!(old_logprobs.len(), n);
+    assert_eq!(ref_logprobs.len(), n);
+    assert_eq!(advantages.len(), n);
+    if n == 0 {
+        return (0.0, Vec::new());
+    }
+
+    let inv_n = 1.0 / (n as f32);
+    let mut total_loss = 0.0_f32;
+    let mut grad = vec![0.0_f32; n];
+
+    for i in 0..n {
+        let log_ratio = (new_logprobs[i] - old_logprobs[i]).clamp(-20.0, 20.0);
+        let ratio = log_ratio.exp();
+        let adv = advantages[i];
+        let unclipped = ratio * adv;
+        let clipped_ratio = ratio.clamp(1.0 - clip_eps, 1.0 + clip_eps);
+        let clipped = clipped_ratio * adv;
+
+        let (pg_obj, d_pg_d_logp) = if unclipped <= clipped {
+            (unclipped, ratio * adv)
+        } else {
+            (clipped, 0.0)
+        };
+
+        // Schulman k3 unbiased KL estimator: exp(ref - new) - (ref - new) - 1
+        let diff = (ref_logprobs[i] - new_logprobs[i]).clamp(-20.0, 20.0);
+        let exp_diff = diff.exp();
+        let kl = exp_diff - diff - 1.0;
+        let d_kl_d_logp = 1.0 - exp_diff;
+
+        total_loss += -pg_obj + kl_beta * kl;
+        grad[i] = (-d_pg_d_logp + kl_beta * d_kl_d_logp) * inv_n;
+    }
+
+    (total_loss * inv_n, grad)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cross_entropy_loss_and_grad_matches_finite_differences_with_masking() {
+        let logits = vec![1.2_f32, -0.5, 0.3, 0.7, -1.1, 2.0, 0.1, 0.2];
+        let targets = vec![0u32, u32::MAX]; // mask second token
+        let vocab = 4;
+        let (loss, grad) = cross_entropy_loss_and_grad(&logits, &targets, vocab, u32::MAX);
+        assert!(loss > 0.0);
+        // Masked token must have zero gradient
+        assert_eq!(&grad[4..8], &[0.0, 0.0, 0.0, 0.0]);
+
+        let eps = 1e-4_f32;
+        for i in 0..4 {
+            let mut lp = logits.clone();
+            let mut lm = logits.clone();
+            lp[i] += eps;
+            lm[i] -= eps;
+            let (fp, _) = cross_entropy_loss_and_grad(&lp, &targets, vocab, u32::MAX);
+            let (fm, _) = cross_entropy_loss_and_grad(&lm, &targets, vocab, u32::MAX);
+            let num = (fp - fm) / (2.0 * eps);
+            assert!(
+                (grad[i] - num).abs() < 1e-3,
+                "idx {i}: analytic={} numeric={num}",
+                grad[i]
+            );
+        }
+    }
+
+    #[test]
+    fn lora_linear_backward_and_adamw_muon_reduce_loss() {
+        let x = vec![0.5_f32, -0.25, 1.0, 0.75];
+        let target = vec![1.0_f32, -0.5, 0.25];
+        let mut lora = LoraLinear::new(4, 3, 2, 4.0, 123);
+        let mut opt_a = MuonState::new(2, 4);
+        let mut opt_b = AdamWState::new(3 * 2);
+
+        let mut initial_loss = 0.0_f32;
+        let mut final_loss = 0.0_f32;
+        for step in 0..40 {
+            lora.zero_grad();
+            let mut out = vec![0.0_f32; 3];
+            let h = lora.forward_add(&x, &mut out);
+            let mut loss = 0.0_f32;
+            let mut d_out = vec![0.0_f32; 3];
+            for i in 0..3 {
+                let err = out[i] - target[i];
+                loss += 0.5 * err * err;
+                d_out[i] = err;
+            }
+            if step == 0 {
+                initial_loss = loss;
+            }
+            final_loss = loss;
+            let _ = lora.backward(&x, &h, &d_out);
+            opt_a.step_update(&mut lora.a, &lora.grad_a, 0.05, 0.9, 0.0, 3);
+            opt_b.step_update(&mut lora.b, &lora.grad_b, 0.05, 0.9, 0.999, 1e-8, 0.0);
+        }
+        assert!(
+            final_loss < initial_loss * 0.05,
+            "expected loss to drop sharply: initial={initial_loss} final={final_loss}"
+        );
+    }
+
+    #[test]
+    fn grpo_advantages_and_clipped_policy_loss_work() {
+        let adv = compute_grpo_advantages(&[0.0, 1.0, 0.0, 1.0]);
+        assert!(adv[0] < 0.0 && adv[1] > 0.0);
+        assert!((adv.iter().sum::<f32>()).abs() < 1e-5);
+
+        let (loss, grad) = grpo_policy_loss_and_grad(
+            &[-1.0, -0.5],
+            &[-1.0, -0.5],
+            &[-1.0, -0.5],
+            &[-1.0, 1.0],
+            0.2,
+            0.01,
+        );
+        assert!(loss.is_finite());
+        // Positive advantage pushes logprob up (negative grad), negative pushes down (positive grad)
+        assert!(grad[0] > 0.0);
+        assert!(grad[1] < 0.0);
+    }
+}

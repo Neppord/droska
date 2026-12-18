@@ -5,6 +5,7 @@ pub mod model;
 pub mod ops;
 pub mod safetensors;
 pub mod tokenizer;
+pub mod train;
 
 use std::env;
 use std::fs;
