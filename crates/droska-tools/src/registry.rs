@@ -3,8 +3,10 @@ use std::path::Path;
 use std::sync::{Arc, RwLock};
 
 use droska_protocol::{
-    BashArgs, CreateWizardToolArgs, GrepArgs, ListDirArgs, ReadFileArgs, Role, ToolBackendKind,
-    ToolCall, ToolDescriptor, ToolError, ToolErrorCode, ToolOutput, ToolTag,
+    BashArgs, CreateWizardToolArgs, EditFileArgs, FindFilesArgs, GetTranscriptArgs, GitDiffArgs,
+    GitLogArgs, GrepArgs, ListDirArgs, ReadFileArgs, Role, RustDiagnosticsArgs,
+    RustFindReferencesArgs, RustRenameSymbolArgs, SearchTranscriptsArgs, ToolBackendKind, ToolCall,
+    ToolDescriptor, ToolError, ToolErrorCode, ToolOutput, ToolTag, WriteFileArgs,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -12,7 +14,10 @@ use serde::de::DeserializeOwned;
 use crate::create_wizard_tool::{
     LoadedWizardTool, WIZARDS_DIR_NAME, load_wizard_tools_from_dir, resolve_wizards_root,
 };
-use crate::{bash, create_wizard_tool, grep, list_dir, read_file};
+use crate::{
+    bash, create_wizard_tool, file_edit, find_files, git_read, grep, list_dir, read_file, rust_lsp,
+    transcript,
+};
 
 /// Invocation request delivered to a configured [`WizardExecutor`] for SingleShotWizard or MultiShotWizard tools.
 #[derive(Clone, Copy)]
@@ -166,8 +171,13 @@ fn insert_registered_tool(
     };
     let requires_sim_ticket = canonical_tags.contains(&ToolTag::Write);
 
+    let namespace = name
+        .split_once("__")
+        .map(|(ns, _)| ns.to_owned())
+        .filter(|ns| !ns.is_empty());
     let descriptor = ToolDescriptor {
         name: name.clone(),
+        namespace,
         description,
         parameters,
         tags: canonical_tags,
@@ -644,6 +654,179 @@ impl ToolRegistry {
         )?;
 
         self.register_rust(
+            "find_files",
+            "Recursively discover files under a directory (respects .gitignore, skips .git and target/; paginated).",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Directory path to search." },
+                    "pattern": { "type": ["string", "null"], "description": "Optional case-insensitive substring filter on relative file paths." },
+                    "max_results": { "type": ["integer", "null"], "minimum": 1, "description": "Maximum number of file paths to return (default 200)." }
+                },
+                "required": ["path"]
+            }),
+            vec![ToolTag::Read],
+            typed_handler(|_, args: FindFilesArgs| find_files::find_files(&args)),
+        )?;
+
+        self.register_rust(
+            "search_transcripts",
+            "Search recorded agent conversation transcripts in .droska/transcripts/ by text query and optional Mikado goal/node, SIM ticket, role, or outcome filters.",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "root": { "type": "string", "description": "Repository root path." },
+                    "query": { "type": ["string", "null"], "description": "Case-insensitive substring to search across messages, reasoning, tool calls, and errors." },
+                    "mikado_goal_id": { "type": ["string", "null"], "description": "Filter by Mikado goal ID." },
+                    "mikado_node_id": { "type": ["string", "null"], "description": "Filter by Mikado node ID." },
+                    "sim_ticket_id": { "type": ["string", "null"], "description": "Filter by SIM ticket ID." },
+                    "role": { "type": ["string", "null"], "enum": ["human", "requester", "woot_wizard", "verifier", null], "description": "Filter by agent role." },
+                    "outcome": { "type": ["string", "null"], "enum": ["succeeded", "failed", null], "description": "Filter by transcript outcome." },
+                    "max_results": { "type": ["integer", "null"], "minimum": 1, "description": "Maximum number of hits to return (default 20)." }
+                },
+                "required": ["root"]
+            }),
+            vec![ToolTag::Read],
+            typed_handler(|_, args: SearchTranscriptsArgs| transcript::search_transcripts(&args)),
+        )?;
+
+        self.register_rust(
+            "get_transcript",
+            "Fetch a recorded agent conversation transcript by ID from .droska/transcripts/ (with optional message pagination).",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "root": { "type": "string", "description": "Repository root path." },
+                    "transcript_id": { "type": "string", "description": "Transcript ID returned by search_transcripts." },
+                    "message_start": { "type": ["integer", "null"], "minimum": 0, "description": "0-based starting message index." },
+                    "max_messages": { "type": ["integer", "null"], "minimum": 1, "description": "Maximum number of messages to return." }
+                },
+                "required": ["root", "transcript_id"]
+            }),
+            vec![ToolTag::Read],
+            typed_handler(|_, args: GetTranscriptArgs| transcript::get_transcript(&args)),
+        )?;
+
+        self.register_rust(
+            "git_log",
+            "Inspect recent git commit history (read-only).",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "root": { "type": "string", "description": "Repository root path." },
+                    "max_count": { "type": ["integer", "null"], "minimum": 1, "maximum": 200, "description": "Maximum number of commits to return (default 20)." },
+                    "path": { "type": ["string", "null"], "description": "Optional relative path filter." }
+                },
+                "required": ["root"]
+            }),
+            vec![ToolTag::Read],
+            typed_handler(|_, args: GitLogArgs| git_read::git_log(&args)),
+        )?;
+
+        self.register_rust(
+            "git_diff",
+            "Inspect git diff between two refs or the working tree (read-only, byte-truncated).",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "root": { "type": "string", "description": "Repository root path." },
+                    "from_ref": { "type": ["string", "null"], "description": "Optional base ref or commit SHA." },
+                    "to_ref": { "type": ["string", "null"], "description": "Optional target ref or commit SHA." },
+                    "path": { "type": ["string", "null"], "description": "Optional relative path filter." },
+                    "max_bytes": { "type": ["integer", "null"], "minimum": 256, "description": "Maximum diff bytes to return (default 65536)." }
+                },
+                "required": ["root"]
+            }),
+            vec![ToolTag::Read],
+            typed_handler(|_, args: GitDiffArgs| git_read::git_diff(&args)),
+        )?;
+
+        self.register_rust(
+            "edit_file",
+            "Perform exact text replacement in an existing UTF-8 file (write mode / SIM execution only).",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Path to the file to edit." },
+                    "old_text": { "type": "string", "description": "Exact text to replace (must be unique unless replace_all is true)." },
+                    "new_text": { "type": "string", "description": "Replacement text." },
+                    "replace_all": { "type": "boolean", "description": "Replace all occurrences instead of requiring a unique match." }
+                },
+                "required": ["path", "old_text", "new_text"]
+            }),
+            vec![ToolTag::Read, ToolTag::Write],
+            typed_handler(|_, args: EditFileArgs| file_edit::edit_file(&args)),
+        )?;
+
+        self.register_rust(
+            "write_file",
+            "Create or overwrite a UTF-8 text file, creating parent directories if needed (write mode / SIM execution only).",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Path to the file to write." },
+                    "content": { "type": "string", "description": "Full UTF-8 content to write." }
+                },
+                "required": ["path", "content"]
+            }),
+            vec![ToolTag::Read, ToolTag::Write],
+            typed_handler(|_, args: WriteFileArgs| file_edit::write_file(&args)),
+        )?;
+
+        self.register_rust(
+            "rust__diagnostics",
+            "Run `cargo check --message-format=json` and return structured Rust compiler errors and warnings (read-only).",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "root": { "type": "string", "description": "Cargo workspace or crate root path." },
+                    "package": { "type": ["string", "null"], "description": "Optional Cargo package name (`-p`)." },
+                    "all_targets": { "type": "boolean", "description": "Check all targets (tests, benches, examples)." },
+                    "max_diagnostics": { "type": ["integer", "null"], "minimum": 1, "description": "Maximum number of diagnostics to return (default 50)." }
+                },
+                "required": ["root"]
+            }),
+            vec![ToolTag::Read],
+            typed_handler(|_, args: RustDiagnosticsArgs| rust_lsp::rust_diagnostics(&args)),
+        )?;
+
+        self.register_rust(
+            "rust__find_references",
+            "Find all semantic references to the Rust symbol at (file, line, col) using rust-analyzer LSP (read-only).",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "root": { "type": "string", "description": "Cargo workspace root path." },
+                    "file": { "type": "string", "description": "Path to the Rust source file." },
+                    "line": { "type": "integer", "minimum": 1, "description": "1-based line number of the symbol." },
+                    "col": { "type": "integer", "minimum": 1, "description": "1-based column number of the symbol." },
+                    "include_declaration": { "type": "boolean", "description": "Include the symbol's declaration in the results (default true)." }
+                },
+                "required": ["root", "file", "line", "col"]
+            }),
+            vec![ToolTag::Read],
+            typed_handler(|_, args: RustFindReferencesArgs| rust_lsp::rust_find_references(&args)),
+        )?;
+
+        self.register_rust(
+            "rust__rename_symbol",
+            "Semantically rename a Rust symbol across the workspace at (file, line, col) using rust-analyzer LSP (write mode / SIM execution only).",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "root": { "type": "string", "description": "Cargo workspace root path." },
+                    "file": { "type": "string", "description": "Path to the Rust source file." },
+                    "line": { "type": "integer", "minimum": 1, "description": "1-based line number of the symbol." },
+                    "col": { "type": "integer", "minimum": 1, "description": "1-based column number of the symbol." },
+                    "new_name": { "type": "string", "description": "New identifier name for the symbol." }
+                },
+                "required": ["root", "file", "line", "col", "new_name"]
+            }),
+            vec![ToolTag::Read, ToolTag::Write],
+            typed_handler(|_, args: RustRenameSymbolArgs| rust_lsp::rust_rename_symbol(&args)),
+        )?;
+
+        self.register_rust(
             "bash",
             "Execute a shell command in the workspace (write mode / SIM execution only).",
             serde_json::json!({
@@ -687,6 +870,41 @@ impl ToolRegistry {
             }),
             vec!["bash".to_owned()],
             "Verify `path` is an existing regular file and `start_line <= end_line` (1-based, inclusive), then delete lines `start_line` through `end_line` inclusive from that file (e.g. `test -f <path> && sed -i '<start_line>,<end_line>d' -- <path>`). Do not modify, create, or delete any other files.",
+        )?;
+
+        self.register_multi_shot_wizard(
+            "promote_wizard_to_native",
+            "Convert an existing Markdown wizard tool (.wizards/<wizard_name>.md) into a native compiled Rust tool in droska-protocol and droska-tools, register it in ToolRegistry, add unit tests, and remove the wizard Markdown file.",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "wizard_name": {
+                        "type": "string",
+                        "description": "ASCII snake_case name of the wizard tool to promote to a native Rust tool."
+                    },
+                    "repo_root": {
+                        "type": "string",
+                        "description": "Repository root path containing Cargo.toml, crates/, and .wizards/."
+                    }
+                },
+                "required": ["wizard_name", "repo_root"]
+            }),
+            vec![
+                "read_file".to_owned(),
+                "edit_file".to_owned(),
+                "write_file".to_owned(),
+                "grep".to_owned(),
+                "recursive_grep".to_owned(),
+                "find_files".to_owned(),
+                "bash".to_owned(),
+            ],
+            "Promote the wizard tool `<wizard_name>` in `<repo_root>` to a native Rust tool:\n\
+             1. Read `<repo_root>/.wizards/<wizard_name>.md` (or inspect `crates/droska-tools/src/registry.rs` if it is a built-in wizard) to extract its exact `name`, `description`, `parameters` JSON schema, `allowed_tools` / read-vs-write tags, and behavioral instructions.\n\
+             2. Add typed `*Args` and `*Output` structs plus `ToolCall` and `ToolOutput` variants to `crates/droska-protocol/src/lib.rs` (matching the existing JSON schema and deriving `Debug, Clone, PartialEq, Eq, Serialize, Deserialize`).\n\
+             3. Implement the deterministic native Rust handler in `crates/droska-tools/src/<wizard_name>.rs` with unit tests, and declare `mod <wizard_name>;` in `crates/droska-tools/src/lib.rs`.\n\
+             4. Register the native tool via `self.register_rust(...)` in `crates/droska-tools/src/registry.rs` with the matching schema and `ToolTag`s.\n\
+             5. Remove `<repo_root>/.wizards/<wizard_name>.md` (or the built-in wizard registration) so there is no duplicate tool name.\n\
+             6. Run `cargo test --workspace` via `bash` and verify all tests pass with zero warnings.",
         )?;
 
         let creator_schema = |allowed_desc: &str| {

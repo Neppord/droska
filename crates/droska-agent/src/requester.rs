@@ -7,6 +7,7 @@ use droska_protocol::{
     MikadoGoalGraph, MikadoLoopState, MikadoNode, MikadoNodeStatus, MikadoOutput,
     MikadoPrerequisiteSpec, MikadoStartExperimentArgs, MikadoStartExperimentOutput, Role,
     SimAction, SimGetArgs, SimOutput, SimStatus, SimTicket, SimToolCall, ToolDescriptor,
+    TranscriptOutcome,
 };
 use droska_tools::{ToolRegistry, mikado, sim};
 
@@ -16,6 +17,7 @@ use crate::review::{
     turn_budget_exhausted_result,
 };
 use crate::shared_model::SharedQwen4;
+use crate::transcript_recorder::TranscriptRecorder;
 
 pub const DEFAULT_REQUESTER_MAX_TURNS: usize = 16;
 pub const REQUESTER_MAX_INSPECTION_TURNS: usize = 10;
@@ -503,11 +505,15 @@ fn run_terminal_requester_turns<T>(
     spec: &RequesterTurnSpec<'_>,
     validate: impl Fn(&serde_json::Value) -> Result<T, String>,
     backend: &mut dyn ReviewBackend,
+    recorder: &mut TranscriptRecorder,
     on_chunk: &mut dyn FnMut(&str),
 ) -> Result<T, AgentError> {
     let terminal_tool_name = spec.terminal_tool_name;
+    recorder.push_system(spec.system_prompt);
+    recorder.push_user(spec.user_prompt);
     let mut parsed =
         backend.start_turn(spec.system_prompt, spec.user_prompt, spec.schemas, on_chunk)?;
+    recorder.push_assistant_parsed(&parsed);
 
     for turn in 1..=DEFAULT_REQUESTER_MAX_TURNS {
         if parsed.tool_calls.is_empty() {
@@ -562,6 +568,12 @@ fn run_terminal_requester_turns<T>(
                         );
                     }
                     let err_json = serde_json::to_string_pretty(&err_val)?;
+                    recorder.push_tool_result(
+                        terminal_tool_name,
+                        terminal_call.id.clone(),
+                        err_json.clone(),
+                        None,
+                    );
                     parsed = backend.continue_with_tool_results(
                         &[ToolResultMessage {
                             call_id: terminal_call.id.clone(),
@@ -569,6 +581,7 @@ fn run_terminal_requester_turns<T>(
                         }],
                         on_chunk,
                     )?;
+                    recorder.push_assistant_parsed(&parsed);
                     continue;
                 }
             }
@@ -594,9 +607,11 @@ fn run_terminal_requester_turns<T>(
                         "Read-only inspection budget exhausted (turn {turn}/{DEFAULT_REQUESTER_MAX_TURNS}). Do NOT call read tools again; emit `{terminal_tool_name}` immediately."
                     ),
                 );
+                let content = serde_json::to_string_pretty(&val)?;
+                recorder.push_tool_result(&call.name, call.id.clone(), content.clone(), None);
                 results.push(ToolResultMessage {
                     call_id: call.id.clone(),
-                    content: serde_json::to_string_pretty(&val)?,
+                    content,
                 });
             }
         } else {
@@ -611,13 +626,16 @@ fn run_terminal_requester_turns<T>(
                         ),
                     );
                 }
+                let content = serde_json::to_string_pretty(&val)?;
+                recorder.push_tool_result(&call.name, call.id.clone(), content.clone(), None);
                 results.push(ToolResultMessage {
                     call_id: call.id.clone(),
-                    content: serde_json::to_string_pretty(&val)?,
+                    content,
                 });
             }
         }
         parsed = backend.continue_with_tool_results(&results, on_chunk)?;
+        recorder.push_assistant_parsed(&parsed);
     }
 
     unreachable!("requester turn loop always returns within 1..=DEFAULT_REQUESTER_MAX_TURNS")
@@ -693,7 +711,9 @@ pub fn run_requester_with_backend(
     let schemas = requester_tool_schemas(registry);
     let user_prompt =
         build_requester_user_prompt(&root_str, &graph, node, &write_tools, &all_tools);
-    let proposal = run_terminal_requester_turns(
+    let mut recorder = TranscriptRecorder::new(Role::Requester, "plan_experiment")
+        .with_mikado(Some(goal_id.to_owned()), Some(node_id.to_owned()));
+    let proposal = match run_terminal_requester_turns(
         registry,
         &repo_root,
         &RequesterTurnSpec {
@@ -704,8 +724,15 @@ pub fn run_requester_with_backend(
         },
         |raw| parse_and_validate_ticket_proposal(raw, &write_tools, registry),
         backend,
+        &mut recorder,
         on_chunk,
-    )?;
+    ) {
+        Ok(p) => p,
+        Err(err) => {
+            recorder.finish_and_record(&repo_root, TranscriptOutcome::Failed, Some(err.to_string()));
+            return Err(err);
+        }
+    };
 
     let started = match mikado::dispatch(
         Role::Requester,
@@ -722,10 +749,18 @@ pub fn run_requester_with_backend(
             predicted_outcome: proposal.predicted_outcome,
             model: None,
         }),
-    )? {
-        MikadoOutput::StartExperiment(out) => out,
-        other => unreachable!("unexpected StartExperiment output: {other:?}"),
+    ) {
+        Ok(MikadoOutput::StartExperiment(out)) => out,
+        Ok(other) => unreachable!("unexpected StartExperiment output: {other:?}"),
+        Err(err) => {
+            recorder.finish_and_record(&repo_root, TranscriptOutcome::Failed, Some(err.message.clone()));
+            return Err(err.into());
+        }
     };
+
+    recorder
+        .with_sim_ticket(Some(started.ticket.id.clone()))
+        .finish_and_record(&repo_root, TranscriptOutcome::Succeeded, None);
 
     if started.ticket.actor != Actor::Agent {
         return Err(AgentError::ContractViolation(
@@ -800,7 +835,10 @@ pub fn run_prerequisite_discovery_with_backend(
         &failed_ticket,
         &write_tools,
     );
-    let prerequisites = run_terminal_requester_turns(
+    let mut recorder = TranscriptRecorder::new(Role::Requester, "discover_prerequisites")
+        .with_mikado(Some(goal_id.to_owned()), Some(node_id.to_owned()))
+        .with_sim_ticket(Some(failed_sim_ticket_id.to_owned()));
+    let prerequisites = match run_terminal_requester_turns(
         registry,
         &repo_root,
         &RequesterTurnSpec {
@@ -811,8 +849,15 @@ pub fn run_prerequisite_discovery_with_backend(
         },
         parse_and_validate_prerequisites,
         backend,
+        &mut recorder,
         on_chunk,
-    )?;
+    ) {
+        Ok(p) => p,
+        Err(err) => {
+            recorder.finish_and_record(&repo_root, TranscriptOutcome::Failed, Some(err.to_string()));
+            return Err(err);
+        }
+    };
 
     let added_count = prerequisites.len();
     let updated_graph = match mikado::dispatch(
@@ -823,10 +868,16 @@ pub fn run_prerequisite_discovery_with_backend(
             parent_node_id: node_id.to_owned(),
             prerequisites,
         }),
-    )? {
-        MikadoOutput::AddPrerequisites(g) => g,
-        other => unreachable!("unexpected AddPrerequisites output: {other:?}"),
+    ) {
+        Ok(MikadoOutput::AddPrerequisites(g)) => g,
+        Ok(other) => unreachable!("unexpected AddPrerequisites output: {other:?}"),
+        Err(err) => {
+            recorder.finish_and_record(&repo_root, TranscriptOutcome::Failed, Some(err.message.clone()));
+            return Err(err.into());
+        }
     };
+
+    recorder.finish_and_record(&repo_root, TranscriptOutcome::Succeeded, None);
 
     Ok(PrerequisiteDiscoveryOutput {
         graph: updated_graph,

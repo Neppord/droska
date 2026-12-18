@@ -49,6 +49,8 @@ pub enum ToolBackendKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolDescriptor {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
     pub description: String,
     pub parameters: serde_json::Value,
     pub tags: Vec<ToolTag>,
@@ -83,6 +85,19 @@ pub enum ToolCall {
     ReadFile(ReadFileArgs),
     Grep(GrepArgs),
     RecursiveGrep(GrepArgs),
+    FindFiles(FindFilesArgs),
+    SearchTranscripts(SearchTranscriptsArgs),
+    GetTranscript(GetTranscriptArgs),
+    GitLog(GitLogArgs),
+    GitDiff(GitDiffArgs),
+    EditFile(EditFileArgs),
+    WriteFile(WriteFileArgs),
+    #[serde(rename = "rust__diagnostics")]
+    RustDiagnostics(RustDiagnosticsArgs),
+    #[serde(rename = "rust__find_references")]
+    RustFindReferences(RustFindReferencesArgs),
+    #[serde(rename = "rust__rename_symbol")]
+    RustRenameSymbol(RustRenameSymbolArgs),
     CreateSingleShotWizardTool(CreateWizardToolArgs),
     CreateMultiShotWizardTool(CreateWizardToolArgs),
 }
@@ -96,6 +111,16 @@ impl ToolCall {
             Self::ReadFile(_) => "read_file",
             Self::Grep(_) => "grep",
             Self::RecursiveGrep(_) => "recursive_grep",
+            Self::FindFiles(_) => "find_files",
+            Self::SearchTranscripts(_) => "search_transcripts",
+            Self::GetTranscript(_) => "get_transcript",
+            Self::GitLog(_) => "git_log",
+            Self::GitDiff(_) => "git_diff",
+            Self::EditFile(_) => "edit_file",
+            Self::WriteFile(_) => "write_file",
+            Self::RustDiagnostics(_) => "rust__diagnostics",
+            Self::RustFindReferences(_) => "rust__find_references",
+            Self::RustRenameSymbol(_) => "rust__rename_symbol",
             Self::CreateSingleShotWizardTool(_) => "create_single_shot_wizard_tool",
             Self::CreateMultiShotWizardTool(_) => "create_multi_shot_wizard_tool",
         }
@@ -118,6 +143,19 @@ pub enum ToolOutput {
     ReadFile(ReadFileOutput),
     Grep(GrepOutput),
     RecursiveGrep(GrepOutput),
+    FindFiles(FindFilesOutput),
+    SearchTranscripts(SearchTranscriptsOutput),
+    GetTranscript(GetTranscriptOutput),
+    GitLog(GitLogOutput),
+    GitDiff(GitDiffOutput),
+    EditFile(EditFileOutput),
+    WriteFile(WriteFileOutput),
+    #[serde(rename = "rust__diagnostics")]
+    RustDiagnostics(RustDiagnosticsOutput),
+    #[serde(rename = "rust__find_references")]
+    RustFindReferences(RustFindReferencesOutput),
+    #[serde(rename = "rust__rename_symbol")]
+    RustRenameSymbol(RustRenameSymbolOutput),
     CreateSingleShotWizardTool(CreateWizardToolOutput),
     CreateMultiShotWizardTool(CreateWizardToolOutput),
 }
@@ -768,6 +806,350 @@ pub enum MikadoExecutionStatus {
     },
 }
 
+/// Role of a single message inside a recorded LLM conversation transcript.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TranscriptMessageRole {
+    System,
+    User,
+    Assistant,
+    Tool,
+}
+
+/// One tool call emitted by the assistant inside a transcript turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscriptToolCall {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
+    pub name: String,
+    pub arguments: serde_json::Value,
+}
+
+/// One message/turn in an LLM conversation transcript.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscriptMessage {
+    pub role: TranscriptMessageRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<TranscriptToolCall>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generated_tokens: Option<usize>,
+}
+
+/// Outcome of the agent invocation recorded by a transcript.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TranscriptOutcome {
+    Succeeded,
+    Failed,
+}
+
+/// Full conversation transcript persisted to `.droska/transcripts/<id>.json` and committed to git.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConversationTranscript {
+    pub id: String,
+    pub role: Role,
+    pub phase: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mikado_goal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mikado_node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sim_ticket_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<serde_json::Number>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
+    pub started_at: String,
+    pub finished_at: String,
+    pub outcome: TranscriptOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub messages: Vec<TranscriptMessage>,
+}
+
+/// Output returned after persisting and committing a [`ConversationTranscript`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscriptRecordOutput {
+    pub id: String,
+    pub file_path: String,
+    pub commit_sha: String,
+}
+
+/// Arguments for the `search_transcripts` read-only tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchTranscriptsArgs {
+    pub root: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mikado_goal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mikado_node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sim_ticket_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<Role>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<TranscriptOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_results: Option<usize>,
+}
+
+/// One matching transcript hit returned by `search_transcripts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscriptSearchHit {
+    pub transcript_id: String,
+    pub file_path: String,
+    pub role: Role,
+    pub phase: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mikado_goal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mikado_node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sim_ticket_id: Option<String>,
+    pub outcome: TranscriptOutcome,
+    pub started_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_index: Option<usize>,
+    pub snippet: String,
+}
+
+/// Output produced by the `search_transcripts` tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchTranscriptsOutput {
+    pub root: String,
+    pub total_transcripts: usize,
+    pub total_hits: usize,
+    pub truncated: bool,
+    pub hits: Vec<TranscriptSearchHit>,
+}
+
+/// Arguments for the `get_transcript` read-only tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetTranscriptArgs {
+    pub root: String,
+    pub transcript_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_start: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_messages: Option<usize>,
+}
+
+/// Output produced by the `get_transcript` tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetTranscriptOutput {
+    pub transcript: ConversationTranscript,
+    pub total_messages: usize,
+    pub message_start: usize,
+    pub truncated: bool,
+}
+
+/// Arguments for the `find_files` read-only tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FindFilesArgs {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_results: Option<usize>,
+}
+
+/// Output produced by the `find_files` tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FindFilesOutput {
+    pub path: String,
+    pub total_matches: usize,
+    pub truncated: bool,
+    pub files: Vec<String>,
+}
+
+/// Arguments for the `git_log` read-only tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitLogArgs {
+    pub root: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+/// One commit summary returned by `git_log`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitLogEntry {
+    pub sha: String,
+    pub author: String,
+    pub date: String,
+    pub subject: String,
+}
+
+/// Output produced by the `git_log` tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitLogOutput {
+    pub root: String,
+    pub commits: Vec<GitLogEntry>,
+}
+
+/// Arguments for the `git_diff` read-only tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitDiffArgs {
+    pub root: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<usize>,
+}
+
+/// Output produced by the `git_diff` tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitDiffOutput {
+    pub root: String,
+    pub diff: String,
+    pub truncated: bool,
+}
+
+/// Arguments for the `edit_file` write tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditFileArgs {
+    pub path: String,
+    pub old_text: String,
+    pub new_text: String,
+    #[serde(default)]
+    pub replace_all: bool,
+}
+
+/// Output produced by the `edit_file` tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditFileOutput {
+    pub path: String,
+    pub replacements: usize,
+    pub bytes_written: usize,
+}
+
+/// Arguments for the `write_file` write tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WriteFileArgs {
+    pub path: String,
+    pub content: String,
+}
+
+/// Output produced by the `write_file` tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WriteFileOutput {
+    pub path: String,
+    pub bytes_written: usize,
+}
+
+/// Arguments for the `rust__diagnostics` read-only tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RustDiagnosticsArgs {
+    pub root: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<String>,
+    #[serde(default)]
+    pub all_targets: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_diagnostics: Option<usize>,
+}
+
+/// One structured compiler diagnostic returned by `rust__diagnostics`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RustDiagnostic {
+    pub level: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub col: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rendered: Option<String>,
+}
+
+/// Output produced by the `rust__diagnostics` tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RustDiagnosticsOutput {
+    pub root: String,
+    pub success: bool,
+    pub total_diagnostics: usize,
+    pub truncated: bool,
+    pub diagnostics: Vec<RustDiagnostic>,
+}
+
+/// Arguments for the `rust__find_references` read-only tool (via `rust-analyzer`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RustFindReferencesArgs {
+    pub root: String,
+    pub file: String,
+    pub line: usize,
+    pub col: usize,
+    #[serde(default = "default_true")]
+    pub include_declaration: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// One semantic symbol reference location returned by `rust__find_references`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RustLocation {
+    pub file: String,
+    pub line: usize,
+    pub col: usize,
+    pub end_line: usize,
+    pub end_col: usize,
+}
+
+/// Output produced by the `rust__find_references` tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RustFindReferencesOutput {
+    pub root: String,
+    pub references: Vec<RustLocation>,
+}
+
+/// Arguments for the `rust__rename_symbol` write-mode tool (via `rust-analyzer`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RustRenameSymbolArgs {
+    pub root: String,
+    pub file: String,
+    pub line: usize,
+    pub col: usize,
+    pub new_name: String,
+}
+
+/// Output produced by the `rust__rename_symbol` tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RustRenameSymbolOutput {
+    pub root: String,
+    pub new_name: String,
+    pub files_modified: Vec<String>,
+    pub edits_applied: usize,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1164,6 +1546,7 @@ mod tests {
 
         let ro_desc = ToolDescriptor {
             name: "grep".to_owned(),
+            namespace: None,
             description: "Search lines".to_owned(),
             parameters: serde_json::json!({"type": "object"}),
             tags: vec![ToolTag::Read],
@@ -1176,6 +1559,7 @@ mod tests {
 
         let write_desc = ToolDescriptor {
             name: "touch_file".to_owned(),
+            namespace: None,
             description: "Create empty file".to_owned(),
             parameters: serde_json::json!({"type": "object"}),
             tags: vec![ToolTag::Read, ToolTag::Write],

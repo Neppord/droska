@@ -8,7 +8,7 @@ use droska_infer::tokenizer::{
 };
 use droska_protocol::{
     Actor, Role, SimAction, SimGetArgs, SimKeepArgs, SimListArgs, SimOutput,
-    SimRequestRevertArgs, SimStatus, SimTicket,
+    SimRequestRevertArgs, SimStatus, SimTicket, TranscriptOutcome,
 };
 use droska_tools::sim::{self, ActionDiff};
 use droska_tools::{DEFAULT_BASH_TIMEOUT_MS, ToolRegistry};
@@ -16,6 +16,7 @@ use droska_tools::{DEFAULT_BASH_TIMEOUT_MS, ToolRegistry};
 use crate::error::AgentError;
 use crate::openai::{OpenAiChatBackend, OpenAiClient, OpenAiConfig};
 use crate::shared_model::SharedQwen4;
+use crate::transcript_recorder::TranscriptRecorder;
 use crate::woot::finalize_revert;
 
 pub const DEFAULT_REVIEW_MAX_TURNS: usize = 16;
@@ -501,14 +502,20 @@ fn run_review_turns(
     ticket: &SimTicket,
     diff: &ActionDiff,
     backend: &mut dyn ReviewBackend,
+    recorder: &mut TranscriptRecorder,
     on_chunk: &mut dyn FnMut(&str),
 ) -> (Result<Verdict, AgentError>, usize) {
     let tools = review_tool_schemas();
     let user_prompt = build_review_user_prompt(root_str, ticket, diff);
     let registry = ToolRegistry::with_builtin_tools(None);
 
+    recorder.push_system(REVIEW_SYSTEM_PROMPT);
+    recorder.push_user(&user_prompt);
     let mut parsed = match backend.start_turn(REVIEW_SYSTEM_PROMPT, &user_prompt, &tools, on_chunk) {
-        Ok(resp) => resp,
+        Ok(resp) => {
+            recorder.push_assistant_parsed(&resp);
+            resp
+        }
         Err(err) => return (Err(err), 1),
     };
 
@@ -583,6 +590,7 @@ fn run_review_turns(
                     Ok(s) => s,
                     Err(err) => return (Err(err.into()), turn),
                 };
+                recorder.push_tool_result(&call.name, call.id.clone(), content.clone(), None);
                 results.push(ToolResultMessage {
                     call_id: call.id.clone(),
                     content,
@@ -604,6 +612,7 @@ fn run_review_turns(
                     Ok(s) => s,
                     Err(err) => return (Err(err.into()), turn),
                 };
+                recorder.push_tool_result(&call.name, call.id.clone(), content.clone(), None);
                 results.push(ToolResultMessage {
                     call_id: call.id.clone(),
                     content,
@@ -612,7 +621,10 @@ fn run_review_turns(
         }
 
         parsed = match backend.continue_with_tool_results(&results, on_chunk) {
-            Ok(resp) => resp,
+            Ok(resp) => {
+                recorder.push_assistant_parsed(&resp);
+                resp
+            }
             Err(err) => return (Err(err), turn + 1),
         };
     }
@@ -677,12 +689,15 @@ fn drive_review_with_prepared(
     on_chunk: &mut dyn FnMut(&str),
     auto_finalize_revert: bool,
 ) -> Result<ReviewOutcome, AgentError> {
-    let (verdict_res, turns) = run_review_turns(root_str, ticket, diff, backend, on_chunk);
+    let mut recorder = TranscriptRecorder::new(Role::Verifier, "verify")
+        .with_sim_ticket(Some(ticket.id.clone()));
+    let (verdict_res, turns) =
+        run_review_turns(root_str, ticket, diff, backend, &mut recorder, on_chunk);
 
     // Always inspect git status after review execution before accepting any verdict.
     let dirty_after = sim::worktree_status(repo_root)?;
     if !dirty_after.is_empty() {
-        return invalidate_and_revert(
+        let out = invalidate_and_revert(
             repo_root,
             root_str,
             &ticket.id,
@@ -690,10 +705,22 @@ fn drive_review_with_prepared(
             turns,
             auto_finalize_revert,
         );
+        recorder.finish_and_record(
+            repo_root,
+            TranscriptOutcome::Failed,
+            Some("review invalidated: source directory modified".to_owned()),
+        );
+        return out;
     }
 
-    let verdict = verdict_res?;
-    match verdict {
+    let verdict = match verdict_res {
+        Ok(v) => v,
+        Err(err) => {
+            recorder.finish_and_record(repo_root, TranscriptOutcome::Failed, Some(err.to_string()));
+            return Err(err);
+        }
+    };
+    let res: Result<ReviewOutcome, AgentError> = match verdict {
         Verdict::Keep { observed_outcome } => {
             let kept = match sim::dispatch(
                 Role::Verifier,
@@ -741,7 +768,14 @@ fn drive_review_with_prepared(
                 })
             }
         }
+    };
+    match &res {
+        Ok(_) => recorder.finish_and_record(repo_root, TranscriptOutcome::Succeeded, None),
+        Err(err) => {
+            recorder.finish_and_record(repo_root, TranscriptOutcome::Failed, Some(err.to_string()))
+        }
     }
+    res
 }
 
 /// Drive a single Reviewer cycle using an explicit [`ReviewBackend`] (auto-finalizes reverts for CLI use).
@@ -1183,6 +1217,7 @@ mod tests {
                 "fixup! Replace world with droska in hello.txt",
                 "fixup! Replace world with droska in hello.txt",
                 "fixup! Replace world with droska in hello.txt",
+                "Record verifier transcript (verify)",
             ]
         );
         assert!(
@@ -1201,7 +1236,7 @@ mod tests {
             .args(["rev-list", "--count", &format!("{base_sha}..HEAD")])
             .output()
             .unwrap();
-        assert_eq!(String::from_utf8_lossy(&count_out.stdout).trim(), "1");
+        assert_eq!(String::from_utf8_lossy(&count_out.stdout).trim(), "2");
 
         let _ = root;
         let _ = fs::remove_dir_all(&dir);

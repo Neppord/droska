@@ -1,12 +1,17 @@
 mod bash;
 mod create_wizard_tool;
+mod file_edit;
+mod find_files;
+mod git_read;
 mod grep;
 mod list_dir;
 pub mod mikado;
 mod read_file;
 mod registry;
+pub mod rust_lsp;
 pub mod sim;
 mod sim_git;
+pub mod transcript;
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};

@@ -8,6 +8,7 @@ const TRAILER_PHASE: &str = "Droska-Sim-Phase:";
 const TRAILER_MIKADO_GOAL: &str = "Droska-Mikado-Goal:";
 const TRAILER_MIKADO_NODE: &str = "Droska-Mikado-Node:";
 const TRAILER_MIKADO_PHASE: &str = "Droska-Mikado-Phase:";
+const TRAILER_TRANSCRIPT: &str = "Droska-Transcript:";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActionCommitInfo {
@@ -31,6 +32,7 @@ pub struct TicketCommit {
     pub ticket_id: Option<String>,
     pub phase: Option<String>,
     pub is_mikado: bool,
+    pub is_transcript: bool,
 }
 
 fn run_git_status(repo_root: &Path, args: &[&str], no_editor: bool) -> Result<Output, ToolError> {
@@ -243,6 +245,7 @@ pub fn ticket_commits_since(
         let mut ticket_id = None;
         let mut phase = None;
         let mut has_mikado_trailer = false;
+        let mut has_transcript_trailer = false;
         for line in body.lines() {
             let line = line.trim();
             if let Some(val) = line.strip_prefix(TRAILER_TICKET) {
@@ -251,14 +254,18 @@ pub fn ticket_commits_since(
                 phase = Some(val.trim().to_owned());
             } else if line.starts_with(TRAILER_MIKADO_GOAL) {
                 has_mikado_trailer = true;
+            } else if line.starts_with(TRAILER_TRANSCRIPT) {
+                has_transcript_trailer = true;
             }
         }
         let is_mikado = has_mikado_trailer && ticket_id.is_none();
+        let is_transcript = has_transcript_trailer && ticket_id.is_none();
         commits.push(TicketCommit {
             sha: sha.trim().to_owned(),
             ticket_id,
             phase,
             is_mikado,
+            is_transcript,
         });
     }
     Ok(commits)
@@ -302,6 +309,21 @@ pub fn commit_mikado(
     head_sha(repo_root)
 }
 
+pub fn commit_transcript(
+    repo_root: &Path,
+    transcript_id: &str,
+    role: &str,
+    phase: &str,
+    rel_path: &str,
+) -> Result<String, ToolError> {
+    stage_path(repo_root, rel_path)?;
+    let message = format!(
+        "Record {role} transcript ({phase})\n\n{TRAILER_TRANSCRIPT} {transcript_id}"
+    );
+    run_git(repo_root, &["commit", "-m", &message, "--", rel_path], true)?;
+    head_sha(repo_root)
+}
+
 pub fn commit_fixup(
     repo_root: &Path,
     open_commit: &str,
@@ -337,6 +359,7 @@ pub fn commit_action(repo_root: &Path, ticket_id: &str) -> Result<ActionCommitIn
             "--",
             ".sim",
             ".mikado",
+            ".droska",
         ],
         false,
     )?;
@@ -344,7 +367,7 @@ pub fn commit_action(repo_root: &Path, ticket_id: &str) -> Result<ActionCommitIn
         return Err(ToolError {
             code: ToolErrorCode::Conflict,
             message: format!(
-                "action modified protected .sim/ or .mikado/ directory:\n{}",
+                "action modified protected .sim/, .mikado/, or .droska/ directory:\n{}",
                 protected_dirty.trim_end()
             ),
         });
@@ -352,7 +375,15 @@ pub fn commit_action(repo_root: &Path, ticket_id: &str) -> Result<ActionCommitIn
 
     run_git(
         repo_root,
-        &["add", "-A", "--", ".", ":(exclude).sim", ":(exclude).mikado"],
+        &[
+            "add",
+            "-A",
+            "--",
+            ".",
+            ":(exclude).sim",
+            ":(exclude).mikado",
+            ":(exclude).droska",
+        ],
         false,
     )?;
     let action_commit = commit_fixup(repo_root, &open_commit, ticket_id, "action", true, &[])?;
@@ -431,7 +462,10 @@ pub fn reset_to_open_commit(
     let (commits_to_check, reset_target) = match action_idx {
         Some(idx) => (&commits[idx..], commit_parent(repo_root, &commits[idx].sha)?),
         None => {
-            let prefix_len = commits.iter().take_while(|c| c.is_mikado).count();
+            let prefix_len = commits
+                .iter()
+                .take_while(|c| c.is_mikado || c.is_transcript)
+                .count();
             let target = if prefix_len > 0 {
                 commits[prefix_len - 1].sha.clone()
             } else {
@@ -440,7 +474,12 @@ pub fn reset_to_open_commit(
             (&commits[prefix_len..], target)
         }
     };
+    let mut preserved_transcripts = Vec::new();
     for commit in commits_to_check {
+        if commit.is_transcript {
+            preserved_transcripts.push(commit.sha.clone());
+            continue;
+        }
         if commit.ticket_id.as_deref() != Some(ticket_id) {
             return Err(ToolError {
                 code: ToolErrorCode::Conflict,
@@ -454,5 +493,8 @@ pub fn reset_to_open_commit(
 
     run_git(repo_root, &["reset", "--hard", &reset_target], false)?;
     run_git(repo_root, &["clean", "-fd"], false)?;
+    for sha in &preserved_transcripts {
+        run_git(repo_root, &["cherry-pick", sha], true)?;
+    }
     Ok(())
 }

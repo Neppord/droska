@@ -21,6 +21,7 @@ use crate::review::{
     turn_budget_exhausted_result,
 };
 use crate::shared_model::SharedQwen4;
+use crate::transcript_recorder::TranscriptRecorder;
 
 const DEFAULT_TOP_K: usize = 20;
 const DEFAULT_TOP_P: f32 = 0.95;
@@ -895,8 +896,21 @@ fn execute_bash_prompt_and_mark_executed(
     on_chunk: &mut dyn FnMut(&str),
 ) -> Result<WootOutcome, AgentError> {
     require_clean_before_action(repo_root)?;
-    let command =
-        generate_single_bash_command(WOOT_SYSTEM_PROMPT, user_prompt, backend, on_chunk)?;
+    let mut recorder = TranscriptRecorder::new(Role::WootWizard, "execute_wizard")
+        .with_sim_ticket(Some(ticket.id.clone()));
+    recorder.push_system(WOOT_SYSTEM_PROMPT);
+    recorder.push_user(user_prompt);
+    let command = match generate_single_bash_command(WOOT_SYSTEM_PROMPT, user_prompt, backend, on_chunk) {
+        Ok(cmd) => cmd,
+        Err(err) => {
+            recorder.finish_and_record(
+                repo_root,
+                droska_protocol::TranscriptOutcome::Failed,
+                Some(err.to_string()),
+            );
+            return Err(err);
+        }
+    };
 
     let bash_out = match droska_tools::invoke(
         Role::WootWizard,
@@ -909,10 +923,17 @@ fn execute_bash_prompt_and_mark_executed(
         ToolOutput::Bash(out) => out,
         other => unreachable!("unexpected Bash output: {other:?}"),
     };
+    recorder.push_tool_result(
+        "bash",
+        None,
+        format!("command: {command}\nstdout:\n{}\nstderr:\n{}", bash_out.stdout, bash_out.stderr),
+        Some(bash_out.exit_code),
+    );
 
     let (updated, stat) = commit_and_mark_executed(repo_root, root_str, ticket, |diff_stat| {
         format_execution_summary(&command, &bash_out, diff_stat)
     })?;
+    recorder.finish_and_record(repo_root, droska_protocol::TranscriptOutcome::Succeeded, None);
 
     Ok(WootOutcome::Executed {
         ticket: updated,
