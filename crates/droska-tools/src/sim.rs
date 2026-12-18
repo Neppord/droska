@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 use crate::{map_io_error, resolve_non_empty_path, sim_git};
 
 pub use crate::sim_git::{
-    ActionCommitInfo, ActionDiff, action_diff, commit_action, resolve_git_root, worktree_status,
+    ActionCommitInfo, ActionDiff, action_diff, commit_action, reset_worktree, resolve_git_root,
+    worktree_status,
 };
 
 const SIM_DIR_NAME: &str = ".sim";

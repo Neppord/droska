@@ -167,6 +167,20 @@ fn run() -> Result<(), AgentError> {
                         println!("observed_outcome:\n{observed}");
                     }
                 }
+                ReviewOutcome::RevertRequested { ticket, turns } => {
+                    println!("status=revert_requested ticket={} turns={turns}", ticket.id);
+                }
+                ReviewOutcome::InvalidatedAndRevertRequested {
+                    ticket,
+                    dirty_status,
+                    turns,
+                } => {
+                    println!(
+                        "status=invalidated_and_revert_requested ticket={} turns={turns}",
+                        ticket.id
+                    );
+                    println!("dirty_status:\n{dirty_status}");
+                }
                 ReviewOutcome::Reverted {
                     ticket,
                     revert_summary,

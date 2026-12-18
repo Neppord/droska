@@ -746,12 +746,24 @@ fn execute_sim_tool_call_with_stat(
 
     let repo_root = sim::resolve_git_root(root)?;
     require_clean_before_action(&repo_root)?;
-    let output = registry.invoke_json_in(
+    let output = match registry.invoke_json_in(
         Role::WootWizard,
         &sim_tc.tool,
         sim_tc.args.clone(),
         Some(&repo_root),
-    )?;
+    ) {
+        Ok(out) => out,
+        Err(err) => {
+            if let Err(reset_err) = sim::reset_worktree(&repo_root) {
+                eprintln!(
+                    "[woot] failed to clean worktree after tool error in {}: {}",
+                    repo_root.display(),
+                    reset_err.message
+                );
+            }
+            return Err(err.into());
+        }
+    };
 
     let root_str = repo_root.to_string_lossy().into_owned();
     commit_and_mark_executed(&repo_root, &root_str, ticket, |diff_stat| {

@@ -293,7 +293,9 @@ async fn handle_sim(State(state): State<AppState>, Json(req): Json<SimRequest>) 
             | SimOutput::MarkReverted(t) => Some(t.id.as_str()),
             SimOutput::Get(_) | SimOutput::List(_) => None,
         };
-        state.sim_loop.notify_repo(&action_root, mutated_id);
+        if mutated_id.is_some() {
+            state.sim_loop.notify_repo(&action_root, mutated_id);
+        }
     }
 
     let result = match outcome {
@@ -345,9 +347,11 @@ async fn handle_mikado(
             ),
             MikadoOutput::Get(_) | MikadoOutput::List(_) => (None, None),
         };
-        state
-            .sim_loop
-            .notify_mikado(&action_root, mutated_goal_id, mutated_sim_id);
+        if mutated_goal_id.is_some() || mutated_sim_id.is_some() {
+            state
+                .sim_loop
+                .notify_mikado(&action_root, mutated_goal_id, mutated_sim_id);
+        }
     }
 
     let result = match outcome {

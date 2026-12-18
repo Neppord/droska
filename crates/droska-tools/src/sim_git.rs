@@ -113,6 +113,13 @@ pub fn worktree_status(repo_root: &Path) -> Result<String, ToolError> {
     }
 }
 
+/// Discard all uncommitted tracked changes and untracked non-ignored files in `repo_root`.
+pub fn reset_worktree(repo_root: &Path) -> Result<(), ToolError> {
+    run_git(repo_root, &["reset", "--hard", "HEAD"], false)?;
+    run_git(repo_root, &["clean", "-fd"], false)?;
+    Ok(())
+}
+
 pub fn require_clean_worktree(repo_root: &Path, context: &str) -> Result<(), ToolError> {
     let status = worktree_status(repo_root)?;
     if !status.is_empty() {

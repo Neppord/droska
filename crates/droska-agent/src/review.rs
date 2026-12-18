@@ -58,6 +58,15 @@ pub enum ReviewOutcome {
         ticket: SimTicket,
         turns: usize,
     },
+    RevertRequested {
+        ticket: SimTicket,
+        turns: usize,
+    },
+    InvalidatedAndRevertRequested {
+        ticket: SimTicket,
+        dirty_status: String,
+        turns: usize,
+    },
     Reverted {
         ticket: SimTicket,
         revert_summary: String,
@@ -617,7 +626,11 @@ fn invalidate_and_revert(
     ticket_id: &str,
     dirty_status: String,
     turns: usize,
+    auto_finalize_revert: bool,
 ) -> Result<ReviewOutcome, AgentError> {
+    // Restore clean worktree before recording revert request so subsequent git/SIM operations succeed.
+    sim::reset_worktree(repo_root)?;
+
     let observed_outcome = format!(
         "Review invalidated: source directory was modified during review:\n{dirty_status}"
     );
@@ -625,7 +638,7 @@ fn invalidate_and_revert(
         "Review execution mutated tracked or untracked workspace files outside .gitignore, invalidating the review and SIM ticket."
             .to_owned();
 
-    let _ = sim::dispatch(
+    let requested = match sim::dispatch(
         Role::Verifier,
         &SimAction::RequestRevert(SimRequestRevertArgs {
             root: root_str.to_owned(),
@@ -633,15 +646,26 @@ fn invalidate_and_revert(
             observed_outcome,
             failure_hypothesis,
         }),
-    )?;
+    )? {
+        SimOutput::RequestRevert(t) => t,
+        other => unreachable!("unexpected RequestRevert output: {other:?}"),
+    };
 
-    let (reverted, revert_summary) = finalize_revert(repo_root, root_str, ticket_id)?;
-    Ok(ReviewOutcome::InvalidatedAndReverted {
-        ticket: reverted,
-        dirty_status,
-        revert_summary,
-        turns,
-    })
+    if auto_finalize_revert {
+        let (reverted, revert_summary) = finalize_revert(repo_root, root_str, ticket_id)?;
+        Ok(ReviewOutcome::InvalidatedAndReverted {
+            ticket: reverted,
+            dirty_status,
+            revert_summary,
+            turns,
+        })
+    } else {
+        Ok(ReviewOutcome::InvalidatedAndRevertRequested {
+            ticket: requested,
+            dirty_status,
+            turns,
+        })
+    }
 }
 
 fn drive_review_with_prepared(
@@ -651,13 +675,21 @@ fn drive_review_with_prepared(
     diff: &ActionDiff,
     backend: &mut dyn ReviewBackend,
     on_chunk: &mut dyn FnMut(&str),
+    auto_finalize_revert: bool,
 ) -> Result<ReviewOutcome, AgentError> {
     let (verdict_res, turns) = run_review_turns(root_str, ticket, diff, backend, on_chunk);
 
     // Always inspect git status after review execution before accepting any verdict.
     let dirty_after = sim::worktree_status(repo_root)?;
     if !dirty_after.is_empty() {
-        return invalidate_and_revert(repo_root, root_str, &ticket.id, dirty_after, turns);
+        return invalidate_and_revert(
+            repo_root,
+            root_str,
+            &ticket.id,
+            dirty_after,
+            turns,
+            auto_finalize_revert,
+        );
     }
 
     let verdict = verdict_res?;
@@ -683,7 +715,7 @@ fn drive_review_with_prepared(
             observed_outcome,
             failure_hypothesis,
         } => {
-            let _ = sim::dispatch(
+            let requested = match sim::dispatch(
                 Role::Verifier,
                 &SimAction::RequestRevert(SimRequestRevertArgs {
                     root: root_str.to_owned(),
@@ -691,23 +723,53 @@ fn drive_review_with_prepared(
                     observed_outcome,
                     failure_hypothesis,
                 }),
-            )?;
-            let (reverted, revert_summary) = finalize_revert(repo_root, root_str, &ticket.id)?;
-            Ok(ReviewOutcome::Reverted {
-                ticket: reverted,
-                revert_summary,
-                turns,
-            })
+            )? {
+                SimOutput::RequestRevert(t) => t,
+                other => unreachable!("unexpected RequestRevert output: {other:?}"),
+            };
+            if auto_finalize_revert {
+                let (reverted, revert_summary) = finalize_revert(repo_root, root_str, &ticket.id)?;
+                Ok(ReviewOutcome::Reverted {
+                    ticket: reverted,
+                    revert_summary,
+                    turns,
+                })
+            } else {
+                Ok(ReviewOutcome::RevertRequested {
+                    ticket: requested,
+                    turns,
+                })
+            }
         }
     }
 }
 
-/// Drive a single Reviewer cycle using an explicit [`ReviewBackend`].
+/// Drive a single Reviewer cycle using an explicit [`ReviewBackend`] (auto-finalizes reverts for CLI use).
 pub fn run_review_with_backend(
     root: &Path,
     ticket_id: Option<&str>,
     backend: &mut dyn ReviewBackend,
     on_chunk: &mut dyn FnMut(&str),
+) -> Result<ReviewOutcome, AgentError> {
+    run_review_with_backend_opts(root, ticket_id, backend, on_chunk, true)
+}
+
+/// Drive a single Reviewer cycle for the event loop, leaving `RevertRequested -> Reverted` to the Tool Wizard phase.
+pub fn run_review_for_event_loop_with_backend(
+    root: &Path,
+    ticket_id: Option<&str>,
+    backend: &mut dyn ReviewBackend,
+    on_chunk: &mut dyn FnMut(&str),
+) -> Result<ReviewOutcome, AgentError> {
+    run_review_with_backend_opts(root, ticket_id, backend, on_chunk, false)
+}
+
+fn run_review_with_backend_opts(
+    root: &Path,
+    ticket_id: Option<&str>,
+    backend: &mut dyn ReviewBackend,
+    on_chunk: &mut dyn FnMut(&str),
+    auto_finalize_revert: bool,
 ) -> Result<ReviewOutcome, AgentError> {
     let (repo_root, root_str, ticket, diff) = prepare_review_inputs(root, ticket_id)?;
     let outcome = drive_review_with_prepared(
@@ -717,6 +779,7 @@ pub fn run_review_with_backend(
         &diff,
         backend,
         on_chunk,
+        auto_finalize_revert,
     )?;
     if matches!(&outcome, ReviewOutcome::Kept { ticket, .. } if ticket.verified_by != Some(Actor::Agent))
     {
@@ -782,11 +845,21 @@ impl SimReviewer for Qwen4ReviewRunner {
                 let _ = err.write_all(chunk.as_bytes());
                 let _ = err.flush();
             },
+            false,
         )?;
         eprintln!();
         match &outcome {
             ReviewOutcome::Kept { turns, .. } => {
                 eprintln!("[review] kept {} after {turns} turn(s)", ticket.id)
+            }
+            ReviewOutcome::RevertRequested { turns, .. } => {
+                eprintln!("[review] requested revert for {} after {turns} turn(s)", ticket.id)
+            }
+            ReviewOutcome::InvalidatedAndRevertRequested { turns, .. } => {
+                eprintln!(
+                    "[review] invalidated and requested revert for {} after {turns} turn(s)",
+                    ticket.id
+                )
             }
             ReviewOutcome::Reverted { turns, .. } => {
                 eprintln!("[review] reverted {} after {turns} turn(s)", ticket.id)
@@ -821,6 +894,7 @@ pub fn run_review(
             &diff,
             &mut backend,
             on_chunk,
+            true,
         );
     }
 
@@ -841,6 +915,7 @@ pub fn run_review(
         &diff,
         &mut backend,
         on_chunk,
+        true,
     )
 }
 

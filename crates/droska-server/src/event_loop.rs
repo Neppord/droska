@@ -15,6 +15,25 @@ use droska_tools::{ToolRegistry, sim};
 use tokio::sync::Notify;
 
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(2);
+const MAX_TRANSIENT_RETRIES: u8 = 3;
+
+fn is_transient_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("429")
+        || lower.contains("rate limit")
+        || lower.contains("too many requests")
+        || lower.contains("502")
+        || lower.contains("503")
+        || lower.contains("504")
+        || lower.contains("service unavailable")
+        || lower.contains("bad gateway")
+        || lower.contains("gateway timeout")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("connection reset")
+        || lower.contains("connection refused")
+        || lower.contains("temporarily unavailable")
+}
 
 /// Result of a single polling iteration in [`SimEventLoop`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +76,7 @@ pub struct SimEventLoop {
     requester: Option<Arc<dyn SimRequester>>,
     executions: Mutex<HashMap<String, SimExecutionStatus>>,
     failed_keys: Mutex<HashSet<(String, SimStatus)>>,
+    transient_retries: Mutex<HashMap<String, u8>>,
     mikado_executions: Mutex<HashMap<String, MikadoExecutionStatus>>,
     failed_mikado_keys: Mutex<HashSet<(String, String, MikadoWorkPhase)>>,
     step_lock: Mutex<()>,
@@ -77,6 +97,7 @@ impl SimEventLoop {
             requester,
             executions: Mutex::new(HashMap::new()),
             failed_keys: Mutex::new(HashSet::new()),
+            transient_retries: Mutex::new(HashMap::new()),
             mikado_executions: Mutex::new(HashMap::new()),
             failed_mikado_keys: Mutex::new(HashSet::new()),
             step_lock: Mutex::new(()),
@@ -124,6 +145,10 @@ impl SimEventLoop {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .retain(|(failed_id, _)| failed_id != id);
+            self.transient_retries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(id);
         }
         self.notify.notify_one();
     }
@@ -144,6 +169,10 @@ impl SimEventLoop {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(gid);
+            self.transient_retries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|k, _| !k.starts_with(&format!("mikado:{gid}:")));
         }
         self.notify_repo(root, mutated_sim_id);
     }
@@ -218,6 +247,10 @@ impl SimEventLoop {
 
         Some(match action() {
             Ok((done_status, tick)) => {
+                self.transient_retries
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&format!("mikado:{goal_id}:{node_id}:{phase:?}"));
                 self.mikado_executions
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -225,6 +258,18 @@ impl SimEventLoop {
                 tick
             }
             Err(error) => {
+                let retry_key = format!("mikado:{goal_id}:{node_id}:{phase:?}");
+                let should_latch = if is_transient_error(&error) {
+                    let mut retries = self
+                        .transient_retries
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let count = retries.entry(retry_key).or_insert(0);
+                    *count += 1;
+                    *count >= MAX_TRANSIENT_RETRIES
+                } else {
+                    true
+                };
                 eprintln!("[mikado-loop] {phase:?} failed for {goal_id}/{node_id}: {error}");
                 self.mikado_executions
                     .lock()
@@ -237,10 +282,12 @@ impl SimEventLoop {
                             error,
                         },
                     );
-                self.failed_mikado_keys
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert((goal_id.clone(), node_id.clone(), phase));
+                if should_latch {
+                    self.failed_mikado_keys
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert((goal_id.clone(), node_id.clone(), phase));
+                }
                 LoopTick::MikadoFailed {
                     goal_id,
                     node_id,
@@ -285,7 +332,7 @@ impl SimEventLoop {
             }
         }
 
-        let Ok(SimOutput::List(list_out)) = sim::dispatch(
+        let list_out = match sim::dispatch(
             Role::Human,
             &SimAction::List(SimListArgs {
                 root: root_str.clone(),
@@ -294,8 +341,16 @@ impl SimEventLoop {
                 actor: None,
                 query: None,
             }),
-        ) else {
-            return LoopTick::Idle;
+        ) {
+            Ok(SimOutput::List(out)) => out,
+            Ok(other) => {
+                eprintln!("[sim-loop] unexpected SIM list output: {other:?}");
+                return LoopTick::Idle;
+            }
+            Err(err) => {
+                eprintln!("[sim-loop] failed listing SIM tickets: {}", err.message);
+                return LoopTick::Idle;
+            }
         };
 
         let failed = self
@@ -338,6 +393,10 @@ impl SimEventLoop {
 
             return match result {
                 Ok(()) => {
+                    self.transient_retries
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&ticket.id);
                     if matches!(phase, SimWorkPhase::Reviewing | SimWorkPhase::Reverting)
                         && let Err(err) = self.registry.reload_wizards(&repo_root)
                     {
@@ -356,6 +415,17 @@ impl SimEventLoop {
                     }
                 }
                 Err(error) => {
+                    let should_latch = if is_transient_error(&error) {
+                        let mut retries = self
+                            .transient_retries
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let count = retries.entry(ticket.id.clone()).or_insert(0);
+                        *count += 1;
+                        *count >= MAX_TRANSIENT_RETRIES
+                    } else {
+                        true
+                    };
                     eprintln!(
                         "[sim-loop] {:?} failed for ticket {} ({label}): {error}",
                         phase, ticket.id
@@ -368,10 +438,12 @@ impl SimEventLoop {
                             error,
                         },
                     );
-                    self.failed_keys
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert((ticket.id.clone(), ticket.status));
+                    if should_latch {
+                        self.failed_keys
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert((ticket.id.clone(), ticket.status));
+                    }
                     LoopTick::Failed {
                         ticket_id: ticket.id,
                         phase,
@@ -380,12 +452,22 @@ impl SimEventLoop {
             };
         }
 
-        if let Some(requester) = &self.requester
-            && let Ok(MikadoOutput::List(mikado_list)) = droska_tools::mikado::dispatch(
+        if let Some(requester) = &self.requester {
+            let mikado_list = match droska_tools::mikado::dispatch(
                 Role::Requester,
                 &MikadoAction::List(MikadoListArgs { root: root_str }),
-            )
-        {
+            ) {
+                Ok(MikadoOutput::List(list)) => Some(list),
+                Ok(other) => {
+                    eprintln!("[mikado-loop] unexpected Mikado list output: {other:?}");
+                    None
+                }
+                Err(err) => {
+                    eprintln!("[mikado-loop] failed listing Mikado goals: {}", err.message);
+                    None
+                }
+            };
+            if let Some(mikado_list) = mikado_list {
             match mikado_list.engine_state {
                 MikadoLoopState::Planning { goal_id, node_id } => {
                     if let Some(tick) = self.run_mikado_phase(
@@ -458,6 +540,7 @@ impl SimEventLoop {
                 | MikadoLoopState::Experimenting { .. }
                 | MikadoLoopState::Completed { .. } => {}
             }
+            }
         }
 
         LoopTick::Idle
@@ -471,9 +554,12 @@ impl SimEventLoop {
         tokio::pin!(shutdown);
         loop {
             let this = Arc::clone(&self);
-            let tick = tokio::task::spawn_blocking(move || this.step_once())
-                .await
-                .unwrap_or(LoopTick::Idle);
+            let mut handle = tokio::task::spawn_blocking(move || this.step_once());
+            let tick = tokio::select! {
+                biased;
+                _ = &mut shutdown => break,
+                res = &mut handle => res.unwrap_or(LoopTick::Idle),
+            };
             log_tick(&tick);
 
             if matches!(

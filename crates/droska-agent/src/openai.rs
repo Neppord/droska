@@ -14,7 +14,10 @@ use crate::requester::{
     PrerequisiteDiscoveryOutput, SimRequester, run_prerequisite_discovery_with_backend,
     run_requester_with_backend,
 };
-use crate::review::{ReviewBackend, ReviewOutcome, SimReviewer, ToolResultMessage, run_review_with_backend};
+use crate::review::{
+    ReviewBackend, ReviewOutcome, SimReviewer, ToolResultMessage,
+    run_review_for_event_loop_with_backend,
+};
 use crate::woot::{
     WootBackend, execute_multi_shot_wizard_tool_with_backend,
     execute_single_shot_wizard_tool_with_backend,
@@ -1102,7 +1105,7 @@ impl SimReviewer for OpenAiReviewRunner {
             self.max_tokens,
             self.temperature,
         );
-        let outcome = run_review_with_backend(
+        let outcome = run_review_for_event_loop_with_backend(
             &repo_root,
             Some(ticket_id),
             &mut backend,
@@ -1113,6 +1116,16 @@ impl SimReviewer for OpenAiReviewRunner {
             ReviewOutcome::Kept { ticket, turns } => {
                 eprintln!("[review/openai] kept {} after {turns} turn(s)", ticket.id)
             }
+            ReviewOutcome::RevertRequested { ticket, turns } => {
+                eprintln!(
+                    "[review/openai] requested revert for {} after {turns} turn(s)",
+                    ticket.id
+                )
+            }
+            ReviewOutcome::InvalidatedAndRevertRequested { ticket, turns, .. } => eprintln!(
+                "[review/openai] invalidated and requested revert for {} after {turns} turn(s)",
+                ticket.id
+            ),
             ReviewOutcome::Reverted { ticket, turns, .. } => {
                 eprintln!("[review/openai] reverted {} after {turns} turn(s)", ticket.id)
             }
