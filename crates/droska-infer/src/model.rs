@@ -6,8 +6,8 @@ use crate::config::{GenerationConfig, LayerType, Qwen4Config};
 use crate::error::InferError;
 use crate::ops::{
     apply_partial_rope_in_place, compute_rope_cos_sin, compute_rope_inv_freq, decode_bf16_slice,
-    dot_bf16_f32, l2norm_in_place, matvec_bf16, matvec_bf16_bytes, rmsnorm_gated_in_place,
-    rmsnorm_one_centered, sigmoid, silu, softmax_in_place, softplus,
+    dot_bf16_f32, f16_to_f32, f32_to_f16, l2norm_in_place, matvec_bf16, matvec_bf16_bytes_seq,
+    rmsnorm_gated_in_place, rmsnorm_one_centered, sigmoid, silu, softmax_in_place, softplus,
 };
 use crate::safetensors::{Bf16Tensor, SafetensorsStore};
 
@@ -91,10 +91,46 @@ pub struct Qwen4Model {
     rope_inv_freq: Vec<f32>,
 }
 
+const PLE_CACHE_SLOTS: usize = 4096;
+
+struct PleRowCache {
+    tags: Vec<usize>,
+    data: Vec<f32>,
+    head_dim: usize,
+}
+
+impl PleRowCache {
+    fn new(head_dim: usize) -> Self {
+        Self {
+            tags: vec![usize::MAX; PLE_CACHE_SLOTS],
+            data: vec![0.0; PLE_CACHE_SLOTS * head_dim],
+            head_dim,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.tags.fill(usize::MAX);
+    }
+
+    #[inline]
+    fn get_or_decode(&mut self, global_row: usize, row_bytes: &[u8], dst: &mut [f32]) {
+        let slot = global_row & (PLE_CACHE_SLOTS - 1);
+        let base = slot * self.head_dim;
+        if self.tags[slot] == global_row {
+            dst.copy_from_slice(&self.data[base..base + self.head_dim]);
+        } else {
+            decode_bf16_slice(row_bytes, dst);
+            self.data[base..base + self.head_dim].copy_from_slice(dst);
+            self.tags[slot] = global_row;
+        }
+    }
+}
+
 struct PleState {
     hist: Vec<u32>,
     hist_len: usize,
     conv_state: Vec<f32>,
+    row_cache: PleRowCache,
 }
 
 enum AttnState {
@@ -103,8 +139,8 @@ enum AttnState {
         recurrent_state: Vec<f32>,
     },
     Full {
-        k_cache: Vec<f32>,
-        v_cache: Vec<f32>,
+        k_cache: Vec<u16>,
+        v_cache: Vec<u16>,
         compressed_k: Vec<f32>,
         tail_k: Vec<f32>,
         tail_len: usize,
@@ -163,6 +199,7 @@ struct Scratch {
 /// Incremental decode cache and reusable per-step scratch buffers.
 pub struct DecodeCache {
     pos: usize,
+    fed_tokens: Vec<u32>,
     ple_states: Vec<Option<PleState>>,
     attn_states: Vec<AttnState>,
     scratch: Scratch,
@@ -171,6 +208,48 @@ pub struct DecodeCache {
 impl DecodeCache {
     pub fn seq_len(&self) -> usize {
         self.pos
+    }
+
+    pub fn fed_tokens(&self) -> &[u32] {
+        &self.fed_tokens
+    }
+
+    /// Reset all sequence state while keeping allocated buffers for reuse.
+    pub fn reset(&mut self, eos_token_id: u32) {
+        self.pos = 0;
+        self.fed_tokens.clear();
+        for ple in self.ple_states.iter_mut().flatten() {
+            ple.hist.fill(eos_token_id);
+            ple.hist_len = 0;
+            ple.conv_state.fill(0.0);
+            ple.row_cache.reset();
+        }
+        for attn in &mut self.attn_states {
+            match attn {
+                AttnState::Linear {
+                    conv_state,
+                    recurrent_state,
+                } => {
+                    conv_state.fill(0.0);
+                    recurrent_state.fill(0.0);
+                }
+                AttnState::Full {
+                    k_cache,
+                    v_cache,
+                    compressed_k,
+                    tail_k,
+                    tail_len,
+                    tail_start_pos,
+                } => {
+                    k_cache.clear();
+                    v_cache.clear();
+                    compressed_k.clear();
+                    tail_k.fill(0.0);
+                    *tail_len = 0;
+                    *tail_start_pos = 0;
+                }
+            }
+        }
     }
 }
 
@@ -432,10 +511,11 @@ impl Qwen4Model {
             .layers
             .iter()
             .map(|layer| {
-                layer.ple.as_ref().map(|_| PleState {
+                layer.ple.as_ref().map(|ple| PleState {
                     hist: vec![cfg.eos_token_id; cfg.ngram_size - 1],
                     hist_len: 0,
                     conv_state: vec![0.0; hc_hidden * ple_conv_state_len],
+                    row_cache: PleRowCache::new(ple.head_dim),
                 })
             })
             .collect();
@@ -463,6 +543,7 @@ impl Qwen4Model {
 
         DecodeCache {
             pos: 0,
+            fed_tokens: Vec::new(),
             ple_states,
             attn_states,
             scratch: Scratch {
@@ -509,15 +590,22 @@ impl Qwen4Model {
                 moe_sh_gate_buf: vec![0.0; cfg.shared_expert_intermediate_size],
                 moe_sh_up_buf: vec![0.0; cfg.shared_expert_intermediate_size],
                 moe_sh_out_buf: vec![0.0; cfg.hidden_size],
-                moe_exp_gu_buf: vec![0.0; 2 * cfg.moe_intermediate_size],
-                moe_exp_out_buf: vec![0.0; cfg.hidden_size],
+                moe_exp_gu_buf: vec![0.0; cfg.num_experts_per_tok * 2 * cfg.moe_intermediate_size],
+                moe_exp_out_buf: vec![0.0; cfg.num_experts_per_tok * cfg.hidden_size],
             },
         }
     }
 
     /// Run a single-token decode step returning the final unprojected hidden state `[hidden_size]`.
     pub fn forward_hidden(&self, cache: &mut DecodeCache, token_id: u32) -> Vec<f32> {
-        self.forward_hidden_traced(cache, token_id, |_, _| {})
+        let mut out = vec![0.0_f32; self.config.hidden_size];
+        self.forward_hidden_into(cache, token_id, &mut out);
+        out
+    }
+
+    /// Run a single-token decode step, writing the final hidden state into `out_hidden` (`[hidden_size]`).
+    pub fn forward_hidden_into(&self, cache: &mut DecodeCache, token_id: u32, out_hidden: &mut [f32]) {
+        self.forward_hidden_traced_into(cache, token_id, out_hidden, |_, _| {});
     }
 
     /// Run a single-token decode step invoking `on_layer(layer_idx, h_hyper)` after each layer.
@@ -525,8 +613,20 @@ impl Qwen4Model {
         &self,
         cache: &mut DecodeCache,
         token_id: u32,
-        mut on_layer: impl FnMut(usize, &[f32]),
+        on_layer: impl FnMut(usize, &[f32]),
     ) -> Vec<f32> {
+        let mut out = vec![0.0_f32; self.config.hidden_size];
+        self.forward_hidden_traced_into(cache, token_id, &mut out, on_layer);
+        out
+    }
+
+    fn forward_hidden_traced_into(
+        &self,
+        cache: &mut DecodeCache,
+        token_id: u32,
+        out_hidden: &mut [f32],
+        mut on_layer: impl FnMut(usize, &[f32]),
+    ) {
         let cfg = &self.config;
         let hidden = cfg.hidden_size;
         assert!((token_id as usize) < cfg.vocab_size, "token_id {token_id} out of vocab");
@@ -590,6 +690,7 @@ impl Qwen4Model {
         }
 
         cache.pos += 1;
+        cache.fed_tokens.push(token_id);
 
         hc_mix_only(
             cfg,
@@ -601,20 +702,39 @@ impl Qwen4Model {
             &mut s.mixed_buf,
             None,
         );
-        s.mixed_buf.clone()
+        out_hidden.copy_from_slice(&s.mixed_buf);
+    }
+
+    /// Project a hidden state `[hidden_size]` through `lm_head` into `out_logits` (`[vocab_size]`).
+    pub fn logits_into(&self, hidden: &[f32], out_logits: &mut [f32]) {
+        matvec_bf16(&self.lm_head, hidden, out_logits);
     }
 
     /// Project a hidden state `[hidden_size]` through `lm_head` to vocabulary logits `[vocab_size]`.
     pub fn logits(&self, hidden: &[f32]) -> Vec<f32> {
         let mut logits = vec![0.0_f32; self.config.vocab_size];
-        matvec_bf16(&self.lm_head, hidden, &mut logits);
+        self.logits_into(hidden, &mut logits);
         logits
+    }
+
+    /// Run a single-token forward pass and write vocabulary logits `[vocab_size]` into `out_logits`.
+    pub fn forward_logits_into(&self, cache: &mut DecodeCache, token_id: u32, out_logits: &mut [f32]) {
+        let mut hidden = [0.0_f32; 8192];
+        let h = self.config.hidden_size;
+        if h <= hidden.len() {
+            self.forward_hidden_into(cache, token_id, &mut hidden[..h]);
+            self.logits_into(&hidden[..h], out_logits);
+        } else {
+            let hid = self.forward_hidden(cache, token_id);
+            self.logits_into(&hid, out_logits);
+        }
     }
 
     /// Run a single-token forward pass and return vocabulary logits `[vocab_size]`.
     pub fn forward_logits(&self, cache: &mut DecodeCache, token_id: u32) -> Vec<f32> {
-        let hidden = self.forward_hidden(cache, token_id);
-        self.logits(&hidden)
+        let mut logits = vec![0.0_f32; self.config.vocab_size];
+        self.forward_logits_into(cache, token_id, &mut logits);
+        logits
     }
 }
 
@@ -725,7 +845,7 @@ fn step_ple(
             let local_row = row % ple.rows_per_shard;
             let row_bytes = ple.ngram_shards[shard_idx].row_bytes(local_row, ple.head_dim);
             let dst = &mut s.ple_emb_buf[h_idx * ple.head_dim..(h_idx + 1) * ple.head_dim];
-            decode_bf16_slice(row_bytes, dst);
+            state.row_cache.get_or_decode(row, row_bytes, dst);
         }
     }
 
@@ -950,13 +1070,22 @@ fn step_qsa(
 
     let k_stride = n_kv * hd;
     let k_write_start = k_cache.len();
-    k_cache.resize(k_write_start + k_stride, 0.0);
+    k_cache.resize(k_write_start + k_stride, 0);
+    let mut k_tmp = [0.0_f32; 512];
     for kh in 0..n_kv {
+        let k_dst_f32 = &mut k_tmp[..hd];
+        rmsnorm_one_centered(&s.qsa_k_buf[kh * hd..(kh + 1) * hd], &qsa.k_norm, None, eps, k_dst_f32);
+        apply_partial_rope_in_place(k_dst_f32, &s.cos_buf, &s.sin_buf);
         let k_dst = &mut k_cache[k_write_start + kh * hd..k_write_start + (kh + 1) * hd];
-        rmsnorm_one_centered(&s.qsa_k_buf[kh * hd..(kh + 1) * hd], &qsa.k_norm, None, eps, k_dst);
-        apply_partial_rope_in_place(k_dst, &s.cos_buf, &s.sin_buf);
+        for (dst, &src) in k_dst.iter_mut().zip(k_dst_f32.iter()) {
+            *dst = f32_to_f16(src);
+        }
     }
-    v_cache.extend_from_slice(&s.qsa_v_buf);
+    let v_write_start = v_cache.len();
+    v_cache.resize(v_write_start + k_stride, 0);
+    for (dst, &src) in v_cache[v_write_start..].iter_mut().zip(s.qsa_v_buf.iter()) {
+        *dst = f32_to_f16(src);
+    }
 
     let kv_len = pos + 1;
     let i_hd = cfg.indexer_head_dim;
@@ -1026,29 +1155,68 @@ fn step_qsa(
     let scale = (hd as f32).sqrt().recip();
     let kv_groups = n_q / n_kv;
     let sel = &s.qsa_sel_pos_buf;
-    s.qsa_attn_scores_buf.resize(sel.len(), 0.0);
+    let q_all = &s.qsa_q_buf;
+    let g_all = &s.qsa_gate_buf;
 
-    for qh in 0..n_q {
-        let kvh = qh / kv_groups;
-        let q_vec = &s.qsa_q_buf[qh * hd..(qh + 1) * hd];
-        let g_vec = &s.qsa_gate_buf[qh * hd..(qh + 1) * hd];
-        for (idx, &t) in sel.iter().enumerate() {
-            let k_vec = &k_cache[t * k_stride + kvh * hd..t * k_stride + (kvh + 1) * hd];
-            let dot: f32 = q_vec.iter().zip(k_vec).map(|(&qv, &kv)| qv * kv).sum();
-            s.qsa_attn_scores_buf[idx] = dot * scale;
-        }
-        softmax_in_place(&mut s.qsa_attn_scores_buf);
+    if sel.len() >= 16 && n_q >= 4 {
+        s.qsa_attn_out_buf
+            .par_chunks_mut(hd)
+            .enumerate()
+            .for_each(|(qh, out_h)| {
+                let kvh = qh / kv_groups;
+                let q_vec = &q_all[qh * hd..(qh + 1) * hd];
+                let g_vec = &g_all[qh * hd..(qh + 1) * hd];
+                let mut scores = vec![0.0_f32; sel.len()];
+                for (idx, &t) in sel.iter().enumerate() {
+                    let k_vec = &k_cache[t * k_stride + kvh * hd..t * k_stride + (kvh + 1) * hd];
+                    let dot: f32 = q_vec
+                        .iter()
+                        .zip(k_vec.iter())
+                        .map(|(&qv, &kv)| qv * f16_to_f32(kv))
+                        .sum();
+                    scores[idx] = dot * scale;
+                }
+                softmax_in_place(&mut scores);
 
-        let out_h = &mut s.qsa_attn_out_buf[qh * hd..(qh + 1) * hd];
-        out_h.fill(0.0);
-        for (&w, &t) in s.qsa_attn_scores_buf.iter().zip(sel.iter()) {
-            let v_vec = &v_cache[t * k_stride + kvh * hd..t * k_stride + (kvh + 1) * hd];
-            for d in 0..hd {
-                out_h[d] += w * v_vec[d];
+                out_h.fill(0.0);
+                for (&w, &t) in scores.iter().zip(sel.iter()) {
+                    let v_vec = &v_cache[t * k_stride + kvh * hd..t * k_stride + (kvh + 1) * hd];
+                    for d in 0..hd {
+                        out_h[d] += w * f16_to_f32(v_vec[d]);
+                    }
+                }
+                for d in 0..hd {
+                    out_h[d] *= sigmoid(g_vec[d]);
+                }
+            });
+    } else {
+        s.qsa_attn_scores_buf.resize(sel.len(), 0.0);
+        for qh in 0..n_q {
+            let kvh = qh / kv_groups;
+            let q_vec = &q_all[qh * hd..(qh + 1) * hd];
+            let g_vec = &g_all[qh * hd..(qh + 1) * hd];
+            for (idx, &t) in sel.iter().enumerate() {
+                let k_vec = &k_cache[t * k_stride + kvh * hd..t * k_stride + (kvh + 1) * hd];
+                let dot: f32 = q_vec
+                    .iter()
+                    .zip(k_vec.iter())
+                    .map(|(&qv, &kv)| qv * f16_to_f32(kv))
+                    .sum();
+                s.qsa_attn_scores_buf[idx] = dot * scale;
             }
-        }
-        for d in 0..hd {
-            out_h[d] *= sigmoid(g_vec[d]);
+            softmax_in_place(&mut s.qsa_attn_scores_buf);
+
+            let out_h = &mut s.qsa_attn_out_buf[qh * hd..(qh + 1) * hd];
+            out_h.fill(0.0);
+            for (&w, &t) in s.qsa_attn_scores_buf.iter().zip(sel.iter()) {
+                let v_vec = &v_cache[t * k_stride + kvh * hd..t * k_stride + (kvh + 1) * hd];
+                for d in 0..hd {
+                    out_h[d] += w * f16_to_f32(v_vec[d]);
+                }
+            }
+            for d in 0..hd {
+                out_h[d] *= sigmoid(g_vec[d]);
+            }
         }
     }
 
@@ -1061,17 +1229,8 @@ fn step_moe(cfg: &Qwen4Config, moe: &MoeWeights, s: &mut Scratch) {
     let i_sh = cfg.shared_expert_intermediate_size;
     let i_moe = cfg.moe_intermediate_size;
 
-    matvec_bf16(&moe.shared_gate, x, &mut s.moe_sh_gate_buf);
-    matvec_bf16(&moe.shared_up, x, &mut s.moe_sh_up_buf);
-    for i in 0..i_sh {
-        s.moe_sh_gate_buf[i] = silu(s.moe_sh_gate_buf[i]) * s.moe_sh_up_buf[i];
-    }
-    matvec_bf16(&moe.shared_down, &s.moe_sh_gate_buf, &mut s.moe_sh_out_buf);
-    let sh_scale = sigmoid(dot_bf16_f32(moe.shared_expert_gate.bytes(), x));
-    for d in 0..h {
-        s.sub_out_buf[d] = s.moe_sh_out_buf[d] * sh_scale;
-    }
-
+    // Route first so we can issue async MADV_WILLNEED for all selected experts
+    // while the shared expert computes.
     matvec_bf16(&moe.gate, x, &mut s.moe_router_buf);
     softmax_in_place(&mut s.moe_router_buf);
 
@@ -1100,18 +1259,45 @@ fn step_moe(cfg: &Qwen4Config, moe: &MoeWeights, s: &mut Scratch) {
         }
     }
 
-    for &(exp_idx, weight) in &s.moe_topk_buf {
-        let gu_bytes = moe
-            .experts_gate_up
-            .slice_bytes(exp_idx * 2 * i_moe * h, 2 * i_moe * h);
-        matvec_bf16_bytes(gu_bytes, 2 * i_moe, h, x, &mut s.moe_exp_gu_buf);
-        for i in 0..i_moe {
-            s.moe_exp_gu_buf[i] = silu(s.moe_exp_gu_buf[i]) * s.moe_exp_gu_buf[i_moe + i];
-        }
-        let dn_bytes = moe.experts_down.slice_bytes(exp_idx * h * i_moe, h * i_moe);
-        matvec_bf16_bytes(dn_bytes, h, i_moe, &s.moe_exp_gu_buf[..i_moe], &mut s.moe_exp_out_buf);
+    for &(exp_idx, _) in &s.moe_topk_buf {
+        moe.experts_gate_up
+            .advise_willneed(exp_idx * 2 * i_moe * h, 2 * i_moe * h);
+        moe.experts_down
+            .advise_willneed(exp_idx * h * i_moe, h * i_moe);
+    }
+
+    matvec_bf16(&moe.shared_gate, x, &mut s.moe_sh_gate_buf);
+    matvec_bf16(&moe.shared_up, x, &mut s.moe_sh_up_buf);
+    for i in 0..i_sh {
+        s.moe_sh_gate_buf[i] = silu(s.moe_sh_gate_buf[i]) * s.moe_sh_up_buf[i];
+    }
+    matvec_bf16(&moe.shared_down, &s.moe_sh_gate_buf, &mut s.moe_sh_out_buf);
+    let sh_scale = sigmoid(dot_bf16_f32(moe.shared_expert_gate.bytes(), x));
+    for d in 0..h {
+        s.sub_out_buf[d] = s.moe_sh_out_buf[d] * sh_scale;
+    }
+
+    let topk = &s.moe_topk_buf;
+    s.moe_exp_gu_buf
+        .par_chunks_mut(2 * i_moe)
+        .zip(s.moe_exp_out_buf.par_chunks_mut(h))
+        .zip(topk.par_iter())
+        .for_each(|((gu_buf, out_buf), &(exp_idx, _weight))| {
+            let gu_bytes = moe
+                .experts_gate_up
+                .slice_bytes(exp_idx * 2 * i_moe * h, 2 * i_moe * h);
+            matvec_bf16_bytes_seq(gu_bytes, 2 * i_moe, h, x, gu_buf);
+            for i in 0..i_moe {
+                gu_buf[i] = silu(gu_buf[i]) * gu_buf[i_moe + i];
+            }
+            let dn_bytes = moe.experts_down.slice_bytes(exp_idx * h * i_moe, h * i_moe);
+            matvec_bf16_bytes_seq(dn_bytes, h, i_moe, &gu_buf[..i_moe], out_buf);
+        });
+
+    for (slot, &(_exp_idx, weight)) in topk.iter().enumerate() {
+        let out_buf = &s.moe_exp_out_buf[slot * h..(slot + 1) * h];
         for d in 0..h {
-            s.sub_out_buf[d] += weight * s.moe_exp_out_buf[d];
+            s.sub_out_buf[d] += weight * out_buf[d];
         }
     }
 }

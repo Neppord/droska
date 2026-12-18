@@ -21,6 +21,51 @@ pub fn f32_to_bf16(v: f32) -> u16 {
     (rounded >> 16) as u16
 }
 
+/// Encode an `f32` value as IEEE-754 F16 (`u16`) with clamping to `[-65504, 65504]` and round-to-nearest-even.
+#[inline(always)]
+pub fn f32_to_f16(v: f32) -> u16 {
+    let clamped = v.clamp(-65504.0, 65504.0);
+    let u = clamped.to_bits();
+    let s = ((u >> 16) & 0x8000) as u16;
+    let a = u & 0x7fff_ffff;
+    if a > 0x7f80_0000 {
+        return s | 0x7e00;
+    }
+    if a >= 0x3880_0000 {
+        let rounded = a.wrapping_add(0x0fff + ((a >> 13) & 1));
+        return s | ((((rounded >> 23) - 112) << 10) | ((rounded >> 13) & 0x3ff)) as u16;
+    }
+    let e = a >> 23;
+    if e < 102 {
+        return s;
+    }
+    let m = (a & 0x7f_ffff) | 0x80_0000;
+    let sh = 126 - e;
+    let n = (m + (1 << (sh - 1)) - 1 + ((m >> sh) & 1)) >> sh;
+    s | (n as u16)
+}
+
+/// Decode an IEEE-754 F16 (`u16`) value into `f32`.
+#[inline(always)]
+pub fn f16_to_f32(bits: u16) -> f32 {
+    let s = ((bits as u32) & 0x8000) << 16;
+    let e = ((bits >> 10) & 0x1f) as u32;
+    let m = (bits & 0x03ff) as u32;
+    let u = if e == 0 {
+        if m == 0 {
+            s
+        } else {
+            let f = (m as f32) * 5.9604645e-8_f32;
+            f.to_bits() | s
+        }
+    } else if e == 31 {
+        s | 0x7f80_0000 | (m << 13)
+    } else {
+        s | ((e + 112) << 23) | (m << 13)
+    };
+    f32::from_bits(u)
+}
+
 /// Decode a slice of little-endian BF16 bytes into `out`.
 #[inline]
 pub fn decode_bf16_slice(bytes: &[u8], out: &mut [f32]) {
@@ -35,7 +80,26 @@ pub fn decode_bf16_slice(bytes: &[u8], out: &mut [f32]) {
 #[inline]
 pub fn dot_bf16_f32(row_bytes: &[u8], x: &[f32]) -> f32 {
     assert_eq!(row_bytes.len(), x.len() * 2);
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+        {
+            // SAFETY: Runtime check above guarantees AVX-512F + AVX-512BW are supported.
+            return unsafe { dot_bf16_f32_avx512(row_bytes, x) };
+        }
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: Runtime check above guarantees AVX2 + FMA are supported.
+            return unsafe { dot_bf16_f32_avx2(row_bytes, x) };
+        }
+    }
+    dot_bf16_f32_scalar(row_bytes, x)
+}
 
+#[inline]
+fn dot_bf16_f32_scalar(row_bytes: &[u8], x: &[f32]) -> f32 {
     let mut acc = [0.0_f32; 8];
     let (row_chunks, row_rem) = row_bytes.as_chunks::<32>();
     let (x_chunks, x_rem) = x.as_chunks::<16>();
@@ -58,11 +122,290 @@ pub fn dot_bf16_f32(row_bytes: &[u8], x: &[f32]) -> f32 {
     sum
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_bf16_f32_avx2(row_bytes: &[u8], x: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+
+    let len = x.len();
+    let w_ptr = row_bytes.as_ptr();
+    let x_ptr = x.as_ptr();
+
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut i = 0usize;
+
+    while i + 16 <= len {
+        // SAFETY: `i + 16 <= len` ensures 32 bytes in `w_ptr` and 16 f32s in `x_ptr`.
+        unsafe {
+            let w_raw0 = _mm_loadu_si128(w_ptr.add(i * 2) as *const __m128i);
+            let w_u32_0 = _mm256_cvtepu16_epi32(w_raw0);
+            let w_f32_0 = _mm256_castsi256_ps(_mm256_slli_epi32::<16>(w_u32_0));
+            let x_f32_0 = _mm256_loadu_ps(x_ptr.add(i));
+            acc0 = _mm256_fmadd_ps(w_f32_0, x_f32_0, acc0);
+
+            let w_raw1 = _mm_loadu_si128(w_ptr.add((i + 8) * 2) as *const __m128i);
+            let w_u32_1 = _mm256_cvtepu16_epi32(w_raw1);
+            let w_f32_1 = _mm256_castsi256_ps(_mm256_slli_epi32::<16>(w_u32_1));
+            let x_f32_1 = _mm256_loadu_ps(x_ptr.add(i + 8));
+            acc1 = _mm256_fmadd_ps(w_f32_1, x_f32_1, acc1);
+        }
+        i += 16;
+    }
+
+    if i + 8 <= len {
+        unsafe {
+            let w_raw0 = _mm_loadu_si128(w_ptr.add(i * 2) as *const __m128i);
+            let w_u32_0 = _mm256_cvtepu16_epi32(w_raw0);
+            let w_f32_0 = _mm256_castsi256_ps(_mm256_slli_epi32::<16>(w_u32_0));
+            let x_f32_0 = _mm256_loadu_ps(x_ptr.add(i));
+            acc0 = _mm256_fmadd_ps(w_f32_0, x_f32_0, acc0);
+        }
+        i += 8;
+    }
+
+    let sum8 = _mm256_add_ps(acc0, acc1);
+    let hi = _mm256_extractf128_ps::<1>(sum8);
+    let lo = _mm256_castps256_ps128(sum8);
+    let sum4 = _mm_add_ps(lo, hi);
+    let shuf = _mm_movehdup_ps(sum4);
+    let sum2 = _mm_add_ps(sum4, shuf);
+    let shuf2 = _mm_movehl_ps(sum2, sum2);
+    let mut sum = _mm_cvtss_f32(_mm_add_ss(sum2, shuf2));
+
+    while i < len {
+        // SAFETY: `i < len` guarantees `i * 2 + 1 < row_bytes.len()` and `i < x.len()`.
+        unsafe {
+            let w = bf16_to_f32(u16::from_le_bytes([
+                *row_bytes.get_unchecked(i * 2),
+                *row_bytes.get_unchecked(i * 2 + 1),
+            ]));
+            sum = w.mul_add(*x.get_unchecked(i), sum);
+        }
+        i += 1;
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw")]
+unsafe fn dot_bf16_f32_avx512(row_bytes: &[u8], x: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+
+    let len = x.len();
+    let w_ptr = row_bytes.as_ptr();
+    let x_ptr = x.as_ptr();
+
+    let mut acc0 = _mm512_setzero_ps();
+    let mut acc1 = _mm512_setzero_ps();
+    let mut i = 0usize;
+
+    while i + 32 <= len {
+        // SAFETY: `i + 32 <= len` ensures 64 bytes in `w_ptr` and 32 f32s in `x_ptr`.
+        unsafe {
+            let w_raw0 = _mm256_loadu_si256(w_ptr.add(i * 2) as *const __m256i);
+            let w_u32_0 = _mm512_cvtepu16_epi32(w_raw0);
+            let w_f32_0 = _mm512_castsi512_ps(_mm512_slli_epi32::<16>(w_u32_0));
+            let x_f32_0 = _mm512_loadu_ps(x_ptr.add(i));
+            acc0 = _mm512_fmadd_ps(w_f32_0, x_f32_0, acc0);
+
+            let w_raw1 = _mm256_loadu_si256(w_ptr.add((i + 16) * 2) as *const __m256i);
+            let w_u32_1 = _mm512_cvtepu16_epi32(w_raw1);
+            let w_f32_1 = _mm512_castsi512_ps(_mm512_slli_epi32::<16>(w_u32_1));
+            let x_f32_1 = _mm512_loadu_ps(x_ptr.add(i + 16));
+            acc1 = _mm512_fmadd_ps(w_f32_1, x_f32_1, acc1);
+        }
+        i += 32;
+    }
+
+    if i + 16 <= len {
+        unsafe {
+            let w_raw0 = _mm256_loadu_si256(w_ptr.add(i * 2) as *const __m256i);
+            let w_u32_0 = _mm512_cvtepu16_epi32(w_raw0);
+            let w_f32_0 = _mm512_castsi512_ps(_mm512_slli_epi32::<16>(w_u32_0));
+            let x_f32_0 = _mm512_loadu_ps(x_ptr.add(i));
+            acc0 = _mm512_fmadd_ps(w_f32_0, x_f32_0, acc0);
+        }
+        i += 16;
+    }
+
+    let mut sum = _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1));
+
+    while i < len {
+        // SAFETY: `i < len` guarantees `i * 2 + 1 < row_bytes.len()` and `i < x.len()`.
+        unsafe {
+            let w = bf16_to_f32(u16::from_le_bytes([
+                *row_bytes.get_unchecked(i * 2),
+                *row_bytes.get_unchecked(i * 2 + 1),
+            ]));
+            sum = w.mul_add(*x.get_unchecked(i), sum);
+        }
+        i += 1;
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw")]
+unsafe fn dot_bf16_f32_4rows_avx512(
+    w_base: *const u8,
+    row_bytes: usize,
+    x: &[f32],
+    out: &mut [f32; 4],
+) {
+    use std::arch::x86_64::*;
+
+    let len = x.len();
+    let x_ptr = x.as_ptr();
+    let r0 = w_base;
+    let r1 = unsafe { w_base.add(row_bytes) };
+    let r2 = unsafe { w_base.add(row_bytes * 2) };
+    let r3 = unsafe { w_base.add(row_bytes * 3) };
+
+    let mut acc0 = _mm512_setzero_ps();
+    let mut acc1 = _mm512_setzero_ps();
+    let mut acc2 = _mm512_setzero_ps();
+    let mut acc3 = _mm512_setzero_ps();
+    let mut i = 0usize;
+
+    while i + 16 <= len {
+        unsafe {
+            let xv = _mm512_loadu_ps(x_ptr.add(i));
+
+            let w0 = _mm512_castsi512_ps(_mm512_slli_epi32::<16>(_mm512_cvtepu16_epi32(
+                _mm256_loadu_si256(r0.add(i * 2) as *const __m256i),
+            )));
+            acc0 = _mm512_fmadd_ps(w0, xv, acc0);
+
+            let w1 = _mm512_castsi512_ps(_mm512_slli_epi32::<16>(_mm512_cvtepu16_epi32(
+                _mm256_loadu_si256(r1.add(i * 2) as *const __m256i),
+            )));
+            acc1 = _mm512_fmadd_ps(w1, xv, acc1);
+
+            let w2 = _mm512_castsi512_ps(_mm512_slli_epi32::<16>(_mm512_cvtepu16_epi32(
+                _mm256_loadu_si256(r2.add(i * 2) as *const __m256i),
+            )));
+            acc2 = _mm512_fmadd_ps(w2, xv, acc2);
+
+            let w3 = _mm512_castsi512_ps(_mm512_slli_epi32::<16>(_mm512_cvtepu16_epi32(
+                _mm256_loadu_si256(r3.add(i * 2) as *const __m256i),
+            )));
+            acc3 = _mm512_fmadd_ps(w3, xv, acc3);
+        }
+        i += 16;
+    }
+
+    let mut s0 = _mm512_reduce_add_ps(acc0);
+    let mut s1 = _mm512_reduce_add_ps(acc1);
+    let mut s2 = _mm512_reduce_add_ps(acc2);
+    let mut s3 = _mm512_reduce_add_ps(acc3);
+
+    while i < len {
+        unsafe {
+            let xv = *x.get_unchecked(i);
+            let w0 = bf16_to_f32(u16::from_le_bytes([*r0.add(i * 2), *r0.add(i * 2 + 1)]));
+            let w1 = bf16_to_f32(u16::from_le_bytes([*r1.add(i * 2), *r1.add(i * 2 + 1)]));
+            let w2 = bf16_to_f32(u16::from_le_bytes([*r2.add(i * 2), *r2.add(i * 2 + 1)]));
+            let w3 = bf16_to_f32(u16::from_le_bytes([*r3.add(i * 2), *r3.add(i * 2 + 1)]));
+            s0 = w0.mul_add(xv, s0);
+            s1 = w1.mul_add(xv, s1);
+            s2 = w2.mul_add(xv, s2);
+            s3 = w3.mul_add(xv, s3);
+        }
+        i += 1;
+    }
+
+    out[0] = s0;
+    out[1] = s1;
+    out[2] = s2;
+    out[3] = s3;
+}
+
+/// Sequential matrix-vector multiply `out = W @ x` for row-major little-endian BF16 `W[rows, cols]`.
+/// Intended for callers that are already parallelized at a coarser level (e.g. across MoE experts).
+pub fn matvec_bf16_bytes_seq(w_bytes: &[u8], rows: usize, cols: usize, x: &[f32], out: &mut [f32]) {
+    assert_eq!(w_bytes.len(), rows * cols * 2);
+    assert_eq!(x.len(), cols);
+    assert_eq!(out.len(), rows);
+
+    #[cfg(target_arch = "x86_64")]
+    let isa = if std::arch::is_x86_feature_detected!("avx512f")
+        && std::arch::is_x86_feature_detected!("avx512bw")
+    {
+        2u8
+    } else if std::arch::is_x86_feature_detected!("avx2")
+        && std::arch::is_x86_feature_detected!("fma")
+    {
+        1u8
+    } else {
+        0u8
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let isa = 0u8;
+
+    let row_bytes = cols * 2;
+    let mut row_idx = 0usize;
+    #[cfg(target_arch = "x86_64")]
+    if isa == 2 {
+        while row_idx + 4 <= rows {
+            let mut tmp = [0.0_f32; 4];
+            // SAFETY: `isa == 2` verified AVX-512F + AVX-512BW, and `row_idx + 4 <= rows`.
+            unsafe {
+                dot_bf16_f32_4rows_avx512(
+                    w_bytes.as_ptr().add(row_idx * row_bytes),
+                    row_bytes,
+                    x,
+                    &mut tmp,
+                );
+            }
+            out[row_idx..row_idx + 4].copy_from_slice(&tmp);
+            row_idx += 4;
+        }
+    }
+    while row_idx < rows {
+        let off = row_idx * row_bytes;
+        let row = &w_bytes[off..off + row_bytes];
+        #[cfg(target_arch = "x86_64")]
+        match isa {
+            2 => {
+                // SAFETY: `isa == 2` verified AVX-512F + AVX-512BW above.
+                out[row_idx] = unsafe { dot_bf16_f32_avx512(row, x) };
+                row_idx += 1;
+                continue;
+            }
+            1 => {
+                // SAFETY: `isa == 1` verified AVX2 + FMA above.
+                out[row_idx] = unsafe { dot_bf16_f32_avx2(row, x) };
+                row_idx += 1;
+                continue;
+            }
+            _ => {}
+        }
+        out[row_idx] = dot_bf16_f32_scalar(row, x);
+        row_idx += 1;
+    }
+}
+
 /// Matrix-vector multiply `out = W @ x` for row-major little-endian BF16 `W[rows, cols]`.
 pub fn matvec_bf16_bytes(w_bytes: &[u8], rows: usize, cols: usize, x: &[f32], out: &mut [f32]) {
     assert_eq!(w_bytes.len(), rows * cols * 2);
     assert_eq!(x.len(), cols);
     assert_eq!(out.len(), rows);
+
+    #[cfg(target_arch = "x86_64")]
+    let isa = if std::arch::is_x86_feature_detected!("avx512f")
+        && std::arch::is_x86_feature_detected!("avx512bw")
+    {
+        2u8
+    } else if std::arch::is_x86_feature_detected!("avx2")
+        && std::arch::is_x86_feature_detected!("fma")
+    {
+        1u8
+    } else {
+        0u8
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let isa = 0u8;
 
     let row_bytes = cols * 2;
     if rows * cols >= 65_536 && rows >= 32 {
@@ -73,15 +416,68 @@ pub fn matvec_bf16_bytes(w_bytes: &[u8], rows: usize, cols: usize, x: &[f32], ou
             .for_each(|(chunk_idx, out_chunk)| {
                 let start_row = chunk_idx * chunk_rows;
                 let w_start = start_row * row_bytes;
-                for (local_row, dst) in out_chunk.iter_mut().enumerate() {
+                let n = out_chunk.len();
+                let mut local_row = 0usize;
+                #[cfg(target_arch = "x86_64")]
+                if isa == 2 {
+                    while local_row + 4 <= n {
+                        let off = w_start + local_row * row_bytes;
+                        let mut tmp = [0.0_f32; 4];
+                        // SAFETY: `isa == 2` verified AVX-512F + AVX-512BW, and `local_row + 4 <= n`.
+                        unsafe {
+                            dot_bf16_f32_4rows_avx512(
+                                w_bytes.as_ptr().add(off),
+                                row_bytes,
+                                x,
+                                &mut tmp,
+                            );
+                        }
+                        out_chunk[local_row..local_row + 4].copy_from_slice(&tmp);
+                        local_row += 4;
+                    }
+                }
+                while local_row < n {
                     let off = w_start + local_row * row_bytes;
-                    *dst = dot_bf16_f32(&w_bytes[off..off + row_bytes], x);
+                    let row = &w_bytes[off..off + row_bytes];
+                    #[cfg(target_arch = "x86_64")]
+                    match isa {
+                        2 => {
+                            // SAFETY: `isa == 2` verified AVX-512F + AVX-512BW above.
+                            out_chunk[local_row] = unsafe { dot_bf16_f32_avx512(row, x) };
+                            local_row += 1;
+                            continue;
+                        }
+                        1 => {
+                            // SAFETY: `isa == 1` verified AVX2 + FMA above.
+                            out_chunk[local_row] = unsafe { dot_bf16_f32_avx2(row, x) };
+                            local_row += 1;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    out_chunk[local_row] = dot_bf16_f32_scalar(row, x);
+                    local_row += 1;
                 }
             });
     } else {
         for (row_idx, dst) in out.iter_mut().enumerate() {
             let off = row_idx * row_bytes;
-            *dst = dot_bf16_f32(&w_bytes[off..off + row_bytes], x);
+            let row = &w_bytes[off..off + row_bytes];
+            #[cfg(target_arch = "x86_64")]
+            match isa {
+                2 => {
+                    // SAFETY: `isa == 2` verified AVX-512F + AVX-512BW above.
+                    *dst = unsafe { dot_bf16_f32_avx512(row, x) };
+                    continue;
+                }
+                1 => {
+                    // SAFETY: `isa == 1` verified AVX2 + FMA above.
+                    *dst = unsafe { dot_bf16_f32_avx2(row, x) };
+                    continue;
+                }
+                _ => {}
+            }
+            *dst = dot_bf16_f32_scalar(row, x);
         }
     }
 }

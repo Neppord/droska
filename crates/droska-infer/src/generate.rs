@@ -57,18 +57,59 @@ fn init_rng(seed: Option<u64>) -> Result<u64, InferError> {
     Ok(if raw == 0 { 0x9E37_79B9_7F4A_7C15 } else { raw })
 }
 
+/// Two-pass 16-lane vector max + first-index scan (avoids branch/reload in greedy argmax).
+#[inline]
+pub fn argmax_first(x: &[f32]) -> u32 {
+    let n = x.len();
+    if n <= 1 || x[0].is_nan() {
+        return 0;
+    }
+    let mut m = [x[0]; 16];
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let chunk = &x[i..i + 16];
+        for k in 0..16 {
+            if chunk[k] > m[k] {
+                m[k] = chunk[k];
+            }
+        }
+        i += 16;
+    }
+    let mut mx = m[0];
+    for &v in &m[1..] {
+        if v > mx {
+            mx = v;
+        }
+    }
+    for &v in &x[i..] {
+        if v > mx {
+            mx = v;
+        }
+    }
+    i = 0;
+    while i + 16 <= n {
+        let chunk = &x[i..i + 16];
+        let mut any = false;
+        for &v in chunk {
+            any |= v == mx;
+        }
+        if any {
+            break;
+        }
+        i += 16;
+    }
+    for (off, &v) in x[i..].iter().enumerate() {
+        if v == mx {
+            return (i + off) as u32;
+        }
+    }
+    0
+}
+
 /// Select the next token ID from `logits` using greedy argmax or top-k/top-p sampling.
 pub fn sample_next_token(logits: &[f32], cfg: &SamplingConfig, rng_state: &mut u64) -> u32 {
     if cfg.temperature <= 0.0 {
-        let mut best_id = 0u32;
-        let mut best_val = f32::NEG_INFINITY;
-        for (idx, &val) in logits.iter().enumerate() {
-            if val > best_val {
-                best_val = val;
-                best_id = idx as u32;
-            }
-        }
-        return best_id;
+        return argmax_first(logits);
     }
 
     let inv_t = 1.0 / cfg.temperature;
@@ -210,12 +251,17 @@ impl<'a> ChatSession<'a> {
             ));
         }
         let start = Instant::now();
+        let mut scratch_hidden = vec![0.0_f32; self.model.config.hidden_size];
         for &tok in &token_ids[..token_ids.len() - 1] {
-            let _ = self.model.forward_hidden(&mut self.cache, tok);
+            self.model
+                .forward_hidden_into(&mut self.cache, tok, &mut scratch_hidden);
         }
-        let logits = self
-            .model
-            .forward_logits(&mut self.cache, token_ids[token_ids.len() - 1]);
+        let mut logits = self
+            .last_logits
+            .take()
+            .unwrap_or_else(|| vec![0.0_f32; self.model.config.vocab_size]);
+        self.model
+            .forward_logits_into(&mut self.cache, token_ids[token_ids.len() - 1], &mut logits);
         self.last_logits = Some(logits);
         self.total_tokens += token_ids.len();
         Ok(start.elapsed().as_secs_f64() * 1000.0)
@@ -241,10 +287,12 @@ impl<'a> ChatSession<'a> {
         let mut stop_token = None;
 
         let decode_start = Instant::now();
+        let mut scratch_hidden = vec![0.0_f32; self.model.config.hidden_size];
         for step in 0..max_new_tokens {
             let next_id = sample_next_token(&logits, sampling, &mut self.rng_state);
             if self.model.gen_config.eos_token_ids.contains(&next_id) {
-                let _ = self.model.forward_hidden(&mut self.cache, next_id);
+                self.model
+                    .forward_hidden_into(&mut self.cache, next_id, &mut scratch_hidden);
                 self.total_tokens += 1;
                 stop_token = Some(next_id);
                 break;
@@ -260,9 +308,11 @@ impl<'a> ChatSession<'a> {
 
             self.total_tokens += 1;
             if step + 1 < max_new_tokens {
-                logits = self.model.forward_logits(&mut self.cache, next_id);
+                self.model
+                    .forward_logits_into(&mut self.cache, next_id, &mut logits);
             } else {
-                let _ = self.model.forward_hidden(&mut self.cache, next_id);
+                self.model
+                    .forward_hidden_into(&mut self.cache, next_id, &mut scratch_hidden);
             }
         }
         flush_utf8_tail(&pending_bytes, &mut full_text, &mut on_chunk);
@@ -316,10 +366,12 @@ pub fn generate(
 
     let mut rng_state = init_rng(sampling.seed)?;
     let prefill_start = Instant::now();
+    let mut scratch_hidden = vec![0.0_f32; model.config.hidden_size];
     for &tok in &prompt_tokens[..prompt_tokens.len() - 1] {
-        let _ = model.forward_hidden(cache, tok);
+        model.forward_hidden_into(cache, tok, &mut scratch_hidden);
     }
-    let mut logits = model.forward_logits(cache, prompt_tokens[prompt_tokens.len() - 1]);
+    let mut logits = vec![0.0_f32; model.config.vocab_size];
+    model.forward_logits_into(cache, prompt_tokens[prompt_tokens.len() - 1], &mut logits);
     let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
 
     let mut generated_ids = Vec::with_capacity(max_new_tokens);
@@ -342,7 +394,7 @@ pub fn generate(
         )?;
 
         if step + 1 < max_new_tokens {
-            logits = model.forward_logits(cache, next_id);
+            model.forward_logits_into(cache, next_id, &mut logits);
         }
     }
     flush_utf8_tail(&pending_bytes, &mut full_text, &mut on_chunk);
@@ -356,4 +408,45 @@ pub fn generate(
         generated_ids,
         text: full_text,
     })
+}
+
+/// Prefill `prompt_tokens` with automatic prefix KV/GDN/PLE reuse against `cache.fed_tokens()`.
+///
+/// If `cache.fed_tokens()` is a strict prefix of `prompt_tokens`, only the uncached tail is
+/// prefilled. Otherwise `cache` is reset and the full prompt is prefilled.
+pub fn generate_with_prefix_reuse(
+    model: &Qwen4Model,
+    tokenizer: &Qwen4Tokenizer,
+    cache: &mut DecodeCache,
+    prompt_tokens: &[u32],
+    max_new_tokens: usize,
+    sampling: &SamplingConfig,
+    on_chunk: impl FnMut(&str),
+) -> Result<GenerateStats, InferError> {
+    if prompt_tokens.is_empty() {
+        return Err(InferError::InvalidConfig(
+            "prompt produced zero tokens".into(),
+        ));
+    }
+    let fed = cache.fed_tokens();
+    let can_reuse = !fed.is_empty()
+        && fed.len() < prompt_tokens.len()
+        && prompt_tokens[..fed.len()] == *fed;
+    if can_reuse {
+        let tail = &prompt_tokens[fed.len()..];
+        generate(model, tokenizer, cache, tail, max_new_tokens, sampling, on_chunk)
+    } else {
+        if !fed.is_empty() {
+            cache.reset(model.config.eos_token_id);
+        }
+        generate(
+            model,
+            tokenizer,
+            cache,
+            prompt_tokens,
+            max_new_tokens,
+            sampling,
+            on_chunk,
+        )
+    }
 }

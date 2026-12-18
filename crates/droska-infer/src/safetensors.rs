@@ -70,6 +70,14 @@ impl Bf16Tensor {
         &self.bytes()[start..end]
     }
 
+    /// Advise the OS to asynchronously read ahead `elem_count` elements starting at `elem_offset`.
+    #[inline]
+    pub fn advise_willneed(&self, elem_offset: usize, elem_count: usize) {
+        let start = self.byte_start + elem_offset * 2;
+        let len = elem_count * 2;
+        let _ = self.mmap.advise_range(Advice::WillNeed, start, len);
+    }
+
     /// Decode the tensor to `f32` elements (intended for small 1D/vector parameters).
     pub fn to_f32_vec(&self) -> Vec<f32> {
         let (chunks, _) = self.bytes().as_chunks::<2>();
@@ -139,14 +147,11 @@ impl SafetensorsStore {
             let header: serde_json::Map<String, serde_json::Value> =
                 serde_json::from_slice(&mmap[8..data_base])?;
 
-            let mut use_random_advice = false;
             for (name, val) in header {
                 if name == "__metadata__" || !filter(&name) {
                     continue;
                 }
-                if name.contains("ngram_embedding") || name.contains(".mlp.experts.") {
-                    use_random_advice = true;
-                }
+                let is_ngram = name.contains("ngram_embedding");
                 let meta: RawTensorMeta = serde_json::from_value(val)?;
                 let [off0, off1] = meta.data_offsets;
                 let byte_start = data_base + off0;
@@ -155,6 +160,9 @@ impl SafetensorsStore {
                     return Err(InferError::InvalidWeights(format!(
                         "invalid data_offsets [{off0}, {off1}] for {name} in {shard_name}"
                     )));
+                }
+                if is_ngram {
+                    let _ = mmap.advise_range(Advice::Random, byte_start, byte_end - byte_start);
                 }
                 tensors.insert(
                     name,
@@ -166,10 +174,6 @@ impl SafetensorsStore {
                         shape: meta.shape,
                     },
                 );
-            }
-
-            if use_random_advice {
-                let _ = mmap.advise(Advice::Random);
             }
         }
 
