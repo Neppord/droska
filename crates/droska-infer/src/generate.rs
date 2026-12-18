@@ -32,6 +32,7 @@ pub struct GenerateStats {
     pub prefill_ms: f64,
     pub decode_ms: f64,
     pub generated_ids: Vec<u32>,
+    pub generated_logprobs: Vec<f32>,
     pub text: String,
 }
 
@@ -203,6 +204,7 @@ fn drain_valid_utf8(pending: &mut Vec<u8>, out_text: &mut String, mut on_chunk: 
 #[derive(Debug, Clone)]
 pub struct TurnOutput {
     pub generated_ids: Vec<u32>,
+    pub generated_logprobs: Vec<f32>,
     pub stop_token: Option<u32>,
     pub text: String,
     pub decode_ms: f64,
@@ -282,6 +284,7 @@ impl<'a> ChatSession<'a> {
         })?;
 
         let mut generated_ids = Vec::with_capacity(max_new_tokens);
+        let mut generated_logprobs = Vec::with_capacity(max_new_tokens);
         let mut pending_bytes = Vec::new();
         let mut full_text = String::new();
         let mut stop_token = None;
@@ -290,6 +293,7 @@ impl<'a> ChatSession<'a> {
         let mut scratch_hidden = vec![0.0_f32; self.model.config.hidden_size];
         for step in 0..max_new_tokens {
             let next_id = sample_next_token(&logits, sampling, &mut self.rng_state);
+            let logp = crate::train::log_softmax_at(&logits, next_id as usize);
             if self.model.gen_config.eos_token_ids.contains(&next_id) {
                 self.model
                     .forward_hidden_into(&mut self.cache, next_id, &mut scratch_hidden);
@@ -298,6 +302,7 @@ impl<'a> ChatSession<'a> {
                 break;
             }
             generated_ids.push(next_id);
+            generated_logprobs.push(logp);
             emit_token_utf8(
                 self.tokenizer,
                 next_id,
@@ -320,6 +325,7 @@ impl<'a> ChatSession<'a> {
 
         Ok(TurnOutput {
             generated_ids,
+            generated_logprobs,
             stop_token,
             text: full_text,
             decode_ms,
@@ -375,16 +381,19 @@ pub fn generate(
     let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
 
     let mut generated_ids = Vec::with_capacity(max_new_tokens);
+    let mut generated_logprobs = Vec::with_capacity(max_new_tokens);
     let mut pending_bytes = Vec::new();
     let mut full_text = String::new();
 
     let decode_start = Instant::now();
     for step in 0..max_new_tokens {
         let next_id = sample_next_token(&logits, sampling, &mut rng_state);
+        let logp = crate::train::log_softmax_at(&logits, next_id as usize);
         if model.gen_config.eos_token_ids.contains(&next_id) {
             break;
         }
         generated_ids.push(next_id);
+        generated_logprobs.push(logp);
         emit_token_utf8(
             tokenizer,
             next_id,
@@ -406,6 +415,7 @@ pub fn generate(
         prefill_ms,
         decode_ms,
         generated_ids,
+        generated_logprobs,
         text: full_text,
     })
 }
