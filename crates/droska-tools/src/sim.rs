@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 use crate::{map_io_error, resolve_non_empty_path, sim_git};
 
 pub use crate::sim_git::{
-    ActionCommitInfo, ActionDiff, action_diff, commit_action, reset_worktree, resolve_git_root,
-    worktree_status,
+    ActionCommitInfo, ActionDiff, action_diff, commit_action, commit_action_since, head_sha,
+    reset_to_commit, reset_worktree, resolve_git_root, worktree_status,
 };
 
 const SIM_DIR_NAME: &str = ".sim";
@@ -267,6 +267,8 @@ pub fn sim_open(actor: Actor, args: &SimOpenArgs) -> Result<SimTicket, ToolError
                     .and_then(|()| file.sync_all())
                     .map_err(|err| map_io_error(err, &file_path))?;
                 if let Err(err) = sim_git::commit_open(&repo_root, &id, &subject, &rationale) {
+                    let rel_sim_path = format!("{SIM_DIR_NAME}/{id}.md");
+                    let _ = sim_git::unstage_path(&repo_root, &rel_sim_path);
                     let _ = fs::remove_file(&file_path);
                     return Err(err);
                 }
@@ -472,6 +474,7 @@ pub fn sim_request_revert(
         SimStatus::AwaitingVerification,
         "sim_request_revert",
     )?;
+    sim_git::require_clean_worktree(&loaded.repo_root, "requesting SIM ticket revert")?;
 
     let id = loaded.ticket.frontmatter.id.clone();
     let open_commit = sim_git::find_open_commit(&loaded.repo_root, &id)?;
@@ -507,6 +510,7 @@ pub fn sim_mark_reverted(actor: Actor, args: &SimMarkRevertedArgs) -> Result<Sim
         SimStatus::RevertRequested,
         "sim_mark_reverted",
     )?;
+    sim_git::require_clean_worktree(&loaded.repo_root, "marking SIM ticket reverted")?;
 
     let id = loaded.ticket.frontmatter.id.clone();
     let open_commit = sim_git::find_open_commit(&loaded.repo_root, &id)?;
@@ -530,7 +534,8 @@ pub fn sim_get(args: &SimGetArgs) -> Result<SimTicket, ToolError> {
     let id = args.id.trim();
     validate_ticket_id(id)?;
 
-    let repo_root = resolve_repo_root(&args.root)?;
+    let requested_root = resolve_repo_root(&args.root)?;
+    let repo_root = sim_git::resolve_git_root(&requested_root).unwrap_or(requested_root);
     let sim_dir = repo_root.join(SIM_DIR_NAME);
     let tickets = load_all_tickets(&sim_dir)?;
     let (children_map, _) = build_dag(&tickets);
@@ -546,7 +551,8 @@ pub fn sim_get(args: &SimGetArgs) -> Result<SimTicket, ToolError> {
 }
 
 pub fn sim_list(args: &SimListArgs) -> Result<SimListOutput, ToolError> {
-    let repo_root = resolve_repo_root(&args.root)?;
+    let requested_root = resolve_repo_root(&args.root)?;
+    let repo_root = sim_git::resolve_git_root(&requested_root).unwrap_or(requested_root);
     let sim_dir = repo_root.join(SIM_DIR_NAME);
     let all_tickets = load_all_tickets(&sim_dir)?;
     let total_tickets = all_tickets.len();
@@ -773,7 +779,7 @@ fn render_ticket_markdown(ticket: &StoredTicket) -> Result<String, ToolError> {
     out.push_str("\n---\n\n");
     out.push_str(HEADING_RATIONALE);
     out.push_str("\n\n");
-    out.push_str(ticket.rationale.trim());
+    out.push_str(&sanitize_markdown_section(ticket.rationale.trim()));
     out.push('\n');
     if let Some(tc) = &ticket.tool_call {
         let tc_json = serde_json::to_string_pretty(tc).map_err(|err| ToolError {
@@ -789,7 +795,7 @@ fn render_ticket_markdown(ticket: &StoredTicket) -> Result<String, ToolError> {
     out.push('\n');
     out.push_str(HEADING_PREDICTED);
     out.push_str("\n\n");
-    out.push_str(ticket.predicted_outcome.trim());
+    out.push_str(&sanitize_markdown_section(ticket.predicted_outcome.trim()));
     out.push('\n');
     if let Some(execution) = ticket
         .execution_summary
@@ -800,7 +806,7 @@ fn render_ticket_markdown(ticket: &StoredTicket) -> Result<String, ToolError> {
         out.push('\n');
         out.push_str(HEADING_EXECUTION);
         out.push_str("\n\n");
-        out.push_str(execution);
+        out.push_str(&sanitize_markdown_section(execution));
         out.push('\n');
     }
     out.push('\n');
@@ -813,7 +819,7 @@ fn render_ticket_markdown(ticket: &StoredTicket) -> Result<String, ToolError> {
         .filter(|s| !s.is_empty())
     {
         out.push('\n');
-        out.push_str(observed);
+        out.push_str(&sanitize_markdown_section(observed));
         out.push('\n');
     }
     if let Some(hypothesis) = ticket
@@ -825,7 +831,7 @@ fn render_ticket_markdown(ticket: &StoredTicket) -> Result<String, ToolError> {
         out.push('\n');
         out.push_str(HEADING_FAILURE_HYPOTHESIS);
         out.push_str("\n\n");
-        out.push_str(hypothesis);
+        out.push_str(&sanitize_markdown_section(hypothesis));
         out.push('\n');
     }
     if let Some(revert_summary) = ticket
@@ -837,10 +843,11 @@ fn render_ticket_markdown(ticket: &StoredTicket) -> Result<String, ToolError> {
         out.push('\n');
         out.push_str(HEADING_REVERT);
         out.push_str("\n\n");
-        out.push_str(revert_summary);
+        out.push_str(&sanitize_markdown_section(revert_summary));
         out.push('\n');
     }
 
+    parse_ticket_markdown(&ticket.frontmatter.id, &ticket.file_path, &out)?;
     Ok(out)
 }
 
@@ -1112,8 +1119,53 @@ fn unwrap_json_code_fence(raw: &str) -> &str {
     trimmed
 }
 
+fn is_sim_heading(trimmed: &str) -> bool {
+    matches!(
+        trimmed,
+        HEADING_RATIONALE
+            | HEADING_TOOL_CALL
+            | HEADING_PREDICTED
+            | HEADING_EXECUTION
+            | HEADING_OBSERVED
+            | HEADING_FAILURE_HYPOTHESIS
+            | HEADING_REVERT
+    )
+}
+
+fn sanitize_markdown_section(text: &str) -> String {
+    let mut out = Vec::new();
+    let mut open_fence: Option<(char, usize)> = None;
+    for line in text.lines() {
+        if let Some((ch, min_len)) = open_fence {
+            out.push(line.to_owned());
+            if is_fence_close(line, ch, min_len) {
+                open_fence = None;
+            }
+            continue;
+        }
+        if let Some(fence) = detect_fence_open(line) {
+            open_fence = Some(fence);
+            out.push(line.to_owned());
+            continue;
+        }
+        if is_sim_heading(line.trim()) {
+            out.push(format!("\\{line}"));
+        } else {
+            out.push(line.to_owned());
+        }
+    }
+    if let Some((ch, len)) = open_fence {
+        out.push(std::iter::repeat_n(ch, len).collect());
+    }
+    out.join("\n")
+}
+
 pub(crate) fn detect_fence_open(line: &str) -> Option<(char, usize)> {
-    let trimmed = line.trim_start();
+    let lead = line.len() - line.trim_start_matches(' ').len();
+    if lead > 3 {
+        return None;
+    }
+    let trimmed = &line[lead..];
     if trimmed.starts_with("```") {
         let len = trimmed.bytes().take_while(|&b| b == b'`').count();
         if !trimmed[len..].contains('`') {
@@ -1127,7 +1179,11 @@ pub(crate) fn detect_fence_open(line: &str) -> Option<(char, usize)> {
 }
 
 pub(crate) fn is_fence_close(line: &str, ch: char, min_len: usize) -> bool {
-    let trimmed = line.trim_start();
+    let lead = line.len() - line.trim_start_matches(' ').len();
+    if lead > 3 {
+        return false;
+    }
+    let trimmed = &line[lead..];
     let len = trimmed.bytes().take_while(|&b| b == ch as u8).count();
     len >= min_len && trimmed[len..].trim().is_empty()
 }
@@ -2398,5 +2454,66 @@ _(empty)_"
         })
         .unwrap();
         assert_eq!(reloaded.status, SimStatus::Reverted);
+    }
+
+    #[test]
+    fn unclosed_fence_headings_and_subdir_queries_roundtrip() {
+        let dir = TempDir::new("fence-subdir");
+        let sub = dir.path.join("crates/sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("f.txt"), "hi\n").unwrap();
+        dir.commit_all("init");
+
+        let opened = sim_open(
+            Actor::Human,
+            &SimOpenArgs {
+                root: sub.to_string_lossy().into_owned(),
+                subject: "Edge markdown".to_owned(),
+                rationale: "Line before\n## Observed Outcome\nLine after".to_owned(),
+                tool_call: None,
+                predicted_outcome: "Round-trips cleanly.".to_owned(),
+                parents: None,
+                model: None,
+            },
+        )
+        .unwrap();
+
+        let fetched = sim_get(&SimGetArgs {
+            root: sub.to_string_lossy().into_owned(),
+            id: opened.id.clone(),
+        })
+        .unwrap();
+        assert_eq!(fetched.id, opened.id);
+        let listed = sim_list(&SimListArgs {
+            root: sub.to_string_lossy().into_owned(),
+            query: None,
+            status: None,
+            subject: None,
+            actor: None,
+        })
+        .unwrap();
+        assert_eq!(listed.tickets.len(), 1);
+
+        let executed = sim_mark_executed(
+            Actor::Agent,
+            &SimMarkExecutedArgs {
+                root: dir.root(),
+                id: opened.id.clone(),
+                execution_summary: "truncated bash output:\n```rust\nfn main() {".to_owned(),
+            },
+        )
+        .unwrap();
+        assert!(executed.execution_summary.as_deref().unwrap().contains("```"));
+
+        let kept = sim_keep(
+            Actor::Human,
+            &SimKeepArgs {
+                root: dir.root(),
+                id: opened.id,
+                observed_outcome: "Still parses cleanly!".to_owned(),
+            },
+        )
+        .unwrap();
+        assert_eq!(kept.status, SimStatus::Kept);
     }
 }

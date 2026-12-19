@@ -747,6 +747,7 @@ fn execute_sim_tool_call_with_stat(
 
     let repo_root = sim::resolve_git_root(root)?;
     require_clean_before_action(&repo_root)?;
+    let pre_action_head = sim::head_sha(&repo_root)?;
     let output = match registry.invoke_json_in(
         Role::WootWizard,
         &sim_tc.tool,
@@ -755,7 +756,7 @@ fn execute_sim_tool_call_with_stat(
     ) {
         Ok(out) => out,
         Err(err) => {
-            if let Err(reset_err) = sim::reset_worktree(&repo_root) {
+            if let Err(reset_err) = sim::reset_to_commit(&repo_root, &pre_action_head) {
                 eprintln!(
                     "[woot] failed to clean worktree after tool error in {}: {}",
                     repo_root.display(),
@@ -767,9 +768,15 @@ fn execute_sim_tool_call_with_stat(
     };
 
     let root_str = repo_root.to_string_lossy().into_owned();
-    commit_and_mark_executed(&repo_root, &root_str, ticket, |diff_stat| {
+    match commit_and_mark_executed(&repo_root, &root_str, ticket, &pre_action_head, |diff_stat| {
         format_sim_tool_execution_summary(&sim_tc.tool, &sim_tc.args, &output, diff_stat)
-    })
+    }) {
+        Ok(res) => Ok(res),
+        Err(err) => {
+            let _ = sim::reset_to_commit(&repo_root, &pre_action_head);
+            Err(err)
+        }
+    }
 }
 
 fn select_ticket(root: &str, ticket_id: Option<&str>) -> Result<SimTicket, AgentError> {
@@ -825,9 +832,10 @@ fn commit_and_mark_executed(
     repo_root: &Path,
     root_str: &str,
     ticket: &SimTicket,
+    pre_action_head: &str,
     summary_builder: impl FnOnce(&str) -> String,
 ) -> Result<(SimTicket, String), AgentError> {
-    let action = sim::commit_action(repo_root, &ticket.id)?;
+    let action = sim::commit_action_since(repo_root, &ticket.id, pre_action_head)?;
     let execution_summary = summary_builder(&action.diff_stat);
     let updated = match sim::dispatch(
         Role::WootWizard,
@@ -912,6 +920,7 @@ fn execute_bash_prompt_and_mark_executed(
         }
     };
 
+    let pre_action_head = sim::head_sha(repo_root)?;
     let bash_out = match droska_tools::invoke(
         Role::WootWizard,
         &ToolCall::Bash(BashArgs {
@@ -919,9 +928,13 @@ fn execute_bash_prompt_and_mark_executed(
             cwd: root_str.to_owned(),
             timeout_ms: DEFAULT_BASH_TIMEOUT_MS,
         }),
-    )? {
-        ToolOutput::Bash(out) => out,
-        other => unreachable!("unexpected Bash output: {other:?}"),
+    ) {
+        Ok(ToolOutput::Bash(out)) => out,
+        Ok(other) => unreachable!("unexpected Bash output: {other:?}"),
+        Err(err) => {
+            let _ = sim::reset_to_commit(repo_root, &pre_action_head);
+            return Err(err.into());
+        }
     };
     recorder.push_tool_result(
         "bash",
@@ -930,9 +943,16 @@ fn execute_bash_prompt_and_mark_executed(
         Some(bash_out.exit_code),
     );
 
-    let (updated, stat) = commit_and_mark_executed(repo_root, root_str, ticket, |diff_stat| {
-        format_execution_summary(&command, &bash_out, diff_stat)
-    })?;
+    let (updated, stat) =
+        match commit_and_mark_executed(repo_root, root_str, ticket, &pre_action_head, |diff_stat| {
+            format_execution_summary(&command, &bash_out, diff_stat)
+        }) {
+            Ok(res) => res,
+            Err(err) => {
+                let _ = sim::reset_to_commit(repo_root, &pre_action_head);
+                return Err(err);
+            }
+        };
     recorder.finish_and_record(repo_root, droska_protocol::TranscriptOutcome::Succeeded, None);
 
     Ok(WootOutcome::Executed {
@@ -1017,12 +1037,19 @@ fn handle_open(
         ))),
         ToolBackendKind::Rust => {
             require_clean_before_action(repo_root)?;
-            let output = registry.invoke_json_in(
+            let pre_action_head = sim::head_sha(repo_root)?;
+            let output = match registry.invoke_json_in(
                 Role::WootWizard,
                 &sim_tc.tool,
                 sim_tc.args.clone(),
                 Some(repo_root),
-            )?;
+            ) {
+                Ok(out) => out,
+                Err(err) => {
+                    let _ = sim::reset_to_commit(repo_root, &pre_action_head);
+                    return Err(err.into());
+                }
+            };
 
             let exit_code = output
                 .get("exit_code")
@@ -1035,15 +1062,26 @@ fn handle_open(
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("tool:{}", sim_tc.tool));
 
-            let (updated, stat) =
-                commit_and_mark_executed(repo_root, root_str, ticket, |diff_stat| {
+            let (updated, stat) = match commit_and_mark_executed(
+                repo_root,
+                root_str,
+                ticket,
+                &pre_action_head,
+                |diff_stat| {
                     format_rust_tool_execution_summary(
                         &sim_tc.tool,
                         &sim_tc.args,
                         &output,
                         diff_stat,
                     )
-                })?;
+                },
+            ) {
+                Ok(res) => res,
+                Err(err) => {
+                    let _ = sim::reset_to_commit(repo_root, &pre_action_head);
+                    return Err(err);
+                }
+            };
 
             Ok(WootOutcome::Executed {
                 ticket: updated,

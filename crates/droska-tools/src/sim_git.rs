@@ -5,6 +5,7 @@ use droska_protocol::{ToolError, ToolErrorCode};
 
 const TRAILER_TICKET: &str = "Droska-Sim-Ticket:";
 const TRAILER_PHASE: &str = "Droska-Sim-Phase:";
+const TRAILER_ACTION_BASE: &str = "Droska-Sim-Action-Base:";
 const TRAILER_MIKADO_GOAL: &str = "Droska-Mikado-Goal:";
 const TRAILER_MIKADO_NODE: &str = "Droska-Mikado-Node:";
 const TRAILER_MIKADO_PHASE: &str = "Droska-Mikado-Phase:";
@@ -31,6 +32,7 @@ pub struct TicketCommit {
     pub sha: String,
     pub ticket_id: Option<String>,
     pub phase: Option<String>,
+    pub action_base: Option<String>,
     pub is_mikado: bool,
     pub is_transcript: bool,
 }
@@ -65,9 +67,21 @@ fn run_git(repo_root: &Path, args: &[&str], no_editor: bool) -> Result<String, T
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-fn head_sha(repo_root: &Path) -> Result<String, ToolError> {
+pub fn head_sha(repo_root: &Path) -> Result<String, ToolError> {
     let out = run_git(repo_root, &["rev-parse", "HEAD"], false)?;
     Ok(out.trim().to_owned())
+}
+
+pub fn reset_to_commit(repo_root: &Path, commit_sha: &str) -> Result<(), ToolError> {
+    let _lock = crate::repo_lock::lock_repo(repo_root)?;
+    run_git(repo_root, &["reset", "--hard", commit_sha], false)?;
+    run_git(repo_root, &["clean", "-fd"], false)?;
+    Ok(())
+}
+
+pub fn unstage_path(repo_root: &Path, rel_path: &str) -> Result<(), ToolError> {
+    run_git(repo_root, &["reset", "-q", "HEAD", "--", rel_path], false)?;
+    Ok(())
 }
 
 fn commit_parent(repo_root: &Path, commit: &str) -> Result<String, ToolError> {
@@ -179,8 +193,9 @@ pub fn find_open_commit(repo_root: &Path, ticket_id: &str) -> Result<String, Too
         repo_root,
         &[
             "log",
-            "--reverse",
             "--diff-filter=A",
+            "-n",
+            "1",
             "--format=%H",
             "--",
             &rel_sim_path,
@@ -230,7 +245,7 @@ pub fn ticket_commits_since(
     let range = format!("{open_commit}..HEAD");
     let raw = run_git(
         repo_root,
-        &["log", "--reverse", "--format=%H%x1f%B%x1e", &range],
+        &["log", "--reverse", "--format=%H%x1f%(trailers:only,unfold)%x1e", &range],
         false,
     )?;
 
@@ -240,19 +255,22 @@ pub fn ticket_commits_since(
         if trimmed.is_empty() {
             continue;
         }
-        let Some((sha, body)) = trimmed.split_once('\x1f') else {
+        let Some((sha, trailers)) = trimmed.split_once('\x1f') else {
             continue;
         };
         let mut ticket_id = None;
         let mut phase = None;
+        let mut action_base = None;
         let mut has_mikado_trailer = false;
         let mut has_transcript_trailer = false;
-        for line in body.lines() {
+        for line in trailers.lines() {
             let line = line.trim();
             if let Some(val) = line.strip_prefix(TRAILER_TICKET) {
                 ticket_id = Some(val.trim().to_owned());
             } else if let Some(val) = line.strip_prefix(TRAILER_PHASE) {
                 phase = Some(val.trim().to_owned());
+            } else if let Some(val) = line.strip_prefix(TRAILER_ACTION_BASE) {
+                action_base = Some(val.trim().to_owned());
             } else if line.starts_with(TRAILER_MIKADO_GOAL) {
                 has_mikado_trailer = true;
             } else if line.starts_with(TRAILER_TRANSCRIPT) {
@@ -265,6 +283,7 @@ pub fn ticket_commits_since(
             sha: sha.trim().to_owned(),
             ticket_id,
             phase,
+            action_base,
             is_mikado,
             is_transcript,
         });
@@ -351,6 +370,16 @@ pub fn commit_fixup(
 
 pub fn commit_action(repo_root: &Path, ticket_id: &str) -> Result<ActionCommitInfo, ToolError> {
     let _lock = crate::repo_lock::lock_repo(repo_root)?;
+    let pre = head_sha(repo_root)?;
+    commit_action_since(repo_root, ticket_id, &pre)
+}
+
+pub fn commit_action_since(
+    repo_root: &Path,
+    ticket_id: &str,
+    base_head: &str,
+) -> Result<ActionCommitInfo, ToolError> {
+    let _lock = crate::repo_lock::lock_repo(repo_root)?;
     let open_commit = find_open_commit(repo_root, ticket_id)?;
     let protected_dirty = run_git(
         repo_root,
@@ -388,11 +417,19 @@ pub fn commit_action(repo_root: &Path, ticket_id: &str) -> Result<ActionCommitIn
         ],
         false,
     )?;
-    let action_commit = commit_fixup(repo_root, &open_commit, ticket_id, "action", true, &[])?;
-    let base_commit = commit_parent(repo_root, &action_commit)?;
+    let fixup_arg = format!("--fixup={open_commit}");
+    let msg = format!(
+        "{TRAILER_TICKET} {ticket_id}\n{TRAILER_PHASE} action\n{TRAILER_ACTION_BASE} {base_head}"
+    );
+    run_git(
+        repo_root,
+        &["commit", &fixup_arg, "-m", &msg, "--allow-empty"],
+        true,
+    )?;
+    let action_commit = head_sha(repo_root)?;
     let diff_stat = run_git(
         repo_root,
-        &["diff", "--stat", &base_commit, &action_commit],
+        &["diff", "--stat", base_head, &action_commit],
         false,
     )?
     .trim_end()
@@ -408,19 +445,22 @@ pub fn commit_action(repo_root: &Path, ticket_id: &str) -> Result<ActionCommitIn
 pub fn action_diff(repo_root: &Path, ticket_id: &str) -> Result<ActionDiff, ToolError> {
     let open_commit = find_open_commit(repo_root, ticket_id)?;
     let commits = ticket_commits_since(repo_root, &open_commit)?;
-    let action_commit = commits
+    let action_entry = commits
         .iter()
         .rev()
         .find(|c| {
             c.ticket_id.as_deref() == Some(ticket_id) && c.phase.as_deref() == Some("action")
         })
-        .map(|c| c.sha.clone())
         .ok_or_else(|| ToolError {
             code: ToolErrorCode::Conflict,
             message: format!("no action commit found for SIM ticket {ticket_id}"),
         })?;
+    let action_commit = action_entry.sha.clone();
 
-    let base_commit = commit_parent(repo_root, &action_commit)?;
+    let base_commit = match &action_entry.action_base {
+        Some(base) => base.clone(),
+        None => commit_parent(repo_root, &action_commit)?,
+    };
     let diff_stat = run_git(
         repo_root,
         &["diff", "--stat", &base_commit, &action_commit],
@@ -457,12 +497,57 @@ pub fn reset_to_open_commit(
     open_commit: &str,
     ticket_id: &str,
 ) -> Result<(), ToolError> {
+    let pre_reset_head = head_sha(repo_root)?;
     let commits = ticket_commits_since(repo_root, open_commit)?;
     let action_idx = commits.iter().rposition(|c| {
         c.ticket_id.as_deref() == Some(ticket_id) && c.phase.as_deref() == Some("action")
     });
-    let (commits_to_check, reset_target) = match action_idx {
-        Some(idx) => (&commits[idx..], commit_parent(repo_root, &commits[idx].sha)?),
+    let mut preserved_transcripts = Vec::new();
+    let reset_target = match action_idx {
+        Some(idx) => {
+            let target = match &commits[idx].action_base {
+                Some(base) => base.clone(),
+                None => commit_parent(repo_root, &commits[idx].sha)?,
+            };
+            let start_idx = if target == open_commit {
+                0
+            } else if let Some(pos) = commits[..idx].iter().position(|c| c.sha == target) {
+                pos + 1
+            } else {
+                idx
+            };
+            for commit in &commits[start_idx..idx] {
+                if commit.is_transcript {
+                    preserved_transcripts.push(commit.sha.clone());
+                    continue;
+                }
+                if commit.ticket_id.is_some() || commit.is_mikado {
+                    return Err(ToolError {
+                        code: ToolErrorCode::Conflict,
+                        message: format!(
+                            "cannot revert SIM ticket {ticket_id}: commit {} since target {target} belongs to {:?}",
+                            commit.sha, commit.ticket_id
+                        ),
+                    });
+                }
+            }
+            for commit in &commits[idx..] {
+                if commit.is_transcript {
+                    preserved_transcripts.push(commit.sha.clone());
+                    continue;
+                }
+                if commit.ticket_id.as_deref() != Some(ticket_id) {
+                    return Err(ToolError {
+                        code: ToolErrorCode::Conflict,
+                        message: format!(
+                            "cannot revert SIM ticket {ticket_id}: commit {} since target {target} belongs to {:?}",
+                            commit.sha, commit.ticket_id
+                        ),
+                    });
+                }
+            }
+            target
+        }
         None => {
             let prefix_len = commits
                 .iter()
@@ -473,30 +558,128 @@ pub fn reset_to_open_commit(
             } else {
                 open_commit.to_owned()
             };
-            (&commits[prefix_len..], target)
+            for commit in &commits[prefix_len..] {
+                if commit.is_transcript {
+                    preserved_transcripts.push(commit.sha.clone());
+                    continue;
+                }
+                if commit.ticket_id.as_deref() != Some(ticket_id) {
+                    return Err(ToolError {
+                        code: ToolErrorCode::Conflict,
+                        message: format!(
+                            "cannot revert SIM ticket {ticket_id}: commit {} since target {target} belongs to {:?}",
+                            commit.sha, commit.ticket_id
+                        ),
+                    });
+                }
+            }
+            target
         }
     };
-    let mut preserved_transcripts = Vec::new();
-    for commit in commits_to_check {
-        if commit.is_transcript {
-            preserved_transcripts.push(commit.sha.clone());
-            continue;
-        }
-        if commit.ticket_id.as_deref() != Some(ticket_id) {
-            return Err(ToolError {
-                code: ToolErrorCode::Conflict,
-                message: format!(
-                    "cannot revert SIM ticket {ticket_id}: commit {} since target {reset_target} belongs to {:?}",
-                    commit.sha, commit.ticket_id
-                ),
-            });
-        }
-    }
 
     run_git(repo_root, &["reset", "--hard", &reset_target], false)?;
     run_git(repo_root, &["clean", "-fd"], false)?;
     for sha in &preserved_transcripts {
-        run_git(repo_root, &["cherry-pick", sha], true)?;
+        if let Err(err) = run_git(repo_root, &["cherry-pick", sha], true) {
+            let _ = run_git(repo_root, &["cherry-pick", "--abort"], true);
+            let _ = run_git(repo_root, &["reset", "--hard", &pre_reset_head], false);
+            return Err(err);
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_git_repo(prefix: &str) -> PathBuf {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "droska-sim-git-{prefix}-{}-{id}",
+            std::process::id()
+        ));
+        fs::create_dir_all(dir.join(".sim")).unwrap();
+        let run = |args: &[&str]| {
+            let st = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {:?} failed", args);
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "t@example.com"]);
+        run(&["config", "user.name", "t"]);
+        fs::write(dir.join("base.txt"), "base\n").unwrap();
+        run(&["add", "base.txt"]);
+        run(&["commit", "-q", "-m", "initial"]);
+        dir
+    }
+
+    #[test]
+    fn trailer_parsing_ignores_spoofed_body_lines() {
+        let dir = temp_git_repo("spoof");
+        let ticket_id = "20261219T000000Z-aaaaaa";
+        fs::write(dir.join(".sim").join(format!("{ticket_id}.md")), "body").unwrap();
+        let open_sha = commit_open(&dir, ticket_id, "Open", "open").unwrap();
+
+        fs::write(dir.join("work.txt"), "x").unwrap();
+        run_git(&dir, &["add", "work.txt"], false).unwrap();
+        run_git(
+            &dir,
+            &[
+                "commit",
+                "-m",
+                "Subject\n\nDroska-Transcript: fake\n\nNormal body paragraph",
+            ],
+            true,
+        )
+        .unwrap();
+
+        let commits = ticket_commits_since(&dir, &open_sha).unwrap();
+        assert_eq!(commits.len(), 1);
+        assert!(!commits[0].is_transcript);
+        assert!(!commits[0].is_mikado);
+        assert!(commits[0].ticket_id.is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn action_base_captures_and_reverts_wizard_commits() {
+        let dir = temp_git_repo("wizard-commit");
+        let ticket_id = "20261219T000000Z-bbbbbb";
+        fs::write(dir.join(".sim").join(format!("{ticket_id}.md")), "body").unwrap();
+        let open_sha = commit_open(&dir, ticket_id, "Open", "open").unwrap();
+
+        // Capture base before wizard action starts.
+        let pre_action = head_sha(&dir).unwrap();
+
+        // Simulate wizard creating its own commit via bash during execution.
+        fs::write(dir.join("wizard_commit.txt"), "oops\n").unwrap();
+        run_git(&dir, &["add", "wizard_commit.txt"], false).unwrap();
+        run_git(&dir, &["commit", "-m", "wizard internal commit"], true).unwrap();
+
+        // Plus an uncommitted file captured by commit_action_since.
+        fs::write(dir.join("wizard_edit.txt"), "dirty\n").unwrap();
+        commit_action_since(&dir, ticket_id, &pre_action).unwrap();
+
+        let diff = action_diff(&dir, ticket_id).unwrap();
+        assert!(diff.diff_stat.contains("wizard_commit.txt"));
+        assert!(diff.diff_stat.contains("wizard_edit.txt"));
+
+        reset_to_open_commit(&dir, &open_sha, ticket_id).unwrap();
+        assert!(!dir.join("wizard_commit.txt").exists());
+        assert!(!dir.join("wizard_edit.txt").exists());
+        assert_eq!(head_sha(&dir).unwrap(), open_sha);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

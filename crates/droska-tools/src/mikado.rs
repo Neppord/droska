@@ -1,6 +1,5 @@
-use std::collections::{HashMap, HashSet};
-use std::fs::{self, OpenOptions};
-use std::io::ErrorKind;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use droska_protocol::{
@@ -260,8 +259,16 @@ fn create_goal(args: &MikadoCreateGoalArgs) -> Result<MikadoGoalGraph, ToolError
     let mikado_dir = repo_root.join(MIKADO_DIR_NAME);
     let mut existing = load_all_nodes(&mikado_dir)?;
 
+    let mut by_goal: BTreeMap<&str, Vec<&StoredNode>> = BTreeMap::new();
+    for node in &existing {
+        by_goal
+            .entry(node.frontmatter.goal_id.as_str())
+            .or_default()
+            .push(node);
+    }
     for goal_id in ordered_goal_ids(&existing) {
-        let graph = build_goal_graph(&existing, &goal_id)?;
+        let refs = by_goal.get(goal_id.as_str()).map(Vec::as_slice).unwrap_or(&[]);
+        let graph = build_goal_graph_from_refs(refs, &goal_id)?;
         if !matches!(graph.loop_state, MikadoLoopState::Completed { .. }) {
             return Err(ToolError {
                 code: ToolErrorCode::Conflict,
@@ -295,12 +302,11 @@ fn create_goal(args: &MikadoCreateGoalArgs) -> Result<MikadoGoalGraph, ToolError
     };
 
     let rendered = render_node_markdown(&node)?;
-    fs::write(&node.file_path, rendered.as_bytes())
-        .map_err(|err| map_io_error(err, &node.file_path))?;
+    write_rendered_atomic(&mikado_dir, &goal_id, &node.file_path, &rendered)?;
 
     let rel_path = format!("{MIKADO_DIR_NAME}/{goal_id}.md");
     let summary = commit_summary(&description);
-    sim_git::commit_mikado(
+    if let Err(err) = sim_git::commit_mikado(
         &repo_root,
         &goal_id,
         &goal_id,
@@ -308,7 +314,11 @@ fn create_goal(args: &MikadoCreateGoalArgs) -> Result<MikadoGoalGraph, ToolError
         &format!("Mikado goal: {summary}"),
         "",
         &[&rel_path],
-    )?;
+    ) {
+        let _ = sim_git::unstage_path(&repo_root, &rel_path);
+        let _ = fs::remove_file(&node.file_path);
+        return Err(err);
+    }
 
     existing.push(node);
     build_goal_graph(&existing, &goal_id)
@@ -374,6 +384,7 @@ fn start_experiment(
         });
     }
 
+    let pre_open_head = sim_git::head_sha(&repo_root)?;
     let root_str = repo_root.to_string_lossy().into_owned();
     let ticket = sim::sim_open(
         role.actor(),
@@ -402,24 +413,31 @@ fn start_experiment(
         .push(ticket.id.clone());
     nodes[node_idx].frontmatter.updated_at = now;
 
-    let rel_paths = write_nodes_and_collect_rel(&mikado_dir, &nodes, &[node_idx])?;
-    let rel_refs: Vec<&str> = rel_paths.iter().map(String::as_str).collect();
-    let summary = commit_summary(&nodes[node_idx].description).to_owned();
-    sim_git::commit_mikado(
-        &repo_root,
-        &goal_id,
-        &node_id,
-        "start_experiment",
-        &format!("Mikado experiment: {summary}"),
-        &format!("Opened SIM ticket {}.", ticket.id),
-        &rel_refs,
-    )?;
-
-    let updated_graph = build_goal_graph(&nodes, &goal_id)?;
-    Ok(MikadoStartExperimentOutput {
-        graph: updated_graph,
-        ticket,
-    })
+    let res = (|| -> Result<MikadoGoalGraph, ToolError> {
+        let rel_paths = write_nodes_and_collect_rel(&mikado_dir, &nodes, &[node_idx])?;
+        let rel_refs: Vec<&str> = rel_paths.iter().map(String::as_str).collect();
+        let summary = commit_summary(&nodes[node_idx].description).to_owned();
+        sim_git::commit_mikado(
+            &repo_root,
+            &goal_id,
+            &node_id,
+            "start_experiment",
+            &format!("Mikado experiment: {summary}"),
+            &format!("Opened SIM ticket {}.", ticket.id),
+            &rel_refs,
+        )?;
+        build_goal_graph(&nodes, &goal_id)
+    })();
+    match res {
+        Ok(updated_graph) => Ok(MikadoStartExperimentOutput {
+            graph: updated_graph,
+            ticket,
+        }),
+        Err(err) => {
+            let _ = sim_git::reset_to_commit(&repo_root, &pre_open_head);
+            Err(err)
+        }
+    }
 }
 
 fn add_prerequisites(args: &MikadoAddPrerequisitesArgs) -> Result<MikadoGoalGraph, ToolError> {
@@ -527,41 +545,76 @@ fn add_prerequisites(args: &MikadoAddPrerequisitesArgs) -> Result<MikadoGoalGrap
     }
 
     let mut touched_indices = Vec::new();
-    for (idx, node) in nodes.iter_mut().enumerate() {
+    for (idx, node) in nodes.iter().enumerate() {
         if node.frontmatter.goal_id == goal_id
             && (idx == parent_idx || node.frontmatter.status == MikadoNodeStatus::Active)
         {
-            node.frontmatter.status = MikadoNodeStatus::Pending;
-            if idx == parent_idx {
-                node.frontmatter.last_reverted_sim_ticket = None;
-            }
-            node.frontmatter.updated_at = now.clone();
             touched_indices.push(idx);
         }
     }
-
-    let mut rel_paths = write_nodes_and_collect_rel(&mikado_dir, &nodes, &touched_indices)?;
-    for (child, rendered) in staged_children {
-        fs::write(&child.file_path, rendered.as_bytes())
-            .map_err(|err| map_io_error(err, &child.file_path))?;
-        rel_paths.push(format!("{MIKADO_DIR_NAME}/{}.md", child.frontmatter.id));
-        nodes.push(child);
+    let mut backups: Vec<(PathBuf, Vec<u8>)> = Vec::with_capacity(touched_indices.len());
+    for &idx in &touched_indices {
+        let path = &nodes[idx].file_path;
+        let orig = fs::read(path).map_err(|err| map_io_error(err, path))?;
+        backups.push((path.clone(), orig));
     }
 
-    let rel_refs: Vec<&str> = rel_paths.iter().map(String::as_str).collect();
-    let parent_summary = commit_summary(&nodes[parent_idx].description).to_owned();
-    sim_git::commit_mikado(
-        &repo_root,
-        &goal_id,
-        &parent_node_id,
-        "add_prerequisites",
-        &format!("Mikado prerequisites for: {parent_summary}"),
-        &format!(
-            "Added {} prerequisite(s).",
-            rel_paths.len().saturating_sub(touched_indices.len())
-        ),
-        &rel_refs,
-    )?;
+    for &idx in &touched_indices {
+        nodes[idx].frontmatter.status = MikadoNodeStatus::Pending;
+        if idx == parent_idx {
+            nodes[idx].frontmatter.last_reverted_sim_ticket = None;
+        }
+        nodes[idx].frontmatter.updated_at = now.clone();
+    }
+
+    let mut created_child_paths = Vec::with_capacity(staged_children.len());
+    let mut rel_paths = Vec::with_capacity(touched_indices.len() + staged_children.len());
+    let rollback = |rel_paths: &[String],
+                    created_child_paths: &[PathBuf],
+                    backups: &[(PathBuf, Vec<u8>)]| {
+        for rel in rel_paths {
+            let _ = sim_git::unstage_path(&repo_root, rel);
+        }
+        for path in created_child_paths {
+            let _ = fs::remove_file(path);
+        }
+        for (path, orig) in backups {
+            let _ = fs::write(path, orig);
+        }
+    };
+
+    let write_res = (|| -> Result<(), ToolError> {
+        rel_paths.extend(write_nodes_and_collect_rel(
+            &mikado_dir,
+            &nodes,
+            &touched_indices,
+        )?);
+        for (child, rendered) in staged_children {
+            write_rendered_atomic(&mikado_dir, &child.frontmatter.id, &child.file_path, &rendered)?;
+            created_child_paths.push(child.file_path.clone());
+            rel_paths.push(format!("{MIKADO_DIR_NAME}/{}.md", child.frontmatter.id));
+            nodes.push(child);
+        }
+        let rel_refs: Vec<&str> = rel_paths.iter().map(String::as_str).collect();
+        let parent_summary = commit_summary(&nodes[parent_idx].description).to_owned();
+        sim_git::commit_mikado(
+            &repo_root,
+            &goal_id,
+            &parent_node_id,
+            "add_prerequisites",
+            &format!("Mikado prerequisites for: {parent_summary}"),
+            &format!(
+                "Added {} prerequisite(s).",
+                rel_paths.len().saturating_sub(touched_indices.len())
+            ),
+            &rel_refs,
+        )?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        rollback(&rel_paths, &created_child_paths, &backups);
+        return Err(err);
+    }
 
     build_goal_graph(&nodes, &goal_id)
 }
@@ -673,8 +726,17 @@ fn list_goals(args: &MikadoListArgs) -> Result<MikadoListOutput, ToolError> {
     let mut goals = Vec::new();
     let mut engine_state = MikadoLoopState::Idle;
 
+    let mut by_goal: BTreeMap<&str, Vec<&StoredNode>> = BTreeMap::new();
+    for node in &nodes {
+        by_goal
+            .entry(node.frontmatter.goal_id.as_str())
+            .or_default()
+            .push(node);
+    }
+
     for goal_id in ordered_goal_ids(&nodes) {
-        let graph = build_goal_graph(&nodes, &goal_id)?;
+        let refs = by_goal.get(goal_id.as_str()).map(Vec::as_slice).unwrap_or(&[]);
+        let graph = build_goal_graph_from_refs(refs, &goal_id)?;
         let root_node = graph
             .nodes
             .iter()
@@ -761,10 +823,18 @@ fn build_children_map(nodes: &[&StoredNode]) -> HashMap<String, Vec<String>> {
 }
 
 fn build_goal_graph(all_nodes: &[StoredNode], goal_id: &str) -> Result<MikadoGoalGraph, ToolError> {
-    let mut goal_refs: Vec<&StoredNode> = all_nodes
+    let goal_refs: Vec<&StoredNode> = all_nodes
         .iter()
         .filter(|n| n.frontmatter.goal_id == goal_id)
         .collect();
+    build_goal_graph_from_refs(&goal_refs, goal_id)
+}
+
+fn build_goal_graph_from_refs(
+    raw_refs: &[&StoredNode],
+    goal_id: &str,
+) -> Result<MikadoGoalGraph, ToolError> {
+    let mut goal_refs: Vec<&StoredNode> = raw_refs.to_vec();
     if goal_refs.is_empty() {
         return Err(ToolError {
             code: ToolErrorCode::NotFound,
@@ -776,6 +846,35 @@ fn build_goal_graph(all_nodes: &[StoredNode], goal_id: &str) -> Result<MikadoGoa
         (a.frontmatter.created_at.as_str(), a.frontmatter.id.as_str())
             .cmp(&(b.frontmatter.created_at.as_str(), b.frontmatter.id.as_str()))
     });
+
+    // Validate that every parent_id references a node within the same goal and there are no cycles.
+    let node_by_id: HashMap<&str, &StoredNode> = goal_refs
+        .iter()
+        .map(|n| (n.frontmatter.id.as_str(), *n))
+        .collect();
+    for node in &goal_refs {
+        let mut seen = HashSet::new();
+        seen.insert(node.frontmatter.id.as_str());
+        let mut cur = node.frontmatter.parent_id.as_deref();
+        while let Some(pid) = cur {
+            if !seen.insert(pid) {
+                return Err(ToolError {
+                    code: ToolErrorCode::InvalidData,
+                    message: format!(
+                        "cyclic parent_id chain detected in Mikado goal {goal_id} at node {pid}"
+                    ),
+                });
+            }
+            let parent = node_by_id.get(pid).ok_or_else(|| ToolError {
+                code: ToolErrorCode::InvalidData,
+                message: format!(
+                    "Mikado node {} references missing or cross-goal parent_id {pid}",
+                    node.frontmatter.id
+                ),
+            })?;
+            cur = parent.frontmatter.parent_id.as_deref();
+        }
+    }
 
     let children_map = build_children_map(&goal_refs);
     let status_map: HashMap<String, MikadoNodeStatus> = goal_refs
@@ -870,18 +969,24 @@ fn derive_goal_loop_state(
     })
 }
 
-fn leftmost_ready_leaf(
-    node_id: &str,
-    node_by_id: &HashMap<&str, &StoredNode>,
-    children_map: &HashMap<String, Vec<String>>,
+fn leftmost_ready_leaf<'a>(
+    node_id: &'a str,
+    node_by_id: &HashMap<&'a str, &'a StoredNode>,
+    children_map: &'a HashMap<String, Vec<String>>,
+    visited: &mut HashSet<&'a str>,
 ) -> Option<String> {
+    if !visited.insert(node_id) {
+        return None;
+    }
     let node = node_by_id.get(node_id)?;
     if node.frontmatter.status == MikadoNodeStatus::Done {
         return None;
     }
     if let Some(children) = children_map.get(node_id) {
         for child_id in children {
-            if let Some(leaf) = leftmost_ready_leaf(child_id, node_by_id, children_map) {
+            if let Some(leaf) =
+                leftmost_ready_leaf(child_id.as_str(), node_by_id, children_map, visited)
+            {
                 return Some(leaf);
             }
         }
@@ -904,14 +1009,22 @@ fn select_next_ready_leaf(
         .map(|n| (n.frontmatter.id.as_str(), *n))
         .collect();
 
+    let mut seen_parents = HashSet::new();
+    seen_parents.insert(completed_node_id);
     let mut cursor = completed_node_id;
     while let Some(parent_id) = node_by_id
         .get(cursor)
         .and_then(|n| n.frontmatter.parent_id.as_deref())
     {
+        if !seen_parents.insert(parent_id) {
+            return None;
+        }
         if let Some(children) = children_map.get(parent_id) {
             for child_id in children {
-                if let Some(leaf) = leftmost_ready_leaf(child_id, &node_by_id, &children_map) {
+                let mut visited = HashSet::new();
+                if let Some(leaf) =
+                    leftmost_ready_leaf(child_id.as_str(), &node_by_id, &children_map, &mut visited)
+                {
                     return Some(leaf);
                 }
             }
@@ -964,14 +1077,8 @@ fn allocate_unique_id(
         if used_ids.contains(&id) || path.exists() {
             continue;
         }
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(_) => {
-                used_ids.insert(id.clone());
-                return Ok(id);
-            }
-            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(map_io_error(err, &path)),
-        }
+        used_ids.insert(id.clone());
+        return Ok(id);
     }
     Err(ToolError {
         code: ToolErrorCode::IoError,
@@ -1735,5 +1842,45 @@ mod tests {
                 failed_sim_ticket_id: exp.ticket.id,
             }
         );
+    }
+
+    #[test]
+    fn cyclic_parent_id_returns_invalid_data() {
+        let nodes = vec![
+            StoredNode {
+                file_path: PathBuf::from("a.md"),
+                frontmatter: MikadoFrontmatter {
+                    id: "a".to_owned(),
+                    goal_id: "a".to_owned(),
+                    parent_id: Some("b".to_owned()),
+                    status: MikadoNodeStatus::Active,
+                    active_sim_ticket: None,
+                    last_reverted_sim_ticket: None,
+                    sim_tickets: Vec::new(),
+                    created_at: "2026-12-19T00:00:00Z".to_owned(),
+                    updated_at: "2026-12-19T00:00:00Z".to_owned(),
+                    completed_at: None,
+                },
+                description: "A".to_owned(),
+            },
+            StoredNode {
+                file_path: PathBuf::from("b.md"),
+                frontmatter: MikadoFrontmatter {
+                    id: "b".to_owned(),
+                    goal_id: "a".to_owned(),
+                    parent_id: Some("a".to_owned()),
+                    status: MikadoNodeStatus::Pending,
+                    active_sim_ticket: None,
+                    last_reverted_sim_ticket: None,
+                    sim_tickets: Vec::new(),
+                    created_at: "2026-12-19T00:00:01Z".to_owned(),
+                    updated_at: "2026-12-19T00:00:01Z".to_owned(),
+                    completed_at: None,
+                },
+                description: "B".to_owned(),
+            },
+        ];
+        let err = build_goal_graph(&nodes, "a").unwrap_err();
+        assert_eq!(err.code, ToolErrorCode::InvalidData);
     }
 }

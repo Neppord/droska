@@ -88,13 +88,20 @@ pub fn record_transcript(
         return Err(map_io_error(err, &file_path));
     }
 
-    let commit_sha = sim_git::commit_transcript(
+    let commit_sha = match sim_git::commit_transcript(
         &repo_root,
         &transcript.id,
         role_slug(transcript.role),
         &transcript.phase,
         &rel_path,
-    )?;
+    ) {
+        Ok(sha) => sha,
+        Err(err) => {
+            let _ = sim_git::unstage_path(&repo_root, &rel_path);
+            let _ = fs::remove_file(&file_path);
+            return Err(err);
+        }
+    };
 
     Ok(TranscriptRecordOutput {
         id: transcript.id.clone(),
@@ -123,7 +130,7 @@ pub fn list_transcripts(root: &Path) -> Result<Vec<ConversationTranscript>, Tool
     for entry in fs::read_dir(&dir).map_err(|err| map_io_error(err, &dir))? {
         let entry = entry.map_err(|err| map_io_error(err, &dir))?;
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) == Some("json") {
+        if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("json") {
             entries.push(load_transcript(&path)?);
         }
     }
@@ -145,14 +152,13 @@ fn truncate_snippet(text: &str) -> String {
 fn extract_match_snippet(text: &str, needle_lower: &str) -> Option<String> {
     let lower = text.to_lowercase();
     let pos = lower.find(needle_lower)?;
-    // Walk to char boundaries around `pos` for a centered snippet.
-    let start_byte = text
+    let start_byte = lower
         .char_indices()
         .map(|(i, _)| i)
         .take_while(|&i| i <= pos.saturating_sub(60))
         .last()
         .unwrap_or(0);
-    Some(truncate_snippet(&text[start_byte..]))
+    Some(truncate_snippet(&lower[start_byte..]))
 }
 
 fn message_searchable_text(msg: &TranscriptMessage) -> String {
@@ -630,5 +636,12 @@ mod tests {
         assert!(!diff_out.truncated);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_match_snippet_handles_unicode_case_folding() {
+        let text = format!("{}İSTANBUL Straße target_word end", "x".repeat(80));
+        let snippet = extract_match_snippet(&text, "target_word").unwrap();
+        assert!(snippet.contains("target_word"));
     }
 }
