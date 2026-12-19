@@ -3,7 +3,10 @@ pub mod event_loop;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use axum::extract::{Path as AxumPath, Query, State};
+use axum::extract::{Path as AxumPath, Query, Request, State};
+use axum::http::{StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use droska_agent::openai::{
@@ -188,6 +191,88 @@ pub fn router_with_event_loop(
     (build_router(dist_dir, state), handle)
 }
 
+fn is_valid_port(port: &str) -> bool {
+    !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
+}
+
+fn is_loopback_host_port(authority: &str) -> bool {
+    if authority.is_empty()
+        || authority
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b'@' || b == b'/')
+    {
+        return false;
+    }
+    if let Some(rest) = authority.strip_prefix("[::1]") {
+        return rest.is_empty() || rest.strip_prefix(':').is_some_and(is_valid_port);
+    }
+    if authority.starts_with('[') {
+        return false;
+    }
+    let host = match authority.split_once(':') {
+        Some((host, port)) => {
+            if !is_valid_port(port) {
+                return false;
+            }
+            host
+        }
+        None => authority,
+    };
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1"
+}
+
+fn is_loopback_origin(origin: &str) -> bool {
+    let Some((scheme, authority)) = origin.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    if authority
+        .bytes()
+        .any(|b| matches!(b, b'/' | b'?' | b'#' | b'@'))
+    {
+        return false;
+    }
+    is_loopback_host_port(authority)
+}
+
+async fn localhost_guard(req: Request, next: Next) -> Response {
+    let headers = req.headers();
+    if let Some(host) = headers.get(header::HOST)
+        && !host.to_str().ok().is_some_and(is_loopback_host_port)
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            "forbidden: only localhost requests are permitted",
+        )
+            .into_response();
+    }
+    if let Some(origin) = headers.get(header::ORIGIN)
+        && !origin.to_str().ok().is_some_and(is_loopback_origin)
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            "forbidden: only localhost requests are permitted",
+        )
+            .into_response();
+    }
+    if let Some(sec_fetch_site) = headers.get("sec-fetch-site")
+        && !sec_fetch_site.to_str().ok().is_some_and(|v| {
+            v.eq_ignore_ascii_case("same-origin")
+                || v.eq_ignore_ascii_case("same-site")
+                || v.eq_ignore_ascii_case("none")
+        })
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            "forbidden: only localhost requests are permitted",
+        )
+            .into_response();
+    }
+    next.run(req).await
+}
+
 fn build_router(dist_dir: PathBuf, state: AppState) -> Router {
     let static_files =
         ServeDir::new(&dist_dir).not_found_service(ServeFile::new(dist_dir.join("index.html")));
@@ -201,6 +286,7 @@ fn build_router(dist_dir: PathBuf, state: AppState) -> Router {
         .route("/api/mikado", post(handle_mikado))
         .route("/api/mikado/executions/{goal_id}", get(get_mikado_execution))
         .fallback_service(static_files)
+        .layer(middleware::from_fn(localhost_guard))
         .with_state(state)
 }
 
@@ -3344,5 +3430,111 @@ mod tests {
         assert_eq!(completed.nodes[0].sim_tickets.len(), 1);
         assert_eq!(fs::read_to_string(dir.path.join("AGENTS.md")).unwrap(), "");
         assert_eq!(droska_tools::sim::worktree_status(&dir.path).unwrap(), "");
+    }
+
+    #[tokio::test]
+    async fn localhost_guard_allows_loopback_and_rejects_foreign_headers() {
+        type GuardCase = (
+            &'static [(&'static str, &'static str)],
+            &'static str,
+            &'static str,
+        );
+        let dir = TempDir::new_git("localhost-guard");
+        let app = router(dir.path.join("dist"), dir.path.clone(), None);
+
+        let allowed_cases: &[GuardCase] = &[
+            (&[], "GET", "/api/context"),
+            (&[("host", "localhost:3000")], "GET", "/api/context"),
+            (&[("host", "127.0.0.1:3000")], "GET", "/api/context"),
+            (&[("host", "[::1]:3000")], "GET", "/api/context"),
+            (&[("host", "LOCALHOST")], "GET", "/api/context"),
+            (
+                &[("origin", "http://localhost:3000")],
+                "GET",
+                "/api/context",
+            ),
+            (
+                &[("origin", "http://127.0.0.1:8080")],
+                "GET",
+                "/api/context",
+            ),
+            (
+                &[("origin", "https://[::1]:3000")],
+                "GET",
+                "/api/context",
+            ),
+            (&[("sec-fetch-site", "same-origin")], "GET", "/api/context"),
+            (&[("sec-fetch-site", "same-site")], "GET", "/api/context"),
+            (&[("sec-fetch-site", "none")], "GET", "/api/context"),
+        ];
+
+        for (headers, method, uri) in allowed_cases {
+            let mut builder = axum::http::Request::builder().method(*method).uri(*uri);
+            for (k, v) in *headers {
+                builder = builder.header(*k, *v);
+            }
+            let resp = app
+                .clone()
+                .oneshot(builder.body(axum::body::Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "expected 200 for {method} {uri} with {headers:?}"
+            );
+        }
+
+        let denied_cases: &[GuardCase] = &[
+            (&[("host", "evil.com")], "GET", "/api/context"),
+            (&[("host", "localhost.evil.com")], "GET", "/api/context"),
+            (&[("host", "127.0.0.1.evil.com:3000")], "GET", "/api/context"),
+            (&[("host", "[::1]evil")], "GET", "/api/context"),
+            (&[("origin", "https://evil.com")], "GET", "/api/context"),
+            (&[("origin", "null")], "GET", "/api/context"),
+            (
+                &[("origin", "http://localhost@evil.com")],
+                "GET",
+                "/api/context",
+            ),
+            (
+                &[("origin", "http://localhost:3000/path")],
+                "GET",
+                "/api/context",
+            ),
+            (&[("sec-fetch-site", "cross-site")], "GET", "/api/context"),
+            (&[("host", "evil.com")], "POST", "/api/tools/invoke"),
+            (&[("origin", "https://evil.com")], "POST", "/api/tools/invoke"),
+            (
+                &[("sec-fetch-site", "cross-site")],
+                "POST",
+                "/api/tools/invoke",
+            ),
+        ];
+
+        for (headers, method, uri) in denied_cases {
+            let mut builder = axum::http::Request::builder().method(*method).uri(*uri);
+            for (k, v) in *headers {
+                builder = builder.header(*k, *v);
+            }
+            if *method == "POST" {
+                builder = builder.header(header::CONTENT_TYPE, "application/json");
+            }
+            let body = if *method == "POST" {
+                axum::body::Body::from(r#"{"role":"human","call":{"tool":"list_dir","args":{}}}"#)
+            } else {
+                axum::body::Body::empty()
+            };
+            let resp = app
+                .clone()
+                .oneshot(builder.body(body).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "expected 403 for {method} {uri} with {headers:?}"
+            );
+        }
     }
 }
