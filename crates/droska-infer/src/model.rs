@@ -5,9 +5,10 @@ use rayon::prelude::*;
 use crate::config::{GenerationConfig, LayerType, Qwen4Config};
 use crate::error::InferError;
 use crate::ops::{
-    apply_partial_rope_in_place, compute_rope_cos_sin, compute_rope_inv_freq, decode_bf16_slice,
-    dot_bf16_f32, f16_to_f32, f32_to_f16, l2norm_in_place, matvec_bf16, matvec_bf16_bytes_seq,
-    rmsnorm_gated_in_place, rmsnorm_one_centered, sigmoid, silu, softmax_in_place, softplus,
+    apply_partial_rope_in_place, axpy_f16_f32, compute_rope_cos_sin, compute_rope_inv_freq,
+    decode_bf16_slice, dot_bf16_f32, dot_f16_f32, f32_to_f16, l2norm_in_place, matvec_bf16,
+    matvec_bf16_bytes_seq, rmsnorm_gated_in_place, rmsnorm_one_centered, sigmoid, silu,
+    softmax_in_place, softplus,
 };
 use crate::safetensors::{Bf16Tensor, SafetensorsStore};
 
@@ -1169,21 +1170,14 @@ fn step_qsa(
                 let mut scores = vec![0.0_f32; sel.len()];
                 for (idx, &t) in sel.iter().enumerate() {
                     let k_vec = &k_cache[t * k_stride + kvh * hd..t * k_stride + (kvh + 1) * hd];
-                    let dot: f32 = q_vec
-                        .iter()
-                        .zip(k_vec.iter())
-                        .map(|(&qv, &kv)| qv * f16_to_f32(kv))
-                        .sum();
-                    scores[idx] = dot * scale;
+                    scores[idx] = dot_f16_f32(q_vec, k_vec) * scale;
                 }
                 softmax_in_place(&mut scores);
 
                 out_h.fill(0.0);
                 for (&w, &t) in scores.iter().zip(sel.iter()) {
                     let v_vec = &v_cache[t * k_stride + kvh * hd..t * k_stride + (kvh + 1) * hd];
-                    for d in 0..hd {
-                        out_h[d] += w * f16_to_f32(v_vec[d]);
-                    }
+                    axpy_f16_f32(out_h, w, v_vec);
                 }
                 for d in 0..hd {
                     out_h[d] *= sigmoid(g_vec[d]);
@@ -1197,12 +1191,7 @@ fn step_qsa(
             let g_vec = &g_all[qh * hd..(qh + 1) * hd];
             for (idx, &t) in sel.iter().enumerate() {
                 let k_vec = &k_cache[t * k_stride + kvh * hd..t * k_stride + (kvh + 1) * hd];
-                let dot: f32 = q_vec
-                    .iter()
-                    .zip(k_vec.iter())
-                    .map(|(&qv, &kv)| qv * f16_to_f32(kv))
-                    .sum();
-                s.qsa_attn_scores_buf[idx] = dot * scale;
+                s.qsa_attn_scores_buf[idx] = dot_f16_f32(q_vec, k_vec) * scale;
             }
             softmax_in_place(&mut s.qsa_attn_scores_buf);
 
@@ -1210,9 +1199,7 @@ fn step_qsa(
             out_h.fill(0.0);
             for (&w, &t) in s.qsa_attn_scores_buf.iter().zip(sel.iter()) {
                 let v_vec = &v_cache[t * k_stride + kvh * hd..t * k_stride + (kvh + 1) * hd];
-                for d in 0..hd {
-                    out_h[d] += w * f16_to_f32(v_vec[d]);
-                }
+                axpy_f16_f32(out_h, w, v_vec);
             }
             for d in 0..hd {
                 out_h[d] *= sigmoid(g_vec[d]);

@@ -66,6 +66,118 @@ pub fn f16_to_f32(bits: u16) -> f32 {
     f32::from_bits(u)
 }
 
+/// Dot product of an `f32` query vector with an `f16` (`u16`) key vector (F16C + AVX2 accelerated).
+#[inline]
+pub fn dot_f16_f32(q: &[f32], k_f16: &[u16]) -> f32 {
+    assert_eq!(q.len(), k_f16.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+            && std::arch::is_x86_feature_detected!("f16c")
+        {
+            // SAFETY: Runtime check above guarantees AVX2 + FMA + F16C.
+            return unsafe { dot_f16_f32_f16c(q, k_f16) };
+        }
+    }
+    q.iter()
+        .zip(k_f16.iter())
+        .map(|(&qv, &kv)| qv * f16_to_f32(kv))
+        .sum()
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn dot_f16_f32_f16c(q: &[f32], k_f16: &[u16]) -> f32 {
+    use std::arch::x86_64::*;
+    let len = q.len();
+    let q_ptr = q.as_ptr();
+    let k_ptr = k_f16.as_ptr();
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut i = 0usize;
+    while i + 16 <= len {
+        unsafe {
+            let k0 = _mm256_cvtph_ps(_mm_loadu_si128(k_ptr.add(i) as *const __m128i));
+            let q0 = _mm256_loadu_ps(q_ptr.add(i));
+            acc0 = _mm256_fmadd_ps(q0, k0, acc0);
+
+            let k1 = _mm256_cvtph_ps(_mm_loadu_si128(k_ptr.add(i + 8) as *const __m128i));
+            let q1 = _mm256_loadu_ps(q_ptr.add(i + 8));
+            acc1 = _mm256_fmadd_ps(q1, k1, acc1);
+        }
+        i += 16;
+    }
+    if i + 8 <= len {
+        unsafe {
+            let k0 = _mm256_cvtph_ps(_mm_loadu_si128(k_ptr.add(i) as *const __m128i));
+            let q0 = _mm256_loadu_ps(q_ptr.add(i));
+            acc0 = _mm256_fmadd_ps(q0, k0, acc0);
+        }
+        i += 8;
+    }
+    let sum8 = _mm256_add_ps(acc0, acc1);
+    let hi = _mm256_extractf128_ps::<1>(sum8);
+    let lo = _mm256_castps256_ps128(sum8);
+    let sum4 = _mm_add_ps(lo, hi);
+    let shuf = _mm_movehdup_ps(sum4);
+    let sum2 = _mm_add_ps(sum4, shuf);
+    let shuf2 = _mm_movehl_ps(sum2, sum2);
+    let mut sum = _mm_cvtss_f32(_mm_add_ss(sum2, shuf2));
+    while i < len {
+        unsafe {
+            sum = (*q.get_unchecked(i)).mul_add(f16_to_f32(*k_f16.get_unchecked(i)), sum);
+        }
+        i += 1;
+    }
+    sum
+}
+
+/// Fused `out[d] += weight * f16_to_f32(v_f16[d])` (F16C + AVX2 accelerated).
+#[inline]
+pub fn axpy_f16_f32(out: &mut [f32], weight: f32, v_f16: &[u16]) {
+    assert_eq!(out.len(), v_f16.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+            && std::arch::is_x86_feature_detected!("f16c")
+        {
+            // SAFETY: Runtime check above guarantees AVX2 + FMA + F16C.
+            unsafe { axpy_f16_f32_f16c(out, weight, v_f16) };
+            return;
+        }
+    }
+    for (o, &v) in out.iter_mut().zip(v_f16.iter()) {
+        *o += weight * f16_to_f32(v);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn axpy_f16_f32_f16c(out: &mut [f32], weight: f32, v_f16: &[u16]) {
+    use std::arch::x86_64::*;
+    let len = out.len();
+    let o_ptr = out.as_mut_ptr();
+    let v_ptr = v_f16.as_ptr();
+    let w_vec = _mm256_set1_ps(weight);
+    let mut i = 0usize;
+    while i + 8 <= len {
+        unsafe {
+            let vv = _mm256_cvtph_ps(_mm_loadu_si128(v_ptr.add(i) as *const __m128i));
+            let ov = _mm256_loadu_ps(o_ptr.add(i));
+            _mm256_storeu_ps(o_ptr.add(i), _mm256_fmadd_ps(w_vec, vv, ov));
+        }
+        i += 8;
+    }
+    while i < len {
+        unsafe {
+            *o_ptr.add(i) += weight * f16_to_f32(*v_f16.get_unchecked(i));
+        }
+        i += 1;
+    }
+}
+
 /// Decode a slice of little-endian BF16 bytes into `out`.
 #[inline]
 pub fn decode_bf16_slice(bytes: &[u8], out: &mut [f32]) {
