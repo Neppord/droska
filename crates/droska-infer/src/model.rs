@@ -8,10 +8,10 @@ use crate::config::{GenerationConfig, LayerType, Qwen4Config};
 use crate::error::InferError;
 use crate::hebbian::HebbianDownAdapter;
 use crate::ops::{
-    apply_partial_rope_in_place, axpy_f16_f32, compute_rope_cos_sin, compute_rope_inv_freq,
-    decode_bf16_slice, dot_bf16_f32, dot_f16_f32, f32_to_f16, l2norm_in_place, matvec_bf16,
-    matvec_bf16_bytes_seq, rmsnorm_gated_in_place, rmsnorm_one_centered, sigmoid, silu,
-    softmax_in_place, softplus,
+    apply_partial_rope_in_place, axpy_bf16_f32, axpy_f16_f32, compute_rope_cos_sin,
+    compute_rope_inv_freq, decode_bf16_slice, dot_bf16_f32, dot_f16_f32, f32_to_f16,
+    l2norm_in_place, matvec_bf16, matvec_bf16_bytes_seq, rmsnorm_gated_in_place,
+    rmsnorm_one_centered, sigmoid, silu, softmax_in_place, softplus,
 };
 use crate::safetensors::{Bf16Tensor, SafetensorsStore};
 
@@ -974,19 +974,38 @@ impl Qwen4Model {
     /// Project a vocabulary-space signal `[vocab_size]` through `lm_head^T` into `out_hidden` (`[hidden_size]`).
     pub fn lm_head_transpose_into(&self, vocab_vec: &[f32], out_hidden: &mut [f32]) {
         let h = self.config.hidden_size;
-        debug_assert_eq!(vocab_vec.len(), self.config.vocab_size);
-        debug_assert_eq!(out_hidden.len(), h);
+        assert_eq!(vocab_vec.len(), self.config.vocab_size);
+        assert_eq!(out_hidden.len(), h);
 
         out_hidden.fill(0.0);
-        let mut row_f32 = vec![0.0_f32; h];
-        for (v, &coeff) in vocab_vec.iter().enumerate() {
-            if coeff.abs() < 1e-8 {
-                continue;
+        if vocab_vec.len() >= 1024 {
+            let chunk_size = (vocab_vec.len() / rayon::current_num_threads().max(1)).max(1024);
+            let partials: Vec<Vec<f32>> = vocab_vec
+                .par_chunks(chunk_size)
+                .enumerate()
+                .map(|(chunk_idx, chunk)| {
+                    let base = chunk_idx * chunk_size;
+                    let mut local = vec![0.0_f32; h];
+                    for (offset, &coeff) in chunk.iter().enumerate() {
+                        if coeff.abs() < 1e-8 {
+                            continue;
+                        }
+                        axpy_bf16_f32(&mut local, coeff, self.lm_head.row_bytes(base + offset, h));
+                    }
+                    local
+                })
+                .collect();
+            for partial in partials {
+                for (dst, &val) in out_hidden.iter_mut().zip(partial.iter()) {
+                    *dst += val;
+                }
             }
-            let row_bytes = self.lm_head.row_bytes(v, h);
-            decode_bf16_slice(row_bytes, &mut row_f32);
-            for (dst, &w) in out_hidden.iter_mut().zip(row_f32.iter()) {
-                *dst += coeff * w;
+        } else {
+            for (v, &coeff) in vocab_vec.iter().enumerate() {
+                if coeff.abs() < 1e-8 {
+                    continue;
+                }
+                axpy_bf16_f32(out_hidden, coeff, self.lm_head.row_bytes(v, h));
             }
         }
     }
@@ -1556,10 +1575,15 @@ fn step_moe(
         s.moe_sh_gate_buf[i] = silu(s.moe_sh_gate_buf[i]) * s.moe_sh_up_buf[i];
     }
     matvec_bf16(&moe.shared_down, &s.moe_sh_gate_buf, &mut s.moe_sh_out_buf);
-    if let Some(adapter) = hebbian {
-        adapter.apply_and_record(layer_idx, &s.moe_sh_gate_buf, &mut s.moe_sh_out_buf);
-    }
     let sh_scale = sigmoid(dot_bf16_f32(moe.shared_expert_gate.bytes(), x));
+    if let Some(adapter) = hebbian {
+        adapter.apply_and_record(
+            layer_idx,
+            &s.moe_sh_gate_buf,
+            sh_scale,
+            &mut s.moe_sh_out_buf,
+        );
+    }
     for d in 0..h {
         s.sub_out_buf[d] = s.moe_sh_out_buf[d] * sh_scale;
     }

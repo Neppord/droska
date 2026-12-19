@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use droska_infer::error::InferError;
 use droska_infer::generate::{ChatSession, SamplingConfig, generate};
 use droska_infer::hebbian::{HebbianConfig, HebbianDownAdapter};
 use droska_infer::model::Qwen4Model;
@@ -50,6 +51,16 @@ impl TensorBuilder {
     }
 
     fn add_bf16(&mut self, name: impl Into<String>, shape: Vec<usize>, seed: u64) {
+        self.add_bf16_scaled(name, shape, seed, 1.0);
+    }
+
+    fn add_bf16_scaled(
+        &mut self,
+        name: impl Into<String>,
+        shape: Vec<usize>,
+        seed: u64,
+        scale: f32,
+    ) {
         let numel: usize = shape.iter().product();
         let mut bytes = Vec::with_capacity(numel * 2);
         let mut s = seed ^ 0x9E37_79B9_7F4A_7C15;
@@ -58,7 +69,7 @@ impl TensorBuilder {
             s ^= s << 25;
             s ^= s >> 27;
             let raw = s.wrapping_mul(0x2545_F491_4F6C_DD1D);
-            let f = (((raw & 0xFFFF) as f32) / 65535.0 - 0.5) * 0.25;
+            let f = ((((raw & 0xFFFF) as f32) / 65535.0 - 0.5) * 0.25) * scale;
             bytes.extend_from_slice(&f32_to_bf16(f).to_le_bytes());
         }
         self.tensors.insert(name.into(), ("BF16", shape, bytes));
@@ -104,6 +115,10 @@ impl TensorBuilder {
 }
 
 fn build_synthetic_checkpoint(dir: &Path) {
+    build_synthetic_checkpoint_with_lm_head_scale(dir, 1.0);
+}
+
+fn build_synthetic_checkpoint_with_lm_head_scale(dir: &Path, lm_head_scale: f32) {
     let vocab = 32usize;
     let hidden = 8usize;
     let hc_count = 2usize;
@@ -187,7 +202,7 @@ fn build_synthetic_checkpoint(dir: &Path) {
     };
 
     tb.add_bf16("model.language_model.embed_tokens.weight", vec![vocab, hidden], next_seed());
-    tb.add_bf16("lm_head.weight", vec![vocab, hidden], next_seed());
+    tb.add_bf16_scaled("lm_head.weight", vec![vocab, hidden], next_seed(), lm_head_scale);
 
     // Final HC mixer
     tb.add_bf16("model.language_model.hyper_connection_mixer.hc_norm.weight", vec![hc_hidden], next_seed());
@@ -507,6 +522,23 @@ fn synthetic_qwen4_hebbian_down_proj_online_learning() {
 
     let model = Qwen4Model::load(&dir).unwrap();
 
+    // Adjoint identity: <lm_head @ x, v> == <x, lm_head^T @ v>.
+    let x: Vec<f32> = (0..model.config.hidden_size)
+        .map(|i| ((i as f32) * 0.37).sin())
+        .collect();
+    let v: Vec<f32> = (0..model.config.vocab_size)
+        .map(|i| ((i as f32) * 0.19).cos())
+        .collect();
+    let lm_x = model.logits(&x);
+    let mut lmt_v = vec![0.0_f32; model.config.hidden_size];
+    model.lm_head_transpose_into(&v, &mut lmt_v);
+    let lhs: f32 = lm_x.iter().zip(v.iter()).map(|(&a, &b)| a * b).sum();
+    let rhs: f32 = x.iter().zip(lmt_v.iter()).map(|(&a, &b)| a * b).sum();
+    assert!(
+        (lhs - rhs).abs() < 1e-4,
+        "lm_head transpose adjoint mismatch: lhs={lhs} rhs={rhs}"
+    );
+
     // Baseline logits without Hebbian adapter (must stay invariant).
     let mut base_cache_before = model.new_cache();
     let _ = model.forward_hidden(&mut base_cache_before, 1);
@@ -516,7 +548,7 @@ fn synthetic_qwen4_hebbian_down_proj_online_learning() {
         &model,
         HebbianConfig {
             last_n_layers: 2,
-            lr: 0.25,
+            lr: 0.5,
             decay: 1.0,
             scale: 1.0,
             min_loss_threshold: 0.0,
@@ -529,7 +561,8 @@ fn synthetic_qwen4_hebbian_down_proj_online_learning() {
     let target_token = 9u32;
     let mut first_loss = 0.0_f32;
     let mut last_loss = 0.0_f32;
-    for step in 0..8 {
+    let mut last_logits = Vec::new();
+    for step in 0..50 {
         let mut cache = model.new_cache();
         let _ = model.forward_hidden_with_hebbian(&mut cache, 1, &mut adapter);
         let logits = model.forward_logits_with_hebbian(&mut cache, 2, &mut adapter);
@@ -538,10 +571,27 @@ fn synthetic_qwen4_hebbian_down_proj_online_learning() {
             first_loss = loss;
         }
         last_loss = loss;
+        last_logits = logits;
     }
+    let argmax = last_logits
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .unwrap()
+        .0 as u32;
     assert!(
         last_loss < first_loss,
         "expected Hebbian online updates to reduce target loss: first={first_loss} last={last_loss}"
+    );
+    assert!(
+        last_logits[target_token as usize] > base_logits_before[target_token as usize],
+        "expected target logit to increase: before={} after={}",
+        base_logits_before[target_token as usize],
+        last_logits[target_token as usize]
+    );
+    assert_eq!(
+        argmax, target_token,
+        "expected target token {target_token} to become argmax, got {argmax} (last_loss={last_loss})"
     );
 
     // Base model weights remain untouched.
@@ -550,8 +600,8 @@ fn synthetic_qwen4_hebbian_down_proj_online_learning() {
     let base_logits_after = model.forward_logits(&mut base_cache_after, 2);
     assert_eq!(base_logits_before, base_logits_after);
 
-    // Save & reload produces bit-identical adapted logits.
-    let ckpt_path = dir.join("hebbian_down.json");
+    // Save & reload binary checkpoint produces bit-identical adapted logits.
+    let ckpt_path = dir.join("hebbian_down.bin");
     adapter.save_to_file(&ckpt_path).unwrap();
     let mut reloaded = HebbianDownAdapter::load_from_file(&ckpt_path).unwrap();
 
@@ -564,14 +614,249 @@ fn synthetic_qwen4_hebbian_down_proj_online_learning() {
     let logits_b = model.forward_logits_with_hebbian(&mut c2, 2, &mut reloaded);
     assert_eq!(logits_a, logits_b);
 
-    // Disjoint expert merge combines adapters cleanly.
+    // Cosine similarity tracks the running mean activation signature.
+    let mean_h = adapter.layers[0].mean_h.clone();
+    let neg_h: Vec<f32> = mean_h.iter().map(|&x| -x).collect();
+    let sim_self = adapter.layers[0].cosine_similarity(&mean_h);
+    let sim_neg = adapter.layers[0].cosine_similarity(&neg_h);
+    assert!(sim_self > 0.99, "expected self similarity > 0.99, got {sim_self}");
+    assert!(
+        sim_neg < sim_self && sim_neg < -0.99,
+        "expected negated similarity < -0.99, got {sim_neg}"
+    );
+
+    // Merging identical adapters preserves delta, mean_h, and update_count.
     let merged = HebbianDownAdapter::merge_disjoint(&[&adapter, &reloaded], &[0.5, 0.5]).unwrap();
     assert_eq!(merged.layers.len(), adapter.layers.len());
     for (m, a) in merged.layers.iter().zip(adapter.layers.iter()) {
         for (&mv, &av) in m.delta.iter().zip(a.delta.iter()) {
             assert!((mv - av).abs() < 1e-6);
         }
+        for (&mv, &av) in m.mean_h.iter().zip(a.mean_h.iter()) {
+            assert!((mv - av).abs() < 1e-6);
+        }
+        assert_eq!(m.update_count, a.update_count);
     }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn synthetic_qwen4_hebbian_converges_to_low_loss_at_realistic_logit_scale() {
+    let dir = make_temp_dir("hebbian_scaled");
+    build_synthetic_checkpoint_with_lm_head_scale(&dir, 20.0);
+
+    let model = Qwen4Model::load(&dir).unwrap();
+    let mut adapter = HebbianDownAdapter::new(
+        &model,
+        HebbianConfig {
+            last_n_layers: 2,
+            lr: 0.1,
+            decay: 1.0,
+            scale: 1.0,
+            min_loss_threshold: 0.0,
+            eps: 1e-5,
+        },
+    );
+
+    let target_token = 9u32;
+    let mut first_loss = 0.0_f32;
+    let mut loss_at_10 = 0.0_f32;
+    let mut last_loss = 0.0_f32;
+    let mut last_logits = Vec::new();
+    for step in 0..50 {
+        let mut cache = model.new_cache();
+        let _ = model.forward_hidden_with_hebbian(&mut cache, 1, &mut adapter);
+        let logits = model.forward_logits_with_hebbian(&mut cache, 2, &mut adapter);
+        let loss = adapter.update_from_target_token(&model, &logits, target_token);
+        if step == 0 {
+            first_loss = loss;
+        } else if step == 10 {
+            loss_at_10 = loss;
+        }
+        last_loss = loss;
+        last_logits = logits;
+    }
+
+    let argmax = last_logits
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .unwrap()
+        .0 as u32;
+    assert!(
+        loss_at_10 < 1.0,
+        "expected rapid initial drop at realistic lm_head scale: first={first_loss} loss_at_10={loss_at_10}"
+    );
+    assert!(
+        last_loss < loss_at_10 && last_loss < 0.75,
+        "expected continued convergence without stalling: first={first_loss} loss_at_10={loss_at_10} last={last_loss}"
+    );
+    assert_eq!(
+        argmax, target_token,
+        "expected target token {target_token} to become argmax, got {argmax} (last_loss={last_loss})"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn synthetic_qwen4_hebbian_gating_merge_and_checkpoint_validation() {
+    let dir = make_temp_dir("hebbian_edge");
+    build_synthetic_checkpoint(&dir);
+
+    let model = Qwen4Model::load(&dir).unwrap();
+
+    // Surprise gating skips update and clears has_last_h.
+    let mut gated = HebbianDownAdapter::new(
+        &model,
+        HebbianConfig {
+            last_n_layers: 2,
+            lr: 0.5,
+            decay: 1.0,
+            scale: 1.0,
+            min_loss_threshold: 100.0,
+            eps: 1e-5,
+        },
+    );
+    let mut g_cache = model.new_cache();
+    let _ = model.forward_hidden_with_hebbian(&mut g_cache, 1, &mut gated);
+    let g_logits = model.forward_logits_with_hebbian(&mut g_cache, 2, &mut gated);
+    let _ = gated.update_from_target_token(&model, &g_logits, 9);
+    for layer in &gated.layers {
+        assert_eq!(layer.update_count, 0);
+        assert!(layer.delta.iter().all(|&v| v == 0.0));
+    }
+    let second_call = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        gated.update_from_target_token(&model, &g_logits, 9)
+    }));
+    assert!(
+        second_call.is_err(),
+        "expected panic because surprise gating must clear has_last_h"
+    );
+
+    // Non-zero delta is applied even when update_count == 0.
+    let mut base_cache = model.new_cache();
+    let _ = model.forward_hidden(&mut base_cache, 1);
+    let base_logits = model.forward_logits(&mut base_cache, 2);
+
+    let mut manual = HebbianDownAdapter::new(&model, HebbianConfig::default());
+    manual.layers[0].delta[0] = 2.0;
+    assert_eq!(manual.layers[0].update_count, 0);
+    let mut m_cache = model.new_cache();
+    let _ = model.forward_hidden_with_hebbian(&mut m_cache, 1, &mut manual);
+    let manual_logits = model.forward_logits_with_hebbian(&mut m_cache, 2, &mut manual);
+    assert_ne!(manual_logits, base_logits);
+
+    // Merging two distinct adapters with positive and signed weights.
+    let cfg = HebbianConfig {
+        last_n_layers: 2,
+        lr: 0.5,
+        decay: 1.0,
+        scale: 1.0,
+        min_loss_threshold: 0.0,
+        eps: 1e-5,
+    };
+    let mut adapter_a = HebbianDownAdapter::new(&model, cfg);
+    let mut adapter_b = HebbianDownAdapter::new(&model, cfg);
+    for _ in 0..6 {
+        let mut ca = model.new_cache();
+        let _ = model.forward_hidden_with_hebbian(&mut ca, 1, &mut adapter_a);
+        let la = model.forward_logits_with_hebbian(&mut ca, 2, &mut adapter_a);
+        adapter_a.update_from_target_token(&model, &la, 9);
+
+        let mut cb = model.new_cache();
+        let _ = model.forward_hidden_with_hebbian(&mut cb, 3, &mut adapter_b);
+        let lb = model.forward_logits_with_hebbian(&mut cb, 4, &mut adapter_b);
+        adapter_b.update_from_target_token(&model, &lb, 11);
+    }
+
+    let merged_pos =
+        HebbianDownAdapter::merge_disjoint(&[&adapter_a, &adapter_b], &[0.6, 0.4]).unwrap();
+    for ((m, a), b) in merged_pos
+        .layers
+        .iter()
+        .zip(adapter_a.layers.iter())
+        .zip(adapter_b.layers.iter())
+    {
+        for ((&mv, &av), &bv) in m.delta.iter().zip(a.delta.iter()).zip(b.delta.iter()) {
+            assert!((mv - (0.6 * av + 0.4 * bv)).abs() < 1e-6);
+        }
+        for ((&mv, &av), &bv) in m.mean_h.iter().zip(a.mean_h.iter()).zip(b.mean_h.iter()) {
+            assert!((mv - (0.6 * av + 0.4 * bv)).abs() < 1e-6);
+        }
+        assert!(m.update_count > 0);
+    }
+
+    let merged_signed =
+        HebbianDownAdapter::merge_disjoint(&[&adapter_a, &adapter_b], &[1.0, -1.0]).unwrap();
+    for ((m, a), b) in merged_signed
+        .layers
+        .iter()
+        .zip(adapter_a.layers.iter())
+        .zip(adapter_b.layers.iter())
+    {
+        for ((&mv, &av), &bv) in m.delta.iter().zip(a.delta.iter()).zip(b.delta.iter()) {
+            assert!((mv - (av - bv)).abs() < 1e-6);
+        }
+        assert!(m.mean_h.iter().all(|v| v.is_finite()));
+        assert!(m.mean_h.iter().any(|&v| v != 0.0));
+    }
+
+    let mut diff_scale = HebbianDownAdapter::new(
+        &model,
+        HebbianConfig {
+            scale: 2.0,
+            ..cfg
+        },
+    );
+    diff_scale.layers[0].delta[0] = 1.0;
+    assert!(matches!(
+        HebbianDownAdapter::merge_disjoint(&[&adapter_a, &diff_scale], &[0.5, 0.5]),
+        Err(InferError::InvalidConfig(_))
+    ));
+
+    // Binary checkpoint validation rejects corrupt headers, lengths, duplicates, and NaNs.
+    let valid_path = dir.join("valid_hebbian.bin");
+    adapter_a.save_to_file(&valid_path).unwrap();
+    let valid_bytes = fs::read(&valid_path).unwrap();
+
+    let bad_path = dir.join("bad_hebbian.bin");
+    let assert_rejected = |bytes: &[u8], label: &str| {
+        fs::write(&bad_path, bytes).unwrap();
+        assert!(
+            HebbianDownAdapter::load_from_file(&bad_path).is_err(),
+            "expected checkpoint validation failure for {label}"
+        );
+    };
+
+    let mut bad_magic = valid_bytes.clone();
+    bad_magic[0] = b'X';
+    assert_rejected(&bad_magic, "bad magic");
+
+    let mut bad_version = valid_bytes.clone();
+    bad_version[8..12].copy_from_slice(&2u32.to_le_bytes());
+    assert_rejected(&bad_version, "unsupported version");
+
+    let truncated = &valid_bytes[..valid_bytes.len() - 4];
+    assert_rejected(truncated, "truncated file");
+
+    let mut bad_delta_len = valid_bytes.clone();
+    let orig_delta_len = u64::from_le_bytes(bad_delta_len[80..88].try_into().unwrap());
+    bad_delta_len[80..88].copy_from_slice(&(orig_delta_len + 1).to_le_bytes());
+    assert_rejected(&bad_delta_len, "delta_len mismatch");
+
+    let mut dup_layer = valid_bytes.clone();
+    let layer0_idx = dup_layer[48..56].to_vec();
+    let hidden = u64::from_le_bytes(dup_layer[56..64].try_into().unwrap()) as usize;
+    let inter = u64::from_le_bytes(dup_layer[64..72].try_into().unwrap()) as usize;
+    let layer1_offset = 88 + hidden * inter * 4 + 8 + inter * 4;
+    dup_layer[layer1_offset..layer1_offset + 8].copy_from_slice(&layer0_idx);
+    assert_rejected(&dup_layer, "duplicate layer_idx");
+
+    let mut nan_delta = valid_bytes;
+    nan_delta[88..92].copy_from_slice(&f32::NAN.to_le_bytes());
+    assert_rejected(&nan_delta, "NaN in delta");
 
     let _ = fs::remove_dir_all(&dir);
 }

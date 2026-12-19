@@ -188,6 +188,80 @@ pub fn decode_bf16_slice(bytes: &[u8], out: &mut [f32]) {
     }
 }
 
+/// Fused `out[d] += weight * bf16_to_f32(row_bytes[d])` (AVX2 + FMA accelerated).
+#[inline]
+pub fn axpy_bf16_f32(out: &mut [f32], weight: f32, row_bytes: &[u8]) {
+    assert_eq!(row_bytes.len(), out.len() * 2);
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: Runtime check above guarantees AVX2 + FMA are supported.
+            unsafe { axpy_bf16_f32_avx2(out, weight, row_bytes) };
+            return;
+        }
+    }
+    axpy_bf16_f32_scalar(out, weight, row_bytes);
+}
+
+#[inline]
+fn axpy_bf16_f32_scalar(out: &mut [f32], weight: f32, row_bytes: &[u8]) {
+    let (chunks, _) = row_bytes.as_chunks::<2>();
+    for (o, wb) in out.iter_mut().zip(chunks.iter()) {
+        *o = weight.mul_add(bf16_to_f32(u16::from_le_bytes(*wb)), *o);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn axpy_bf16_f32_avx2(out: &mut [f32], weight: f32, row_bytes: &[u8]) {
+    use std::arch::x86_64::*;
+
+    let len = out.len();
+    let o_ptr = out.as_mut_ptr();
+    let w_ptr = row_bytes.as_ptr();
+    let w_vec = _mm256_set1_ps(weight);
+    let mut i = 0usize;
+
+    while i + 16 <= len {
+        // SAFETY: `i + 16 <= len` ensures 32 bytes in `w_ptr` and 16 f32s in `o_ptr`.
+        unsafe {
+            let v_raw0 = _mm_loadu_si128(w_ptr.add(i * 2) as *const __m128i);
+            let v_u32_0 = _mm256_cvtepu16_epi32(v_raw0);
+            let v_f32_0 = _mm256_castsi256_ps(_mm256_slli_epi32::<16>(v_u32_0));
+            let o_f32_0 = _mm256_loadu_ps(o_ptr.add(i));
+            _mm256_storeu_ps(o_ptr.add(i), _mm256_fmadd_ps(w_vec, v_f32_0, o_f32_0));
+
+            let v_raw1 = _mm_loadu_si128(w_ptr.add((i + 8) * 2) as *const __m128i);
+            let v_u32_1 = _mm256_cvtepu16_epi32(v_raw1);
+            let v_f32_1 = _mm256_castsi256_ps(_mm256_slli_epi32::<16>(v_u32_1));
+            let o_f32_1 = _mm256_loadu_ps(o_ptr.add(i + 8));
+            _mm256_storeu_ps(o_ptr.add(i + 8), _mm256_fmadd_ps(w_vec, v_f32_1, o_f32_1));
+        }
+        i += 16;
+    }
+    if i + 8 <= len {
+        // SAFETY: `i + 8 <= len` ensures 16 bytes in `w_ptr` and 8 f32s in `o_ptr`.
+        unsafe {
+            let v_raw0 = _mm_loadu_si128(w_ptr.add(i * 2) as *const __m128i);
+            let v_u32_0 = _mm256_cvtepu16_epi32(v_raw0);
+            let v_f32_0 = _mm256_castsi256_ps(_mm256_slli_epi32::<16>(v_u32_0));
+            let o_f32_0 = _mm256_loadu_ps(o_ptr.add(i));
+            _mm256_storeu_ps(o_ptr.add(i), _mm256_fmadd_ps(w_vec, v_f32_0, o_f32_0));
+        }
+        i += 8;
+    }
+    while i < len {
+        // SAFETY: `i < len` ensures 2 bytes at `w_ptr + i * 2` and 1 f32 at `o_ptr + i`.
+        unsafe {
+            let bits = u16::from_le_bytes([*w_ptr.add(i * 2), *w_ptr.add(i * 2 + 1)]);
+            *o_ptr.add(i) = weight.mul_add(bf16_to_f32(bits), *o_ptr.add(i));
+        }
+        i += 1;
+    }
+}
+
 /// Dot product of a little-endian BF16 row with an `f32` vector.
 #[inline]
 pub fn dot_bf16_f32(row_bytes: &[u8], x: &[f32]) -> f32 {
@@ -825,5 +899,29 @@ mod tests {
         assert!((q[2] - ((-0.5) * cos[0] + 1.0 * sin[0])).abs() < 1e-5);
         // Untouched tail dims beyond rotary_dim = 4
         assert_eq!(&q[4..8], &[7.0, 8.0, 9.0, 10.0]);
+    }
+
+    #[test]
+    fn axpy_bf16_f32_matches_scalar() {
+        for &len in &[1usize, 7, 15, 16, 17, 37] {
+            let init_out: Vec<f32> = (0..len).map(|i| (i as f32) * 0.125 - 1.5).collect();
+            let mut row_bytes = Vec::with_capacity(len * 2);
+            for i in 0..len {
+                let w = ((i as f32) - (len as f32) * 0.5) * 0.3;
+                row_bytes.extend_from_slice(&f32_to_bf16(w).to_le_bytes());
+            }
+            for &weight in &[0.75_f32, -1.25_f32] {
+                let mut got = init_out.clone();
+                let mut expected = init_out.clone();
+                axpy_bf16_f32(&mut got, weight, &row_bytes);
+                axpy_bf16_f32_scalar(&mut expected, weight, &row_bytes);
+                for (i, (&g, &e)) in got.iter().zip(&expected).enumerate() {
+                    assert!(
+                        (g - e).abs() < 1e-5,
+                        "len={len} weight={weight} i={i}: got={g} expected={e}"
+                    );
+                }
+            }
+        }
     }
 }
