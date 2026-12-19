@@ -107,7 +107,10 @@ impl PiBackend {
         if let Some(ref model) = self.cfg.model {
             cmd.args(["--model", model]);
         }
-        cmd.arg(user_prompt)
+        let full_prompt = format!(
+            "{user_prompt}\n\nIMPORTANT: Native tool calling is disabled in this mode. You MUST output plain text containing one or more `<tool_call>{{\"name\": \"...\", \"arguments\": {{...}}}}</tool_call>` blocks. Never return empty text."
+        );
+        cmd.arg(&full_prompt)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
