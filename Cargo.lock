@@ -516,9 +516,7 @@ dependencies = [
  "droska-infer",
  "droska-protocol",
  "droska-tools",
- "getrandom 0.4.4",
  "jiff",
- "serde",
  "serde_json",
  "ureq",
 ]
