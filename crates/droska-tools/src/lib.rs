@@ -2,6 +2,7 @@ mod bash;
 mod create_wizard_tool;
 mod file_edit;
 mod find_files;
+mod frontmatter;
 mod git_read;
 mod grep;
 mod list_dir;

@@ -11,6 +11,9 @@ use droska_protocol::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::frontmatter::{
+    generate_timestamp_hex_id, serialize_yaml_frontmatter, split_frontmatter, validate_slug_id,
+};
 use crate::sim::{now_utc, require_non_blank, resolve_repo_root, trim_section_lines, write_rendered_atomic};
 use crate::{map_io_error, sim, sim_git};
 
@@ -1067,12 +1070,7 @@ fn allocate_unique_id(
         .strftime("%Y%m%dT%H%M%SZ")
         .to_string();
     for _ in 0..MAX_ID_ATTEMPTS {
-        let mut rnd = [0u8; 3];
-        getrandom::fill(&mut rnd).map_err(|err| ToolError {
-            code: ToolErrorCode::IoError,
-            message: format!("failed to generate random Mikado node suffix: {err}"),
-        })?;
-        let id = format!("{id_ts}-{:02x}{:02x}{:02x}", rnd[0], rnd[1], rnd[2]);
+        let id = generate_timestamp_hex_id(&id_ts, "Mikado node")?;
         let path = mikado_dir.join(format!("{id}.md"));
         if used_ids.contains(&id) || path.exists() {
             continue;
@@ -1087,17 +1085,7 @@ fn allocate_unique_id(
 }
 
 fn validate_node_id(id: &str) -> Result<(), ToolError> {
-    if id.is_empty()
-        || !id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    {
-        return Err(ToolError {
-            code: ToolErrorCode::InvalidInput,
-            message: format!("invalid Mikado node id: {id:?}"),
-        });
-    }
-    Ok(())
+    validate_slug_id(id, "Mikado node")
 }
 
 fn load_all_nodes(mikado_dir: &Path) -> Result<Vec<StoredNode>, ToolError> {
@@ -1136,29 +1124,11 @@ fn load_all_nodes(mikado_dir: &Path) -> Result<Vec<StoredNode>, ToolError> {
 }
 
 fn render_node_markdown(node: &StoredNode) -> Result<String, ToolError> {
-    let raw_yaml = serde_saphyr::to_string(&node.frontmatter).map_err(|err| ToolError {
-        code: ToolErrorCode::IoError,
-        message: format!("failed to serialize Mikado frontmatter: {err}"),
-    })?;
-
-    let mut yaml = raw_yaml.trim_end_matches(['\r', '\n']);
-    if let Some(rest) = yaml
-        .strip_prefix("---\r\n")
-        .or_else(|| yaml.strip_prefix("---\n"))
-    {
-        yaml = rest;
-    }
-    if let Some(rest) = yaml
-        .strip_suffix("\r\n...")
-        .or_else(|| yaml.strip_suffix("\n..."))
-    {
-        yaml = rest;
-    }
-    let yaml = yaml.trim_end_matches(['\r', '\n']);
+    let yaml = serialize_yaml_frontmatter(&node.frontmatter, "Mikado")?;
 
     let mut out = String::new();
     out.push_str("---\n");
-    out.push_str(yaml);
+    out.push_str(&yaml);
     out.push_str("\n---\n\n");
     out.push_str(HEADING_DESCRIPTION);
     out.push_str("\n\n");
@@ -1173,32 +1143,7 @@ fn parse_node_markdown(
     file_path: &Path,
     raw: &str,
 ) -> Result<StoredNode, ToolError> {
-    let lines: Vec<&str> = raw
-        .lines()
-        .map(|l| l.strip_suffix('\r').unwrap_or(l))
-        .collect();
-
-    if lines.first().copied() != Some("---") {
-        return Err(ToolError {
-            code: ToolErrorCode::InvalidData,
-            message: format!(
-                "{}: missing opening YAML frontmatter '---'",
-                file_path.display()
-            ),
-        });
-    }
-
-    let Some(end_rel) = lines[1..].iter().position(|&line| line == "---") else {
-        return Err(ToolError {
-            code: ToolErrorCode::InvalidData,
-            message: format!(
-                "{}: missing closing YAML frontmatter '---'",
-                file_path.display()
-            ),
-        });
-    };
-    let close_idx = 1 + end_rel;
-    let yaml_str = lines[1..close_idx].join("\n");
+    let (yaml_str, body_lines) = split_frontmatter(file_path, raw)?;
 
     let frontmatter: MikadoFrontmatter =
         serde_saphyr::from_str(&yaml_str).map_err(|err| ToolError {
@@ -1224,9 +1169,9 @@ fn parse_node_markdown(
     }
 
     let mut desc_idx = None;
-    for (idx, &line) in lines[(close_idx + 1)..].iter().enumerate() {
+    for (idx, &line) in body_lines.iter().enumerate() {
         if line == HEADING_DESCRIPTION {
-            desc_idx = Some(close_idx + 1 + idx);
+            desc_idx = Some(idx);
             break;
         }
         if !line.trim().is_empty() {
@@ -1250,7 +1195,7 @@ fn parse_node_markdown(
         });
     };
 
-    let description = trim_section_lines(&lines[(heading_idx + 1)..]);
+    let description = trim_section_lines(&body_lines[(heading_idx + 1)..]);
     if description.is_empty() {
         return Err(ToolError {
             code: ToolErrorCode::InvalidData,

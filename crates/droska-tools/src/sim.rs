@@ -11,6 +11,9 @@ use droska_protocol::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::frontmatter::{
+    generate_timestamp_hex_id, serialize_yaml_frontmatter, split_frontmatter, validate_slug_id,
+};
 use crate::{map_io_error, resolve_non_empty_path, sim_git};
 
 pub use crate::sim_git::{
@@ -222,12 +225,7 @@ pub fn sim_open(actor: Actor, args: &SimOpenArgs) -> Result<SimTicket, ToolError
     let created_at = now.strftime("%Y-%m-%dT%H:%M:%SZ").to_string();
 
     for _ in 0..MAX_ID_ATTEMPTS {
-        let mut rnd = [0u8; 3];
-        getrandom::fill(&mut rnd).map_err(|err| ToolError {
-            code: ToolErrorCode::IoError,
-            message: format!("failed to generate random ticket suffix: {err}"),
-        })?;
-        let id = format!("{id_ts}-{:02x}{:02x}{:02x}", rnd[0], rnd[1], rnd[2]);
+        let id = generate_timestamp_hex_id(&id_ts, "ticket")?;
         let file_path = sim_dir.join(format!("{id}.md"));
 
         let stored = StoredTicket {
@@ -671,17 +669,7 @@ pub(crate) fn require_non_blank(field: &str, value: &str) -> Result<String, Tool
 }
 
 fn validate_ticket_id(id: &str) -> Result<(), ToolError> {
-    if id.is_empty()
-        || !id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    {
-        return Err(ToolError {
-            code: ToolErrorCode::InvalidInput,
-            message: format!("invalid SIM ticket id: {id:?}"),
-        });
-    }
-    Ok(())
+    validate_slug_id(id, "SIM ticket")
 }
 
 pub(crate) fn resolve_repo_root(root: &str) -> Result<PathBuf, ToolError> {
@@ -753,29 +741,11 @@ fn build_dag(tickets: &[StoredTicket]) -> (HashMap<String, Vec<String>>, Vec<Str
 }
 
 fn render_ticket_markdown(ticket: &StoredTicket) -> Result<String, ToolError> {
-    let raw_yaml = serde_saphyr::to_string(&ticket.frontmatter).map_err(|err| ToolError {
-        code: ToolErrorCode::IoError,
-        message: format!("failed to serialize SIM frontmatter: {err}"),
-    })?;
-
-    let mut yaml = raw_yaml.trim_end_matches(['\r', '\n']);
-    if let Some(rest) = yaml
-        .strip_prefix("---\r\n")
-        .or_else(|| yaml.strip_prefix("---\n"))
-    {
-        yaml = rest;
-    }
-    if let Some(rest) = yaml
-        .strip_suffix("\r\n...")
-        .or_else(|| yaml.strip_suffix("\n..."))
-    {
-        yaml = rest;
-    }
-    let yaml = yaml.trim_end_matches(['\r', '\n']);
+    let yaml = serialize_yaml_frontmatter(&ticket.frontmatter, "SIM")?;
 
     let mut out = String::new();
     out.push_str("---\n");
-    out.push_str(yaml);
+    out.push_str(&yaml);
     out.push_str("\n---\n\n");
     out.push_str(HEADING_RATIONALE);
     out.push_str("\n\n");
@@ -856,26 +826,7 @@ fn parse_ticket_markdown(
     file_path: &Path,
     raw: &str,
 ) -> Result<StoredTicket, ToolError> {
-    let lines: Vec<&str> = raw
-        .lines()
-        .map(|l| l.strip_suffix('\r').unwrap_or(l))
-        .collect();
-
-    if lines.first().copied() != Some("---") {
-        return Err(ToolError {
-            code: ToolErrorCode::InvalidData,
-            message: format!("{}: missing opening YAML frontmatter '---'", file_path.display()),
-        });
-    }
-
-    let Some(end_rel) = lines[1..].iter().position(|&line| line == "---") else {
-        return Err(ToolError {
-            code: ToolErrorCode::InvalidData,
-            message: format!("{}: missing closing YAML frontmatter '---'", file_path.display()),
-        });
-    };
-    let close_idx = 1 + end_rel;
-    let yaml_str = lines[1..close_idx].join("\n");
+    let (yaml_str, body_lines) = split_frontmatter(file_path, raw)?;
 
     let frontmatter: SimFrontmatter = serde_saphyr::from_str(&yaml_str).map_err(|err| ToolError {
         code: ToolErrorCode::InvalidData,
@@ -923,7 +874,7 @@ fn parse_ticket_markdown(
 
     let mut open_fence: Option<(char, usize)> = None;
 
-    for &line in &lines[(close_idx + 1)..] {
+    for &line in &body_lines {
         if let Some((ch, min_len)) = open_fence {
             if is_fence_close(line, ch, min_len) {
                 open_fence = None;

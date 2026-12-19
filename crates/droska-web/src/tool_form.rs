@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 
+use leptos::prelude::*;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParamKind {
     String,
@@ -244,6 +246,197 @@ pub fn build_args_json(
     }
 
     Ok(serde_json::Value::Object(obj))
+}
+
+pub fn render_param_field(
+    field: ParamField,
+    tool_values: RwSignal<BTreeMap<String, FieldValue>>,
+) -> impl IntoView {
+    let type_label = match (&field.kind, field.nullable) {
+        (ParamKind::String, true) => "string | null",
+        (ParamKind::String, false) => "string",
+        (ParamKind::Enum(_), true) => "enum | null",
+        (ParamKind::Enum(_), false) => "enum",
+        (ParamKind::Integer { .. }, true) => "integer | null",
+        (ParamKind::Integer { .. }, false) => "integer",
+        (ParamKind::Number, true) => "number | null",
+        (ParamKind::Number, false) => "number",
+        (ParamKind::Boolean, true) => "boolean | null",
+        (ParamKind::Boolean, false) => "boolean",
+        (ParamKind::Json, true) => "json | null",
+        (ParamKind::Json, false) => "json",
+    };
+    let read_name = field.name.clone();
+    let write_name = field.name.clone();
+    let help_text = field.description.clone();
+    let is_req = field.required;
+    let field_title = field.name.clone();
+    let is_multiline = matches!(
+        field.name.as_str(),
+        "old_text" | "new_text" | "content" | "instructions"
+    );
+
+    let control = match field.kind {
+        ParamKind::Boolean => view! {
+            <label class="grep-checkbox">
+                <input
+                    type="checkbox"
+                    prop:checked=move || {
+                        tool_values.with(|map| matches!(map.get(&read_name), Some(FieldValue::Bool(true))))
+                    }
+                    on:change=move |ev| {
+                        let checked = event_target_checked(&ev);
+                        tool_values.update(|map| {
+                            map.insert(write_name.clone(), FieldValue::Bool(checked));
+                        });
+                    }
+                />
+                <span>{field_title.clone()}</span>
+            </label>
+        }
+        .into_any(),
+        ParamKind::Enum(opts) => view! {
+            <select
+                class="path-input sim-select"
+                prop:value=move || {
+                    tool_values.with(|map| match map.get(&read_name) {
+                        Some(FieldValue::Text(s)) => s.clone(),
+                        _ => String::new(),
+                    })
+                }
+                on:change=move |ev| {
+                    let val = event_target_value(&ev);
+                    tool_values.update(|map| {
+                        map.insert(write_name.clone(), FieldValue::Text(val));
+                    });
+                }
+            >
+                {(!is_req).then(|| view! { <option value="">"-- optional --"</option> })}
+                {opts
+                    .into_iter()
+                    .map(|opt| {
+                        let label = opt.clone();
+                        view! { <option value=opt>{label}</option> }
+                    })
+                    .collect_view()}
+            </select>
+        }
+        .into_any(),
+        ParamKind::Integer { minimum } => view! {
+            <input
+                type="number"
+                step="1"
+                min=minimum.map(|m| m.to_string())
+                class="path-input"
+                prop:value=move || {
+                    tool_values.with(|map| match map.get(&read_name) {
+                        Some(FieldValue::Text(s)) => s.clone(),
+                        _ => String::new(),
+                    })
+                }
+                on:input=move |ev| {
+                    let val = event_target_value(&ev);
+                    tool_values.update(|map| {
+                        map.insert(write_name.clone(), FieldValue::Text(val));
+                    });
+                }
+            />
+        }
+        .into_any(),
+        ParamKind::Number => view! {
+            <input
+                type="number"
+                step="any"
+                class="path-input"
+                prop:value=move || {
+                    tool_values.with(|map| match map.get(&read_name) {
+                        Some(FieldValue::Text(s)) => s.clone(),
+                        _ => String::new(),
+                    })
+                }
+                on:input=move |ev| {
+                    let val = event_target_value(&ev);
+                    tool_values.update(|map| {
+                        map.insert(write_name.clone(), FieldValue::Text(val));
+                    });
+                }
+            />
+        }
+        .into_any(),
+        ParamKind::Json => view! {
+            <textarea
+                class="sim-textarea"
+                rows="3"
+                spellcheck="false"
+                placeholder="{}"
+                prop:value=move || {
+                    tool_values.with(|map| match map.get(&read_name) {
+                        Some(FieldValue::Text(s)) => s.clone(),
+                        _ => String::new(),
+                    })
+                }
+                on:input=move |ev| {
+                    let val = event_target_value(&ev);
+                    tool_values.update(|map| {
+                        map.insert(write_name.clone(), FieldValue::Text(val));
+                    });
+                }
+            ></textarea>
+        }
+        .into_any(),
+        ParamKind::String if is_multiline => view! {
+            <textarea
+                class="sim-textarea"
+                rows="4"
+                spellcheck="false"
+                prop:value=move || {
+                    tool_values.with(|map| match map.get(&read_name) {
+                        Some(FieldValue::Text(s)) => s.clone(),
+                        _ => String::new(),
+                    })
+                }
+                on:input=move |ev| {
+                    let val = event_target_value(&ev);
+                    tool_values.update(|map| {
+                        map.insert(write_name.clone(), FieldValue::Text(val));
+                    });
+                }
+            ></textarea>
+        }
+        .into_any(),
+        ParamKind::String => view! {
+            <input
+                type="text"
+                class="path-input"
+                spellcheck="false"
+                prop:value=move || {
+                    tool_values.with(|map| match map.get(&read_name) {
+                        Some(FieldValue::Text(s)) => s.clone(),
+                        _ => String::new(),
+                    })
+                }
+                on:input=move |ev| {
+                    let val = event_target_value(&ev);
+                    tool_values.update(|map| {
+                        map.insert(write_name.clone(), FieldValue::Text(val));
+                    });
+                }
+            />
+        }
+        .into_any(),
+    };
+
+    view! {
+        <div class="sim-field">
+            <div class="sim-arg-header">
+                <span class="sim-field-label">{field.name}</span>
+                <span class="sim-arg-type">{type_label}</span>
+                {is_req.then(|| view! { <span class="sim-arg-required">"required"</span> })}
+            </div>
+            {help_text.map(|help| view! { <div class="sim-arg-help">{help}</div> })}
+            {control}
+        </div>
+    }
 }
 
 #[cfg(test)]

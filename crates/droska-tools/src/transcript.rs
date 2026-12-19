@@ -10,6 +10,7 @@ use droska_protocol::{
 };
 use jiff::Timestamp;
 
+use crate::frontmatter::{generate_timestamp_hex_id, validate_slug_id};
 use crate::{map_io_error, resolve_non_empty_path, sim_git};
 
 pub const TRANSCRIPTS_REL_DIR: &str = ".droska/transcripts";
@@ -19,12 +20,7 @@ const MAX_SNIPPET_CHARS: usize = 240;
 /// Generate a collision-resistant sortable transcript ID (`YYYYMMDDTHHMMSSZ-<6 hex>`).
 pub fn generate_transcript_id() -> Result<String, ToolError> {
     let ts = Timestamp::now().strftime("%Y%m%dT%H%M%SZ").to_string();
-    let mut rnd = [0u8; 3];
-    getrandom::fill(&mut rnd).map_err(|err| ToolError {
-        code: ToolErrorCode::IoError,
-        message: format!("failed to generate transcript id randomness: {err}"),
-    })?;
-    Ok(format!("{ts}-{:02x}{:02x}{:02x}", rnd[0], rnd[1], rnd[2]))
+    generate_timestamp_hex_id(&ts, "transcript id")
 }
 
 fn role_slug(role: Role) -> &'static str {
@@ -37,17 +33,7 @@ fn role_slug(role: Role) -> &'static str {
 }
 
 fn validate_transcript_id(id: &str) -> Result<(), ToolError> {
-    if id.is_empty()
-        || !id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    {
-        return Err(ToolError {
-            code: ToolErrorCode::InvalidInput,
-            message: format!("invalid transcript id '{id}'"),
-        });
-    }
-    Ok(())
+    validate_slug_id(id, "transcript")
 }
 
 /// Atomically persist `transcript` to `<repo_root>/.droska/transcripts/<id>.json` and commit it to git.

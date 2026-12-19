@@ -7,6 +7,7 @@ use droska_protocol::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::frontmatter::{serialize_yaml_frontmatter, split_frontmatter};
 use crate::{RustToolContext, ToolRegistry, map_io_error};
 
 /// Repository directory storing Markdown + YAML frontmatter Wizard tool definitions.
@@ -203,25 +204,7 @@ fn render_wizard_markdown(wizard: &LoadedWizardTool) -> Result<String, ToolError
         allowed_tools: wizard.allowed_tools.clone(),
         parameters: wizard.parameters.clone(),
     };
-    let raw_yaml = serde_saphyr::to_string(&frontmatter).map_err(|err| ToolError {
-        code: ToolErrorCode::IoError,
-        message: format!("failed to serialize wizard frontmatter: {err}"),
-    })?;
-
-    let mut yaml = raw_yaml.trim_end_matches(['\r', '\n']);
-    if let Some(rest) = yaml
-        .strip_prefix("---\r\n")
-        .or_else(|| yaml.strip_prefix("---\n"))
-    {
-        yaml = rest;
-    }
-    if let Some(rest) = yaml
-        .strip_suffix("\r\n...")
-        .or_else(|| yaml.strip_suffix("\n..."))
-    {
-        yaml = rest;
-    }
-    let yaml = yaml.trim_end_matches(['\r', '\n']);
+    let yaml = serialize_yaml_frontmatter(&frontmatter, "wizard")?;
 
     Ok(format!(
         "---\n{yaml}\n---\n\n{}\n",
@@ -234,26 +217,7 @@ fn parse_wizard_markdown(
     file_path: &Path,
     raw: &str,
 ) -> Result<LoadedWizardTool, ToolError> {
-    let lines: Vec<&str> = raw
-        .lines()
-        .map(|l| l.strip_suffix('\r').unwrap_or(l))
-        .collect();
-
-    if lines.first().copied() != Some("---") {
-        return Err(invalid_data(
-            file_path,
-            "missing opening YAML frontmatter '---'",
-        ));
-    }
-
-    let Some(end_rel) = lines[1..].iter().position(|&line| line == "---") else {
-        return Err(invalid_data(
-            file_path,
-            "missing closing YAML frontmatter '---'",
-        ));
-    };
-    let close_idx = 1 + end_rel;
-    let yaml_str = lines[1..close_idx].join("\n");
+    let (yaml_str, body_lines) = split_frontmatter(file_path, raw)?;
 
     let frontmatter: WizardFrontmatter =
         serde_saphyr::from_str(&yaml_str).map_err(|err| invalid_data(file_path, err))?;
@@ -291,7 +255,7 @@ fn parse_wizard_markdown(
     let allowed_tools = dedup_allowed_tools(&frontmatter.allowed_tools)
         .map_err(|err| invalid_data(file_path, err.message))?;
 
-    let body = lines[close_idx + 1..].join("\n");
+    let body = body_lines.join("\n");
     let instructions = body.trim();
     if instructions.is_empty() {
         return Err(invalid_data(
