@@ -10,7 +10,12 @@ path = "src/lib.rs"
 name = "droska-infer"
 path = "src/main.rs"
 
+[features]
+default = []
+vulkan = ["dep:ash"]
+
 [dependencies]
+ash = { version = "0.38", optional = true }
 base64 = { workspace = true }
 fancy-regex = { workspace = true }
 getrandom = { workspace = true }

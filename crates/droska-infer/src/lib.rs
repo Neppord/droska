@@ -7,6 +7,8 @@ pub mod ops;
 pub mod safetensors;
 pub mod tokenizer;
 pub mod train;
+#[cfg(feature = "vulkan")]
+pub mod vulkan;
 
 use std::env;
 use std::fs;
