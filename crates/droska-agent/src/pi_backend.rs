@@ -200,7 +200,13 @@ pub fn parse_pi_json_events(lines: &[String]) -> ParsedAssistantResponse {
                 }
             }
             Some("message_end") => {
-                if text_acc.is_empty()
+                let is_assistant = val
+                    .get("message")
+                    .and_then(|m| m.get("role"))
+                    .and_then(Value::as_str)
+                    == Some("assistant");
+                if is_assistant
+                    && text_acc.is_empty()
                     && let Some(content) = val
                         .get("message")
                         .and_then(|m| m.get("content"))
@@ -309,5 +315,28 @@ mod tests {
         assert_eq!(parsed.tool_calls.len(), 1);
         assert_eq!(parsed.tool_calls[0].name, "keep");
         assert_eq!(parsed.tool_calls[0].arguments["observed_outcome"], "ok");
+    }
+
+    #[test]
+    #[ignore]
+    fn live_pi_backend_gemini_4_neon() {
+        let mut backend = PiBackend::new(PiConfig {
+            pi_bin: "pi".to_owned(),
+            model: Some("gemini-4-neon".to_owned()),
+            provider: None,
+        });
+        let mut streamed = String::new();
+        let resp = backend
+            .start_turn(
+                r#"You are a test assistant. Emit exactly: <tool_call>{"name":"keep","arguments":{"observed_outcome":"ok"}}</tool_call>"#,
+                "Respond now.",
+                &[],
+                &mut |chunk| streamed.push_str(chunk),
+            )
+            .unwrap();
+        assert!(!streamed.is_empty());
+        assert_eq!(resp.tool_calls.len(), 1);
+        assert_eq!(resp.tool_calls[0].name, "keep");
+        assert_eq!(resp.tool_calls[0].arguments["observed_outcome"], "ok");
     }
 }
