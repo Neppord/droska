@@ -70,12 +70,16 @@ pub fn ToolsView(
 
     spawn_local(async move {
         match api::fetch_tools().await {
-            Ok(catalog) => catalog_state.set(CatalogState::Loaded(catalog.tools)),
-            Err(err) => catalog_state.set(CatalogState::Error(err)),
+            Ok(catalog) => {
+                let _ = catalog_state.try_set(CatalogState::Loaded(catalog.tools));
+            }
+            Err(err) => {
+                let _ = catalog_state.try_set(CatalogState::Error(err));
+            }
         }
     });
 
-    let run_search_at = move |offset: usize| {
+    let run_search_at = move |offset: usize, pop_prev_on_ok: bool| {
         let pattern = pattern_input.get_untracked();
         let path = path_input.get_untracked().trim().to_owned();
         if pattern.is_empty() || path.is_empty() {
@@ -107,15 +111,26 @@ pub fn ToolsView(
 
         spawn_local(async move {
             let res = api::invoke_tool(call).await;
-            if search_req_id.get_untracked() != req_id {
+            if search_req_id.try_get_untracked() != Some(req_id) {
                 return;
             }
             match res {
                 Ok(ToolOutput::Grep(out)) | Ok(ToolOutput::RecursiveGrep(out)) => {
-                    grep_state.set(GrepState::Loaded(out));
+                    if pop_prev_on_ok {
+                        let _ = prev_offsets.try_update(|stack| {
+                            stack.pop();
+                        });
+                    }
+                    let _ = grep_state.try_set(GrepState::Loaded(out));
                 }
-                Ok(_) => grep_state.set(GrepState::Error("unexpected tool response".to_owned())),
-                Err(err) => grep_state.set(GrepState::Error(err)),
+                Ok(_) => {
+                    let _ = grep_state.try_set(GrepState::Error(
+                        "unexpected tool response".to_owned(),
+                    ));
+                }
+                Err(err) => {
+                    let _ = grep_state.try_set(GrepState::Error(err));
+                }
             }
         });
     };
@@ -123,7 +138,7 @@ pub fn ToolsView(
     let on_submit = move |ev: leptos::ev::SubmitEvent| {
         ev.prevent_default();
         prev_offsets.set(Vec::new());
-        run_search_at(0);
+        run_search_at(0, false);
     };
 
     let run_bash = move || {
@@ -147,13 +162,21 @@ pub fn ToolsView(
                 timeout_ms: WEB_BASH_TIMEOUT_MS,
             }))
             .await;
-            if bash_req_id.get_untracked() != req_id {
+            if bash_req_id.try_get_untracked() != Some(req_id) {
                 return;
             }
             match res {
-                Ok(ToolOutput::Bash(out)) => bash_state.set(BashState::Loaded(out)),
-                Ok(_) => bash_state.set(BashState::Error("unexpected tool response".to_owned())),
-                Err(err) => bash_state.set(BashState::Error(err)),
+                Ok(ToolOutput::Bash(out)) => {
+                    let _ = bash_state.try_set(BashState::Loaded(out));
+                }
+                Ok(_) => {
+                    let _ = bash_state.try_set(BashState::Error(
+                        "unexpected tool response".to_owned(),
+                    ));
+                }
+                Err(err) => {
+                    let _ = bash_state.try_set(BashState::Error(err));
+                }
             }
         });
     };
@@ -559,12 +582,8 @@ pub fn ToolsView(
                                                                 type="button"
                                                                 class="nav-btn"
                                                                 on:click=move |_| {
-                                                                    let mut popped = None;
-                                                                    prev_offsets.update(|stack| {
-                                                                        popped = stack.pop();
-                                                                    });
-                                                                    if let Some(prev) = popped {
-                                                                        run_search_at(prev);
+                                                                    if let Some(&prev) = prev_offsets.get_untracked().last() {
+                                                                        run_search_at(prev, true);
                                                                     }
                                                                 }
                                                             >
@@ -577,7 +596,7 @@ pub fn ToolsView(
                                                                 class="nav-btn"
                                                                 on:click=move |_| {
                                                                     prev_offsets.update(|stack| stack.push(cur_offset));
-                                                                    run_search_at(next);
+                                                                    run_search_at(next, false);
                                                                 }
                                                             >
                                                                 "Next"

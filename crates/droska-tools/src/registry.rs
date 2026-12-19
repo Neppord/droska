@@ -846,7 +846,7 @@ impl ToolRegistry {
                     "file": { "type": "string", "description": "Path to the Rust source file." },
                     "line": { "type": "integer", "minimum": 1, "description": "1-based line number of the symbol." },
                     "col": { "type": "integer", "minimum": 1, "description": "1-based column number of the symbol." },
-                    "include_declaration": { "type": "boolean", "description": "Include the symbol's declaration in the results (default true)." }
+                    "include_declaration": { "type": "boolean", "default": true, "description": "Include the symbol's declaration in the results (default true)." }
                 },
                 "required": ["root", "file", "line", "col"]
             }),

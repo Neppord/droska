@@ -17,6 +17,7 @@ pub struct ParamField {
     pub kind: ParamKind,
     pub required: bool,
     pub nullable: bool,
+    pub default_bool: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,17 +27,7 @@ pub enum FieldValue {
 }
 
 fn parse_param_kind(prop: &serde_json::Value) -> (ParamKind, bool) {
-    if let Some(opts) = prop.get("enum").and_then(|v| v.as_array()) {
-        let strings: Vec<String> = opts
-            .iter()
-            .filter_map(|v| v.as_str().map(str::to_owned))
-            .collect();
-        if !strings.is_empty() {
-            return (ParamKind::Enum(strings), false);
-        }
-    }
-
-    let (primary_type, nullable) = match prop.get("type") {
+    let (primary_type, type_nullable) = match prop.get("type") {
         Some(serde_json::Value::String(s)) => (Some(s.as_str()), s == "null"),
         Some(serde_json::Value::Array(arr)) => {
             let mut non_null = Vec::new();
@@ -60,6 +51,17 @@ fn parse_param_kind(prop: &serde_json::Value) -> (ParamKind, bool) {
         _ => (None, false),
     };
 
+    if let Some(opts) = prop.get("enum").and_then(|v| v.as_array()) {
+        let enum_has_null = opts.iter().any(|v| v.is_null());
+        let strings: Vec<String> = opts
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+        if !strings.is_empty() {
+            return (ParamKind::Enum(strings), type_nullable || enum_has_null);
+        }
+    }
+
     let kind = match primary_type {
         Some("string") => ParamKind::String,
         Some("integer") => ParamKind::Integer {
@@ -70,11 +72,12 @@ fn parse_param_kind(prop: &serde_json::Value) -> (ParamKind, bool) {
         _ => ParamKind::Json,
     };
 
-    (kind, nullable)
+    (kind, type_nullable)
 }
 
 fn build_param_field(name: &str, prop: &serde_json::Value, required: bool) -> ParamField {
     let (kind, nullable) = parse_param_kind(prop);
+    let default_bool = prop.get("default").and_then(|v| v.as_bool());
     let description = prop
         .get("description")
         .and_then(|v| v.as_str())
@@ -88,6 +91,7 @@ fn build_param_field(name: &str, prop: &serde_json::Value, required: bool) -> Pa
         kind,
         required,
         nullable,
+        default_bool,
     }
 }
 
@@ -139,7 +143,7 @@ pub fn initial_values(
     let mut values = BTreeMap::new();
     for field in fields {
         let val = match &field.kind {
-            ParamKind::Boolean => FieldValue::Bool(false),
+            ParamKind::Boolean => FieldValue::Bool(field.default_bool.unwrap_or(false)),
             ParamKind::Enum(opts) => {
                 let initial = if field.required {
                     opts.first().cloned().unwrap_or_default()
@@ -150,7 +154,9 @@ pub fn initial_values(
             }
             _ => {
                 let default_text = match (tool_name, field.name.as_str()) {
-                    ("bash", "cwd") => repo_root.to_owned(),
+                    ("bash", "cwd")
+                    | ("rust__rename_symbol" | "rust__diagnostics" | "rust__find_references", "root")
+                    | ("promote_wizard_to_native", "repo_root") => repo_root.to_owned(),
                     ("bash", "timeout_ms") => "30000".to_owned(),
                     ("create_single_shot_wizard_tool", "allowed_tools") => "[\"bash\"]".to_owned(),
                     ("create_multi_shot_wizard_tool", "allowed_tools") => {
@@ -191,6 +197,12 @@ pub fn build_args_json(
         let trimmed = raw.trim();
 
         if trimmed.is_empty() {
+            if matches!(field.kind, ParamKind::String)
+                && matches!(field.name.as_str(), "new_text" | "content")
+            {
+                obj.insert(field.name.clone(), serde_json::Value::String(raw.to_owned()));
+                continue;
+            }
             if field.required {
                 return Err(format!("Argument '{}' is required.", field.name));
             }
@@ -257,6 +269,7 @@ mod tests {
                 kind: ParamKind::String,
                 required: true,
                 nullable: false,
+                default_bool: None,
             }]
         );
 
@@ -492,5 +505,37 @@ mod tests {
                     .to_owned()
             ))
         );
+    }
+
+    #[test]
+    fn allows_empty_content_and_parses_nullable_enum_and_bool_default() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "new_text": { "type": "string" },
+                "role": { "type": ["string", "null"], "enum": ["human", "requester", null] },
+                "include_declaration": { "type": "boolean", "default": true }
+            },
+            "required": ["new_text"]
+        });
+        let fields = parse_tool_params(&schema);
+        let role_field = fields.iter().find(|f| f.name == "role").unwrap();
+        assert!(role_field.nullable);
+        assert_eq!(
+            role_field.kind,
+            ParamKind::Enum(vec!["human".to_owned(), "requester".to_owned()])
+        );
+        let inc_field = fields
+            .iter()
+            .find(|f| f.name == "include_declaration")
+            .unwrap();
+        assert_eq!(inc_field.default_bool, Some(true));
+
+        let values = initial_values("rust__find_references", &fields, "/repo");
+        assert_eq!(values.get("include_declaration"), Some(&FieldValue::Bool(true)));
+        let built = build_args_json(&fields, &values).unwrap();
+        assert_eq!(built["new_text"], "");
+        assert_eq!(built["include_declaration"], true);
+        assert!(built.get("role").is_none());
     }
 }

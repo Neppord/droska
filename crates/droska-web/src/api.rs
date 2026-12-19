@@ -117,8 +117,20 @@ pub async fn invoke_mikado(action: MikadoAction) -> Result<MikadoOutput, String>
     }
 }
 
+fn encode_path_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for &b in raw.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 pub async fn fetch_sim_execution(id: &str) -> Result<SimExecutionStatus, String> {
-    let url = format!("/api/sim/executions/{id}");
+    let url = format!("/api/sim/executions/{}", encode_path_segment(id));
     let resp = Request::get(&url)
         .send()
         .await
@@ -134,7 +146,7 @@ pub async fn fetch_sim_execution(id: &str) -> Result<SimExecutionStatus, String>
 }
 
 pub async fn fetch_mikado_execution(goal_id: &str) -> Result<MikadoExecutionStatus, String> {
-    let url = format!("/api/mikado/executions/{goal_id}");
+    let url = format!("/api/mikado/executions/{}", encode_path_segment(goal_id));
     let resp = Request::get(&url)
         .send()
         .await

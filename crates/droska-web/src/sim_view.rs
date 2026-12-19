@@ -40,75 +40,95 @@ fn spawn_execution_poll_step(
     ctx: ExecPollCtx,
 ) {
     spawn_local(async move {
-        if ctx.exec_poll_gen.get_untracked() != poll_gen {
+        if ctx.exec_poll_gen.try_get_untracked() != Some(poll_gen) {
             return;
         }
-        if let Ok(status) = api::fetch_sim_execution(&id).await {
-            if ctx.exec_poll_gen.get_untracked() != poll_gen {
-                return;
-            }
-            match status {
-                SimExecutionStatus::Running { .. } => {
-                    ctx.exec_status.set(status);
-                    set_timeout(
-                        move || {
-                            if ctx.exec_poll_gen.get_untracked() == poll_gen {
-                                spawn_execution_poll_step(poll_gen, root, id, 0, ctx);
-                            }
-                        },
-                        Duration::from_millis(1500),
-                    );
-                }
-                SimExecutionStatus::Completed { .. } => {
-                    ctx.exec_status.set(status);
-                    ctx.on_refresh_list.run(root.clone());
-
-                    let req_id = ctx.ticket_req_id.get_untracked() + 1;
-                    ctx.ticket_req_id.set(req_id);
-                    if let Ok(SimOutput::Get(ticket)) = api::invoke_sim(SimAction::Get(
-                        SimGetArgs {
-                            root: root.clone(),
-                            id: id.clone(),
-                        },
-                    ))
-                    .await
-                        && ctx.exec_poll_gen.get_untracked() == poll_gen
-                        && ctx.ticket_req_id.get_untracked() == req_id
-                    {
-                        let still_active = ticket_is_event_loop_active(&ticket);
-                        ctx.pane_mode.set(SimPaneMode::Ticket(Box::new(ticket)));
-                        if still_active {
-                            set_timeout(
-                                move || {
-                                    if ctx.exec_poll_gen.get_untracked() == poll_gen {
-                                        spawn_execution_poll_step(poll_gen, root, id, 0, ctx);
-                                    }
-                                },
-                                Duration::from_millis(1500),
+        let status = match api::fetch_sim_execution(&id).await {
+            Ok(s) => s,
+            Err(_) if idle_retries_left > 0 => {
+                set_timeout(
+                    move || {
+                        if ctx.exec_poll_gen.try_get_untracked() == Some(poll_gen) {
+                            spawn_execution_poll_step(
+                                poll_gen,
+                                root,
+                                id,
+                                idle_retries_left - 1,
+                                ctx,
                             );
                         }
+                    },
+                    Duration::from_millis(500),
+                );
+                return;
+            }
+            Err(_) => return,
+        };
+        if ctx.exec_poll_gen.try_get_untracked() != Some(poll_gen) {
+            return;
+        }
+        match status {
+            SimExecutionStatus::Running { .. } => {
+                let _ = ctx.exec_status.try_set(status);
+                set_timeout(
+                    move || {
+                        if ctx.exec_poll_gen.try_get_untracked() == Some(poll_gen) {
+                            spawn_execution_poll_step(poll_gen, root, id, 6, ctx);
+                        }
+                    },
+                    Duration::from_millis(1500),
+                );
+            }
+            SimExecutionStatus::Completed { .. } => {
+                let _ = ctx.exec_status.try_set(status);
+                ctx.on_refresh_list.run(root.clone());
+
+                let Some(prev_req) = ctx.ticket_req_id.try_get_untracked() else {
+                    return;
+                };
+                let req_id = prev_req + 1;
+                let _ = ctx.ticket_req_id.try_set(req_id);
+                if let Ok(SimOutput::Get(ticket)) = api::invoke_sim(SimAction::Get(SimGetArgs {
+                    root: root.clone(),
+                    id: id.clone(),
+                }))
+                .await
+                    && ctx.exec_poll_gen.try_get_untracked() == Some(poll_gen)
+                    && ctx.ticket_req_id.try_get_untracked() == Some(req_id)
+                {
+                    let still_active = ticket_is_event_loop_active(&ticket);
+                    let _ = ctx.pane_mode.try_set(SimPaneMode::Ticket(Box::new(ticket)));
+                    if still_active {
+                        set_timeout(
+                            move || {
+                                if ctx.exec_poll_gen.try_get_untracked() == Some(poll_gen) {
+                                    spawn_execution_poll_step(poll_gen, root, id, 6, ctx);
+                                }
+                            },
+                            Duration::from_millis(1500),
+                        );
                     }
                 }
-                SimExecutionStatus::Idle if idle_retries_left > 0 => {
-                    ctx.exec_status.set(status);
-                    set_timeout(
-                        move || {
-                            if ctx.exec_poll_gen.get_untracked() == poll_gen {
-                                spawn_execution_poll_step(
-                                    poll_gen,
-                                    root,
-                                    id,
-                                    idle_retries_left - 1,
-                                    ctx,
-                                );
-                            }
-                        },
-                        Duration::from_millis(400),
-                    );
-                }
-                SimExecutionStatus::Failed { .. } | SimExecutionStatus::Idle => {
-                    ctx.exec_status.set(status);
-                }
+            }
+            SimExecutionStatus::Idle if idle_retries_left > 0 => {
+                let _ = ctx.exec_status.try_set(status);
+                set_timeout(
+                    move || {
+                        if ctx.exec_poll_gen.try_get_untracked() == Some(poll_gen) {
+                            spawn_execution_poll_step(
+                                poll_gen,
+                                root,
+                                id,
+                                idle_retries_left - 1,
+                                ctx,
+                            );
+                        }
+                    },
+                    Duration::from_millis(500),
+                );
+            }
+            SimExecutionStatus::Failed { .. } | SimExecutionStatus::Idle => {
+                let _ = ctx.exec_status.try_set(status);
             }
         }
     });
@@ -145,12 +165,12 @@ impl TransitionFields {
     }
 
     fn reset(&self) {
-        self.exec_summary.set(String::new());
-        self.verify_decision.set(VerifyDecision::Keep);
-        self.verify_observed.set(String::new());
-        self.verify_hypothesis.set(String::new());
-        self.revert_summary.set(String::new());
-        self.error.set(None);
+        let _ = self.exec_summary.try_set(String::new());
+        let _ = self.verify_decision.try_set(VerifyDecision::Keep);
+        let _ = self.verify_observed.try_set(String::new());
+        let _ = self.verify_hypothesis.try_set(String::new());
+        let _ = self.revert_summary.try_set(String::new());
+        let _ = self.error.try_set(None);
     }
 }
 
@@ -201,10 +221,18 @@ pub fn SimView(
     let exec_status = RwSignal::new(SimExecutionStatus::Idle);
     let exec_poll_gen = RwSignal::new(0u64);
 
+    on_cleanup(move || {
+        let _ = exec_poll_gen.try_update(|g| *g += 1);
+    });
+
     spawn_local(async move {
         match api::fetch_tools_for_role(Role::WootWizard).await {
-            Ok(catalog) => available_tools.set(catalog.tools),
-            Err(err) => tools_error.set(Some(err)),
+            Ok(catalog) => {
+                let _ = available_tools.try_set(catalog.tools);
+            }
+            Err(err) => {
+                let _ = tools_error.try_set(Some(err));
+            }
         }
     });
 
@@ -240,17 +268,23 @@ pub fn SimView(
             }))
             .await;
 
-            if list_req_id.get_untracked() != req_id {
+            if list_req_id.try_get_untracked() != Some(req_id) {
                 return;
             }
 
             match result {
                 Ok(SimOutput::List(output)) => {
-                    sim_root_input.set(output.root.clone());
-                    list_state.set(SimListState::Loaded(output));
+                    let _ = sim_root_input.try_set(output.root.clone());
+                    let _ = list_state.try_set(SimListState::Loaded(output));
                 }
-                Ok(_) => list_state.set(SimListState::Error("unexpected SIM response".to_owned())),
-                Err(message) => list_state.set(SimListState::Error(message)),
+                Ok(_) => {
+                    let _ = list_state.try_set(SimListState::Error(
+                        "unexpected SIM response".to_owned(),
+                    ));
+                }
+                Err(message) => {
+                    let _ = list_state.try_set(SimListState::Error(message));
+                }
             }
         });
     };
@@ -264,8 +298,11 @@ pub fn SimView(
     };
 
     let poll_execution = move |root: String, id: String, idle_retries: u8| {
-        let poll_gen = exec_poll_gen.get_untracked() + 1;
-        exec_poll_gen.set(poll_gen);
+        let Some(prev) = exec_poll_gen.try_get_untracked() else {
+            return;
+        };
+        let poll_gen = prev + 1;
+        let _ = exec_poll_gen.try_set(poll_gen);
         spawn_execution_poll_step(poll_gen, root, id, idle_retries, poll_ctx);
     };
 
@@ -289,7 +326,7 @@ pub fn SimView(
             }))
             .await;
 
-            if ticket_req_id.get_untracked() != req_id {
+            if ticket_req_id.try_get_untracked() != Some(req_id) {
                 return;
             }
 
@@ -297,17 +334,19 @@ pub fn SimView(
                 Ok(SimOutput::Get(ticket)) => {
                     let should_poll = ticket_is_event_loop_active(&ticket);
                     let ticket_id = ticket.id.clone();
-                    pane_mode.set(SimPaneMode::Ticket(Box::new(ticket)));
+                    let _ = pane_mode.try_set(SimPaneMode::Ticket(Box::new(ticket)));
                     if should_poll {
-                        poll_execution(root, ticket_id, 0);
+                        poll_execution(root, ticket_id, 6);
                     }
                 }
                 Ok(_) => {
-                    pane_mode.set(SimPaneMode::TicketError(
+                    let _ = pane_mode.try_set(SimPaneMode::TicketError(
                         "unexpected SIM response".to_owned(),
                     ));
                 }
-                Err(message) => pane_mode.set(SimPaneMode::TicketError(message)),
+                Err(message) => {
+                    let _ = pane_mode.try_set(SimPaneMode::TicketError(message));
+                }
             }
         });
     };
@@ -326,6 +365,7 @@ pub fn SimView(
         if target.is_empty() {
             return;
         }
+        exec_poll_gen.update(|g| *g += 1);
         pane_mode.set(SimPaneMode::Empty);
         if target == sim_root.get_untracked() {
             load_list(target);
@@ -337,12 +377,14 @@ pub fn SimView(
     let on_use_browsed = move |_| {
         let dir = browsed_dir.get_untracked();
         if !dir.is_empty() && dir != sim_root.get_untracked() {
+            exec_poll_gen.update(|g| *g += 1);
             pane_mode.set(SimPaneMode::Empty);
             sim_root.set(dir);
         }
     };
 
     let on_start_new_ticket = move |_| {
+        exec_poll_gen.update(|g| *g += 1);
         new_form_error.set(None);
         pane_mode.set(SimPaneMode::NewTicket);
     };
@@ -427,26 +469,30 @@ pub fn SimView(
             }))
             .await;
 
-            new_submitting.set(false);
+            let _ = new_submitting.try_set(false);
 
             match result {
                 Ok(SimOutput::Open(ticket)) => {
-                    new_subject.set(String::new());
-                    new_rationale.set(String::new());
-                    new_tool_name.set(String::new());
-                    new_tool_values.set(BTreeMap::new());
-                    new_predicted_outcome.set(String::new());
-                    new_custom_parents.set(String::new());
+                    let _ = new_subject.try_set(String::new());
+                    let _ = new_rationale.try_set(String::new());
+                    let _ = new_tool_name.try_set(String::new());
+                    let _ = new_tool_values.try_set(BTreeMap::new());
+                    let _ = new_predicted_outcome.try_set(String::new());
+                    let _ = new_custom_parents.try_set(String::new());
                     let should_poll = ticket_is_event_loop_active(&ticket);
                     let ticket_id = ticket.id.clone();
-                    pane_mode.set(SimPaneMode::Ticket(Box::new(ticket)));
+                    let _ = pane_mode.try_set(SimPaneMode::Ticket(Box::new(ticket)));
                     load_list(root.clone());
                     if should_poll {
-                        poll_execution(root, ticket_id, 2);
+                        poll_execution(root, ticket_id, 6);
                     }
                 }
-                Ok(_) => new_form_error.set(Some("unexpected SIM response".to_owned())),
-                Err(message) => new_form_error.set(Some(message)),
+                Ok(_) => {
+                    let _ = new_form_error.try_set(Some("unexpected SIM response".to_owned()));
+                }
+                Err(message) => {
+                    let _ = new_form_error.try_set(Some(message));
+                }
             }
         });
     };
@@ -733,7 +779,10 @@ pub fn SimView(
                                     <button
                                         type="button"
                                         class="nav-btn pager-btn"
-                                        on:click=move |_| pane_mode.set(SimPaneMode::Empty)
+                                        on:click=move |_| {
+                                            exec_poll_gen.update(|g| *g += 1);
+                                            pane_mode.set(SimPaneMode::Empty);
+                                        }
                                     >
                                         "Cancel"
                                     </button>
@@ -1117,12 +1166,17 @@ pub fn SimView(
                                 return;
                             }
                             let root = sim_root.get_untracked();
+                            let req_id = ticket_req_id.get_untracked() + 1;
+                            ticket_req_id.set(req_id);
                             fields.error.set(None);
                             fields.submitting.set(true);
 
                             spawn_local(async move {
                                 let result = api::invoke_sim(action).await;
-                                fields.submitting.set(false);
+                                let _ = fields.submitting.try_set(false);
+                                if ticket_req_id.try_get_untracked() != Some(req_id) {
+                                    return;
+                                }
 
                                 match result {
                                     Ok(
@@ -1132,20 +1186,25 @@ pub fn SimView(
                                         | SimOutput::MarkReverted(updated),
                                     ) => {
                                         fields.reset();
-                                        exec_poll_gen.update(|g| *g += 1);
-                                        exec_status.set(SimExecutionStatus::Idle);
+                                        let _ = exec_poll_gen.try_update(|g| *g += 1);
+                                        let _ = exec_status.try_set(SimExecutionStatus::Idle);
                                         let should_poll = ticket_is_event_loop_active(&updated);
                                         let updated_id = updated.id.clone();
-                                        pane_mode.set(SimPaneMode::Ticket(Box::new(updated)));
+                                        let _ = pane_mode
+                                            .try_set(SimPaneMode::Ticket(Box::new(updated)));
                                         load_list(root.clone());
                                         if should_poll {
-                                            poll_execution(root, updated_id, 2);
+                                            poll_execution(root, updated_id, 6);
                                         }
                                     }
-                                    Ok(_) => fields
-                                        .error
-                                        .set(Some("unexpected SIM response".to_owned())),
-                                    Err(message) => fields.error.set(Some(message)),
+                                    Ok(_) => {
+                                        let _ = fields
+                                            .error
+                                            .try_set(Some("unexpected SIM response".to_owned()));
+                                    }
+                                    Err(message) => {
+                                        let _ = fields.error.try_set(Some(message));
+                                    }
                                 }
                             });
                         };
