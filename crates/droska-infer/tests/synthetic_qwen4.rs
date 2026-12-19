@@ -401,6 +401,90 @@ fn synthetic_qwen4_generate_and_utf8_streaming() {
 }
 
 #[test]
+fn synthetic_qwen4_lora_sft_grpo_and_checkpoint() {
+    use droska_infer::lora::{
+        LoraConfig, LoraOptimizer, Qwen4LoraAdapter, grpo_step_lora, sft_step_lora,
+    };
+
+    let dir = make_temp_dir("lora");
+    build_synthetic_checkpoint(&dir);
+
+    let model = Qwen4Model::load(&dir).unwrap();
+
+    // 1. SFT loss decreases monotonically on masked sequence
+    let mut adapter = Qwen4LoraAdapter::new(
+        &model,
+        LoraConfig {
+            rank: 4,
+            alpha: 8.0,
+            seed: 7,
+        },
+    );
+    let mut opt = LoraOptimizer::new(&adapter);
+    let inputs = [1u32, 2, 3, 4];
+    let targets = [u32::MAX, u32::MAX, 5, 6]; // mask prompt tokens
+
+    let (loss0, _) = sft_step_lora(&model, &mut adapter, &mut opt, &inputs, &targets, u32::MAX, 0.05, 1.0);
+    let mut last_loss = loss0;
+    for _ in 0..15 {
+        let (l, _) = sft_step_lora(&model, &mut adapter, &mut opt, &inputs, &targets, u32::MAX, 0.05, 1.0);
+        last_loss = l;
+    }
+    assert!(
+        last_loss < loss0 * 0.5,
+        "expected SFT loss to drop: loss0={loss0} last_loss={last_loss}"
+    );
+
+    // 2. Checkpoint save/load roundtrip
+    let ckpt_path = dir.join("lora_ckpt.json");
+    adapter.save_to_file(&ckpt_path).unwrap();
+    let reloaded = Qwen4LoraAdapter::load_from_file(&ckpt_path).unwrap();
+    assert_eq!(reloaded.lm_head.a, adapter.lm_head.a);
+    assert_eq!(reloaded.lm_head.b, adapter.lm_head.b);
+
+    // 3. GRPO positive-advantage step increases trajectory log-probability
+    let mut rl_adapter = Qwen4LoraAdapter::new(&model, LoraConfig::default());
+    let mut rl_opt = LoraOptimizer::new(&rl_adapter);
+    let prompt = [1u32, 2, 3];
+    let gen_ids = [4u32, 5, 6];
+    let old_lps = [-2.0_f32; 3];
+    let (_, _, lp_before) = grpo_step_lora(
+        &model,
+        &mut rl_adapter,
+        &mut rl_opt,
+        &prompt,
+        &gen_ids,
+        &old_lps,
+        &old_lps,
+        1.0,
+        0.2,
+        0.01,
+        0.05,
+        1.0,
+    );
+    let (_, _, lp_after) = grpo_step_lora(
+        &model,
+        &mut rl_adapter,
+        &mut rl_opt,
+        &prompt,
+        &gen_ids,
+        &old_lps,
+        &old_lps,
+        1.0,
+        0.2,
+        0.01,
+        0.05,
+        1.0,
+    );
+    assert!(
+        lp_after > lp_before,
+        "expected positive-advantage GRPO step to increase logprob: before={lp_before} after={lp_after}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 #[ignore]
 fn real_qwen4_forward_matches_pytorch_reference() {
     let snap = resolve_hf_snapshot(DEFAULT_MODEL_REPO).unwrap();
