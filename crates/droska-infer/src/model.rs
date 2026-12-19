@@ -1,3 +1,5 @@
+use std::fs::{self, File};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
 use rayon::prelude::*;
@@ -206,6 +208,91 @@ pub struct DecodeCache {
     scratch: Scratch,
 }
 
+const KV_CACHE_MAGIC: &[u8; 8] = b"DRSKKV01";
+const KV_CACHE_VERSION: u32 = 1;
+
+fn write_u32(w: &mut impl Write, v: u32) -> Result<(), InferError> {
+    w.write_all(&v.to_le_bytes())?;
+    Ok(())
+}
+
+fn write_u64(w: &mut impl Write, v: u64) -> Result<(), InferError> {
+    w.write_all(&v.to_le_bytes())?;
+    Ok(())
+}
+
+fn write_u16_slice(w: &mut impl Write, s: &[u16]) -> Result<(), InferError> {
+    write_u64(w, s.len() as u64)?;
+    for &v in s {
+        w.write_all(&v.to_le_bytes())?;
+    }
+    Ok(())
+}
+
+fn write_u32_slice(w: &mut impl Write, s: &[u32]) -> Result<(), InferError> {
+    write_u64(w, s.len() as u64)?;
+    for &v in s {
+        w.write_all(&v.to_le_bytes())?;
+    }
+    Ok(())
+}
+
+fn write_f32_slice(w: &mut impl Write, s: &[f32]) -> Result<(), InferError> {
+    write_u64(w, s.len() as u64)?;
+    for &v in s {
+        w.write_all(&v.to_le_bytes())?;
+    }
+    Ok(())
+}
+
+fn read_u32(r: &mut impl Read) -> Result<u32, InferError> {
+    let mut buf = [0u8; 4];
+    r.read_exact(&mut buf)?;
+    Ok(u32::from_le_bytes(buf))
+}
+
+fn read_u64(r: &mut impl Read) -> Result<u64, InferError> {
+    let mut buf = [0u8; 8];
+    r.read_exact(&mut buf)?;
+    Ok(u64::from_le_bytes(buf))
+}
+
+fn read_u16_vec(r: &mut impl Read) -> Result<Vec<u16>, InferError> {
+    let len = read_u64(r)? as usize;
+    let mut raw = vec![0u8; len * 2];
+    r.read_exact(&mut raw)?;
+    Ok(raw
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
+        .collect())
+}
+
+fn read_u32_vec(r: &mut impl Read) -> Result<Vec<u32>, InferError> {
+    let len = read_u64(r)? as usize;
+    let mut raw = vec![0u8; len * 4];
+    r.read_exact(&mut raw)?;
+    Ok(raw
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
+        .collect())
+}
+
+fn read_f32_vec(r: &mut impl Read) -> Result<Vec<f32>, InferError> {
+    let len = read_u64(r)? as usize;
+    let mut raw = vec![0u8; len * 4];
+    r.read_exact(&mut raw)?;
+    Ok(raw
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
+        .collect())
+}
+
 impl DecodeCache {
     pub fn seq_len(&self) -> usize {
         self.pos
@@ -213,6 +300,66 @@ impl DecodeCache {
 
     pub fn fed_tokens(&self) -> &[u32] {
         &self.fed_tokens
+    }
+
+    /// Persist full KV, GDN recurrent/conv, PLE, and `fed_tokens` state to a binary file on disk.
+    pub fn save_to_file(&self, path: &Path) -> Result<(), InferError> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let file = File::create(path)?;
+        let mut w = BufWriter::new(file);
+        w.write_all(KV_CACHE_MAGIC)?;
+        write_u32(&mut w, KV_CACHE_VERSION)?;
+        write_u64(&mut w, self.pos as u64)?;
+        write_u32_slice(&mut w, &self.fed_tokens)?;
+
+        write_u64(&mut w, self.ple_states.len() as u64)?;
+        for ple_opt in &self.ple_states {
+            match ple_opt {
+                None => w.write_all(&[0u8])?,
+                Some(ple) => {
+                    w.write_all(&[1u8])?;
+                    write_u64(&mut w, ple.hist_len as u64)?;
+                    write_u32_slice(&mut w, &ple.hist)?;
+                    write_f32_slice(&mut w, &ple.conv_state)?;
+                }
+            }
+        }
+
+        write_u64(&mut w, self.attn_states.len() as u64)?;
+        for attn in &self.attn_states {
+            match attn {
+                AttnState::Linear {
+                    conv_state,
+                    recurrent_state,
+                } => {
+                    w.write_all(&[0u8])?;
+                    write_f32_slice(&mut w, conv_state)?;
+                    write_f32_slice(&mut w, recurrent_state)?;
+                }
+                AttnState::Full {
+                    k_cache,
+                    v_cache,
+                    compressed_k,
+                    tail_k,
+                    tail_len,
+                    tail_start_pos,
+                } => {
+                    w.write_all(&[1u8])?;
+                    write_u16_slice(&mut w, k_cache)?;
+                    write_u16_slice(&mut w, v_cache)?;
+                    write_f32_slice(&mut w, compressed_k)?;
+                    write_f32_slice(&mut w, tail_k)?;
+                    write_u64(&mut w, *tail_len as u64)?;
+                    write_u64(&mut w, *tail_start_pos as u64)?;
+                }
+            }
+        }
+        w.flush()?;
+        Ok(())
     }
 
     /// Reset all sequence state while keeping allocated buffers for reuse.
@@ -595,6 +742,105 @@ impl Qwen4Model {
                 moe_exp_out_buf: vec![0.0; cfg.num_experts_per_tok * cfg.hidden_size],
             },
         }
+    }
+
+    /// Load a previously saved [`DecodeCache`] from disk and validate it against this model's layout.
+    pub fn load_cache_from_file(&self, path: &Path) -> Result<DecodeCache, InferError> {
+        let file = File::open(path)?;
+        let mut r = BufReader::new(file);
+
+        let mut magic = [0u8; 8];
+        r.read_exact(&mut magic)?;
+        if &magic != KV_CACHE_MAGIC {
+            return Err(InferError::InvalidConfig(format!(
+                "invalid KV cache magic in {}",
+                path.display()
+            )));
+        }
+        let version = read_u32(&mut r)?;
+        if version != KV_CACHE_VERSION {
+            return Err(InferError::InvalidConfig(format!(
+                "unsupported KV cache version {version}"
+            )));
+        }
+
+        let mut cache = self.new_cache();
+        cache.pos = read_u64(&mut r)? as usize;
+        cache.fed_tokens = read_u32_vec(&mut r)?;
+
+        let ple_count = read_u64(&mut r)? as usize;
+        if ple_count != cache.ple_states.len() {
+            return Err(InferError::ShapeMismatch(format!(
+                "KV cache PLE layer count {ple_count} != model {}",
+                cache.ple_states.len()
+            )));
+        }
+        for ple_slot in &mut cache.ple_states {
+            let mut tag = [0u8; 1];
+            r.read_exact(&mut tag)?;
+            match (tag[0], ple_slot) {
+                (0, None) => {}
+                (1, Some(ple)) => {
+                    ple.hist_len = read_u64(&mut r)? as usize;
+                    ple.hist = read_u32_vec(&mut r)?;
+                    ple.conv_state = read_f32_vec(&mut r)?;
+                }
+                _ => {
+                    return Err(InferError::ShapeMismatch(
+                        "KV cache PLE presence mismatch with model".into(),
+                    ));
+                }
+            }
+        }
+
+        let attn_count = read_u64(&mut r)? as usize;
+        if attn_count != cache.attn_states.len() {
+            return Err(InferError::ShapeMismatch(format!(
+                "KV cache attention layer count {attn_count} != model {}",
+                cache.attn_states.len()
+            )));
+        }
+        for attn_slot in &mut cache.attn_states {
+            let mut tag = [0u8; 1];
+            r.read_exact(&mut tag)?;
+            match (tag[0], attn_slot) {
+                (
+                    0,
+                    AttnState::Linear {
+                        conv_state,
+                        recurrent_state,
+                    },
+                ) => {
+                    *conv_state = read_f32_vec(&mut r)?;
+                    *recurrent_state = read_f32_vec(&mut r)?;
+                }
+                (
+                    1,
+                    AttnState::Full {
+                        k_cache,
+                        v_cache,
+                        compressed_k,
+                        tail_k,
+                        tail_len,
+                        tail_start_pos,
+                    },
+                ) => {
+                    *k_cache = read_u16_vec(&mut r)?;
+                    *v_cache = read_u16_vec(&mut r)?;
+                    *compressed_k = read_f32_vec(&mut r)?;
+                    *tail_k = read_f32_vec(&mut r)?;
+                    *tail_len = read_u64(&mut r)? as usize;
+                    *tail_start_pos = read_u64(&mut r)? as usize;
+                }
+                _ => {
+                    return Err(InferError::ShapeMismatch(
+                        "KV cache attention layer type mismatch with model".into(),
+                    ));
+                }
+            }
+        }
+
+        Ok(cache)
     }
 
     /// Run a single-token decode step returning the final unprojected hidden state `[hidden_size]`.

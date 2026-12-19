@@ -481,6 +481,21 @@ fn synthetic_qwen4_lora_sft_grpo_and_checkpoint() {
         "expected positive-advantage GRPO step to increase logprob: before={lp_before} after={lp_after}"
     );
 
+    // 4. DecodeCache save/load to disk produces bit-identical continuation logits
+    let mut cache_orig = model.new_cache();
+    for &t in &[1u32, 2, 3, 4, 5, 6] {
+        let _ = model.forward_hidden(&mut cache_orig, t);
+    }
+    let kv_path = dir.join("kv_snapshot.bin");
+    cache_orig.save_to_file(&kv_path).unwrap();
+    let mut cache_reloaded = model.load_cache_from_file(&kv_path).unwrap();
+    assert_eq!(cache_reloaded.seq_len(), cache_orig.seq_len());
+    assert_eq!(cache_reloaded.fed_tokens(), cache_orig.fed_tokens());
+
+    let logits_orig = model.forward_logits(&mut cache_orig, 7);
+    let logits_reloaded = model.forward_logits(&mut cache_reloaded, 7);
+    assert_eq!(logits_orig, logits_reloaded);
+
     let _ = fs::remove_dir_all(&dir);
 }
 
