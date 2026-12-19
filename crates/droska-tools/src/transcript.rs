@@ -1,5 +1,7 @@
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use droska_protocol::{
     ConversationTranscript, GetTranscriptArgs, GetTranscriptOutput, Role, SearchTranscriptsArgs,
@@ -55,22 +57,36 @@ pub fn record_transcript(
 ) -> Result<TranscriptRecordOutput, ToolError> {
     validate_transcript_id(&transcript.id)?;
     let repo_root = sim_git::resolve_git_root(root)?;
+    let _lock = crate::repo_lock::lock_repo(&repo_root)?;
     let dir = repo_root.join(TRANSCRIPTS_REL_DIR);
     fs::create_dir_all(&dir).map_err(|err| map_io_error(err, &dir))?;
 
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let rel_path = format!("{TRANSCRIPTS_REL_DIR}/{}.json", transcript.id);
     let file_path = repo_root.join(&rel_path);
-    let tmp_path = dir.join(format!(".{}.tmp.{}", transcript.id, std::process::id()));
+    let tmp_path = dir.join(format!(".{}.tmp.{}.{seq}", transcript.id, std::process::id()));
 
     let json = serde_json::to_string_pretty(transcript).map_err(|err| ToolError {
         code: ToolErrorCode::IoError,
         message: format!("failed to serialize transcript {}: {err}", transcript.id),
     })?;
-    fs::write(&tmp_path, format!("{json}\n")).map_err(|err| map_io_error(err, &tmp_path))?;
-    fs::rename(&tmp_path, &file_path).map_err(|err| {
+    let write_res = (|| -> std::io::Result<()> {
+        let mut tmp_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        tmp_file.write_all(json.as_bytes())?;
+        tmp_file.write_all(b"\n")?;
+        tmp_file.sync_all()?;
+        drop(tmp_file);
+        fs::rename(&tmp_path, &file_path)?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp_path);
-        map_io_error(err, &file_path)
-    })?;
+        return Err(map_io_error(err, &file_path));
+    }
 
     let commit_sha = sim_git::commit_transcript(
         &repo_root,

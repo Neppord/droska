@@ -385,6 +385,7 @@ impl SimEventLoop {
                         .map_err(|e| e.to_string())
                 }
                 SimWorkPhase::ExecutingTool => {
+                    let _lock = droska_tools::repo_lock::try_lock_repo_if_git(&repo_root);
                     execute_sim_tool_call(&self.registry, &repo_root, &ticket)
                         .map(|_| ())
                         .map_err(|e| e.to_string())

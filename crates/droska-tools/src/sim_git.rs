@@ -117,6 +117,7 @@ pub fn worktree_status(repo_root: &Path) -> Result<String, ToolError> {
 
 /// Discard all uncommitted tracked changes and untracked non-ignored files in `repo_root`.
 pub fn reset_worktree(repo_root: &Path) -> Result<(), ToolError> {
+    let _lock = crate::repo_lock::lock_repo(repo_root)?;
     run_git(repo_root, &["reset", "--hard", "HEAD"], false)?;
     run_git(repo_root, &["clean", "-fd"], false)?;
     Ok(())
@@ -349,6 +350,7 @@ pub fn commit_fixup(
 }
 
 pub fn commit_action(repo_root: &Path, ticket_id: &str) -> Result<ActionCommitInfo, ToolError> {
+    let _lock = crate::repo_lock::lock_repo(repo_root)?;
     let open_commit = find_open_commit(repo_root, ticket_id)?;
     let protected_dirty = run_git(
         repo_root,

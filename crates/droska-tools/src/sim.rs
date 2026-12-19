@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use droska_protocol::{
     Actor, Role, SimAction, SimGetArgs, SimKeepArgs, SimListArgs, SimListOutput,
@@ -177,6 +178,7 @@ pub fn sim_open(actor: Actor, args: &SimOpenArgs) -> Result<SimTicket, ToolError
 
     let requested_root = resolve_repo_root(&args.root)?;
     let repo_root = sim_git::resolve_git_root(&requested_root)?;
+    let _lock = crate::repo_lock::lock_repo(&repo_root)?;
     sim_git::require_clean_worktree(&repo_root, "opening a SIM ticket")?;
 
     let sim_dir = repo_root.join(SIM_DIR_NAME);
@@ -363,12 +365,13 @@ pub(crate) fn write_rendered_atomic(
     file_path: &Path,
     rendered: &str,
 ) -> Result<(), ToolError> {
-    let tmp_path = sim_dir.join(format!(".{id}.tmp.{}", std::process::id()));
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = sim_dir.join(format!(".{id}.tmp.{}.{seq}", std::process::id()));
     let write_res = (|| -> std::io::Result<()> {
         let mut tmp_file = OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .open(&tmp_path)?;
         tmp_file.write_all(rendered.as_bytes())?;
         tmp_file.sync_all()?;
@@ -396,6 +399,9 @@ fn write_ticket_atomic(sim_dir: &Path, ticket: &StoredTicket) -> Result<(), Tool
 
 pub fn sim_mark_executed(actor: Actor, args: &SimMarkExecutedArgs) -> Result<SimTicket, ToolError> {
     let summary = require_non_blank("execution_summary", &args.execution_summary)?;
+    let requested_root = resolve_repo_root(&args.root)?;
+    let repo_root = sim_git::resolve_git_root(&requested_root)?;
+    let _lock = crate::repo_lock::lock_repo(&repo_root)?;
     let mut loaded = load_ticket_for_transition(&args.root, &args.id)?;
     expect_status(&loaded.ticket, SimStatus::Open, "sim_mark_executed")?;
 
@@ -425,6 +431,9 @@ pub fn sim_mark_executed(actor: Actor, args: &SimMarkExecutedArgs) -> Result<Sim
 
 pub fn sim_keep(actor: Actor, args: &SimKeepArgs) -> Result<SimTicket, ToolError> {
     let observed_outcome = require_non_blank("observed_outcome", &args.observed_outcome)?;
+    let requested_root = resolve_repo_root(&args.root)?;
+    let repo_root = sim_git::resolve_git_root(&requested_root)?;
+    let _lock = crate::repo_lock::lock_repo(&repo_root)?;
     let mut loaded = load_ticket_for_transition(&args.root, &args.id)?;
     expect_status(
         &loaded.ticket,
@@ -454,6 +463,9 @@ pub fn sim_request_revert(
 ) -> Result<SimTicket, ToolError> {
     let observed_outcome = require_non_blank("observed_outcome", &args.observed_outcome)?;
     let failure_hypothesis = require_non_blank("failure_hypothesis", &args.failure_hypothesis)?;
+    let requested_root = resolve_repo_root(&args.root)?;
+    let repo_root = sim_git::resolve_git_root(&requested_root)?;
+    let _lock = crate::repo_lock::lock_repo(&repo_root)?;
     let mut loaded = load_ticket_for_transition(&args.root, &args.id)?;
     expect_status(
         &loaded.ticket,
@@ -486,6 +498,9 @@ pub fn sim_request_revert(
 
 pub fn sim_mark_reverted(actor: Actor, args: &SimMarkRevertedArgs) -> Result<SimTicket, ToolError> {
     let revert_summary = require_non_blank("revert_summary", &args.revert_summary)?;
+    let requested_root = resolve_repo_root(&args.root)?;
+    let repo_root = sim_git::resolve_git_root(&requested_root)?;
+    let _lock = crate::repo_lock::lock_repo(&repo_root)?;
     let mut loaded = load_ticket_for_transition(&args.root, &args.id)?;
     expect_status(
         &loaded.ticket,

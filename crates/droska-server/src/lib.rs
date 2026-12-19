@@ -254,6 +254,16 @@ async fn invoke_tool(
     let registry = Arc::clone(&state.registry);
     let initial_dir = state.initial_dir.clone();
     let outcome = tokio::task::spawn_blocking(move || {
+        let is_write = registry
+            .descriptors()
+            .into_iter()
+            .find(|d| d.name == tool)
+            .is_some_and(|d| d.is_write());
+        let _lock = if is_write {
+            droska_tools::repo_lock::try_lock_repo_if_git(&initial_dir)
+        } else {
+            None
+        };
         registry.invoke_json_in(role, &tool, args, Some(&initial_dir))
     })
     .await

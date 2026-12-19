@@ -145,6 +145,7 @@ pub fn sync_active_experiment(repo_root: &Path) -> Result<Option<MikadoSyncOutco
     if !mikado_dir.exists() {
         return Ok(None);
     }
+    let _lock = crate::repo_lock::lock_repo(repo_root)?;
 
     let mut nodes = load_all_nodes(&mikado_dir)?;
     let Some(exp_idx) = nodes
@@ -253,6 +254,7 @@ fn create_goal(args: &MikadoCreateGoalArgs) -> Result<MikadoGoalGraph, ToolError
 
     let requested_root = resolve_repo_root(&args.root)?;
     let repo_root = sim_git::resolve_git_root(&requested_root)?;
+    let _lock = crate::repo_lock::lock_repo(&repo_root)?;
     sim_git::require_clean_worktree(&repo_root, "creating a Mikado goal")?;
 
     let mikado_dir = repo_root.join(MIKADO_DIR_NAME);
@@ -327,6 +329,7 @@ fn start_experiment(
 
     let requested_root = resolve_repo_root(&args.root)?;
     let repo_root = sim_git::resolve_git_root(&requested_root)?;
+    let _lock = crate::repo_lock::lock_repo(&repo_root)?;
     sim_git::require_clean_worktree(&repo_root, "starting a Mikado experiment")?;
 
     let mikado_dir = repo_root.join(MIKADO_DIR_NAME);
@@ -443,6 +446,7 @@ fn add_prerequisites(args: &MikadoAddPrerequisitesArgs) -> Result<MikadoGoalGrap
 
     let requested_root = resolve_repo_root(&args.root)?;
     let repo_root = sim_git::resolve_git_root(&requested_root)?;
+    let _lock = crate::repo_lock::lock_repo(&repo_root)?;
     sim_git::require_clean_worktree(&repo_root, "adding Mikado prerequisites")?;
 
     let mikado_dir = repo_root.join(MIKADO_DIR_NAME);
@@ -570,6 +574,7 @@ fn select_node(args: &MikadoSelectNodeArgs) -> Result<MikadoGoalGraph, ToolError
 
     let requested_root = resolve_repo_root(&args.root)?;
     let repo_root = sim_git::resolve_git_root(&requested_root)?;
+    let _lock = crate::repo_lock::lock_repo(&repo_root)?;
     sim_git::require_clean_worktree(&repo_root, "selecting a Mikado leaf node")?;
 
     let mikado_dir = repo_root.join(MIKADO_DIR_NAME);

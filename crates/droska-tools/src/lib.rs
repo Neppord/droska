@@ -8,6 +8,7 @@ mod list_dir;
 pub mod mikado;
 mod read_file;
 mod registry;
+pub mod repo_lock;
 pub mod rollout;
 pub mod rust_lsp;
 pub mod sim;
