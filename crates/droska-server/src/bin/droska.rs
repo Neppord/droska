@@ -718,6 +718,29 @@ async fn main() {
     }
 }
 
+#[allow(dead_code)]
+fn format_mikado_goal_list(goals: &[droska_protocol::MikadoGoalSummary]) -> String {
+    if goals.is_empty() {
+        return "No Mikado goals found.".to_owned();
+    }
+
+    goals
+        .iter()
+        .map(|goal| {
+            let marker = if matches!(goal.loop_state, MikadoLoopState::Completed { .. }) {
+                "[x]"
+            } else {
+                "[ ]"
+            };
+            format!(
+                "{marker} {} ({}/{}) {}",
+                goal.goal_id, goal.done_nodes, goal.total_nodes, goal.description
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -727,6 +750,42 @@ mod tests {
     use super::*;
 
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn format_mikado_goal_list_handles_empty_fulfilled_and_open_goals() {
+        assert_eq!(format_mikado_goal_list(&[]), "No Mikado goals found.");
+
+        let goals = vec![
+            droska_protocol::MikadoGoalSummary {
+                goal_id: "goal-1".to_owned(),
+                description: "Ship list command".to_owned(),
+                loop_state: MikadoLoopState::Completed {
+                    goal_id: "goal-1".to_owned(),
+                },
+                total_nodes: 3,
+                done_nodes: 3,
+                created_at: "2026-01-01T00:00:00Z".to_owned(),
+                updated_at: "2026-01-01T01:00:00Z".to_owned(),
+            },
+            droska_protocol::MikadoGoalSummary {
+                goal_id: "goal-2".to_owned(),
+                description: "Add log filtering".to_owned(),
+                loop_state: MikadoLoopState::Planning {
+                    goal_id: "goal-2".to_owned(),
+                    node_id: "node-2".to_owned(),
+                },
+                total_nodes: 4,
+                done_nodes: 1,
+                created_at: "2026-01-02T00:00:00Z".to_owned(),
+                updated_at: "2026-01-02T01:00:00Z".to_owned(),
+            },
+        ];
+
+        assert_eq!(
+            format_mikado_goal_list(&goals),
+            "[x] goal-1 (3/3) Ship list command\n[ ] goal-2 (1/4) Add log filtering"
+        );
+    }
 
     fn parse_vec(args: &[&str]) -> Result<DroskaCommand, String> {
         parse_args(args.iter().map(|s| (*s).to_owned()))
