@@ -1,5 +1,6 @@
 pub mod error;
 pub mod openai;
+pub mod pi_backend;
 pub mod requester;
 pub mod review;
 pub mod shared_model;
