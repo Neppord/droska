@@ -1,6 +1,7 @@
 pub mod config;
 pub mod error;
 pub mod generate;
+pub mod hebbian;
 pub mod lora;
 pub mod model;
 pub mod ops;

@@ -6,6 +6,7 @@ use rayon::prelude::*;
 
 use crate::config::{GenerationConfig, LayerType, Qwen4Config};
 use crate::error::InferError;
+use crate::hebbian::HebbianDownAdapter;
 use crate::ops::{
     apply_partial_rope_in_place, axpy_f16_f32, compute_rope_cos_sin, compute_rope_inv_freq,
     decode_bf16_slice, dot_bf16_f32, dot_f16_f32, f32_to_f16, l2norm_in_place, matvec_bf16,
@@ -852,7 +853,19 @@ impl Qwen4Model {
 
     /// Run a single-token decode step, writing the final hidden state into `out_hidden` (`[hidden_size]`).
     pub fn forward_hidden_into(&self, cache: &mut DecodeCache, token_id: u32, out_hidden: &mut [f32]) {
-        self.forward_hidden_traced_into(cache, token_id, out_hidden, |_, _| {});
+        self.forward_hidden_traced_into(cache, token_id, out_hidden, None, |_, _| {});
+    }
+
+    /// Run a single-token decode step applying and recording a [`HebbianDownAdapter`].
+    pub fn forward_hidden_with_hebbian(
+        &self,
+        cache: &mut DecodeCache,
+        token_id: u32,
+        hebbian: &mut HebbianDownAdapter,
+    ) -> Vec<f32> {
+        let mut out = vec![0.0_f32; self.config.hidden_size];
+        self.forward_hidden_traced_into(cache, token_id, &mut out, Some(hebbian), |_, _| {});
+        out
     }
 
     /// Run a single-token decode step invoking `on_layer(layer_idx, h_hyper)` after each layer.
@@ -863,7 +876,7 @@ impl Qwen4Model {
         on_layer: impl FnMut(usize, &[f32]),
     ) -> Vec<f32> {
         let mut out = vec![0.0_f32; self.config.hidden_size];
-        self.forward_hidden_traced_into(cache, token_id, &mut out, on_layer);
+        self.forward_hidden_traced_into(cache, token_id, &mut out, None, on_layer);
         out
     }
 
@@ -872,6 +885,7 @@ impl Qwen4Model {
         cache: &mut DecodeCache,
         token_id: u32,
         out_hidden: &mut [f32],
+        mut hebbian: Option<&mut HebbianDownAdapter>,
         mut on_layer: impl FnMut(usize, &[f32]),
     ) {
         let cfg = &self.config;
@@ -928,7 +942,7 @@ impl Qwen4Model {
                 Some(&mut s.hc_inject_buf),
             );
 
-            step_moe(cfg, &layer.mlp, s);
+            step_moe(cfg, l_idx, &layer.mlp, s, hebbian.as_deref_mut());
 
             hc_inject(&s.h_buf, &s.sub_out_buf, &s.hc_inject_buf, &mut s.h_next_buf, cfg);
             std::mem::swap(&mut s.h_buf, &mut s.h_next_buf);
@@ -957,6 +971,26 @@ impl Qwen4Model {
         matvec_bf16(&self.lm_head, hidden, out_logits);
     }
 
+    /// Project a vocabulary-space signal `[vocab_size]` through `lm_head^T` into `out_hidden` (`[hidden_size]`).
+    pub fn lm_head_transpose_into(&self, vocab_vec: &[f32], out_hidden: &mut [f32]) {
+        let h = self.config.hidden_size;
+        debug_assert_eq!(vocab_vec.len(), self.config.vocab_size);
+        debug_assert_eq!(out_hidden.len(), h);
+
+        out_hidden.fill(0.0);
+        let mut row_f32 = vec![0.0_f32; h];
+        for (v, &coeff) in vocab_vec.iter().enumerate() {
+            if coeff.abs() < 1e-8 {
+                continue;
+            }
+            let row_bytes = self.lm_head.row_bytes(v, h);
+            decode_bf16_slice(row_bytes, &mut row_f32);
+            for (dst, &w) in out_hidden.iter_mut().zip(row_f32.iter()) {
+                *dst += coeff * w;
+            }
+        }
+    }
+
     /// Project a hidden state `[hidden_size]` through `lm_head` to vocabulary logits `[vocab_size]`.
     pub fn logits(&self, hidden: &[f32]) -> Vec<f32> {
         let mut logits = vec![0.0_f32; self.config.vocab_size];
@@ -982,6 +1016,17 @@ impl Qwen4Model {
         let mut logits = vec![0.0_f32; self.config.vocab_size];
         self.forward_logits_into(cache, token_id, &mut logits);
         logits
+    }
+
+    /// Run a single-token forward pass with a [`HebbianDownAdapter`] and return vocabulary logits.
+    pub fn forward_logits_with_hebbian(
+        &self,
+        cache: &mut DecodeCache,
+        token_id: u32,
+        hebbian: &mut HebbianDownAdapter,
+    ) -> Vec<f32> {
+        let hid = self.forward_hidden_with_hebbian(cache, token_id, hebbian);
+        self.logits(&hid)
     }
 }
 
@@ -1456,7 +1501,13 @@ fn step_qsa(
     matvec_bf16(&qsa.o_proj, &s.qsa_attn_out_buf, &mut s.sub_out_buf);
 }
 
-fn step_moe(cfg: &Qwen4Config, moe: &MoeWeights, s: &mut Scratch) {
+fn step_moe(
+    cfg: &Qwen4Config,
+    layer_idx: usize,
+    moe: &MoeWeights,
+    s: &mut Scratch,
+    hebbian: Option<&mut HebbianDownAdapter>,
+) {
     let x = &s.mixed_buf;
     let h = cfg.hidden_size;
     let i_sh = cfg.shared_expert_intermediate_size;
@@ -1505,6 +1556,9 @@ fn step_moe(cfg: &Qwen4Config, moe: &MoeWeights, s: &mut Scratch) {
         s.moe_sh_gate_buf[i] = silu(s.moe_sh_gate_buf[i]) * s.moe_sh_up_buf[i];
     }
     matvec_bf16(&moe.shared_down, &s.moe_sh_gate_buf, &mut s.moe_sh_out_buf);
+    if let Some(adapter) = hebbian {
+        adapter.apply_and_record(layer_idx, &s.moe_sh_gate_buf, &mut s.moe_sh_out_buf);
+    }
     let sh_scale = sigmoid(dot_bf16_f32(moe.shared_expert_gate.bytes(), x));
     for d in 0..h {
         s.sub_out_buf[d] = s.moe_sh_out_buf[d] * sh_scale;

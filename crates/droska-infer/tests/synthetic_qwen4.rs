@@ -3,6 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use droska_infer::generate::{ChatSession, SamplingConfig, generate};
+use droska_infer::hebbian::{HebbianConfig, HebbianDownAdapter};
 use droska_infer::model::Qwen4Model;
 use droska_infer::ops::f32_to_bf16;
 use droska_infer::tokenizer::Qwen4Tokenizer;
@@ -495,6 +496,82 @@ fn synthetic_qwen4_lora_sft_grpo_and_checkpoint() {
     let logits_orig = model.forward_logits(&mut cache_orig, 7);
     let logits_reloaded = model.forward_logits(&mut cache_reloaded, 7);
     assert_eq!(logits_orig, logits_reloaded);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn synthetic_qwen4_hebbian_down_proj_online_learning() {
+    let dir = make_temp_dir("hebbian");
+    build_synthetic_checkpoint(&dir);
+
+    let model = Qwen4Model::load(&dir).unwrap();
+
+    // Baseline logits without Hebbian adapter (must stay invariant).
+    let mut base_cache_before = model.new_cache();
+    let _ = model.forward_hidden(&mut base_cache_before, 1);
+    let base_logits_before = model.forward_logits(&mut base_cache_before, 2);
+
+    let mut adapter = HebbianDownAdapter::new(
+        &model,
+        HebbianConfig {
+            last_n_layers: 2,
+            lr: 0.25,
+            decay: 1.0,
+            scale: 1.0,
+            min_loss_threshold: 0.0,
+            eps: 1e-5,
+        },
+    );
+    assert_eq!(adapter.layers.len(), 2);
+
+    // Online Hebbian adaptation on a repeated (1, 2 -> 9) pattern.
+    let target_token = 9u32;
+    let mut first_loss = 0.0_f32;
+    let mut last_loss = 0.0_f32;
+    for step in 0..8 {
+        let mut cache = model.new_cache();
+        let _ = model.forward_hidden_with_hebbian(&mut cache, 1, &mut adapter);
+        let logits = model.forward_logits_with_hebbian(&mut cache, 2, &mut adapter);
+        let loss = adapter.update_from_target_token(&model, &logits, target_token);
+        if step == 0 {
+            first_loss = loss;
+        }
+        last_loss = loss;
+    }
+    assert!(
+        last_loss < first_loss,
+        "expected Hebbian online updates to reduce target loss: first={first_loss} last={last_loss}"
+    );
+
+    // Base model weights remain untouched.
+    let mut base_cache_after = model.new_cache();
+    let _ = model.forward_hidden(&mut base_cache_after, 1);
+    let base_logits_after = model.forward_logits(&mut base_cache_after, 2);
+    assert_eq!(base_logits_before, base_logits_after);
+
+    // Save & reload produces bit-identical adapted logits.
+    let ckpt_path = dir.join("hebbian_down.json");
+    adapter.save_to_file(&ckpt_path).unwrap();
+    let mut reloaded = HebbianDownAdapter::load_from_file(&ckpt_path).unwrap();
+
+    let mut c1 = model.new_cache();
+    let _ = model.forward_hidden_with_hebbian(&mut c1, 1, &mut adapter);
+    let logits_a = model.forward_logits_with_hebbian(&mut c1, 2, &mut adapter);
+
+    let mut c2 = model.new_cache();
+    let _ = model.forward_hidden_with_hebbian(&mut c2, 1, &mut reloaded);
+    let logits_b = model.forward_logits_with_hebbian(&mut c2, 2, &mut reloaded);
+    assert_eq!(logits_a, logits_b);
+
+    // Disjoint expert merge combines adapters cleanly.
+    let merged = HebbianDownAdapter::merge_disjoint(&[&adapter, &reloaded], &[0.5, 0.5]).unwrap();
+    assert_eq!(merged.layers.len(), adapter.layers.len());
+    for (m, a) in merged.layers.iter().zip(adapter.layers.iter()) {
+        for (&mv, &av) in m.delta.iter().zip(a.delta.iter()) {
+            assert!((mv - av).abs() < 1e-6);
+        }
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }
