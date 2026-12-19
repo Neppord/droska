@@ -156,6 +156,7 @@ impl LoraOptimizer {
 /// Run one SFT forward + backward + optimizer step on `tokens` with masked `targets`.
 ///
 /// Returns `(loss, grad_norm)`.
+#[allow(clippy::too_many_arguments)]
 pub fn sft_step_lora(
     model: &Qwen4Model,
     adapter: &mut Qwen4LoraAdapter,

@@ -161,8 +161,10 @@ impl VulkanContext {
             .map_err(|e| vk_err("create_pipeline_layout", e))?;
 
         let spv_words: Vec<u32> = MATVEC_BF16_SPV
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
             .collect();
         let sm_info = vk::ShaderModuleCreateInfo::default().code(&spv_words);
         let shader_module = unsafe { device.create_shader_module(&sm_info, None) }

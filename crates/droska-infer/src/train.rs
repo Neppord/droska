@@ -218,6 +218,7 @@ impl AdamWState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn step_update(
         &mut self,
         params: &mut [f32],
@@ -279,6 +280,7 @@ impl MuonAllState {
     }
 
     /// Perform one MuonAll update (default paper hyperparameters: `momentum=0.95`, `nesterov=true`, `ns_steps=6`).
+    #[allow(clippy::too_many_arguments)]
     pub fn step_update(
         &mut self,
         params: &mut [f32],
@@ -336,7 +338,7 @@ impl MuonAllState {
                     for _ in 0..ns_steps.max(1) {
                         for v in &mut x {
                             let v2 = *v * *v;
-                            *v = *v * (A + B * v2 + C * v2 * v2);
+                            *v *= A + B * v2 + C * v2 * v2;
                         }
                     }
                     for i in 0..params.len() {
@@ -573,7 +575,7 @@ mod tests {
     #[test]
     fn lora_linear_backward_and_adamw_muon_reduce_loss() {
         let x = vec![0.5_f32, -0.25, 1.0, 0.75];
-        let target = vec![1.0_f32, -0.5, 0.25];
+        let target = [1.0_f32, -0.5, 0.25];
         let mut lora = LoraLinear::new(4, 3, 2, 4.0, 123);
         let mut opt_a = MuonState::new(2, 4);
         let mut opt_b = AdamWState::new(3 * 2);

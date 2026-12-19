@@ -145,7 +145,7 @@ pub enum ToolOutput {
     RecursiveGrep(GrepOutput),
     FindFiles(FindFilesOutput),
     SearchTranscripts(SearchTranscriptsOutput),
-    GetTranscript(GetTranscriptOutput),
+    GetTranscript(Box<GetTranscriptOutput>),
     GitLog(GitLogOutput),
     GitDiff(GitDiffOutput),
     EditFile(EditFileOutput),
