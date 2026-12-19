@@ -122,6 +122,7 @@ fn run() -> Result<(), InferError> {
             top_k: DEFAULT_TOP_K,
             top_p: DEFAULT_TOP_P,
             seed: None,
+            compute_logprobs: false,
         }
     };
 

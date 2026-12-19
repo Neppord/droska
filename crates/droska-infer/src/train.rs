@@ -1,5 +1,9 @@
 //! Core training, LoRA finetuning, optimizer (`AdamW`, `MuonAll`), and RL (`GRPO`) primitives.
 
+use rayon::prelude::*;
+
+const PAR_LORA_THRESHOLD: usize = 4096;
+
 /// Numerically stable `log_softmax(logits)[target]` for a single token step.
 #[inline]
 pub fn log_softmax_at(logits: &[f32], target: usize) -> f32 {
@@ -7,6 +11,31 @@ pub fn log_softmax_at(logits: &[f32], target: usize) -> f32 {
     let max_val = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let sum_exp: f32 = logits.iter().map(|&v| (v - max_val).exp()).sum();
     (logits[target] - max_val) - sum_exp.ln()
+}
+
+/// Compute single-token cross-entropy loss (unscaled) and write scaled gradient `scale * (softmax - one_hot(target))` into `d_logits`.
+#[inline]
+pub fn cross_entropy_step_into(
+    logits: &[f32],
+    target: usize,
+    scale: f32,
+    d_logits: &mut [f32],
+) -> f32 {
+    assert_eq!(logits.len(), d_logits.len());
+    assert!(target < logits.len(), "target {target} >= vocab_size {}", logits.len());
+    let max_val = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut sum_exp = 0.0_f32;
+    for (dst, &v) in d_logits.iter_mut().zip(logits.iter()) {
+        let e = (v - max_val).exp();
+        *dst = e;
+        sum_exp += e;
+    }
+    let inv_sum = sum_exp.recip();
+    for g in d_logits.iter_mut() {
+        *g = (*g * inv_sum) * scale;
+    }
+    d_logits[target] -= scale;
+    -((logits[target] - max_val) - sum_exp.ln())
 }
 
 /// Fused cross-entropy loss and gradient w.r.t. `logits` (`[seq_len * vocab_size]`).
@@ -35,25 +64,9 @@ pub fn cross_entropy_loss_and_grad(
         if target == ignore_index {
             continue;
         }
-        let target_idx = target as usize;
-        assert!(target_idx < vocab_size, "target {target_idx} >= vocab_size {vocab_size}");
         let row = &logits[t * vocab_size..(t + 1) * vocab_size];
         let g_row = &mut grad[t * vocab_size..(t + 1) * vocab_size];
-
-        let max_val = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        let mut sum_exp = 0.0_f32;
-        for (dst, &v) in g_row.iter_mut().zip(row.iter()) {
-            let e = (v - max_val).exp();
-            *dst = e;
-            sum_exp += e;
-        }
-        let inv_sum = sum_exp.recip();
-        total_loss += -((row[target_idx] - max_val) - sum_exp.ln());
-
-        for g in g_row.iter_mut() {
-            *g = (*g * inv_sum) * inv_n;
-        }
-        g_row[target_idx] -= inv_n;
+        total_loss += cross_entropy_step_into(row, target as usize, inv_n, g_row);
     }
 
     (total_loss * inv_n, grad)
@@ -61,6 +74,10 @@ pub fn cross_entropy_loss_and_grad(
 
 /// Global L2 gradient norm clipping in place; returns the pre-clip norm.
 pub fn clip_grad_norm(grads: &mut [&mut [f32]], max_norm: f32) -> f32 {
+    assert!(
+        max_norm.is_finite() && max_norm >= 0.0,
+        "max_norm must be finite and >= 0.0"
+    );
     let mut sum_sq = 0.0_f64;
     for g in grads.iter() {
         for &v in g.iter() {
@@ -68,6 +85,12 @@ pub fn clip_grad_norm(grads: &mut [&mut [f32]], max_norm: f32) -> f32 {
         }
     }
     let norm = sum_sq.sqrt() as f32;
+    if max_norm == 0.0 || !norm.is_finite() {
+        for g in grads.iter_mut() {
+            g.fill(0.0);
+        }
+        return norm;
+    }
     if norm > max_norm && norm > 0.0 {
         let scale = max_norm / norm;
         for g in grads.iter_mut() {
@@ -153,15 +176,30 @@ impl LoraLinear {
     pub fn forward_add(&self, x: &[f32], out: &mut [f32]) -> Vec<f32> {
         assert_eq!(x.len(), self.in_dim);
         assert_eq!(out.len(), self.out_dim);
-        let mut h = vec![0.0_f32; self.rank];
-        for r in 0..self.rank {
+        let rank = self.rank;
+        let scale = self.scale;
+        let mut h = vec![0.0_f32; rank];
+        for r in 0..rank {
             let a_row = &self.a[r * self.in_dim..(r + 1) * self.in_dim];
             h[r] = a_row.iter().zip(x.iter()).map(|(&av, &xv)| av * xv).sum();
         }
-        for o in 0..self.out_dim {
-            let b_row = &self.b[o * self.rank..(o + 1) * self.rank];
-            let dot: f32 = b_row.iter().zip(h.iter()).map(|(&bv, &hv)| bv * hv).sum();
-            out[o] += self.scale * dot;
+        if self.out_dim >= PAR_LORA_THRESHOLD {
+            let chunk_rows = (self.out_dim / rayon::current_num_threads().max(1)).max(1024);
+            out.par_chunks_mut(chunk_rows)
+                .zip(self.b.par_chunks(chunk_rows * rank))
+                .for_each(|(out_chunk, b_chunk)| {
+                    for (local_o, dst) in out_chunk.iter_mut().enumerate() {
+                        let b_row = &b_chunk[local_o * rank..(local_o + 1) * rank];
+                        let dot: f32 = b_row.iter().zip(h.iter()).map(|(&bv, &hv)| bv * hv).sum();
+                        *dst += scale * dot;
+                    }
+                });
+        } else {
+            for (o, dst) in out.iter_mut().enumerate() {
+                let b_row = &self.b[o * rank..(o + 1) * rank];
+                let dot: f32 = b_row.iter().zip(h.iter()).map(|(&bv, &hv)| bv * hv).sum();
+                *dst += scale * dot;
+            }
         }
         h
     }
@@ -172,24 +210,53 @@ impl LoraLinear {
         assert_eq!(h.len(), self.rank);
         assert_eq!(d_out.len(), self.out_dim);
 
+        let rank = self.rank;
+        let scale = self.scale;
         // grad_b[o, r] += scale * d_out[o] * h[r]
         // d_h[r] = scale * sum_o d_out[o] * b[o, r]
-        let mut d_h = vec![0.0_f32; self.rank];
-        for o in 0..self.out_dim {
-            let s_do = self.scale * d_out[o];
-            let b_row = &self.b[o * self.rank..(o + 1) * self.rank];
-            let gb_row = &mut self.grad_b[o * self.rank..(o + 1) * self.rank];
-            for r in 0..self.rank {
-                gb_row[r] += s_do * h[r];
-                d_h[r] += s_do * b_row[r];
+        let mut d_h = vec![0.0_f32; rank];
+        if self.out_dim >= PAR_LORA_THRESHOLD {
+            let chunk_rows = (self.out_dim / rayon::current_num_threads().max(1)).max(1024);
+            let partials: Vec<Vec<f32>> = self
+                .grad_b
+                .par_chunks_mut(chunk_rows * rank)
+                .zip(self.b.par_chunks(chunk_rows * rank))
+                .zip(d_out.par_chunks(chunk_rows))
+                .map(|((gb_chunk, b_chunk), do_chunk)| {
+                    let mut local_dh = vec![0.0_f32; rank];
+                    for (local_o, &d_o) in do_chunk.iter().enumerate() {
+                        let s_do = scale * d_o;
+                        let b_row = &b_chunk[local_o * rank..(local_o + 1) * rank];
+                        let gb_row = &mut gb_chunk[local_o * rank..(local_o + 1) * rank];
+                        for r in 0..rank {
+                            gb_row[r] += s_do * h[r];
+                            local_dh[r] += s_do * b_row[r];
+                        }
+                    }
+                    local_dh
+                })
+                .collect();
+            for partial in partials {
+                for (dst, &val) in d_h.iter_mut().zip(partial.iter()) {
+                    *dst += val;
+                }
+            }
+        } else {
+            for (o, &d_o) in d_out.iter().enumerate() {
+                let s_do = scale * d_o;
+                let b_row = &self.b[o * rank..(o + 1) * rank];
+                let gb_row = &mut self.grad_b[o * rank..(o + 1) * rank];
+                for r in 0..rank {
+                    gb_row[r] += s_do * h[r];
+                    d_h[r] += s_do * b_row[r];
+                }
             }
         }
 
         // grad_a[r, i] += d_h[r] * x[i]
         // d_x[i] = sum_r d_h[r] * a[r, i]
         let mut d_x = vec![0.0_f32; self.in_dim];
-        for r in 0..self.rank {
-            let dh = d_h[r];
+        for (r, &dh) in d_h.iter().enumerate() {
             let a_row = &self.a[r * self.in_dim..(r + 1) * self.in_dim];
             let ga_row = &mut self.grad_a[r * self.in_dim..(r + 1) * self.in_dim];
             for i in 0..self.in_dim {
@@ -491,6 +558,37 @@ pub fn compute_grpo_advantages(rewards: &[f32]) -> Vec<f32> {
     rewards.iter().map(|&r| (r - mean) * inv_std).collect()
 }
 
+/// Compute single-token GRPO clipped policy-gradient loss and derivative w.r.t. `new_logp` (unscaled by `1/n`).
+#[inline]
+pub fn grpo_token_loss_and_grad(
+    new_logp: f32,
+    old_logp: f32,
+    ref_logp: f32,
+    advantage: f32,
+    clip_eps: f32,
+    kl_beta: f32,
+) -> (f32, f32) {
+    let log_ratio = (new_logp - old_logp).clamp(-20.0, 20.0);
+    let ratio = log_ratio.exp();
+    let unclipped = ratio * advantage;
+    let clipped_ratio = ratio.clamp(1.0 - clip_eps, 1.0 + clip_eps);
+    let clipped = clipped_ratio * advantage;
+
+    let (pg_obj, d_pg_d_logp) = if unclipped <= clipped {
+        (unclipped, ratio * advantage)
+    } else {
+        (clipped, 0.0)
+    };
+
+    // Schulman k3 unbiased KL estimator: exp(ref - new) - (ref - new) - 1
+    let diff = (ref_logp - new_logp).clamp(-20.0, 20.0);
+    let exp_diff = diff.exp();
+    let kl = exp_diff - diff - 1.0;
+    let d_kl_d_logp = 1.0 - exp_diff;
+
+    (-pg_obj + kl_beta * kl, -d_pg_d_logp + kl_beta * d_kl_d_logp)
+}
+
 /// GRPO clipped policy-gradient loss + KL penalty and gradient w.r.t. `new_logprobs`.
 ///
 /// Minimizing this loss maximizes `min(ratio * A, clip(ratio, 1-eps, 1+eps) * A) - kl_beta * KL`.
@@ -515,27 +613,16 @@ pub fn grpo_policy_loss_and_grad(
     let mut grad = vec![0.0_f32; n];
 
     for i in 0..n {
-        let log_ratio = (new_logprobs[i] - old_logprobs[i]).clamp(-20.0, 20.0);
-        let ratio = log_ratio.exp();
-        let adv = advantages[i];
-        let unclipped = ratio * adv;
-        let clipped_ratio = ratio.clamp(1.0 - clip_eps, 1.0 + clip_eps);
-        let clipped = clipped_ratio * adv;
-
-        let (pg_obj, d_pg_d_logp) = if unclipped <= clipped {
-            (unclipped, ratio * adv)
-        } else {
-            (clipped, 0.0)
-        };
-
-        // Schulman k3 unbiased KL estimator: exp(ref - new) - (ref - new) - 1
-        let diff = (ref_logprobs[i] - new_logprobs[i]).clamp(-20.0, 20.0);
-        let exp_diff = diff.exp();
-        let kl = exp_diff - diff - 1.0;
-        let d_kl_d_logp = 1.0 - exp_diff;
-
-        total_loss += -pg_obj + kl_beta * kl;
-        grad[i] = (-d_pg_d_logp + kl_beta * d_kl_d_logp) * inv_n;
+        let (tok_loss, tok_grad) = grpo_token_loss_and_grad(
+            new_logprobs[i],
+            old_logprobs[i],
+            ref_logprobs[i],
+            advantages[i],
+            clip_eps,
+            kl_beta,
+        );
+        total_loss += tok_loss;
+        grad[i] = tok_grad * inv_n;
     }
 
     (total_loss * inv_n, grad)
@@ -652,5 +739,47 @@ mod tests {
                 p_2d[i * n + i]
             );
         }
+    }
+
+    #[test]
+    fn clip_grad_norm_zeros_infinite_grads_and_zero_max_norm() {
+        let mut g1 = [1.0_f32, f32::INFINITY];
+        let mut g2 = [2.0_f32, -3.0];
+        let norm = clip_grad_norm(&mut [&mut g1, &mut g2], 1.0);
+        assert!(!norm.is_finite());
+        assert_eq!(g1, [0.0, 0.0]);
+        assert_eq!(g2, [0.0, 0.0]);
+
+        let mut g3 = [3.0_f32, 4.0];
+        let norm3 = clip_grad_norm(&mut [&mut g3], 0.0);
+        assert!((norm3 - 5.0).abs() < 1e-5);
+        assert_eq!(g3, [0.0, 0.0]);
+    }
+
+    #[test]
+    fn lora_linear_parallel_matches_scalar_math() {
+        let in_dim = 8;
+        let out_dim = PAR_LORA_THRESHOLD;
+        let rank = 4;
+        let mut lora = LoraLinear::new(in_dim, out_dim, rank, 8.0, 77);
+        for (i, b) in lora.b.iter_mut().enumerate() {
+            *b = ((i % 13) as f32 - 6.0) * 0.01;
+        }
+        let x: Vec<f32> = (0..in_dim).map(|i| (i as f32 - 3.5) * 0.2).collect();
+        let mut out = vec![0.25_f32; out_dim];
+        let h = lora.forward_add(&x, &mut out);
+        let d_out: Vec<f32> = (0..out_dim).map(|i| ((i % 7) as f32 - 3.0) * 0.05).collect();
+        let d_x = lora.backward(&x, &h, &d_out);
+
+        for o in [0usize, 1023, out_dim - 1] {
+            let b_row = &lora.b[o * rank..(o + 1) * rank];
+            let expected_out =
+                0.25 + lora.scale * b_row.iter().zip(h.iter()).map(|(&b, &hv)| b * hv).sum::<f32>();
+            assert!((out[o] - expected_out).abs() < 1e-5);
+            for r in 0..rank {
+                assert!((lora.grad_b[o * rank + r] - lora.scale * d_out[o] * h[r]).abs() < 1e-5);
+            }
+        }
+        assert!(d_x.iter().all(|v| v.is_finite()));
     }
 }

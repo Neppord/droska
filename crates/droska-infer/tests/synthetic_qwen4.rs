@@ -374,6 +374,7 @@ fn synthetic_qwen4_generate_and_utf8_streaming() {
         top_k: 8,
         top_p: 0.9,
         seed: Some(12345),
+        compute_logprobs: false,
     };
     let mut sc1 = model.new_cache();
     let mut sc2 = model.new_cache();
@@ -451,12 +452,35 @@ fn synthetic_qwen4_lora_sft_grpo_and_checkpoint() {
         "expected SFT loss to drop: loss0={loss0} last_loss={last_loss}"
     );
 
-    // 2. Checkpoint save/load roundtrip
-    let ckpt_path = dir.join("lora_ckpt.json");
+    // 2. Binary DRSKKV01-style DRSKLR01 checkpoint save/load roundtrip + malformed rejection
+    let ckpt_path = dir.join("lora_ckpt.bin");
     adapter.save_to_file(&ckpt_path).unwrap();
     let reloaded = Qwen4LoraAdapter::load_from_file(&ckpt_path).unwrap();
     assert_eq!(reloaded.lm_head.a, adapter.lm_head.a);
     assert_eq!(reloaded.lm_head.b, adapter.lm_head.b);
+
+    let bad_lora = dir.join("lora_bad.bin");
+    let raw_lora = fs::read(&ckpt_path).unwrap();
+    fs::write(&bad_lora, &raw_lora[..raw_lora.len() - 4]).unwrap();
+    assert!(Qwen4LoraAdapter::load_from_file(&bad_lora).is_err());
+
+    // All-masked SFT skips optimizer step (weights unchanged)
+    let a_before = adapter.lm_head.a.clone();
+    let b_before = adapter.lm_head.b.clone();
+    let (masked_loss, masked_gnorm) = sft_step_lora(
+        &model,
+        &mut adapter,
+        &mut opt,
+        &inputs,
+        &[u32::MAX; 4],
+        u32::MAX,
+        0.05,
+        1.0,
+    );
+    assert_eq!(masked_loss, 0.0);
+    assert_eq!(masked_gnorm, 0.0);
+    assert_eq!(adapter.lm_head.a, a_before);
+    assert_eq!(adapter.lm_head.b, b_before);
 
     // 3. GRPO positive-advantage step increases trajectory log-probability
     let mut rl_adapter = Qwen4LoraAdapter::new(&model, LoraConfig::default());

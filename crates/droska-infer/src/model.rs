@@ -1640,26 +1640,31 @@ fn step_qsa(
         s.qsa_attn_out_buf
             .par_chunks_mut(hd)
             .enumerate()
-            .for_each(|(qh, out_h)| {
-                let kvh = qh / kv_groups;
-                let q_vec = &q_all[qh * hd..(qh + 1) * hd];
-                let g_vec = &g_all[qh * hd..(qh + 1) * hd];
-                let mut scores = vec![0.0_f32; sel.len()];
-                for (idx, &t) in sel.iter().enumerate() {
-                    let k_vec = &k_cache[t * k_stride + kvh * hd..t * k_stride + (kvh + 1) * hd];
-                    scores[idx] = dot_f16_f32(q_vec, k_vec) * scale;
-                }
-                softmax_in_place(&mut scores);
+            .for_each_init(
+                || Vec::with_capacity(sel.len()),
+                |scores, (qh, out_h)| {
+                    let kvh = qh / kv_groups;
+                    let q_vec = &q_all[qh * hd..(qh + 1) * hd];
+                    let g_vec = &g_all[qh * hd..(qh + 1) * hd];
+                    scores.resize(sel.len(), 0.0);
+                    for (idx, &t) in sel.iter().enumerate() {
+                        let k_vec =
+                            &k_cache[t * k_stride + kvh * hd..t * k_stride + (kvh + 1) * hd];
+                        scores[idx] = dot_f16_f32(q_vec, k_vec) * scale;
+                    }
+                    softmax_in_place(scores);
 
-                out_h.fill(0.0);
-                for (&w, &t) in scores.iter().zip(sel.iter()) {
-                    let v_vec = &v_cache[t * k_stride + kvh * hd..t * k_stride + (kvh + 1) * hd];
-                    axpy_f16_f32(out_h, w, v_vec);
-                }
-                for d in 0..hd {
-                    out_h[d] *= sigmoid(g_vec[d]);
-                }
-            });
+                    out_h.fill(0.0);
+                    for (&w, &t) in scores.iter().zip(sel.iter()) {
+                        let v_vec =
+                            &v_cache[t * k_stride + kvh * hd..t * k_stride + (kvh + 1) * hd];
+                        axpy_f16_f32(out_h, w, v_vec);
+                    }
+                    for d in 0..hd {
+                        out_h[d] *= sigmoid(g_vec[d]);
+                    }
+                },
+            );
     } else {
         s.qsa_attn_scores_buf.resize(sel.len(), 0.0);
         for qh in 0..n_q {

@@ -11,6 +11,7 @@ pub struct SamplingConfig {
     pub top_k: usize,
     pub top_p: f32,
     pub seed: Option<u64>,
+    pub compute_logprobs: bool,
 }
 
 impl SamplingConfig {
@@ -20,6 +21,7 @@ impl SamplingConfig {
             top_k: 0,
             top_p: 1.0,
             seed: None,
+            compute_logprobs: false,
         }
     }
 }
@@ -58,14 +60,14 @@ fn init_rng(seed: Option<u64>) -> Result<u64, InferError> {
     Ok(if raw == 0 { 0x9E37_79B9_7F4A_7C15 } else { raw })
 }
 
-/// Two-pass 16-lane vector max + first-index scan (avoids branch/reload in greedy argmax).
+/// Two-pass 16-lane vector max + first-index scan (ignores NaNs and avoids branch/reload in greedy argmax).
 #[inline]
 pub fn argmax_first(x: &[f32]) -> u32 {
     let n = x.len();
-    if n <= 1 || x[0].is_nan() {
+    if n <= 1 {
         return 0;
     }
-    let mut m = [x[0]; 16];
+    let mut m = [f32::NEG_INFINITY; 16];
     let mut i = 0usize;
     while i + 16 <= n {
         let chunk = &x[i..i + 16];
@@ -76,8 +78,8 @@ pub fn argmax_first(x: &[f32]) -> u32 {
         }
         i += 16;
     }
-    let mut mx = m[0];
-    for &v in &m[1..] {
+    let mut mx = f32::NEG_INFINITY;
+    for &v in &m {
         if v > mx {
             mx = v;
         }
@@ -86,6 +88,12 @@ pub fn argmax_first(x: &[f32]) -> u32 {
         if v > mx {
             mx = v;
         }
+    }
+    if mx == f32::NEG_INFINITY {
+        return x
+            .iter()
+            .position(|&v| v == f32::NEG_INFINITY)
+            .unwrap_or(0) as u32;
     }
     i = 0;
     while i + 16 <= n {
@@ -107,41 +115,65 @@ pub fn argmax_first(x: &[f32]) -> u32 {
     0
 }
 
-/// Select the next token ID from `logits` using greedy argmax or top-k/top-p sampling.
-pub fn sample_next_token(logits: &[f32], cfg: &SamplingConfig, rng_state: &mut u64) -> u32 {
-    if cfg.temperature <= 0.0 {
+/// Select the next token ID from `logits` using greedy argmax or top-k/top-p sampling, reusing `cands`.
+pub fn sample_next_token_with_buf(
+    logits: &[f32],
+    cfg: &SamplingConfig,
+    rng_state: &mut u64,
+    cands: &mut Vec<(u32, f32)>,
+) -> u32 {
+    if logits.is_empty() {
+        return 0;
+    }
+    if !cfg.temperature.is_finite() || cfg.temperature <= 0.0 {
         return argmax_first(logits);
     }
 
-    let inv_t = 1.0 / cfg.temperature;
-    let mut cands: Vec<(u32, f32)> = logits
+    let max_raw = logits
         .iter()
-        .enumerate()
-        .map(|(i, &v)| (i as u32, v * inv_t))
-        .collect();
+        .copied()
+        .filter(|v| v.is_finite())
+        .fold(f32::NEG_INFINITY, f32::max);
+    if !max_raw.is_finite() {
+        return 0;
+    }
+
+    cands.clear();
+    cands.reserve(logits.len().saturating_sub(cands.capacity()));
+    for (i, &v) in logits.iter().enumerate() {
+        if v.is_finite() {
+            cands.push((i as u32, (v - max_raw) / cfg.temperature));
+        }
+    }
+    if cands.is_empty() {
+        return 0;
+    }
 
     if cfg.top_k > 0 && cfg.top_k < cands.len() {
         let kth = cfg.top_k - 1;
-        cands.select_nth_unstable_by(kth, |a, b| b.1.total_cmp(&a.1));
+        cands.select_nth_unstable_by(kth, |a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         cands.truncate(cfg.top_k);
     }
     cands.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
     let max_logit = cands[0].1;
     let mut sum = 0.0_f32;
-    for (_, val) in &mut cands {
+    for (_, val) in cands.iter_mut() {
         *val = (*val - max_logit).exp();
         sum += *val;
     }
+    if !sum.is_finite() || sum <= 0.0 {
+        return cands[0].0;
+    }
     let inv_sum = sum.recip();
-    for (_, val) in &mut cands {
+    for (_, val) in cands.iter_mut() {
         *val *= inv_sum;
     }
 
     let kept_len = if cfg.top_p < 1.0 {
         let mut cum = 0.0_f32;
         let mut n = 0usize;
-        for &(_, p) in &cands {
+        for &(_, p) in cands.iter() {
             cum += p;
             n += 1;
             if cum >= cfg.top_p {
@@ -166,6 +198,12 @@ pub fn sample_next_token(logits: &[f32], cfg: &SamplingConfig, rng_state: &mut u
         }
     }
     kept[kept.len() - 1].0
+}
+
+/// Select the next token ID from `logits` using greedy argmax or top-k/top-p sampling.
+pub fn sample_next_token(logits: &[f32], cfg: &SamplingConfig, rng_state: &mut u64) -> u32 {
+    let mut cands = Vec::new();
+    sample_next_token_with_buf(logits, cfg, rng_state, &mut cands)
 }
 
 fn drain_valid_utf8(pending: &mut Vec<u8>, out_text: &mut String, mut on_chunk: impl FnMut(&str)) {
@@ -279,12 +317,33 @@ impl<'a> ChatSession<'a> {
         sampling: &SamplingConfig,
         mut on_chunk: impl FnMut(&str),
     ) -> Result<TurnOutput, InferError> {
-        let mut logits = self.last_logits.take().ok_or_else(|| {
-            InferError::InvalidConfig("no prompt tokens appended before generate_turn".into())
-        })?;
+        if self.last_logits.is_none() {
+            return Err(InferError::InvalidConfig(
+                "no prompt tokens appended before generate_turn".into(),
+            ));
+        }
+        if let Some(seed) = sampling.seed {
+            self.rng_state = init_rng(Some(seed))?;
+        }
+        if max_new_tokens == 0 {
+            return Ok(TurnOutput {
+                generated_ids: Vec::new(),
+                generated_logprobs: Vec::new(),
+                stop_token: None,
+                text: String::new(),
+                decode_ms: 0.0,
+            });
+        }
+
+        let mut logits = self.last_logits.take().expect("checked last_logits is Some");
 
         let mut generated_ids = Vec::with_capacity(max_new_tokens);
-        let mut generated_logprobs = Vec::with_capacity(max_new_tokens);
+        let mut generated_logprobs = if sampling.compute_logprobs {
+            Vec::with_capacity(max_new_tokens)
+        } else {
+            Vec::new()
+        };
+        let mut cands = Vec::new();
         let mut pending_bytes = Vec::new();
         let mut full_text = String::new();
         let mut stop_token = None;
@@ -292,8 +351,8 @@ impl<'a> ChatSession<'a> {
         let decode_start = Instant::now();
         let mut scratch_hidden = vec![0.0_f32; self.model.config.hidden_size];
         for step in 0..max_new_tokens {
-            let next_id = sample_next_token(&logits, sampling, &mut self.rng_state);
-            let logp = crate::train::log_softmax_at(&logits, next_id as usize);
+            let next_id =
+                sample_next_token_with_buf(&logits, sampling, &mut self.rng_state, &mut cands);
             if self.model.gen_config.eos_token_ids.contains(&next_id) {
                 self.model
                     .forward_hidden_into(&mut self.cache, next_id, &mut scratch_hidden);
@@ -301,8 +360,10 @@ impl<'a> ChatSession<'a> {
                 stop_token = Some(next_id);
                 break;
             }
+            if sampling.compute_logprobs {
+                generated_logprobs.push(crate::train::log_softmax_at(&logits, next_id as usize));
+            }
             generated_ids.push(next_id);
-            generated_logprobs.push(logp);
             emit_token_utf8(
                 self.tokenizer,
                 next_id,
@@ -381,19 +442,25 @@ pub fn generate(
     let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
 
     let mut generated_ids = Vec::with_capacity(max_new_tokens);
-    let mut generated_logprobs = Vec::with_capacity(max_new_tokens);
+    let mut generated_logprobs = if sampling.compute_logprobs {
+        Vec::with_capacity(max_new_tokens)
+    } else {
+        Vec::new()
+    };
+    let mut cands = Vec::new();
     let mut pending_bytes = Vec::new();
     let mut full_text = String::new();
 
     let decode_start = Instant::now();
     for step in 0..max_new_tokens {
-        let next_id = sample_next_token(&logits, sampling, &mut rng_state);
-        let logp = crate::train::log_softmax_at(&logits, next_id as usize);
+        let next_id = sample_next_token_with_buf(&logits, sampling, &mut rng_state, &mut cands);
         if model.gen_config.eos_token_ids.contains(&next_id) {
             break;
         }
+        if sampling.compute_logprobs {
+            generated_logprobs.push(crate::train::log_softmax_at(&logits, next_id as usize));
+        }
         generated_ids.push(next_id);
-        generated_logprobs.push(logp);
         emit_token_utf8(
             tokenizer,
             next_id,
@@ -444,7 +511,10 @@ pub fn generate_with_prefix_reuse(
         && prompt_tokens[..fed.len()] == *fed;
     if can_reuse {
         let tail = &prompt_tokens[fed.len()..];
-        generate(model, tokenizer, cache, tail, max_new_tokens, sampling, on_chunk)
+        let mut stats =
+            generate(model, tokenizer, cache, tail, max_new_tokens, sampling, on_chunk)?;
+        stats.prompt_tokens = prompt_tokens.len();
+        Ok(stats)
     } else {
         if !fed.is_empty() {
             cache.reset(model.config.eos_token_id);
@@ -458,5 +528,44 @@ pub fn generate_with_prefix_reuse(
             sampling,
             on_chunk,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn argmax_first_handles_empty_and_nans() {
+        assert_eq!(argmax_first(&[]), 0);
+        assert_eq!(argmax_first(&[f32::NAN, -5.0, 2.0, 2.0, f32::NAN]), 2);
+        assert_eq!(argmax_first(&[f32::NAN, f32::NAN]), 0);
+        assert_eq!(argmax_first(&[f32::NAN, f32::NEG_INFINITY]), 1);
+    }
+
+    #[test]
+    fn sample_next_token_handles_nans_tiny_temp_and_deterministic_ties() {
+        let cfg = SamplingConfig {
+            temperature: 1e-7,
+            top_k: 2,
+            top_p: 1.0,
+            seed: Some(7),
+            compute_logprobs: false,
+        };
+        let mut rng = init_rng(cfg.seed).unwrap();
+        let logits = [f32::NAN, 1.0, 1.0, -5.0, f32::NAN];
+        let tok = sample_next_token(&logits, &cfg, &mut rng);
+        assert!(tok == 1 || tok == 2, "unexpected sampled tok {tok}");
+
+        // Equal top logits with top_k=1 must deterministically pick lowest index
+        let cfg_k1 = SamplingConfig {
+            temperature: 1.0,
+            top_k: 1,
+            top_p: 1.0,
+            seed: Some(7),
+            compute_logprobs: false,
+        };
+        let mut rng2 = init_rng(cfg_k1.seed).unwrap();
+        assert_eq!(sample_next_token(&logits, &cfg_k1, &mut rng2), 1);
     }
 }

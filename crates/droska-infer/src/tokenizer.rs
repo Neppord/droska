@@ -552,33 +552,57 @@ fn byte_pair_merge(
         return Ok(());
     }
 
-    let mut cuts: Vec<usize> = (0..=bytes.len()).collect();
-    while cuts.len() > 2 {
-        let mut best_rank = u32::MAX;
-        let mut best_idx = None;
-        for i in 0..cuts.len() - 2 {
-            let pair = &bytes[cuts[i]..cuts[i + 2]];
-            if let Some(&rank) = encoder.get(pair)
-                && rank < best_rank
-            {
-                best_rank = rank;
-                best_idx = Some(i);
-            }
-        }
-        match best_idx {
-            Some(i) => {
-                cuts.remove(i + 1);
-            }
-            None => break,
+    let n = bytes.len();
+    let mut start: Vec<usize> = (0..n).collect();
+    let mut end: Vec<usize> = (1..=n).collect();
+    let mut prev: Vec<usize> = (0..n)
+        .map(|i| if i == 0 { usize::MAX } else { i - 1 })
+        .collect();
+    let mut next: Vec<usize> = (0..n)
+        .map(|i| if i + 1 == n { usize::MAX } else { i + 1 })
+        .collect();
+    let mut alive = vec![true; n];
+
+    let mut heap = std::collections::BinaryHeap::new();
+    for i in 0..n - 1 {
+        if let Some(&rank) = encoder.get(&bytes[start[i]..end[i + 1]]) {
+            heap.push(std::cmp::Reverse((rank, start[i], i, i + 1, end[i + 1])));
         }
     }
 
-    for i in 0..cuts.len() - 1 {
-        let piece = &bytes[cuts[i]..cuts[i + 1]];
+    while let Some(std::cmp::Reverse((_rank, _left_start, left, right, right_end))) = heap.pop() {
+        if !alive[left] || !alive[right] || next[left] != right || end[right] != right_end {
+            continue;
+        }
+        end[left] = end[right];
+        alive[right] = false;
+        let after = next[right];
+        next[left] = after;
+        if after != usize::MAX {
+            prev[after] = left;
+        }
+        let p = prev[left];
+        if p != usize::MAX
+            && let Some(&r) = encoder.get(&bytes[start[p]..end[left]])
+        {
+            heap.push(std::cmp::Reverse((r, start[p], p, left, end[left])));
+        }
+        if after != usize::MAX
+            && let Some(&r) = encoder.get(&bytes[start[left]..end[after]])
+        {
+            heap.push(std::cmp::Reverse((r, start[left], left, after, end[after])));
+        }
+    }
+
+    let _ = &mut start;
+    let mut cur = 0usize;
+    while cur != usize::MAX {
+        let piece = &bytes[start[cur]..end[cur]];
         let id = encoder.get(piece).copied().ok_or_else(|| {
             InferError::Tokenizer(format!("byte sequence {:?} missing from BPE vocab", piece))
         })?;
         out.push(id);
+        cur = next[cur];
     }
     Ok(())
 }
@@ -1133,5 +1157,47 @@ mod tests {
         ));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn byte_pair_merge_matches_naive_on_long_repetitive_input() {
+        let mut encoder = HashMap::new();
+        encoder.insert(b"a".to_vec(), 0);
+        encoder.insert(b"b".to_vec(), 1);
+        encoder.insert(b"ab".to_vec(), 2);
+        encoder.insert(b"ba".to_vec(), 3);
+        encoder.insert(b"aba".to_vec(), 4);
+        encoder.insert(b"abab".to_vec(), 5);
+        encoder.insert(b"ababab".to_vec(), 6);
+
+        let input = "ab".repeat(512);
+        let bytes = input.as_bytes();
+
+        let mut fast = Vec::new();
+        byte_pair_merge(bytes, &encoder, &mut fast).unwrap();
+
+        let mut cuts: Vec<usize> = (0..=bytes.len()).collect();
+        while cuts.len() > 2 {
+            let mut best_rank = u32::MAX;
+            let mut best_idx = None;
+            for i in 0..cuts.len() - 2 {
+                if let Some(&rank) = encoder.get(&bytes[cuts[i]..cuts[i + 2]])
+                    && rank < best_rank
+                {
+                    best_rank = rank;
+                    best_idx = Some(i);
+                }
+            }
+            match best_idx {
+                Some(i) => {
+                    cuts.remove(i + 1);
+                }
+                None => break,
+            }
+        }
+        let naive: Vec<u32> = (0..cuts.len() - 1)
+            .map(|i| encoder[&bytes[cuts[i]..cuts[i + 1]]])
+            .collect();
+        assert_eq!(fast, naive);
     }
 }
