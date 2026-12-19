@@ -5,10 +5,11 @@ use std::sync::Arc;
 
 use droska_agent::openai::{OpenAiCliFlags, OpenAiConfig};
 use droska_protocol::{
-    MikadoAction, MikadoCreateGoalArgs, MikadoGoalGraph, MikadoOutput, Role,
+    MikadoAction, MikadoCreateGoalArgs, MikadoGoalGraph, MikadoListArgs, MikadoLoopState,
+    MikadoOutput, Role, SimAction, SimListArgs, SimOutput,
 };
 use droska_server::event_loop::SimEventLoop;
-use droska_tools::{mikado, sim};
+use droska_tools::{mikado, sim, transcript};
 
 const USAGE: &str = "\
 usage: droska <command> [options]
@@ -16,9 +17,19 @@ usage: droska <command> [options]
 Commands:
   goal [--root PATH] [--] <DESCRIPTION...>                               Add a Mikado goal
   run  [--root PATH] [--api-base URL --model NAME [--api-key KEY]]       Run the headless loop until Ctrl-C
+  log  [--root PATH] [--oneline] [-n N] [--only mikado|sim|transcript] [--goal ID]
+                                                                         Show unified Mikado, SIM, and trajectory log
 
 Environment fallbacks for `droska run`:
   OPENAI_BASE_URL, OPENAI_MODEL, OPENAI_API_KEY";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LogKindFilter {
+    All,
+    Mikado,
+    Sim,
+    Transcript,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DroskaCommand {
@@ -30,6 +41,13 @@ enum DroskaCommand {
     Run {
         root: Option<PathBuf>,
         openai_flags: OpenAiCliFlags,
+    },
+    Log {
+        root: Option<PathBuf>,
+        oneline: bool,
+        limit: Option<usize>,
+        only: LogKindFilter,
+        goal_id: Option<String>,
     },
 }
 
@@ -107,6 +125,58 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<DroskaCommand, S
             }
             Ok(DroskaCommand::Run { root, openai_flags })
         }
+        "log" => {
+            let mut root = None;
+            let mut oneline = false;
+            let mut limit = None;
+            let mut only = LogKindFilter::All;
+            let mut goal_id = None;
+
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "-h" | "--help" => return Ok(DroskaCommand::Help),
+                    "--root" => parse_root_flag(args.next(), &mut root)?,
+                    "--oneline" => oneline = true,
+                    "-n" | "--limit" => {
+                        let val = args
+                            .next()
+                            .ok_or_else(|| format!("{arg} requires an integer\n\n{USAGE}"))?;
+                        let n = val
+                            .parse::<usize>()
+                            .map_err(|_| format!("invalid limit '{val}'\n\n{USAGE}"))?;
+                        limit = Some(n);
+                    }
+                    "--only" => {
+                        let val = args
+                            .next()
+                            .ok_or_else(|| format!("--only requires mikado|sim|transcript\n\n{USAGE}"))?;
+                        only = match val.as_str() {
+                            "mikado" => LogKindFilter::Mikado,
+                            "sim" => LogKindFilter::Sim,
+                            "transcript" | "trajectory" => LogKindFilter::Transcript,
+                            other => {
+                                return Err(format!("unknown --only value '{other}'\n\n{USAGE}"));
+                            }
+                        };
+                    }
+                    "--goal" => {
+                        let val = args
+                            .next()
+                            .ok_or_else(|| format!("--goal requires a goal ID\n\n{USAGE}"))?;
+                        goal_id = Some(val);
+                    }
+                    _ => return Err(format!("unknown option '{arg}'\n\n{USAGE}")),
+                }
+            }
+
+            Ok(DroskaCommand::Log {
+                root,
+                oneline,
+                limit,
+                only,
+                goal_id,
+            })
+        }
         other => Err(format!("unknown command '{other}'\n\n{USAGE}")),
     }
 }
@@ -116,6 +186,174 @@ fn resolve_root_arg(root: Option<PathBuf>) -> Result<PathBuf, String> {
         Some(path) => Ok(path),
         None => env::current_dir().map_err(|err| format!("failed to get current directory: {err}")),
     }
+}
+
+#[derive(Debug, Clone)]
+struct UnifiedLogEntry {
+    timestamp: String,
+    kind: &'static str,
+    id: String,
+    status: String,
+    summary: String,
+    detail: Option<String>,
+}
+
+fn mikado_state_label(state: &MikadoLoopState) -> &'static str {
+    match state {
+        MikadoLoopState::Idle => "idle",
+        MikadoLoopState::Planning { .. } => "planning",
+        MikadoLoopState::Experimenting { .. } => "experimenting",
+        MikadoLoopState::DiscoveringPrerequisites { .. } => "discovering",
+        MikadoLoopState::Completed { .. } => "completed",
+    }
+}
+
+fn collect_log_entries(
+    root_path: &std::path::Path,
+    only: LogKindFilter,
+    goal_filter: Option<&str>,
+) -> Result<Vec<UnifiedLogEntry>, String> {
+    let root_str = root_path.to_string_lossy().into_owned();
+    let mut entries = Vec::new();
+
+    if matches!(only, LogKindFilter::All | LogKindFilter::Mikado)
+        && let Ok(MikadoOutput::List(list)) = mikado::dispatch(
+            Role::Human,
+            &MikadoAction::List(MikadoListArgs {
+                root: root_str.clone(),
+            }),
+        )
+    {
+        for g in list.goals {
+            if let Some(gf) = goal_filter
+                && g.goal_id != gf
+            {
+                continue;
+            }
+            let first_line = g
+                .description
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("(no description)");
+            entries.push(UnifiedLogEntry {
+                timestamp: g.updated_at.clone(),
+                kind: "mikado",
+                id: g.goal_id,
+                status: mikado_state_label(&g.loop_state).to_owned(),
+                summary: format!("{first_line} ({}/{} nodes done)", g.done_nodes, g.total_nodes),
+                detail: None,
+            });
+        }
+    }
+
+    if matches!(only, LogKindFilter::All | LogKindFilter::Sim)
+        && let Ok(SimOutput::List(list)) = sim::dispatch(
+            Role::Human,
+            &SimAction::List(SimListArgs {
+                root: root_str,
+                status: None,
+                actor: None,
+                subject: None,
+                query: None,
+            }),
+        )
+    {
+        for t in list.tickets {
+            if goal_filter.is_some() {
+                continue;
+            }
+            let tool_note = t
+                .tool_call
+                .as_ref()
+                .map(|tc| format!(" (tool: {})", tc.tool))
+                .unwrap_or_default();
+            entries.push(UnifiedLogEntry {
+                timestamp: t.created_at.clone(),
+                kind: "sim",
+                id: t.id,
+                status: format!("{:?}", t.status).to_lowercase(),
+                summary: format!("{}{tool_note}", t.subject),
+                detail: t.observed_outcome,
+            });
+        }
+    }
+
+    if matches!(only, LogKindFilter::All | LogKindFilter::Transcript)
+        && let Ok(list) = transcript::list_transcripts(root_path)
+    {
+        for t in list {
+            if let Some(gf) = goal_filter
+                && t.mikado_goal_id.as_deref() != Some(gf)
+            {
+                continue;
+            }
+            let mut tags = vec![format!("{} msgs", t.messages.len())];
+            if let Some(ref gid) = t.mikado_goal_id {
+                tags.push(format!("goal={gid}"));
+            }
+            if let Some(ref sid) = t.sim_ticket_id {
+                tags.push(format!("sim={sid}"));
+            }
+            entries.push(UnifiedLogEntry {
+                timestamp: t.started_at,
+                kind: "transcript",
+                id: t.id,
+                status: format!("{:?}", t.outcome).to_lowercase(),
+                summary: format!("{:?}/{} ({})", t.role, t.phase, tags.join(", ")),
+                detail: t.error,
+            });
+        }
+    }
+
+    // Reverse chronological (newest first), matching `git log`.
+    entries.sort_by(|a, b| b.timestamp.cmp(&a.timestamp).then_with(|| b.id.cmp(&a.id)));
+    Ok(entries)
+}
+
+fn format_log_entries(entries: &[UnifiedLogEntry], oneline: bool) -> String {
+    let mut out = String::new();
+    for e in entries {
+        if oneline {
+            out.push_str(&format!(
+                "{} [{:<10}] {} {:<12} {}\n",
+                e.timestamp, e.kind, e.id, e.status, e.summary
+            ));
+        } else {
+            out.push_str(&format!(
+                "{:<10} {}  [{}]  {}\n    {}\n",
+                e.kind, e.id, e.status, e.timestamp, e.summary
+            ));
+            if let Some(ref d) = e.detail {
+                let first = d.lines().next().unwrap_or("");
+                if !first.is_empty() {
+                    out.push_str(&format!("    > {first}\n"));
+                }
+            }
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn run_log(
+    root: Option<PathBuf>,
+    oneline: bool,
+    limit: Option<usize>,
+    only: LogKindFilter,
+    goal_id: Option<&str>,
+) -> Result<(), String> {
+    let root_path = resolve_root_arg(root)?;
+    let mut entries = collect_log_entries(&root_path, only, goal_id)?;
+    if let Some(n) = limit {
+        entries.truncate(n);
+    }
+    if entries.is_empty() {
+        println!("(no mikado goals, sim tickets, or transcripts found)");
+    } else {
+        print!("{}", format_log_entries(&entries, oneline));
+    }
+    Ok(())
 }
 
 fn run_goal(root: Option<PathBuf>, description: String) -> Result<MikadoGoalGraph, String> {
@@ -195,6 +433,13 @@ async fn main() {
             Ok(openai) => run_headless(root, openai).await,
             Err(err) => Err(err.to_string()),
         },
+        DroskaCommand::Log {
+            root,
+            oneline,
+            limit,
+            only,
+            goal_id,
+        } => run_log(root, oneline, limit, only, goal_id.as_deref()),
     };
 
     if let Err(err) = outcome {
