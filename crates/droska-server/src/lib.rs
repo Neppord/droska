@@ -252,7 +252,7 @@ async fn invoke_tool(
     let args = req.call.args;
     let tool_name = tool.clone();
     let registry = Arc::clone(&state.registry);
-    let initial_dir = state.initial_dir.clone();
+    let cwd = state.sim_loop.watched_root();
     let outcome = tokio::task::spawn_blocking(move || {
         let is_write = registry
             .descriptors()
@@ -260,14 +260,19 @@ async fn invoke_tool(
             .find(|d| d.name == tool)
             .is_some_and(|d| d.is_write());
         let _lock = if is_write {
-            droska_tools::repo_lock::try_lock_repo_if_git(&initial_dir)
+            droska_tools::repo_lock::try_lock_repo_if_git(&cwd)
         } else {
             None
         };
-        registry.invoke_json_in(role, &tool, args, Some(&initial_dir))
+        registry.invoke_json_in(role, &tool, args, Some(&cwd))
     })
     .await
-    .expect("tool invocation task panicked");
+    .unwrap_or_else(|err| {
+        Err(droska_protocol::ToolError {
+            code: droska_protocol::ToolErrorCode::IoError,
+            message: format!("tool invocation task panicked: {err}"),
+        })
+    });
 
     let result = match outcome {
         Ok(value) => serde_json::json!({
@@ -312,24 +317,31 @@ async fn handle_sim(State(state): State<AppState>, Json(req): Json<SimRequest>) 
     let role = req.role;
     let action_root = PathBuf::from(sim_action_root(&req.action));
     let action = req.action;
-    let outcome =
-        tokio::task::spawn_blocking(move || droska_tools::sim::dispatch(role, &action))
-            .await
-            .expect("SIM task panicked");
-
-    if let Ok(ref out) = outcome {
-        let mutated_id = match out {
-            SimOutput::Open(t)
-            | SimOutput::MarkExecuted(t)
-            | SimOutput::Keep(t)
-            | SimOutput::RequestRevert(t)
-            | SimOutput::MarkReverted(t) => Some(t.id.as_str()),
-            SimOutput::Get(_) | SimOutput::List(_) => None,
-        };
-        if mutated_id.is_some() {
-            state.sim_loop.notify_repo(&action_root, mutated_id);
+    let sim_loop = Arc::clone(&state.sim_loop);
+    let outcome = tokio::task::spawn_blocking(move || {
+        let out = droska_tools::sim::dispatch(role, &action);
+        if let Ok(ref ok_out) = out {
+            let mutated_id = match ok_out {
+                SimOutput::Open(t)
+                | SimOutput::MarkExecuted(t)
+                | SimOutput::Keep(t)
+                | SimOutput::RequestRevert(t)
+                | SimOutput::MarkReverted(t) => Some(t.id.as_str()),
+                SimOutput::Get(_) | SimOutput::List(_) => None,
+            };
+            if mutated_id.is_some() {
+                sim_loop.notify_repo(&action_root, mutated_id);
+            }
         }
-    }
+        out
+    })
+    .await
+    .unwrap_or_else(|err| {
+        Err(droska_protocol::ToolError {
+            code: droska_protocol::ToolErrorCode::IoError,
+            message: format!("SIM task panicked: {err}"),
+        })
+    });
 
     let result = match outcome {
         Ok(output) => SimResult::Ok { output },
@@ -364,28 +376,33 @@ async fn handle_mikado(
     let role = req.role;
     let action_root = PathBuf::from(mikado_action_root(&req.action));
     let action = req.action;
-    let outcome =
-        tokio::task::spawn_blocking(move || droska_tools::mikado::dispatch(role, &action))
-            .await
-            .expect("Mikado task panicked");
-
-    if let Ok(ref out) = outcome {
-        let (mutated_goal_id, mutated_sim_id) = match out {
-            MikadoOutput::CreateGoal(g)
-            | MikadoOutput::AddPrerequisites(g)
-            | MikadoOutput::SelectNode(g) => (Some(g.goal_id.as_str()), None),
-            MikadoOutput::StartExperiment(exp) => (
-                Some(exp.graph.goal_id.as_str()),
-                Some(exp.ticket.id.as_str()),
-            ),
-            MikadoOutput::Get(_) | MikadoOutput::List(_) => (None, None),
-        };
-        if mutated_goal_id.is_some() || mutated_sim_id.is_some() {
-            state
-                .sim_loop
-                .notify_mikado(&action_root, mutated_goal_id, mutated_sim_id);
+    let sim_loop = Arc::clone(&state.sim_loop);
+    let outcome = tokio::task::spawn_blocking(move || {
+        let out = droska_tools::mikado::dispatch(role, &action);
+        if let Ok(ref ok_out) = out {
+            let (mutated_goal_id, mutated_sim_id) = match ok_out {
+                MikadoOutput::CreateGoal(g)
+                | MikadoOutput::AddPrerequisites(g)
+                | MikadoOutput::SelectNode(g) => (Some(g.goal_id.as_str()), None),
+                MikadoOutput::StartExperiment(exp) => (
+                    Some(exp.graph.goal_id.as_str()),
+                    Some(exp.ticket.id.as_str()),
+                ),
+                MikadoOutput::Get(_) | MikadoOutput::List(_) => (None, None),
+            };
+            if mutated_goal_id.is_some() || mutated_sim_id.is_some() {
+                sim_loop.notify_mikado(&action_root, mutated_goal_id, mutated_sim_id);
+            }
         }
-    }
+        out
+    })
+    .await
+    .unwrap_or_else(|err| {
+        Err(droska_protocol::ToolError {
+            code: droska_protocol::ToolErrorCode::IoError,
+            message: format!("Mikado task panicked: {err}"),
+        })
+    });
 
     let result = match outcome {
         Ok(output) => MikadoResult::Ok { output },

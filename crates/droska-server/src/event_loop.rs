@@ -105,6 +105,13 @@ impl SimEventLoop {
         }
     }
 
+    pub fn watched_root(&self) -> PathBuf {
+        self.watched_root
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     pub fn execution_status(&self, id: &str) -> SimExecutionStatus {
         self.executions
             .lock()
@@ -146,6 +153,10 @@ impl SimEventLoop {
                 .unwrap_or_else(|e| e.into_inner())
                 .retain(|(failed_id, _)| failed_id != id);
             self.transient_retries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(id);
+            self.executions
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(id);
@@ -271,18 +282,18 @@ impl SimEventLoop {
                     true
                 };
                 eprintln!("[mikado-loop] {phase:?} failed for {goal_id}/{node_id}: {error}");
-                self.mikado_executions
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(
-                        goal_id.clone(),
-                        MikadoExecutionStatus::Failed {
-                            phase,
-                            node_id: node_id.clone(),
-                            error,
-                        },
-                    );
                 if should_latch {
+                    self.mikado_executions
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(
+                            goal_id.clone(),
+                            MikadoExecutionStatus::Failed {
+                                phase,
+                                node_id: node_id.clone(),
+                                error,
+                            },
+                        );
                     self.failed_mikado_keys
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -317,6 +328,10 @@ impl SimEventLoop {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .retain(|(gid, _, _)| gid != &outcome.goal_id);
+                self.transient_retries
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|k, _| !k.starts_with(&format!("mikado:{}:", outcome.goal_id)));
                 self.mikado_executions
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -431,15 +446,15 @@ impl SimEventLoop {
                         "[sim-loop] {:?} failed for ticket {} ({label}): {error}",
                         phase, ticket.id
                     );
-                    self.executions.lock().unwrap_or_else(|e| e.into_inner()).insert(
-                        ticket.id.clone(),
-                        SimExecutionStatus::Failed {
-                            phase,
-                            label,
-                            error,
-                        },
-                    );
                     if should_latch {
+                        self.executions.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                            ticket.id.clone(),
+                            SimExecutionStatus::Failed {
+                                phase,
+                                label,
+                                error,
+                            },
+                        );
                         self.failed_keys
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
@@ -559,7 +574,13 @@ impl SimEventLoop {
             let tick = tokio::select! {
                 biased;
                 _ = &mut shutdown => break,
-                res = &mut handle => res.unwrap_or(LoopTick::Idle),
+                res = &mut handle => match res {
+                    Ok(t) => t,
+                    Err(err) => {
+                        eprintln!("[droska-loop] step_once panicked: {err}");
+                        LoopTick::Idle
+                    }
+                },
             };
             log_tick(&tick);
 

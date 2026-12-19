@@ -32,7 +32,9 @@ fn parse_args() -> Result<McpConfig, String> {
                 root = PathBuf::from(val);
             }
             "--role" => {
-                let val = args.next().ok_or("--role requires human|requester|verifier")?;
+                let val = args
+                    .next()
+                    .ok_or("--role requires human|requester|verifier|woot_wizard")?;
                 role = match val.as_str() {
                     "human" => Role::Human,
                     "requester" => Role::Requester,
@@ -42,7 +44,9 @@ fn parse_args() -> Result<McpConfig, String> {
                 };
             }
             "--help" | "-h" => {
-                eprintln!("usage: droska-mcp [--root PATH] [--role human|requester|verifier]");
+                eprintln!(
+                    "usage: droska-mcp [--root PATH] [--role human|requester|verifier|woot_wizard]"
+                );
                 process::exit(0);
             }
             other => return Err(format!("unexpected argument '{other}'")),
@@ -52,10 +56,11 @@ fn parse_args() -> Result<McpConfig, String> {
     Ok(McpConfig { root, role })
 }
 
-fn mcp_tool_list(registry: &ToolRegistry) -> Vec<Value> {
+fn mcp_tool_list(registry: &ToolRegistry, role: Role) -> Vec<Value> {
     let mut tools: Vec<Value> = registry
-        .descriptors()
+        .descriptors_for_role(role)
         .into_iter()
+        .filter(|desc| desc.backend == droska_protocol::ToolBackendKind::Rust)
         .map(|desc| {
             json!({
                 "name": desc.name,
@@ -76,18 +81,20 @@ fn mcp_tool_list(registry: &ToolRegistry) -> Vec<Value> {
         }
     }));
 
-    tools.push(json!({
-        "name": "droska__mikado_create_goal",
-        "description": "Create a new top-level Mikado goal in the repository.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "description": { "type": "string", "description": "Goal description." },
-                "root": { "type": "string", "description": "Optional repository root override." }
-            },
-            "required": ["description"]
-        }
-    }));
+    if role == Role::Human {
+        tools.push(json!({
+            "name": "droska__mikado_create_goal",
+            "description": "Create a new top-level Mikado goal in the repository.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "description": { "type": "string", "description": "Goal description." },
+                    "root": { "type": "string", "description": "Optional repository root override." }
+                },
+                "required": ["description"]
+            }
+        }));
+    }
 
     tools.push(json!({
         "name": "droska__sim_list",
@@ -101,22 +108,42 @@ fn mcp_tool_list(registry: &ToolRegistry) -> Vec<Value> {
         }
     }));
 
-    tools.push(json!({
-        "name": "droska__sim_open",
-        "description": "Open a new SIM ticket in the repository.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "subject": { "type": "string" },
-                "rationale": { "type": "string" },
-                "predicted_outcome": { "type": "string" },
-                "root": { "type": "string", "description": "Optional repository root override." }
-            },
-            "required": ["subject", "rationale", "predicted_outcome"]
-        }
-    }));
+    if matches!(role, Role::Human | Role::Requester) {
+        tools.push(json!({
+            "name": "droska__sim_open",
+            "description": "Open a new SIM ticket in the repository.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "subject": { "type": "string" },
+                    "rationale": { "type": "string" },
+                    "predicted_outcome": { "type": "string" },
+                    "root": { "type": "string", "description": "Optional repository root override." }
+                },
+                "required": ["subject", "rationale", "predicted_outcome"]
+            }
+        }));
+    }
 
     tools
+}
+
+fn resolve_confined_mcp_root(default_root: &Path, raw: Option<&str>) -> Result<String, String> {
+    let Some(requested) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(default_root.to_string_lossy().into_owned());
+    };
+    let canon_default =
+        std::fs::canonicalize(default_root).unwrap_or_else(|_| default_root.to_path_buf());
+    let canon_req = std::fs::canonicalize(requested)
+        .map_err(|err| format!("invalid root '{requested}': {err}"))?;
+    if !canon_req.starts_with(&canon_default) {
+        return Err(format!(
+            "root '{}' escapes configured MCP root '{}'",
+            canon_req.display(),
+            canon_default.display()
+        ));
+    }
+    Ok(canon_req.to_string_lossy().into_owned())
 }
 
 fn call_mcp_tool(
@@ -126,11 +153,13 @@ fn call_mcp_tool(
     name: &str,
     arguments: &Value,
 ) -> (String, bool) {
-    let root_str = arguments
-        .get("root")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .unwrap_or_else(|| default_root.to_string_lossy().into_owned());
+    let root_str = match resolve_confined_mcp_root(
+        default_root,
+        arguments.get("root").and_then(Value::as_str),
+    ) {
+        Ok(r) => r,
+        Err(msg) => return (format!("error (PermissionDenied): {msg}"), true),
+    };
 
     match name {
         "droska__mikado_list" => match mikado::dispatch(role, &MikadoAction::List(MikadoListArgs { root: root_str })) {
@@ -213,6 +242,13 @@ fn handle_jsonrpc(
     role: Role,
     req: &Value,
 ) -> Option<Value> {
+    if !req.is_object() {
+        return Some(json!({
+            "jsonrpc": "2.0",
+            "id": Value::Null,
+            "error": { "code": -32600, "message": "Invalid Request: expected JSON object" }
+        }));
+    }
     let id = req.get("id").cloned();
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
     let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
@@ -233,7 +269,7 @@ fn handle_jsonrpc(
         })),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({
-            "tools": mcp_tool_list(registry)
+            "tools": mcp_tool_list(registry, role)
         })),
         "tools/call" => {
             let Some(name) = params.get("name").and_then(Value::as_str) else {
@@ -302,14 +338,16 @@ fn main() {
                     "id": Value::Null,
                     "error": { "code": -32700, "message": format!("parse error: {err}") }
                 });
-                let _ = writeln!(stdout, "{resp}");
-                let _ = stdout.flush();
+                if writeln!(stdout, "{resp}").is_err() || stdout.flush().is_err() {
+                    break;
+                }
                 continue;
             }
         };
-        if let Some(resp) = handle_jsonrpc(&registry, &cfg.root, cfg.role, &req) {
-            let _ = writeln!(stdout, "{resp}");
-            let _ = stdout.flush();
+        if let Some(resp) = handle_jsonrpc(&registry, &cfg.root, cfg.role, &req)
+            && (writeln!(stdout, "{resp}").is_err() || stdout.flush().is_err())
+        {
+            break;
         }
     }
 }
@@ -361,6 +399,42 @@ mod tests {
         assert!(names.contains(&"rust__diagnostics"));
         assert!(names.contains(&"search_transcripts"));
         assert!(names.contains(&"droska__mikado_list"));
+        assert!(!names.contains(&"touch_file"), "uncallable wizard tools must not be advertised");
+
+        let req_list = handle_jsonrpc(
+            &registry,
+            &cwd,
+            Role::Requester,
+            &json!({ "jsonrpc": "2.0", "id": 20, "method": "tools/list" }),
+        )
+        .unwrap();
+        let req_names: Vec<&str> = req_list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(!req_names.contains(&"droska__mikado_create_goal"));
+        assert!(req_names.contains(&"droska__sim_open"));
+        assert!(!req_names.contains(&"bash"));
+
+        let ver_list = handle_jsonrpc(
+            &registry,
+            &cwd,
+            Role::Verifier,
+            &json!({ "jsonrpc": "2.0", "id": 21, "method": "tools/list" }),
+        )
+        .unwrap();
+        let ver_names: Vec<&str> = ver_list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(!ver_names.contains(&"droska__sim_open"));
+
+        let bad_req = handle_jsonrpc(&registry, &cwd, Role::Human, &json!([1, 2, 3])).unwrap();
+        assert_eq!(bad_req["error"]["code"], -32600);
 
         let call = handle_jsonrpc(
             &registry,

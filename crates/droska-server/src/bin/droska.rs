@@ -141,6 +141,15 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<DroskaCommand, S
                     ));
                 }
             }
+            if (use_pi || pi_model.is_some())
+                && (openai_flags.api_base.is_some()
+                    || openai_flags.model.is_some()
+                    || openai_flags.api_key.is_some())
+            {
+                return Err(format!(
+                    "--pi/--pi-model cannot be combined with --api-base/--model/--api-key\n\n{USAGE}"
+                ));
+            }
             Ok(DroskaCommand::Run {
                 root,
                 openai_flags,
@@ -241,15 +250,40 @@ fn collect_log_entries(
 ) -> Result<Vec<UnifiedLogEntry>, String> {
     let root_str = root_path.to_string_lossy().into_owned();
     let mut entries = Vec::new();
+    let mut linked_sim_ids = std::collections::HashSet::new();
 
-    if matches!(only, LogKindFilter::All | LogKindFilter::Mikado)
-        && let Ok(MikadoOutput::List(list)) = mikado::dispatch(
+    if let Some(gf) = goal_filter {
+        let graph = match mikado::dispatch(
+            Role::Human,
+            &MikadoAction::Get(MikadoGetArgs {
+                root: root_str.clone(),
+                goal_id: gf.to_owned(),
+            }),
+        )
+        .map_err(|err| err.message)?
+        {
+            MikadoOutput::Get(g) => g,
+            other => unreachable!("unexpected Mikado Get output: {other:?}"),
+        };
+        for node in &graph.nodes {
+            for tid in &node.sim_tickets {
+                linked_sim_ids.insert(tid.clone());
+            }
+        }
+    }
+
+    if matches!(only, LogKindFilter::All | LogKindFilter::Mikado) {
+        let list = match mikado::dispatch(
             Role::Human,
             &MikadoAction::List(MikadoListArgs {
                 root: root_str.clone(),
             }),
         )
-    {
+        .map_err(|err| err.message)?
+        {
+            MikadoOutput::List(l) => l,
+            other => unreachable!("unexpected Mikado List output: {other:?}"),
+        };
         for g in list.goals {
             if let Some(gf) = goal_filter
                 && g.goal_id != gf
@@ -273,8 +307,8 @@ fn collect_log_entries(
         }
     }
 
-    if matches!(only, LogKindFilter::All | LogKindFilter::Sim)
-        && let Ok(SimOutput::List(list)) = sim::dispatch(
+    if matches!(only, LogKindFilter::All | LogKindFilter::Sim) {
+        let list = match sim::dispatch(
             Role::Human,
             &SimAction::List(SimListArgs {
                 root: root_str,
@@ -284,9 +318,13 @@ fn collect_log_entries(
                 query: None,
             }),
         )
-    {
+        .map_err(|err| err.message)?
+        {
+            SimOutput::List(l) => l,
+            other => unreachable!("unexpected SIM List output: {other:?}"),
+        };
         for t in list.tickets {
-            if goal_filter.is_some() {
+            if goal_filter.is_some() && !linked_sim_ids.contains(&t.id) {
                 continue;
             }
             let tool_note = t
@@ -305,9 +343,8 @@ fn collect_log_entries(
         }
     }
 
-    if matches!(only, LogKindFilter::All | LogKindFilter::Transcript)
-        && let Ok(list) = transcript::list_transcripts(root_path)
-    {
+    if matches!(only, LogKindFilter::All | LogKindFilter::Transcript) {
+        let list = transcript::list_transcripts(root_path).map_err(|err| err.message)?;
         for t in list {
             if let Some(gf) = goal_filter
                 && t.mikado_goal_id.as_deref() != Some(gf)
@@ -570,8 +607,9 @@ fn run_log(
     goal_id: Option<&str>,
 ) -> Result<(), String> {
     let root_path = resolve_root_arg(root)?;
-    if graph {
-        let rendered = format_graph_log(&root_path, only, goal_id, limit);
+    let repo_root = sim::resolve_git_root(&root_path).map_err(|err| err.message)?;
+    if graph && !oneline {
+        let rendered = format_graph_log(&repo_root, only, goal_id, limit);
         if rendered.is_empty() {
             println!("(no mikado goals, sim tickets, or transcripts found)");
         } else {
@@ -579,7 +617,7 @@ fn run_log(
         }
         return Ok(());
     }
-    let mut entries = collect_log_entries(&root_path, only, goal_id)?;
+    let mut entries = collect_log_entries(&repo_root, only, goal_id)?;
     if let Some(n) = limit {
         entries.truncate(n);
     }
@@ -612,7 +650,7 @@ fn run_goal(root: Option<PathBuf>, description: String) -> Result<MikadoGoalGrap
         .find(|n| n.id == graph.goal_id)
         .ok_or_else(|| format!("missing created root node for goal {}", graph.goal_id))?;
     println!("goal_id={}", graph.goal_id);
-    println!("state=planning");
+    println!("state={}", mikado_state_label(&graph.loop_state));
     println!("file={}", root_node.file_path);
     Ok(graph)
 }
