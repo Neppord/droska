@@ -51,6 +51,29 @@ fn load_repo_wizards(registry: &ToolRegistry, root: &std::path::Path) {
 }
 
 /// Build the shared runtime using an OpenAI endpoint when configured, or local Qwen4 otherwise.
+/// Build an [`AgentRuntime`] backed by the `pi` CLI (`PiBackend`).
+pub fn build_pi_agent_runtime(
+    initial_dir: PathBuf,
+    pi_cfg: droska_agent::pi_backend::PiConfig,
+) -> AgentRuntime {
+    let wizard = Arc::new(droska_agent::pi_backend::PiWizardExecutor::new(
+        initial_dir.clone(),
+        pi_cfg.clone(),
+    ));
+    let reviewer: Arc<dyn SimReviewer> =
+        Arc::new(droska_agent::pi_backend::PiReviewRunner::new(pi_cfg.clone()));
+    let registry = Arc::new(ToolRegistry::with_builtin_tools(Some(wizard)));
+    load_repo_wizards(&registry, &initial_dir);
+    let requester: Arc<dyn SimRequester> = Arc::new(
+        droska_agent::pi_backend::PiRequesterRunner::new(pi_cfg, Arc::clone(&registry)),
+    );
+    AgentRuntime {
+        registry,
+        reviewer,
+        requester,
+    }
+}
+
 pub fn build_agent_runtime(initial_dir: PathBuf, openai: Option<OpenAiConfig>) -> AgentRuntime {
     if let Some(cfg) = openai {
         let client = Arc::new(OpenAiClient::new(cfg));

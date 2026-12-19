@@ -16,7 +16,8 @@ usage: droska <command> [options]
 
 Commands:
   goal [--root PATH] [--] <DESCRIPTION...>                               Add a Mikado goal
-  run  [--root PATH] [--api-base URL --model NAME [--api-key KEY]]       Run the headless loop until Ctrl-C
+  run  [--root PATH] [--pi [--pi-model MODEL]] [--api-base URL --model NAME [--api-key KEY]]
+                                                                         Run the headless loop until Ctrl-C
   log  [--root PATH] [--graph] [--oneline] [-n N] [--only mikado|sim|transcript] [--goal ID]
                                                                          Show unified Mikado, SIM, and trajectory log
 
@@ -41,6 +42,8 @@ enum DroskaCommand {
     Run {
         root: Option<PathBuf>,
         openai_flags: OpenAiCliFlags,
+        use_pi: bool,
+        pi_model: Option<String>,
     },
     Log {
         root: Option<PathBuf>,
@@ -109,9 +112,23 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<DroskaCommand, S
         "run" => {
             let mut root = None;
             let mut openai_flags = OpenAiCliFlags::default();
+            let mut use_pi = false;
+            let mut pi_model = None;
             while let Some(arg) = args.next() {
                 if arg == "-h" || arg == "--help" {
                     return Ok(DroskaCommand::Help);
+                }
+                if arg == "--pi" {
+                    use_pi = true;
+                    continue;
+                }
+                if arg == "--pi-model" {
+                    let val = args
+                        .next()
+                        .ok_or_else(|| format!("--pi-model requires a model\n\n{USAGE}"))?;
+                    use_pi = true;
+                    pi_model = Some(val);
+                    continue;
                 }
                 if openai_flags.try_consume(&arg, &mut args)? {
                     continue;
@@ -124,7 +141,12 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<DroskaCommand, S
                     ));
                 }
             }
-            Ok(DroskaCommand::Run { root, openai_flags })
+            Ok(DroskaCommand::Run {
+                root,
+                openai_flags,
+                use_pi,
+                pi_model,
+            })
         }
         "log" => {
             let mut root = None;
@@ -595,17 +617,35 @@ fn run_goal(root: Option<PathBuf>, description: String) -> Result<MikadoGoalGrap
     Ok(graph)
 }
 
-async fn run_headless(root: Option<PathBuf>, openai: Option<OpenAiConfig>) -> Result<(), String> {
+async fn run_headless(
+    root: Option<PathBuf>,
+    openai: Option<OpenAiConfig>,
+    pi_cfg: Option<droska_agent::pi_backend::PiConfig>,
+) -> Result<(), String> {
     let root_path = resolve_root_arg(root)?;
     let repo_root = sim::resolve_git_root(&root_path).map_err(|err| err.message)?;
-    let backend_desc = match &openai {
-        Some(cfg) => format!(
-            "using OpenAI endpoint {} (model: {})",
-            cfg.api_base, cfg.model
-        ),
-        None => "using local Qwen4".to_owned(),
+    let (backend_desc, runtime) = if let Some(pi) = pi_cfg {
+        let desc = format!(
+            "using pi CLI (model: {})",
+            pi.model.as_deref().unwrap_or("default")
+        );
+        (
+            desc,
+            droska_server::build_pi_agent_runtime(repo_root.clone(), pi),
+        )
+    } else {
+        let desc = match &openai {
+            Some(cfg) => format!(
+                "using OpenAI endpoint {} (model: {})",
+                cfg.api_base, cfg.model
+            ),
+            None => "using local Qwen4".to_owned(),
+        };
+        (
+            desc,
+            droska_server::build_agent_runtime(repo_root.clone(), openai),
+        )
     };
-    let runtime = droska_server::build_agent_runtime(repo_root.clone(), openai);
     let sim_loop = Arc::new(SimEventLoop::new(
         repo_root.clone(),
         runtime.registry,
@@ -642,10 +682,26 @@ async fn main() {
             Ok(())
         }
         DroskaCommand::Goal { root, description } => run_goal(root, description).map(|_| ()),
-        DroskaCommand::Run { root, openai_flags } => match openai_flags.resolve() {
-            Ok(openai) => run_headless(root, openai).await,
-            Err(err) => Err(err.to_string()),
-        },
+        DroskaCommand::Run {
+            root,
+            openai_flags,
+            use_pi,
+            pi_model,
+        } => {
+            if use_pi {
+                let pi_cfg = droska_agent::pi_backend::PiConfig {
+                    pi_bin: "pi".to_owned(),
+                    model: pi_model,
+                    provider: None,
+                };
+                run_headless(root, None, Some(pi_cfg)).await
+            } else {
+                match openai_flags.resolve() {
+                    Ok(openai) => run_headless(root, openai, None).await,
+                    Err(err) => Err(err.to_string()),
+                }
+            }
+        }
         DroskaCommand::Log {
             root,
             graph,
@@ -723,6 +779,8 @@ mod tests {
             DroskaCommand::Run {
                 root: None,
                 openai_flags: OpenAiCliFlags::default(),
+                use_pi: false,
+                pi_model: None,
             }
         );
         assert_eq!(
@@ -730,6 +788,8 @@ mod tests {
             DroskaCommand::Run {
                 root: Some(PathBuf::from("/repo")),
                 openai_flags: OpenAiCliFlags::default(),
+                use_pi: false,
+                pi_model: None,
             }
         );
         assert_eq!(
@@ -752,6 +812,8 @@ mod tests {
                     model: Some("qwen3".to_owned()),
                     api_key: Some("sk-test".to_owned()),
                 },
+                use_pi: false,
+                pi_model: None,
             }
         );
         assert!(parse_vec(&["run", "--root"]).is_err());
