@@ -1,6 +1,7 @@
 use std::time::Instant;
 
 use crate::error::InferError;
+use crate::hebbian::HebbianDownAdapter;
 use crate::model::{DecodeCache, Qwen4Model};
 use crate::tokenizer::Qwen4Tokenizer;
 
@@ -265,14 +266,29 @@ impl<'a> ChatSession<'a> {
         tokenizer: &'a Qwen4Tokenizer,
         seed: Option<u64>,
     ) -> Result<Self, InferError> {
+        Self::from_cache(model, tokenizer, model.new_cache(), seed)
+    }
+
+    /// Restore a session from a previously saved or prefilled [`DecodeCache`].
+    pub fn from_cache(
+        model: &'a Qwen4Model,
+        tokenizer: &'a Qwen4Tokenizer,
+        cache: DecodeCache,
+        seed: Option<u64>,
+    ) -> Result<Self, InferError> {
+        let total_tokens = cache.seq_len();
         Ok(Self {
             model,
             tokenizer,
-            cache: model.new_cache(),
+            cache,
             last_logits: None,
             rng_state: init_rng(seed)?,
-            total_tokens: 0,
+            total_tokens,
         })
+    }
+
+    pub fn cache(&self) -> &DecodeCache {
+        &self.cache
     }
 
     pub fn total_tokens(&self) -> usize {
@@ -285,6 +301,15 @@ impl<'a> ChatSession<'a> {
 
     /// Prefill `token_ids` into the persistent cache and return prefill duration in milliseconds.
     pub fn append_tokens(&mut self, token_ids: &[u32]) -> Result<f64, InferError> {
+        self.append_tokens_with_hebbian(token_ids, None)
+    }
+
+    /// Prefill `token_ids` with an optional [`HebbianDownAdapter`] and return prefill duration in milliseconds.
+    pub fn append_tokens_with_hebbian(
+        &mut self,
+        token_ids: &[u32],
+        mut hebbian: Option<&mut HebbianDownAdapter>,
+    ) -> Result<f64, InferError> {
         if token_ids.is_empty() {
             return Err(InferError::InvalidConfig(
                 "cannot append zero tokens to session".into(),
@@ -293,15 +318,32 @@ impl<'a> ChatSession<'a> {
         let start = Instant::now();
         let mut scratch_hidden = vec![0.0_f32; self.model.config.hidden_size];
         for &tok in &token_ids[..token_ids.len() - 1] {
-            self.model
-                .forward_hidden_into(&mut self.cache, tok, &mut scratch_hidden);
+            match hebbian.as_deref_mut() {
+                Some(h) => self.model.forward_hidden_with_hebbian_into(
+                    &mut self.cache,
+                    tok,
+                    h,
+                    &mut scratch_hidden,
+                ),
+                None => self
+                    .model
+                    .forward_hidden_into(&mut self.cache, tok, &mut scratch_hidden),
+            }
         }
         let mut logits = self
             .last_logits
             .take()
             .unwrap_or_else(|| vec![0.0_f32; self.model.config.vocab_size]);
-        self.model
-            .forward_logits_into(&mut self.cache, token_ids[token_ids.len() - 1], &mut logits);
+        let last_tok = token_ids[token_ids.len() - 1];
+        match hebbian {
+            Some(h) => {
+                self.model
+                    .forward_logits_with_hebbian_into(&mut self.cache, last_tok, h, &mut logits)
+            }
+            None => self
+                .model
+                .forward_logits_into(&mut self.cache, last_tok, &mut logits),
+        }
         self.last_logits = Some(logits);
         self.total_tokens += token_ids.len();
         Ok(start.elapsed().as_secs_f64() * 1000.0)
@@ -315,6 +357,17 @@ impl<'a> ChatSession<'a> {
         &mut self,
         max_new_tokens: usize,
         sampling: &SamplingConfig,
+        on_chunk: impl FnMut(&str),
+    ) -> Result<TurnOutput, InferError> {
+        self.generate_turn_with_hebbian(max_new_tokens, sampling, None, on_chunk)
+    }
+
+    /// Generate up to `max_new_tokens` applying an optional [`HebbianDownAdapter`].
+    pub fn generate_turn_with_hebbian(
+        &mut self,
+        max_new_tokens: usize,
+        sampling: &SamplingConfig,
+        mut hebbian: Option<&mut HebbianDownAdapter>,
         mut on_chunk: impl FnMut(&str),
     ) -> Result<TurnOutput, InferError> {
         if self.last_logits.is_none() {
@@ -354,8 +407,19 @@ impl<'a> ChatSession<'a> {
             let next_id =
                 sample_next_token_with_buf(&logits, sampling, &mut self.rng_state, &mut cands);
             if self.model.gen_config.eos_token_ids.contains(&next_id) {
-                self.model
-                    .forward_hidden_into(&mut self.cache, next_id, &mut scratch_hidden);
+                match hebbian.as_deref_mut() {
+                    Some(h) => self.model.forward_hidden_with_hebbian_into(
+                        &mut self.cache,
+                        next_id,
+                        h,
+                        &mut scratch_hidden,
+                    ),
+                    None => self.model.forward_hidden_into(
+                        &mut self.cache,
+                        next_id,
+                        &mut scratch_hidden,
+                    ),
+                }
                 self.total_tokens += 1;
                 stop_token = Some(next_id);
                 break;
@@ -374,11 +438,31 @@ impl<'a> ChatSession<'a> {
 
             self.total_tokens += 1;
             if step + 1 < max_new_tokens {
-                self.model
-                    .forward_logits_into(&mut self.cache, next_id, &mut logits);
+                match hebbian.as_deref_mut() {
+                    Some(h) => self.model.forward_logits_with_hebbian_into(
+                        &mut self.cache,
+                        next_id,
+                        h,
+                        &mut logits,
+                    ),
+                    None => self
+                        .model
+                        .forward_logits_into(&mut self.cache, next_id, &mut logits),
+                }
             } else {
-                self.model
-                    .forward_hidden_into(&mut self.cache, next_id, &mut scratch_hidden);
+                match hebbian.as_deref_mut() {
+                    Some(h) => self.model.forward_hidden_with_hebbian_into(
+                        &mut self.cache,
+                        next_id,
+                        h,
+                        &mut scratch_hidden,
+                    ),
+                    None => self.model.forward_hidden_into(
+                        &mut self.cache,
+                        next_id,
+                        &mut scratch_hidden,
+                    ),
+                }
             }
         }
         flush_utf8_tail(&pending_bytes, &mut full_text, &mut on_chunk);

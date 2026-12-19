@@ -411,19 +411,35 @@ impl Qwen4Tokenizer {
         self.tokenize_segments(&segs)
     }
 
-    /// Encode only the incremental suffix appending a `tool` turn and assistant prompt after `<|im_end|>`.
+    /// Encode only the incremental suffix appending one or more `tool` turns and assistant prompt after `<|im_end|>`.
+    pub fn encode_tool_turns_suffix(
+        &self,
+        tool_outputs: &[&str],
+        reasoning_effort: ReasoningEffort,
+    ) -> Result<Vec<u32>, InferError> {
+        if tool_outputs.is_empty() {
+            return Err(InferError::InvalidConfig(
+                "encode_tool_turns_suffix requires at least one tool output".into(),
+            ));
+        }
+        let mut segs: Vec<Segment<'_>> = Vec::new();
+        push_sp(&mut segs, "\n".to_string());
+        for &tool_output in tool_outputs {
+            push_sp(&mut segs, format!("{IM_START}tool\n"));
+            push_dt(&mut segs, tool_output.to_string());
+            push_sp(&mut segs, format!("\n{IM_END}\n"));
+        }
+        push_generation_prompt(&mut segs, reasoning_effort);
+        self.tokenize_segments(&segs)
+    }
+
+    /// Encode only the incremental suffix appending a single `tool` turn and assistant prompt after `<|im_end|>`.
     pub fn encode_tool_turn_suffix(
         &self,
         tool_output: &str,
         reasoning_effort: ReasoningEffort,
     ) -> Result<Vec<u32>, InferError> {
-        let mut segs: Vec<Segment<'_>> = Vec::new();
-        push_sp(&mut segs, "\n".to_string());
-        push_sp(&mut segs, format!("{IM_START}tool\n"));
-        push_dt(&mut segs, tool_output.to_string());
-        push_sp(&mut segs, format!("\n{IM_END}\n"));
-        push_generation_prompt(&mut segs, reasoning_effort);
-        self.tokenize_segments(&segs)
+        self.encode_tool_turns_suffix(&[tool_output], reasoning_effort)
     }
 
     fn tokenize_segments(&self, segs: &[Segment<'_>]) -> Result<Vec<u32>, InferError> {
@@ -1033,7 +1049,7 @@ mod tests {
             };
             let full = tok
                 .encode_chat(
-                    &[sys.clone(), usr.clone(), asst_msg, tool_msg],
+                    &[sys.clone(), usr.clone(), asst_msg.clone(), tool_msg],
                     std::slice::from_ref(&tool_schema),
                     true,
                     effort,
@@ -1042,11 +1058,55 @@ mod tests {
                 .unwrap();
             assert_eq!(incremental, full, "suffix mismatch for {effort:?}");
 
+            // Multi-tool suffix matches two consecutive ChatRole::Tool messages token-for-token
+            let tool_out_2 = "{\"exit_code\":1}";
+            let multi_suffix = tok
+                .encode_tool_turns_suffix(&[tool_out, tool_out_2], effort)
+                .unwrap();
+            let mut inc_multi = Vec::new();
+            inc_multi.extend_from_slice(&prefix);
+            inc_multi.extend_from_slice(&gen_ids);
+            inc_multi.push(266);
+            inc_multi.extend_from_slice(&multi_suffix);
+
+            let full_multi = tok
+                .encode_chat(
+                    &[
+                        sys.clone(),
+                        usr.clone(),
+                        asst_msg,
+                        ChatMessage {
+                            role: ChatRole::Tool,
+                            content: Some(tool_out.to_owned()),
+                            reasoning_content: None,
+                            tool_calls: Vec::new(),
+                            tool_call_id: None,
+                        },
+                        ChatMessage {
+                            role: ChatRole::Tool,
+                            content: Some(tool_out_2.to_owned()),
+                            reasoning_content: None,
+                            tool_calls: Vec::new(),
+                            tool_call_id: None,
+                        },
+                    ],
+                    std::slice::from_ref(&tool_schema),
+                    true,
+                    effort,
+                    true,
+                )
+                .unwrap();
+            assert_eq!(inc_multi, full_multi, "multi-tool suffix mismatch for {effort:?}");
+
             let parsed_turn = tok.parse_generated_turn(&gen_ids, effort).unwrap();
             assert_eq!(parsed_turn.tool_calls.len(), 1);
             assert_eq!(parsed_turn.tool_calls[0].name, "bash");
             assert_eq!(parsed_turn.tool_calls[0].arguments["command"], "ls");
         }
+        assert!(
+            tok.encode_tool_turns_suffix(&[], ReasoningEffort::Low)
+                .is_err()
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -150,23 +150,10 @@ impl ChatBackend for Qwen4ChatBackend<'_> {
                 "continue_with_tool_results called before start_turn".to_owned(),
             )
         })?;
-        let combined;
-        let tool_output = if results.len() == 1 {
-            &results[0].content
-        } else {
-            let values: Vec<Value> = results
-                .iter()
-                .map(|r| {
-                    serde_json::from_str::<Value>(&r.content)
-                        .unwrap_or_else(|_| Value::String(r.content.clone()))
-                })
-                .collect();
-            combined = serde_json::to_string_pretty(&values)?;
-            &combined
-        };
+        let outputs: Vec<&str> = results.iter().map(|r| r.content.as_str()).collect();
         let suffix_ids = self
             .tokenizer
-            .encode_tool_turn_suffix(tool_output, self.effort)?;
+            .encode_tool_turns_suffix(&outputs, self.effort)?;
         let _ = session.append_tokens(&suffix_ids)?;
         Self::finish_turn(
             session,

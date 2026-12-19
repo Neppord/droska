@@ -414,6 +414,83 @@ fn synthetic_qwen4_generate_and_utf8_streaming() {
         .fold(0.0_f32, f32::max);
     assert!(max_diff < 1e-5, "max_diff={max_diff}");
 
+    // max_new_tokens == 0 preserves last_logits
+    let noop_turn = session
+        .generate_turn(0, &SamplingConfig::greedy(), |_| {})
+        .unwrap();
+    assert!(noop_turn.generated_ids.is_empty());
+    assert_eq!(session.last_logits().unwrap(), sess_logits.as_slice());
+
+    // ChatSession::from_cache restores cache cleanly and produces bit-identical continuation logits
+    let kv_path = dir.join("session_cache.bin");
+    session.cache().save_to_file(&kv_path).unwrap();
+    let restored_cache = model.load_cache_from_file(&kv_path).unwrap();
+    let mut restored_session =
+        ChatSession::from_cache(&model, &tok, restored_cache, Some(99)).unwrap();
+    assert_eq!(restored_session.total_tokens(), session.total_tokens());
+    let next_tail = [12u32, 13];
+    session.append_tokens(&next_tail).unwrap();
+    restored_session.append_tokens(&next_tail).unwrap();
+    assert_eq!(
+        session.last_logits().unwrap(),
+        restored_session.last_logits().unwrap()
+    );
+
+    // ChatSession::append_tokens_with_hebbian + generate_turn_with_hebbian match direct forward_logits_with_hebbian
+    let h_cfg = HebbianConfig::default();
+    let mut h_sess = HebbianDownAdapter::new(&model, h_cfg);
+    let mut h_ref = HebbianDownAdapter::new(&model, h_cfg);
+    let mut h_session = ChatSession::new(&model, &tok, Some(1)).unwrap();
+    h_session
+        .append_tokens_with_hebbian(&p1, Some(&mut h_sess))
+        .unwrap();
+    let h_turn = h_session
+        .generate_turn_with_hebbian(2, &SamplingConfig::greedy(), Some(&mut h_sess), |_| {})
+        .unwrap();
+    let mut h_ref_cache = model.new_cache();
+    let mut h_ref_logits = Vec::new();
+    for &t in &p1 {
+        h_ref_logits = model.forward_logits_with_hebbian(&mut h_ref_cache, t, &mut h_ref);
+    }
+    let mut h_ref_gen = Vec::new();
+    for _ in 0..2 {
+        let next = droska_infer::generate::argmax_first(&h_ref_logits);
+        h_ref_gen.push(next);
+        h_ref_logits = model.forward_logits_with_hebbian(&mut h_ref_cache, next, &mut h_ref);
+    }
+    assert_eq!(h_turn.generated_ids, h_ref_gen);
+
+    // generate_with_prefix_reuse reports full prompt_tokens and matches fresh generate
+    let prefix_prompt = [1u32, 2, 3, 4];
+    let full_prompt = [1u32, 2, 3, 4, 5, 6];
+    let mut reuse_cache = model.new_cache();
+    for &t in &prefix_prompt {
+        let _ = model.forward_hidden(&mut reuse_cache, t);
+    }
+    let reused = droska_infer::generate::generate_with_prefix_reuse(
+        &model,
+        &tok,
+        &mut reuse_cache,
+        &full_prompt,
+        3,
+        &SamplingConfig::greedy(),
+        |_| {},
+    )
+    .unwrap();
+    let mut fresh_cache = model.new_cache();
+    let fresh = generate(
+        &model,
+        &tok,
+        &mut fresh_cache,
+        &full_prompt,
+        3,
+        &SamplingConfig::greedy(),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(reused.prompt_tokens, full_prompt.len());
+    assert_eq!(reused.generated_ids, fresh.generated_ids);
+
     let _ = fs::remove_dir_all(&dir);
 }
 

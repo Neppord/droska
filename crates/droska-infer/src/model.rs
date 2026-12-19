@@ -1023,6 +1023,17 @@ impl Qwen4Model {
         self.forward_hidden_traced_into(cache, token_id, out_hidden, None, |_, _| {});
     }
 
+    /// Run a single-token decode step applying and recording a [`HebbianDownAdapter`], writing into `out_hidden`.
+    pub fn forward_hidden_with_hebbian_into(
+        &self,
+        cache: &mut DecodeCache,
+        token_id: u32,
+        hebbian: &mut HebbianDownAdapter,
+        out_hidden: &mut [f32],
+    ) {
+        self.forward_hidden_traced_into(cache, token_id, out_hidden, Some(hebbian), |_, _| {});
+    }
+
     /// Run a single-token decode step applying and recording a [`HebbianDownAdapter`].
     pub fn forward_hidden_with_hebbian(
         &self,
@@ -1031,7 +1042,7 @@ impl Qwen4Model {
         hebbian: &mut HebbianDownAdapter,
     ) -> Vec<f32> {
         let mut out = vec![0.0_f32; self.config.hidden_size];
-        self.forward_hidden_traced_into(cache, token_id, &mut out, Some(hebbian), |_, _| {});
+        self.forward_hidden_with_hebbian_into(cache, token_id, hebbian, &mut out);
         out
     }
 
@@ -1204,6 +1215,25 @@ impl Qwen4Model {
         logits
     }
 
+    /// Run a single-token forward pass with a [`HebbianDownAdapter`] and write logits into `out_logits`.
+    pub fn forward_logits_with_hebbian_into(
+        &self,
+        cache: &mut DecodeCache,
+        token_id: u32,
+        hebbian: &mut HebbianDownAdapter,
+        out_logits: &mut [f32],
+    ) {
+        let mut hidden = [0.0_f32; 8192];
+        let h = self.config.hidden_size;
+        if h <= hidden.len() {
+            self.forward_hidden_with_hebbian_into(cache, token_id, hebbian, &mut hidden[..h]);
+            self.logits_into(&hidden[..h], out_logits);
+        } else {
+            let hid = self.forward_hidden_with_hebbian(cache, token_id, hebbian);
+            self.logits_into(&hid, out_logits);
+        }
+    }
+
     /// Run a single-token forward pass with a [`HebbianDownAdapter`] and return vocabulary logits.
     pub fn forward_logits_with_hebbian(
         &self,
@@ -1211,8 +1241,9 @@ impl Qwen4Model {
         token_id: u32,
         hebbian: &mut HebbianDownAdapter,
     ) -> Vec<f32> {
-        let hid = self.forward_hidden_with_hebbian(cache, token_id, hebbian);
-        self.logits(&hid)
+        let mut logits = vec![0.0_f32; self.config.vocab_size];
+        self.forward_logits_with_hebbian_into(cache, token_id, hebbian, &mut logits);
+        logits
     }
 }
 

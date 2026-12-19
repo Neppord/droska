@@ -58,6 +58,11 @@ fn parse_args() -> Result<CliArgs, InferError> {
                 max_tokens = val.parse().map_err(|_| {
                     InferError::InvalidConfig(format!("invalid --max-tokens '{val}'"))
                 })?;
+                if max_tokens == 0 {
+                    return Err(InferError::InvalidConfig(
+                        "--max-tokens must be greater than zero".into(),
+                    ));
+                }
             }
             "--temperature" => {
                 let val = args.next().ok_or_else(|| {
@@ -66,6 +71,11 @@ fn parse_args() -> Result<CliArgs, InferError> {
                 temperature = val.parse().map_err(|_| {
                     InferError::InvalidConfig(format!("invalid --temperature '{val}'"))
                 })?;
+                if !temperature.is_finite() || temperature < 0.0 {
+                    return Err(InferError::InvalidConfig(
+                        "--temperature must be finite and >= 0.0".into(),
+                    ));
+                }
             }
             other if !other.starts_with("--") && prompt.is_none() => {
                 prompt = Some(other.to_string());
