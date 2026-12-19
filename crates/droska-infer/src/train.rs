@@ -245,6 +245,113 @@ impl AdamWState {
     }
 }
 
+/// MuonAll optimizer state (`arXiv:2511.06086`) supporting both 2D/ND matrices and 1D vectors.
+///
+/// For 1D parameters, MuonAll embeds the gradient as a diagonal matrix `diag(g)` and runs
+/// quintic Newton-Schulz orthogonalization before extracting the diagonal back. Because
+/// `diag(x)` stays diagonal under `a X + b (X X^T) X + c (X X^T)^2 X`, the 1D path evaluates
+/// the exact same iteration in `O(n)` time (`x_i <- a x_i + b x_i^3 + c x_i^5`).
+#[derive(Debug, Clone)]
+pub enum MuonAllState {
+    Matrix2D {
+        rows: usize,
+        cols: usize,
+        momentum_buf: Vec<f32>,
+    },
+    Diagonal1D {
+        momentum_buf: Vec<f32>,
+    },
+}
+
+impl MuonAllState {
+    pub fn new_matrix(rows: usize, cols: usize) -> Self {
+        Self::Matrix2D {
+            rows,
+            cols,
+            momentum_buf: vec![0.0; rows * cols],
+        }
+    }
+
+    pub fn new_vector(len: usize) -> Self {
+        Self::Diagonal1D {
+            momentum_buf: vec![0.0; len],
+        }
+    }
+
+    /// Perform one MuonAll update (default paper hyperparameters: `momentum=0.95`, `nesterov=true`, `ns_steps=6`).
+    pub fn step_update(
+        &mut self,
+        params: &mut [f32],
+        grads: &[f32],
+        lr: f32,
+        momentum: f32,
+        nesterov: bool,
+        weight_decay: f32,
+        ns_steps: usize,
+    ) {
+        assert_eq!(params.len(), grads.len());
+        match self {
+            Self::Matrix2D {
+                rows,
+                cols,
+                momentum_buf,
+            } => {
+                assert_eq!(params.len(), *rows * *cols);
+                let mut u = vec![0.0_f32; params.len()];
+                for i in 0..params.len() {
+                    momentum_buf[i] = momentum * momentum_buf[i] + grads[i];
+                    u[i] = if nesterov {
+                        grads[i] + momentum * momentum_buf[i]
+                    } else {
+                        momentum_buf[i]
+                    };
+                }
+                let ortho = newton_schulz_orthogonalize(&u, *rows, *cols, ns_steps);
+                let aspect_scale = ((*rows as f32) / (*cols as f32)).max(1.0).sqrt();
+                let eff_lr = lr * aspect_scale;
+                for i in 0..params.len() {
+                    params[i] -= lr * weight_decay * params[i] + eff_lr * ortho[i];
+                }
+            }
+            Self::Diagonal1D { momentum_buf } => {
+                assert_eq!(params.len(), momentum_buf.len());
+                let mut x = vec![0.0_f32; params.len()];
+                for i in 0..params.len() {
+                    momentum_buf[i] = momentum * momentum_buf[i] + grads[i];
+                    x[i] = if nesterov {
+                        grads[i] + momentum * momentum_buf[i]
+                    } else {
+                        momentum_buf[i]
+                    };
+                }
+                let norm = x.iter().map(|&v| v * v).sum::<f32>().sqrt();
+                if norm > 1e-7 {
+                    let inv_norm = (norm + 1e-7).recip();
+                    for v in &mut x {
+                        *v *= inv_norm;
+                    }
+                    const A: f32 = 3.4445;
+                    const B: f32 = -4.7750;
+                    const C: f32 = 2.0315;
+                    for _ in 0..ns_steps.max(1) {
+                        for v in &mut x {
+                            let v2 = *v * *v;
+                            *v = *v * (A + B * v2 + C * v2 * v2);
+                        }
+                    }
+                    for i in 0..params.len() {
+                        params[i] -= lr * weight_decay * params[i] + lr * x[i];
+                    }
+                } else if weight_decay != 0.0 {
+                    for p in params.iter_mut() {
+                        *p -= lr * weight_decay * *p;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Muon optimizer state for a 2D matrix `[rows, cols]` using Newton-Schulz orthogonalization.
 #[derive(Debug, Clone)]
 pub struct MuonState {
@@ -516,5 +623,32 @@ mod tests {
         // Positive advantage pushes logprob up (negative grad), negative pushes down (positive grad)
         assert!(grad[0] > 0.0);
         assert!(grad[1] < 0.0);
+    }
+
+    #[test]
+    fn muon_all_1d_diagonal_matches_dense_newton_schulz_exactly() {
+        let g = [0.4_f32, -1.2, 0.8, 0.05];
+        let n = g.len();
+        let mut dense_g = vec![0.0_f32; n * n];
+        for i in 0..n {
+            dense_g[i * n + i] = g[i];
+        }
+        let mut p_1d = vec![1.0_f32; n];
+        let mut p_2d = vec![1.0_f32; n * n];
+
+        let mut opt_1d = MuonAllState::new_vector(n);
+        let mut opt_2d = MuonAllState::new_matrix(n, n);
+        opt_1d.step_update(&mut p_1d, &g, 0.02, 0.95, true, 0.0, 6);
+        opt_2d.step_update(&mut p_2d, &dense_g, 0.02, 0.95, true, 0.0, 6);
+
+        for i in 0..n {
+            let diff = (p_1d[i] - p_2d[i * n + i]).abs();
+            assert!(
+                diff < 1e-5,
+                "dim {i}: 1d={} dense_diag={} diff={diff}",
+                p_1d[i],
+                p_2d[i * n + i]
+            );
+        }
     }
 }
