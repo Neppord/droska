@@ -154,7 +154,8 @@ enum RawConfigFile {
 
 #[derive(Deserialize)]
 struct RawGenerationConfig {
-    eos_token_id: EosField,
+    #[serde(default)]
+    eos_token_id: Option<EosField>,
 }
 
 fn default_full_attention_interval() -> usize {
@@ -250,13 +251,72 @@ impl Qwen4Config {
             .unwrap_or(1.0);
         let rotary_dim = ((raw.head_dim as f32) * partial_rotary_factor) as usize;
 
+        if raw.vocab_size == 0
+            || raw.hidden_size == 0
+            || raw.num_hidden_layers == 0
+            || raw.hc_lowrank == 0
+            || ple_embed_dim == 0
+            || raw.moe_intermediate_size == 0
+            || raw.shared_expert_intermediate_size == 0
+        {
+            return Err(InferError::InvalidConfig(
+                "model dimensions must all be > 0".into(),
+            ));
+        }
+        if !raw.rms_norm_eps.is_finite() || raw.rms_norm_eps <= 0.0 {
+            return Err(InferError::InvalidConfig(
+                "rms_norm_eps must be finite and > 0".into(),
+            ));
+        }
+        if !raw.rope_parameters.rope_theta.is_finite() || raw.rope_parameters.rope_theta <= 0.0 {
+            return Err(InferError::InvalidConfig(
+                "rope_theta must be finite and > 0".into(),
+            ));
+        }
+        if (eos_token_id as usize) >= raw.vocab_size {
+            return Err(InferError::InvalidConfig(format!(
+                "eos_token_id {eos_token_id} out of range for vocab_size {}",
+                raw.vocab_size
+            )));
+        }
         if raw.hc_count <= 1 {
             return Err(InferError::InvalidConfig("hc_count must be > 1".into()));
+        }
+        if raw.num_attention_heads == 0 || raw.num_key_value_heads == 0 {
+            return Err(InferError::InvalidConfig(
+                "attention head counts must be > 0".into(),
+            ));
+        }
+        if raw.head_dim == 0 || raw.head_dim > 512 {
+            return Err(InferError::InvalidConfig(format!(
+                "head_dim must be in 1..=512, got {}",
+                raw.head_dim
+            )));
         }
         if !raw.num_attention_heads.is_multiple_of(raw.num_key_value_heads) {
             return Err(InferError::InvalidConfig(
                 "num_attention_heads must be divisible by num_key_value_heads".into(),
             ));
+        }
+        if raw.linear_num_key_heads == 0
+            || raw.linear_num_value_heads == 0
+            || raw.linear_key_head_dim == 0
+        {
+            return Err(InferError::InvalidConfig(
+                "linear attention head counts and key_head_dim must be > 0".into(),
+            ));
+        }
+        if raw.linear_value_head_dim == 0 || raw.linear_value_head_dim > 256 {
+            return Err(InferError::InvalidConfig(format!(
+                "linear_value_head_dim must be in 1..=256, got {}",
+                raw.linear_value_head_dim
+            )));
+        }
+        if raw.linear_conv_kernel_dim < 2 {
+            return Err(InferError::InvalidConfig(format!(
+                "linear_conv_kernel_dim must be >= 2, got {}",
+                raw.linear_conv_kernel_dim
+            )));
         }
         if !raw
             .linear_num_value_heads
@@ -264,6 +324,15 @@ impl Qwen4Config {
         {
             return Err(InferError::InvalidConfig(
                 "linear_num_value_heads must be divisible by linear_num_key_heads".into(),
+            ));
+        }
+        if raw.indexer_n_heads == 0
+            || raw.indexer_head_dim == 0
+            || raw.indexer_compress_ratio == 0
+            || raw.indexer_budget == 0
+        {
+            return Err(InferError::InvalidConfig(
+                "indexer head/budget/compress_ratio fields must be > 0".into(),
             ));
         }
         if raw.indexer_kv_heads != 1 {
@@ -276,7 +345,36 @@ impl Qwen4Config {
                 "indexer_budget must be divisible by indexer_compress_ratio".into(),
             ));
         }
-        if rotary_dim == 0 || !rotary_dim.is_multiple_of(2) || rotary_dim > raw.indexer_head_dim {
+        if raw.ple_conv_kernel_size < 2 {
+            return Err(InferError::InvalidConfig(format!(
+                "ple_conv_kernel_size must be >= 2, got {}",
+                raw.ple_conv_kernel_size
+            )));
+        }
+        if !(2..=8).contains(&raw.ngram_size) {
+            return Err(InferError::InvalidConfig(format!(
+                "ngram_size must be in 2..=8, got {}",
+                raw.ngram_size
+            )));
+        }
+        if raw.split_ngram_parts == 0 || raw.heads_per_ngram == 0 {
+            return Err(InferError::InvalidConfig(
+                "split_ngram_parts and heads_per_ngram must be > 0".into(),
+            ));
+        }
+        if !partial_rotary_factor.is_finite()
+            || partial_rotary_factor <= 0.0
+            || partial_rotary_factor > 1.0
+        {
+            return Err(InferError::InvalidConfig(format!(
+                "partial_rotary_factor must be finite and in (0, 1], got {partial_rotary_factor}"
+            )));
+        }
+        if rotary_dim == 0
+            || !rotary_dim.is_multiple_of(2)
+            || rotary_dim > raw.head_dim
+            || rotary_dim > raw.indexer_head_dim
+        {
             return Err(InferError::InvalidConfig(format!(
                 "invalid rotary_dim {rotary_dim} for head_dim {} and indexer_head_dim {}",
                 raw.head_dim, raw.indexer_head_dim
@@ -350,8 +448,125 @@ impl GenerationConfig {
         }
         let raw_text = fs::read_to_string(path)?;
         let raw: RawGenerationConfig = serde_json::from_str(&raw_text)?;
-        Ok(Self {
-            eos_token_ids: raw.eos_token_id.into_vec(),
+        let eos_token_ids = match raw.eos_token_id {
+            None => vec![config.eos_token_id],
+            Some(field) => {
+                let ids = field.into_vec();
+                if ids.is_empty() {
+                    return Err(InferError::InvalidConfig(
+                        "generation_config.json eos_token_id must not be empty".into(),
+                    ));
+                }
+                ids
+            }
+        };
+        Ok(Self { eos_token_ids })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_config() -> serde_json::Value {
+        serde_json::json!({
+            "vocab_size": 32,
+            "hidden_size": 8,
+            "num_hidden_layers": 4,
+            "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+            "rms_norm_eps": 1e-6,
+            "hc_count": 2,
+            "hc_lowrank": 4,
+            "ple_layer_ids": [2],
+            "ple_embed_dim": 8,
+            "ple_conv_kernel_size": 4,
+            "ngram_size": 3,
+            "heads_per_ngram": 2,
+            "split_ngram_parts": 2,
+            "eos_token_id": 31,
+            "linear_conv_kernel_dim": 4,
+            "linear_key_head_dim": 4,
+            "linear_value_head_dim": 4,
+            "linear_num_key_heads": 2,
+            "linear_num_value_heads": 4,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 8,
+            "partial_rotary_factor": 0.5,
+            "rope_parameters": { "rope_theta": 10000.0, "partial_rotary_factor": 0.5 },
+            "indexer_n_heads": 2,
+            "indexer_kv_heads": 1,
+            "indexer_head_dim": 4,
+            "indexer_budget": 8,
+            "indexer_compress_ratio": 4,
+            "num_experts": 4,
+            "num_experts_per_tok": 2,
+            "moe_intermediate_size": 6,
+            "shared_expert_intermediate_size": 6,
         })
+    }
+
+    fn temp_dir(label: &str) -> std::path::PathBuf {
+        let mut rnd = [0u8; 4];
+        getrandom::fill(&mut rnd).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "droska_cfg_{label}_{}",
+            u32::from_le_bytes(rnd)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn rejects_invalid_zero_and_out_of_range_config_dimensions() {
+        let cases: &[(&str, serde_json::Value)] = &[
+            ("num_attention_heads", serde_json::json!(0)),
+            ("num_key_value_heads", serde_json::json!(0)),
+            ("linear_conv_kernel_dim", serde_json::json!(1)),
+            ("head_dim", serde_json::json!(513)),
+            ("partial_rotary_factor", serde_json::json!(1.5)),
+            ("ngram_size", serde_json::json!(1)),
+            ("eos_token_id", serde_json::json!(32)),
+        ];
+        for (field, val) in cases {
+            let dir = temp_dir(field);
+            let mut cfg = base_config();
+            cfg[*field] = val.clone();
+            fs::write(dir.join("config.json"), cfg.to_string()).unwrap();
+            assert!(
+                matches!(Qwen4Config::from_dir(&dir), Err(InferError::InvalidConfig(_))),
+                "expected InvalidConfig for {field}={val}"
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // Valid config with rotary_dim > head_dim via small head_dim fails cleanly
+        let dir = temp_dir("rotary");
+        let mut cfg = base_config();
+        cfg["head_dim"] = serde_json::json!(2);
+        cfg["indexer_head_dim"] = serde_json::json!(8);
+        cfg["partial_rotary_factor"] = serde_json::json!(1.0);
+        cfg["rope_parameters"]["partial_rotary_factor"] = serde_json::json!(1.0);
+        assert!(matches!(Qwen4Config::from_dir(&dir), Err(InferError::Io(_))));
+        fs::write(dir.join("config.json"), cfg.to_string()).unwrap();
+        assert!(Qwen4Config::from_dir(&dir).is_ok());
+
+        // GenerationConfig rejects empty [] and falls back when key omitted
+        let valid_cfg = Qwen4Config::from_dir(&dir).unwrap();
+        fs::write(
+            dir.join("generation_config.json"),
+            serde_json::json!({ "eos_token_id": [] }).to_string(),
+        )
+        .unwrap();
+        assert!(matches!(
+            GenerationConfig::from_dir(&dir, &valid_cfg),
+            Err(InferError::InvalidConfig(_))
+        ));
+
+        fs::write(dir.join("generation_config.json"), "{}").unwrap();
+        let gen_cfg = GenerationConfig::from_dir(&dir, &valid_cfg).unwrap();
+        assert_eq!(gen_cfg.eos_token_ids, vec![valid_cfg.eos_token_id]);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

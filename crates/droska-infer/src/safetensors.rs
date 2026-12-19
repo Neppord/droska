@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
-use std::path::Path;
+use std::path::{Component, Path};
 use std::sync::Arc;
 
 use memmap2::{Advice, Mmap, MmapOptions};
@@ -120,11 +120,38 @@ impl SafetensorsStore {
             (vec!["model.safetensors".to_string()], Vec::new())
         };
 
+        let canon_snapshot = fs::canonicalize(snapshot_dir).map_err(|err| {
+            InferError::InvalidWeights(format!(
+                "failed to canonicalize snapshot dir {}: {err}",
+                snapshot_dir.display()
+            ))
+        })?;
         let mut tensors = HashMap::with_capacity(expected_keys.len());
 
         for shard_name in shard_files {
-            let shard_path = snapshot_dir.join(&shard_name);
-            let file = File::open(&shard_path)?;
+            let shard_rel = Path::new(&shard_name);
+            if shard_name.is_empty()
+                || !shard_rel
+                    .components()
+                    .all(|c| matches!(c, Component::Normal(_)))
+            {
+                return Err(InferError::InvalidWeights(format!(
+                    "invalid safetensors shard path: {shard_name:?}"
+                )));
+            }
+            let shard_path = snapshot_dir.join(shard_rel);
+            let canon_shard = fs::canonicalize(&shard_path).map_err(|err| {
+                InferError::InvalidWeights(format!(
+                    "failed to resolve safetensors shard {}: {err}",
+                    shard_path.display()
+                ))
+            })?;
+            if !canon_shard.starts_with(&canon_snapshot) {
+                return Err(InferError::InvalidWeights(format!(
+                    "safetensors shard path escapes snapshot dir: {shard_name:?}"
+                )));
+            }
+            let file = File::open(&canon_shard)?;
             // SAFETY: The file is opened read-only and weight shards are immutable model artifacts.
             let mmap = Arc::new(unsafe { MmapOptions::new().map(&file)? });
             if mmap.len() < 8 {
@@ -154,8 +181,16 @@ impl SafetensorsStore {
                 let is_ngram = name.contains("ngram_embedding");
                 let meta: RawTensorMeta = serde_json::from_value(val)?;
                 let [off0, off1] = meta.data_offsets;
-                let byte_start = data_base + off0;
-                let byte_end = data_base + off1;
+                let byte_start = data_base.checked_add(off0).ok_or_else(|| {
+                    InferError::InvalidWeights(format!(
+                        "data_offsets start overflow [{off0}, {off1}] for {name} in {shard_name}"
+                    ))
+                })?;
+                let byte_end = data_base.checked_add(off1).ok_or_else(|| {
+                    InferError::InvalidWeights(format!(
+                        "data_offsets end overflow [{off0}, {off1}] for {name} in {shard_name}"
+                    ))
+                })?;
                 if byte_end < byte_start || byte_end > mmap.len() {
                     return Err(InferError::InvalidWeights(format!(
                         "invalid data_offsets [{off0}, {off1}] for {name} in {shard_name}"
@@ -231,10 +266,12 @@ impl SafetensorsStore {
                 entry.dtype
             )));
         }
-        if entry.shape != [expected_len] || entry.byte_len != expected_len * 8 {
+        let expected_bytes = expected_len
+            .checked_mul(8)
+            .ok_or_else(|| InferError::ShapeMismatch(format!("shape overflow for {name}")))?;
+        if entry.shape != [expected_len] || entry.byte_len != expected_bytes {
             return Err(InferError::ShapeMismatch(format!(
-                "tensor {name}: expected shape [{expected_len}] (bytes {}), got {:?} (bytes {})",
-                expected_len * 8,
+                "tensor {name}: expected shape [{expected_len}] (bytes {expected_bytes}), got {:?} (bytes {})",
                 entry.shape,
                 entry.byte_len
             )));
@@ -265,10 +302,12 @@ impl SafetensorsStore {
             .iter()
             .try_fold(1usize, |acc, &d| acc.checked_mul(d))
             .ok_or_else(|| InferError::ShapeMismatch(format!("shape overflow for {name}")))?;
-        if entry.byte_len != numel * 2 {
+        let expected_bytes = numel
+            .checked_mul(2)
+            .ok_or_else(|| InferError::ShapeMismatch(format!("shape overflow for {name}")))?;
+        if entry.byte_len != expected_bytes {
             return Err(InferError::ShapeMismatch(format!(
-                "tensor {name}: expected {} bytes for {:?}, got {}",
-                numel * 2,
+                "tensor {name}: expected {expected_bytes} bytes for {:?}, got {}",
                 entry.shape,
                 entry.byte_len
             )));
@@ -279,5 +318,111 @@ impl SafetensorsStore {
             byte_len: entry.byte_len,
             shape: entry.shape.clone(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_safetensors(path: &Path, header: serde_json::Value, blobs: &[u8]) {
+        let mut hdr_bytes = serde_json::to_vec(&header).unwrap();
+        while !hdr_bytes.len().is_multiple_of(8) {
+            hdr_bytes.push(b' ');
+        }
+        let mut file_bytes = Vec::with_capacity(8 + hdr_bytes.len() + blobs.len());
+        file_bytes.extend_from_slice(&(hdr_bytes.len() as u64).to_le_bytes());
+        file_bytes.extend_from_slice(&hdr_bytes);
+        file_bytes.extend_from_slice(blobs);
+        fs::write(path, file_bytes).unwrap();
+    }
+
+    fn temp_dir(label: &str) -> std::path::PathBuf {
+        let mut rnd = [0u8; 4];
+        getrandom::fill(&mut rnd).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "droska_st_{label}_{}",
+            u32::from_le_bytes(rnd)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn rejects_shard_path_traversal_and_absolute_paths() {
+        for bad_shard in ["../outside.safetensors", "/etc/passwd"] {
+            let dir = temp_dir("traversal");
+            fs::write(
+                dir.join("model.safetensors.index.json"),
+                serde_json::json!({
+                    "weight_map": { "w": bad_shard }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let err = SafetensorsStore::open(&dir, |_| true)
+                .err()
+                .expect("expected traversal error");
+            assert!(
+                matches!(err, InferError::InvalidWeights(_)),
+                "bad shard {bad_shard:?} got {err:?}"
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn rejects_overflowing_offsets_reversed_offsets_and_mismatched_bf16_size() {
+        let dir = temp_dir("offsets");
+        write_safetensors(
+            &dir.join("model.safetensors"),
+            serde_json::json!({
+                "w": {
+                    "dtype": "BF16",
+                    "shape": [2],
+                    "data_offsets": [usize::MAX, usize::MAX]
+                }
+            }),
+            &[],
+        );
+        assert!(matches!(
+            SafetensorsStore::open(&dir, |_| true),
+            Err(InferError::InvalidWeights(_))
+        ));
+
+        write_safetensors(
+            &dir.join("model.safetensors"),
+            serde_json::json!({
+                "w": {
+                    "dtype": "BF16",
+                    "shape": [2],
+                    "data_offsets": [4, 2]
+                }
+            }),
+            &[0u8; 8],
+        );
+        assert!(matches!(
+            SafetensorsStore::open(&dir, |_| true),
+            Err(InferError::InvalidWeights(_))
+        ));
+
+        write_safetensors(
+            &dir.join("model.safetensors"),
+            serde_json::json!({
+                "w": {
+                    "dtype": "BF16",
+                    "shape": [2],
+                    "data_offsets": [0, 2]
+                }
+            }),
+            &[0u8; 4],
+        );
+        let store = SafetensorsStore::open(&dir, |_| true).unwrap();
+        assert!(matches!(
+            store.bf16_tensor("w", &[2]),
+            Err(InferError::ShapeMismatch(_))
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

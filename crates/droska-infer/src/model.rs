@@ -246,22 +246,78 @@ fn write_f32_slice(w: &mut impl Write, s: &[f32]) -> Result<(), InferError> {
     Ok(())
 }
 
-fn read_u32(r: &mut impl Read) -> Result<u32, InferError> {
+struct BoundedReader<R> {
+    reader: R,
+    remaining: u64,
+}
+
+impl<R: Read> BoundedReader<R> {
+    fn new(reader: R, remaining: u64) -> Self {
+        Self { reader, remaining }
+    }
+
+    fn read_exact_bounded(&mut self, buf: &mut [u8]) -> Result<(), InferError> {
+        let len = buf.len() as u64;
+        if len > self.remaining {
+            return Err(InferError::InvalidConfig(
+                "unexpected EOF in KV cache file".into(),
+            ));
+        }
+        self.reader.read_exact(buf)?;
+        self.remaining -= len;
+        Ok(())
+    }
+
+    fn read_vec_bytes(&mut self, elem_size: u64, label: &str) -> Result<Vec<u8>, InferError> {
+        let count = read_u64(self)?;
+        let byte_len_u64 = count.checked_mul(elem_size).ok_or_else(|| {
+            InferError::InvalidConfig(format!("KV cache {label} length overflow: {count}"))
+        })?;
+        if byte_len_u64 > self.remaining {
+            return Err(InferError::InvalidConfig(format!(
+                "KV cache {label} claims {byte_len_u64} bytes but only {} remain",
+                self.remaining
+            )));
+        }
+        let byte_len = usize::try_from(byte_len_u64).map_err(|_| {
+            InferError::InvalidConfig(format!("KV cache {label} length exceeds usize: {count}"))
+        })?;
+        let mut raw = vec![0u8; byte_len];
+        self.read_exact_bounded(&mut raw)?;
+        Ok(raw)
+    }
+
+    fn expect_eof(&mut self) -> Result<(), InferError> {
+        if self.remaining != 0 {
+            return Err(InferError::InvalidConfig(format!(
+                "trailing bytes in KV cache file ({} bytes)",
+                self.remaining
+            )));
+        }
+        let mut probe = [0u8; 1];
+        if self.reader.read(&mut probe)? != 0 {
+            return Err(InferError::InvalidConfig(
+                "trailing bytes in KV cache file".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn read_u32(r: &mut BoundedReader<impl Read>) -> Result<u32, InferError> {
     let mut buf = [0u8; 4];
-    r.read_exact(&mut buf)?;
+    r.read_exact_bounded(&mut buf)?;
     Ok(u32::from_le_bytes(buf))
 }
 
-fn read_u64(r: &mut impl Read) -> Result<u64, InferError> {
+fn read_u64(r: &mut BoundedReader<impl Read>) -> Result<u64, InferError> {
     let mut buf = [0u8; 8];
-    r.read_exact(&mut buf)?;
+    r.read_exact_bounded(&mut buf)?;
     Ok(u64::from_le_bytes(buf))
 }
 
-fn read_u16_vec(r: &mut impl Read) -> Result<Vec<u16>, InferError> {
-    let len = read_u64(r)? as usize;
-    let mut raw = vec![0u8; len * 2];
-    r.read_exact(&mut raw)?;
+fn read_u16_vec(r: &mut BoundedReader<impl Read>) -> Result<Vec<u16>, InferError> {
+    let raw = r.read_vec_bytes(2, "u16 vec")?;
     Ok(raw
         .as_chunks::<2>()
         .0
@@ -270,10 +326,8 @@ fn read_u16_vec(r: &mut impl Read) -> Result<Vec<u16>, InferError> {
         .collect())
 }
 
-fn read_u32_vec(r: &mut impl Read) -> Result<Vec<u32>, InferError> {
-    let len = read_u64(r)? as usize;
-    let mut raw = vec![0u8; len * 4];
-    r.read_exact(&mut raw)?;
+fn read_u32_vec(r: &mut BoundedReader<impl Read>) -> Result<Vec<u32>, InferError> {
+    let raw = r.read_vec_bytes(4, "u32 vec")?;
     Ok(raw
         .as_chunks::<4>()
         .0
@@ -282,10 +336,8 @@ fn read_u32_vec(r: &mut impl Read) -> Result<Vec<u32>, InferError> {
         .collect())
 }
 
-fn read_f32_vec(r: &mut impl Read) -> Result<Vec<f32>, InferError> {
-    let len = read_u64(r)? as usize;
-    let mut raw = vec![0u8; len * 4];
-    r.read_exact(&mut raw)?;
+fn read_f32_vec(r: &mut BoundedReader<impl Read>) -> Result<Vec<f32>, InferError> {
+    let raw = r.read_vec_bytes(4, "f32 vec")?;
     Ok(raw
         .as_chunks::<4>()
         .0
@@ -748,10 +800,11 @@ impl Qwen4Model {
     /// Load a previously saved [`DecodeCache`] from disk and validate it against this model's layout.
     pub fn load_cache_from_file(&self, path: &Path) -> Result<DecodeCache, InferError> {
         let file = File::open(path)?;
-        let mut r = BufReader::new(file);
+        let file_len = file.metadata()?.len();
+        let mut r = BoundedReader::new(BufReader::new(file), file_len);
 
         let mut magic = [0u8; 8];
-        r.read_exact(&mut magic)?;
+        r.read_exact_bounded(&mut magic)?;
         if &magic != KV_CACHE_MAGIC {
             return Err(InferError::InvalidConfig(format!(
                 "invalid KV cache magic in {}",
@@ -765,11 +818,42 @@ impl Qwen4Model {
             )));
         }
 
-        let mut cache = self.new_cache();
-        cache.pos = read_u64(&mut r)? as usize;
-        cache.fed_tokens = read_u32_vec(&mut r)?;
+        let cfg = &self.config;
+        let hc_hidden = cfg.hc_count * cfg.hidden_size;
+        let ple_conv_expected = hc_hidden * (cfg.ple_conv_kernel_size - 1) * cfg.ngram_size;
+        let ple_hist_expected = cfg.ngram_size - 1;
+        let gdn_key_dim = cfg.linear_num_key_heads * cfg.linear_key_head_dim;
+        let gdn_val_dim = cfg.linear_num_value_heads * cfg.linear_value_head_dim;
+        let gdn_conv_expected = (gdn_key_dim * 2 + gdn_val_dim) * (cfg.linear_conv_kernel_dim - 1);
+        let gdn_rec_expected =
+            cfg.linear_num_value_heads * cfg.linear_key_head_dim * cfg.linear_value_head_dim;
+        let k_stride = cfg.num_key_value_heads * cfg.head_dim;
+        let tail_k_expected = cfg.indexer_compress_ratio * cfg.indexer_head_dim;
 
-        let ple_count = read_u64(&mut r)? as usize;
+        let mut cache = self.new_cache();
+        cache.pos = usize::try_from(read_u64(&mut r)?)
+            .map_err(|_| InferError::InvalidConfig("KV cache pos exceeds usize".into()))?;
+        cache.fed_tokens = read_u32_vec(&mut r)?;
+        if cache.fed_tokens.len() != cache.pos {
+            return Err(InferError::ShapeMismatch(format!(
+                "KV cache fed_tokens len {} != pos {}",
+                cache.fed_tokens.len(),
+                cache.pos
+            )));
+        }
+        if let Some(&bad) = cache
+            .fed_tokens
+            .iter()
+            .find(|&&t| (t as usize) >= cfg.vocab_size)
+        {
+            return Err(InferError::InvalidConfig(format!(
+                "KV cache fed_tokens contains token {bad} >= vocab_size {}",
+                cfg.vocab_size
+            )));
+        }
+
+        let ple_count = usize::try_from(read_u64(&mut r)?)
+            .map_err(|_| InferError::InvalidConfig("KV cache PLE count exceeds usize".into()))?;
         if ple_count != cache.ple_states.len() {
             return Err(InferError::ShapeMismatch(format!(
                 "KV cache PLE layer count {ple_count} != model {}",
@@ -778,13 +862,39 @@ impl Qwen4Model {
         }
         for ple_slot in &mut cache.ple_states {
             let mut tag = [0u8; 1];
-            r.read_exact(&mut tag)?;
+            r.read_exact_bounded(&mut tag)?;
             match (tag[0], ple_slot) {
                 (0, None) => {}
                 (1, Some(ple)) => {
-                    ple.hist_len = read_u64(&mut r)? as usize;
+                    ple.hist_len = usize::try_from(read_u64(&mut r)?).map_err(|_| {
+                        InferError::InvalidConfig("KV cache PLE hist_len exceeds usize".into())
+                    })?;
                     ple.hist = read_u32_vec(&mut r)?;
                     ple.conv_state = read_f32_vec(&mut r)?;
+                    if ple.hist.len() != ple_hist_expected {
+                        return Err(InferError::ShapeMismatch(format!(
+                            "KV cache PLE hist len {} != expected {ple_hist_expected}",
+                            ple.hist.len()
+                        )));
+                    }
+                    if ple.hist_len > ple_hist_expected {
+                        return Err(InferError::ShapeMismatch(format!(
+                            "KV cache PLE hist_len {} > expected {ple_hist_expected}",
+                            ple.hist_len
+                        )));
+                    }
+                    if let Some(&bad) = ple.hist.iter().find(|&&t| (t as usize) >= cfg.vocab_size) {
+                        return Err(InferError::InvalidConfig(format!(
+                            "KV cache PLE hist contains token {bad} >= vocab_size {}",
+                            cfg.vocab_size
+                        )));
+                    }
+                    if ple.conv_state.len() != ple_conv_expected {
+                        return Err(InferError::ShapeMismatch(format!(
+                            "KV cache PLE conv_state len {} != expected {ple_conv_expected}",
+                            ple.conv_state.len()
+                        )));
+                    }
                 }
                 _ => {
                     return Err(InferError::ShapeMismatch(
@@ -794,16 +904,30 @@ impl Qwen4Model {
             }
         }
 
-        let attn_count = read_u64(&mut r)? as usize;
+        let attn_count = usize::try_from(read_u64(&mut r)?).map_err(|_| {
+            InferError::InvalidConfig("KV cache attention count exceeds usize".into())
+        })?;
         if attn_count != cache.attn_states.len() {
             return Err(InferError::ShapeMismatch(format!(
                 "KV cache attention layer count {attn_count} != model {}",
                 cache.attn_states.len()
             )));
         }
+        let expected_kv = cache.pos.checked_mul(k_stride).ok_or_else(|| {
+            InferError::ShapeMismatch("KV cache pos * k_stride overflow".into())
+        })?;
+        let expected_complete_groups = cache.pos / cfg.indexer_compress_ratio;
+        let expected_comp_k = expected_complete_groups
+            .checked_mul(cfg.indexer_head_dim)
+            .ok_or_else(|| {
+                InferError::ShapeMismatch("KV cache compressed_k size overflow".into())
+            })?;
+        let expected_tail_len = cache.pos % cfg.indexer_compress_ratio;
+        let expected_tail_start_pos = expected_complete_groups * cfg.indexer_compress_ratio;
+
         for attn_slot in &mut cache.attn_states {
             let mut tag = [0u8; 1];
-            r.read_exact(&mut tag)?;
+            r.read_exact_bounded(&mut tag)?;
             match (tag[0], attn_slot) {
                 (
                     0,
@@ -814,6 +938,18 @@ impl Qwen4Model {
                 ) => {
                     *conv_state = read_f32_vec(&mut r)?;
                     *recurrent_state = read_f32_vec(&mut r)?;
+                    if conv_state.len() != gdn_conv_expected {
+                        return Err(InferError::ShapeMismatch(format!(
+                            "KV cache GDN conv_state len {} != expected {gdn_conv_expected}",
+                            conv_state.len()
+                        )));
+                    }
+                    if recurrent_state.len() != gdn_rec_expected {
+                        return Err(InferError::ShapeMismatch(format!(
+                            "KV cache GDN recurrent_state len {} != expected {gdn_rec_expected}",
+                            recurrent_state.len()
+                        )));
+                    }
                 }
                 (
                     1,
@@ -830,8 +966,38 @@ impl Qwen4Model {
                     *v_cache = read_u16_vec(&mut r)?;
                     *compressed_k = read_f32_vec(&mut r)?;
                     *tail_k = read_f32_vec(&mut r)?;
-                    *tail_len = read_u64(&mut r)? as usize;
-                    *tail_start_pos = read_u64(&mut r)? as usize;
+                    *tail_len = usize::try_from(read_u64(&mut r)?).map_err(|_| {
+                        InferError::InvalidConfig("KV cache tail_len exceeds usize".into())
+                    })?;
+                    *tail_start_pos = usize::try_from(read_u64(&mut r)?).map_err(|_| {
+                        InferError::InvalidConfig("KV cache tail_start_pos exceeds usize".into())
+                    })?;
+                    if k_cache.len() != expected_kv || v_cache.len() != expected_kv {
+                        return Err(InferError::ShapeMismatch(format!(
+                            "KV cache K/V len ({}, {}) != expected {expected_kv}",
+                            k_cache.len(),
+                            v_cache.len()
+                        )));
+                    }
+                    if compressed_k.len() != expected_comp_k {
+                        return Err(InferError::ShapeMismatch(format!(
+                            "KV cache compressed_k len {} != expected {expected_comp_k}",
+                            compressed_k.len()
+                        )));
+                    }
+                    if tail_k.len() != tail_k_expected {
+                        return Err(InferError::ShapeMismatch(format!(
+                            "KV cache tail_k len {} != expected {tail_k_expected}",
+                            tail_k.len()
+                        )));
+                    }
+                    if *tail_len != expected_tail_len
+                        || *tail_start_pos != expected_tail_start_pos
+                    {
+                        return Err(InferError::ShapeMismatch(format!(
+                            "KV cache tail metadata ({tail_len}, {tail_start_pos}) != expected ({expected_tail_len}, {expected_tail_start_pos})"
+                        )));
+                    }
                 }
                 _ => {
                     return Err(InferError::ShapeMismatch(
@@ -841,6 +1007,7 @@ impl Qwen4Model {
             }
         }
 
+        r.expect_eof()?;
         Ok(cache)
     }
 

@@ -170,8 +170,10 @@ impl Qwen4Tokenizer {
             base_entries.push((bytes, rank));
         }
 
+        const MAX_VOCAB_SIZE: usize = 1_048_576;
         let num_base = base_entries.len();
         let mut encoder = HashMap::with_capacity(num_base);
+        let mut seen_ranks = vec![false; num_base];
         let mut max_id = num_base.saturating_sub(1);
 
         for &(ref bytes, rank) in &base_entries {
@@ -180,7 +182,17 @@ impl Qwen4Tokenizer {
                     "non-contiguous base BPE rank {rank} >= {num_base}"
                 )));
             }
-            encoder.insert(bytes.clone(), rank);
+            if seen_ranks[rank as usize] {
+                return Err(InferError::Tokenizer(format!(
+                    "duplicate base BPE rank {rank}"
+                )));
+            }
+            seen_ranks[rank as usize] = true;
+            if encoder.insert(bytes.clone(), rank).is_some() {
+                return Err(InferError::Tokenizer(format!(
+                    "duplicate base BPE byte sequence for rank {rank}"
+                )));
+            }
         }
 
         let tok_cfg_path = snapshot_dir.join("tokenizer_config.json");
@@ -198,6 +210,11 @@ impl Qwen4Tokenizer {
             let id: usize = id_str.parse().map_err(|err| {
                 InferError::Tokenizer(format!("invalid added_token id '{id_str}': {err}"))
             })?;
+            if id >= MAX_VOCAB_SIZE {
+                return Err(InferError::Tokenizer(format!(
+                    "added_token id {id} exceeds max vocab size {MAX_VOCAB_SIZE}"
+                )));
+            }
             known_specials.insert(id, tok.content);
             if id > max_id {
                 max_id = id;
@@ -209,6 +226,11 @@ impl Qwen4Tokenizer {
         } else {
             num_base.max(max_id + 1)
         };
+        if vocab_size > MAX_VOCAB_SIZE {
+            return Err(InferError::Tokenizer(format!(
+                "computed vocab_size {vocab_size} exceeds max vocab size {MAX_VOCAB_SIZE}"
+            )));
+        }
 
         let mut decoder = vec![Vec::new(); vocab_size];
         for (bytes, rank) in base_entries {
@@ -221,6 +243,10 @@ impl Qwen4Tokenizer {
                 .remove(&id)
                 .unwrap_or_else(|| format!("<|reserved_token_{id}|>"));
             *slot = content.as_bytes().to_vec();
+            special_encoder.insert(content, id as u32);
+        }
+        for (id, content) in known_specials {
+            decoder[id] = content.as_bytes().to_vec();
             special_encoder.insert(content, id as u32);
         }
 
@@ -788,13 +814,18 @@ fn parse_tool_call_body(raw_inner: &str) -> Result<ToolCall, InferError> {
             .strip_prefix("\r\n")
             .or_else(|| after_tag[key_end + 1..].strip_prefix('\n'))
             .ok_or_else(|| InferError::Tokenizer(format!("malformed parameter value: {body:?}")))?;
-        let (close_pat, val_end) = val_start
-            .find("\r\n</parameter>")
-            .map(|p| ("\r\n</parameter>", p))
-            .or_else(|| val_start.find("\n</parameter>").map(|p| ("\n</parameter>", p)))
-            .ok_or_else(|| {
-                InferError::Tokenizer(format!("unclosed <parameter={key}> in tool call"))
-            })?;
+        let crlf_pos = val_start.find("\r\n</parameter>");
+        let lf_pos = val_start.find("\n</parameter>");
+        let (close_pat, val_end) = match (crlf_pos, lf_pos) {
+            (Some(c), Some(l)) if c < l => ("\r\n</parameter>", c),
+            (_, Some(l)) => ("\n</parameter>", l),
+            (Some(c), None) => ("\r\n</parameter>", c),
+            (None, None) => {
+                return Err(InferError::Tokenizer(format!(
+                    "unclosed <parameter={key}> in tool call"
+                )));
+            }
+        };
         let raw_val = &val_start[..val_end];
         let parsed = serde_json::from_str::<serde_json::Value>(raw_val)
             .unwrap_or_else(|_| serde_json::Value::String(raw_val.to_string()));
@@ -1056,5 +1087,51 @@ mod tests {
                 248045, 74455, 198, 248068, 248069
             ]
         );
+    }
+
+    #[test]
+    fn parse_tool_call_body_picks_earliest_lf_or_crlf_parameter_close() {
+        let body = "<function=edit>\n<parameter=a>\nv1\n</parameter>\n<parameter=b>\nv2\r\n</parameter>\n</function>\n";
+        let tc = parse_tool_call_body(body).unwrap();
+        assert_eq!(tc.name, "edit");
+        assert_eq!(tc.arguments["a"], "v1");
+        assert_eq!(tc.arguments["b"], "v2");
+    }
+
+    #[test]
+    fn load_rejects_duplicate_bpe_rank_and_oversized_added_token_id() {
+        let mut rnd = [0u8; 4];
+        getrandom::fill(&mut rnd).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "droska_tok_val_{}",
+            u32::from_le_bytes(rnd)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let a = BASE64.encode(b"a");
+        let b = BASE64.encode(b"b");
+        fs::write(dir.join("tiktoken.model"), format!("{a} 0\n{b} 0\n")).unwrap();
+        assert!(matches!(
+            Qwen4Tokenizer::load(&dir),
+            Err(InferError::Tokenizer(_))
+        ));
+
+        fs::write(dir.join("tiktoken.model"), format!("{a} 0\n{b} 1\n")).unwrap();
+        fs::write(
+            dir.join("tokenizer_config.json"),
+            serde_json::json!({
+                "added_tokens_decoder": {
+                    "2000000": { "content": "<|boom|>" }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(matches!(
+            Qwen4Tokenizer::load(&dir),
+            Err(InferError::Tokenizer(_))
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

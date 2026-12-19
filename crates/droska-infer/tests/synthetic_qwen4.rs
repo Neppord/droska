@@ -512,6 +512,34 @@ fn synthetic_qwen4_lora_sft_grpo_and_checkpoint() {
     let logits_reloaded = model.forward_logits(&mut cache_reloaded, 7);
     assert_eq!(logits_orig, logits_reloaded);
 
+    // Malformed DRSKKV01 cache files are rejected cleanly without OOM or panic
+    let valid_kv = fs::read(&kv_path).unwrap();
+    let trunc_path = dir.join("kv_trunc.bin");
+    fs::write(&trunc_path, &valid_kv[..valid_kv.len() - 4]).unwrap();
+    assert!(model.load_cache_from_file(&trunc_path).is_err());
+
+    let trailing_path = dir.join("kv_trailing.bin");
+    let mut trailing = valid_kv.clone();
+    trailing.push(0xAA);
+    fs::write(&trailing_path, &trailing).unwrap();
+    assert!(model.load_cache_from_file(&trailing_path).is_err());
+
+    let huge_path = dir.join("kv_huge.bin");
+    let mut huge = Vec::new();
+    huge.extend_from_slice(b"DRSKKV01");
+    huge.extend_from_slice(&1u32.to_le_bytes());
+    huge.extend_from_slice(&1u64.to_le_bytes());
+    huge.extend_from_slice(&u64::MAX.to_le_bytes());
+    fs::write(&huge_path, &huge).unwrap();
+    assert!(model.load_cache_from_file(&huge_path).is_err());
+
+    let mismatch_path = dir.join("kv_mismatch.bin");
+    let mut mismatch = valid_kv.clone();
+    // Overwrite `pos` (offset 12..20) to disagree with `fed_tokens.len()`
+    mismatch[12..20].copy_from_slice(&999u64.to_le_bytes());
+    fs::write(&mismatch_path, &mismatch).unwrap();
+    assert!(model.load_cache_from_file(&mismatch_path).is_err());
+
     let _ = fs::remove_dir_all(&dir);
 }
 
