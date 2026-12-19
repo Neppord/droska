@@ -1,27 +1,13 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read};
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use droska_infer::tokenizer::{ParsedAssistantResponse, ToolCall as InferToolCall};
-use droska_protocol::{MikadoStartExperimentOutput, ToolBackendKind, ToolError};
-use droska_tools::{ToolRegistry, WizardExecutor, WizardToolRequest, sim};
 use serde_json::{Map, Value};
 
+use crate::backend::{ChatBackend, ToolResultMessage, truncate_utf8};
 use crate::error::AgentError;
-use crate::requester::{
-    PrerequisiteDiscoveryOutput, SimRequester, run_prerequisite_discovery_with_backend,
-    run_requester_with_backend,
-};
-use crate::review::{
-    ReviewBackend, ReviewOutcome, SimReviewer, ToolResultMessage,
-    run_review_for_event_loop_with_backend,
-};
-use crate::woot::{
-    WootBackend, execute_multi_shot_wizard_tool_with_backend,
-    execute_single_shot_wizard_tool_with_backend,
-};
 
 pub const ENV_OPENAI_BASE_URL: &str = "OPENAI_BASE_URL";
 pub const ENV_OPENAI_MODEL: &str = "OPENAI_MODEL";
@@ -219,6 +205,24 @@ impl OpenAiClient {
         })
     }
 
+    fn wait_for_retry(
+        &self,
+        attempt: usize,
+        context: &str,
+        retry_after: Option<Duration>,
+        body_hint: &str,
+    ) {
+        let effective_retry_after = retry_after.or_else(|| parse_retry_after_from_body(body_hint));
+        let delay = self.retry_delay(attempt, effective_retry_after);
+        eprintln!(
+            "[openai] rate-limited ({context}, attempt {}/{}); retrying in {:?}...",
+            attempt + 1,
+            MAX_RATE_LIMIT_RETRIES,
+            delay
+        );
+        std::thread::sleep(delay);
+    }
+
     fn chat_completion_turn(
         &self,
         request: &CompletionRequest<'_>,
@@ -269,19 +273,10 @@ impl OpenAiClient {
                     AgentError::Http(format!("failed reading response body from {url}: {err}"))
                 })?;
                 if attempt < MAX_RATE_LIMIT_RETRIES && is_retryable_http_status(status, &raw_body) {
-                    let effective_retry_after =
-                        retry_after.or_else(|| parse_retry_after_from_body(&raw_body));
-                    let delay = self.retry_delay(attempt, effective_retry_after);
-                    eprintln!(
-                        "[openai] rate-limited (HTTP {status}, attempt {}/{}); retrying in {:?}...",
-                        attempt + 1,
-                        MAX_RATE_LIMIT_RETRIES,
-                        delay
-                    );
-                    std::thread::sleep(delay);
+                    self.wait_for_retry(attempt, &format!("HTTP {status}"), retry_after, &raw_body);
                     continue;
                 }
-                let snippet = truncate_utf8_prefix(&raw_body, MAX_HTTP_ERR_BODY_BYTES);
+                let (snippet, _) = truncate_utf8(&raw_body, MAX_HTTP_ERR_BODY_BYTES);
                 return Err(AgentError::Http(format!(
                     "POST {url} returned HTTP {status}: {snippet}"
                 )));
@@ -296,16 +291,12 @@ impl OpenAiClient {
                 ) {
                     SseOutcome::Done(result) => return Ok(result),
                     SseOutcome::RetryableError(err_text) if attempt < MAX_RATE_LIMIT_RETRIES => {
-                        let effective_retry_after =
-                            retry_after.or_else(|| parse_retry_after_from_body(&err_text));
-                        let delay = self.retry_delay(attempt, effective_retry_after);
-                        eprintln!(
-                            "[openai] rate-limited (HTTP {status} SSE, attempt {}/{}); retrying in {:?}...",
-                            attempt + 1,
-                            MAX_RATE_LIMIT_RETRIES,
-                            delay
+                        self.wait_for_retry(
+                            attempt,
+                            &format!("HTTP {status} SSE"),
+                            retry_after,
+                            &err_text,
                         );
-                        std::thread::sleep(delay);
                         continue;
                     }
                     SseOutcome::RetryableError(msg) => return Err(AgentError::Http(msg)),
@@ -322,16 +313,12 @@ impl OpenAiClient {
             if let Some(err_val) = resp_json.get("error").filter(|v| !v.is_null()) {
                 let (err_msg, retryable) = extract_error_message(err_val);
                 if attempt < MAX_RATE_LIMIT_RETRIES && retryable {
-                    let effective_retry_after =
-                        retry_after.or_else(|| parse_retry_after_from_body(&err_msg));
-                    let delay = self.retry_delay(attempt, effective_retry_after);
-                    eprintln!(
-                        "[openai] rate-limited (HTTP {status} error payload, attempt {}/{}); retrying in {:?}...",
-                        attempt + 1,
-                        MAX_RATE_LIMIT_RETRIES,
-                        delay
+                    self.wait_for_retry(
+                        attempt,
+                        &format!("HTTP {status} error payload"),
+                        retry_after,
+                        &err_msg,
                     );
-                    std::thread::sleep(delay);
                     continue;
                 }
                 return Err(AgentError::Http(format!(
@@ -408,8 +395,8 @@ fn extract_error_message(err_val: &Value) -> (String, bool) {
         .map(str::to_owned)
         .unwrap_or_else(|| err_val.to_string());
     let retryable = is_rate_limit_message(&raw);
-    let snippet = truncate_utf8_prefix(&raw, MAX_HTTP_ERR_BODY_BYTES).to_owned();
-    (snippet, retryable)
+    let (snippet, _) = truncate_utf8(&raw, MAX_HTTP_ERR_BODY_BYTES);
+    (snippet.to_owned(), retryable)
 }
 
 fn unwrap_response_data(val: &Value) -> &Value {
@@ -418,17 +405,6 @@ fn unwrap_response_data(val: &Value) -> &Value {
     } else {
         val.get("data").unwrap_or(val)
     }
-}
-
-fn truncate_utf8_prefix(text: &str, max_bytes: usize) -> &str {
-    if text.len() <= max_bytes {
-        return text;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
 }
 
 fn parse_tool_arguments(raw_args: Option<&Value>, tool_name: &str) -> Result<Value, AgentError> {
@@ -1007,26 +983,7 @@ impl OpenAiChatBackend {
     }
 }
 
-impl WootBackend for OpenAiChatBackend {
-    fn generate_bash_call(
-        &mut self,
-        system_prompt: &str,
-        user_prompt: &str,
-        tools: &[Value],
-        on_chunk: &mut dyn FnMut(&str),
-    ) -> Result<ParsedAssistantResponse, AgentError> {
-        self.messages = vec![
-            serde_json::json!({ "role": "system", "content": system_prompt }),
-            serde_json::json!({ "role": "user", "content": user_prompt }),
-        ];
-        self.tools = tools.to_vec();
-        self.last_tool_call_ids.clear();
-        self.turn_counter = 0;
-        self.execute_turn(on_chunk)
-    }
-}
-
-impl ReviewBackend for OpenAiChatBackend {
+impl ChatBackend for OpenAiChatBackend {
     fn start_turn(
         &mut self,
         system_prompt: &str,
@@ -1066,243 +1023,6 @@ impl ReviewBackend for OpenAiChatBackend {
             }));
         }
         self.execute_turn(on_chunk)
-    }
-}
-
-fn stderr_chunk(chunk: &str) {
-    use std::io::Write;
-    let mut err = std::io::stderr().lock();
-    let _ = err.write_all(chunk.as_bytes());
-    let _ = err.flush();
-}
-
-/// Wizard tool executor backed by an [`OpenAiClient`].
-pub struct OpenAiWizardExecutor {
-    root: PathBuf,
-    client: Arc<OpenAiClient>,
-    max_tokens: Option<usize>,
-    temperature: Option<f32>,
-}
-
-impl OpenAiWizardExecutor {
-    pub fn new(
-        root: PathBuf,
-        client: Arc<OpenAiClient>,
-        max_tokens: Option<usize>,
-        temperature: Option<f32>,
-    ) -> Self {
-        Self {
-            root,
-            client,
-            max_tokens,
-            temperature,
-        }
-    }
-}
-
-impl WizardExecutor for OpenAiWizardExecutor {
-    fn execute_wizard_tool(&self, req: &WizardToolRequest<'_>) -> Result<Value, ToolError> {
-        let cwd = req.cwd.unwrap_or(&self.root);
-        let label = match req.descriptor.backend {
-            ToolBackendKind::SingleShotWizard => "single-shot-wizard/openai",
-            ToolBackendKind::MultiShotWizard => "multi-shot-wizard/openai",
-            ToolBackendKind::Rust => {
-                unreachable!("Rust-backed tool must not be dispatched to WizardExecutor")
-            }
-        };
-        eprintln!(
-            "[{label}] executing '{}' ({}) in {}",
-            req.descriptor.name,
-            self.client.config().model,
-            cwd.display()
-        );
-        let mut backend = OpenAiChatBackend::new(
-            Arc::clone(&self.client),
-            self.max_tokens,
-            self.temperature,
-        );
-        let res = match req.descriptor.backend {
-            ToolBackendKind::SingleShotWizard => {
-                execute_single_shot_wizard_tool_with_backend(
-                    cwd,
-                    req,
-                    &mut backend,
-                    &mut stderr_chunk,
-                )
-            }
-            ToolBackendKind::MultiShotWizard => {
-                execute_multi_shot_wizard_tool_with_backend(
-                    cwd,
-                    req,
-                    &mut backend,
-                    &mut stderr_chunk,
-                )
-            }
-            ToolBackendKind::Rust => {
-                unreachable!("Rust-backed tool must not be dispatched to WizardExecutor")
-            }
-        };
-        eprintln!();
-        res
-    }
-}
-
-/// SIM ticket Verifier runner backed by an [`OpenAiClient`].
-pub struct OpenAiReviewRunner {
-    client: Arc<OpenAiClient>,
-    max_tokens: Option<usize>,
-    temperature: Option<f32>,
-}
-
-impl OpenAiReviewRunner {
-    pub fn new(
-        client: Arc<OpenAiClient>,
-        max_tokens: Option<usize>,
-        temperature: Option<f32>,
-    ) -> Self {
-        Self {
-            client,
-            max_tokens,
-            temperature,
-        }
-    }
-}
-
-impl SimReviewer for OpenAiReviewRunner {
-    fn review_ticket(&self, root: &Path, ticket_id: &str) -> Result<ReviewOutcome, AgentError> {
-        let repo_root = sim::resolve_git_root(root)?;
-        eprintln!(
-            "[review/openai] verifying ticket {ticket_id} ({}) in {}",
-            self.client.config().model,
-            repo_root.display()
-        );
-        let mut backend = OpenAiChatBackend::new(
-            Arc::clone(&self.client),
-            self.max_tokens,
-            self.temperature,
-        );
-        let outcome = run_review_for_event_loop_with_backend(
-            &repo_root,
-            Some(ticket_id),
-            &mut backend,
-            &mut stderr_chunk,
-        )?;
-        eprintln!();
-        match &outcome {
-            ReviewOutcome::Kept { ticket, turns } => {
-                eprintln!("[review/openai] kept {} after {turns} turn(s)", ticket.id)
-            }
-            ReviewOutcome::RevertRequested { ticket, turns } => {
-                eprintln!(
-                    "[review/openai] requested revert for {} after {turns} turn(s)",
-                    ticket.id
-                )
-            }
-            ReviewOutcome::InvalidatedAndRevertRequested { ticket, turns, .. } => eprintln!(
-                "[review/openai] invalidated and requested revert for {} after {turns} turn(s)",
-                ticket.id
-            ),
-            ReviewOutcome::Reverted { ticket, turns, .. } => {
-                eprintln!("[review/openai] reverted {} after {turns} turn(s)", ticket.id)
-            }
-            ReviewOutcome::InvalidatedAndReverted { ticket, turns, .. } => eprintln!(
-                "[review/openai] invalidated and reverted {} after {turns} turn(s)",
-                ticket.id
-            ),
-        }
-        Ok(outcome)
-    }
-}
-
-/// Mikado Requester runner backed by an [`OpenAiClient`].
-pub struct OpenAiRequesterRunner {
-    client: Arc<OpenAiClient>,
-    registry: Arc<ToolRegistry>,
-    max_tokens: Option<usize>,
-    temperature: Option<f32>,
-}
-
-impl OpenAiRequesterRunner {
-    pub fn new(
-        client: Arc<OpenAiClient>,
-        registry: Arc<ToolRegistry>,
-        max_tokens: Option<usize>,
-        temperature: Option<f32>,
-    ) -> Self {
-        Self {
-            client,
-            registry,
-            max_tokens,
-            temperature,
-        }
-    }
-
-    fn backend(&self) -> OpenAiChatBackend {
-        OpenAiChatBackend::new(
-            Arc::clone(&self.client),
-            self.max_tokens,
-            self.temperature,
-        )
-    }
-}
-
-impl SimRequester for OpenAiRequesterRunner {
-    fn create_experiment_ticket(
-        &self,
-        root: &Path,
-        goal_id: &str,
-        node_id: &str,
-    ) -> Result<MikadoStartExperimentOutput, AgentError> {
-        let repo_root = sim::resolve_git_root(root)?;
-        eprintln!(
-            "[requester/openai] creating SIM ticket for Mikado {goal_id}/{node_id} ({}) in {}",
-            self.client.config().model,
-            repo_root.display()
-        );
-        let mut backend = self.backend();
-        let out = run_requester_with_backend(
-            &self.registry,
-            &repo_root,
-            goal_id,
-            node_id,
-            &mut backend,
-            &mut stderr_chunk,
-        )?;
-        eprintln!(
-            "[requester/openai] opened SIM ticket {} for Mikado {goal_id}/{node_id}",
-            out.ticket.id
-        );
-        Ok(out)
-    }
-
-    fn discover_prerequisites(
-        &self,
-        root: &Path,
-        goal_id: &str,
-        node_id: &str,
-        failed_sim_ticket_id: &str,
-    ) -> Result<PrerequisiteDiscoveryOutput, AgentError> {
-        let repo_root = sim::resolve_git_root(root)?;
-        eprintln!(
-            "[requester/openai] discovering prerequisites for Mikado {goal_id}/{node_id} after SIM revert {failed_sim_ticket_id} ({}) in {}",
-            self.client.config().model,
-            repo_root.display()
-        );
-        let mut backend = self.backend();
-        let out = run_prerequisite_discovery_with_backend(
-            &self.registry,
-            &repo_root,
-            goal_id,
-            node_id,
-            failed_sim_ticket_id,
-            &mut backend,
-            &mut stderr_chunk,
-        )?;
-        eprintln!(
-            "[requester/openai] added {} prerequisite(s) for Mikado {goal_id}/{node_id}",
-            out.added_count
-        );
-        Ok(out)
     }
 }
 
@@ -1610,11 +1330,11 @@ mod tests {
             api_key: Some("secret-key".to_owned()),
         }));
 
-        // 1. Single-turn WootBackend
+        // 1. Single-turn ChatBackend
         let mut woot_backend = OpenAiChatBackend::new(Arc::clone(&client), Some(256), Some(0.0));
         let mut woot_chunks = String::new();
         let woot_resp = woot_backend
-            .generate_bash_call(
+            .start_turn(
                 "sys",
                 "usr",
                 &[crate::woot::woot_bash_tool_schema()],

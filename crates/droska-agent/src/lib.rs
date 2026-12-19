@@ -1,3 +1,4 @@
+pub mod backend;
 pub mod error;
 pub mod openai;
 pub mod pi_backend;

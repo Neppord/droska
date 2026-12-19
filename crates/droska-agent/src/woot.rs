@@ -1,30 +1,24 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use droska_infer::generate::{SamplingConfig, generate};
-use droska_infer::model::Qwen4Model;
-use droska_infer::tokenizer::{
-    ChatMessage, ParsedAssistantResponse, Qwen4Tokenizer, ReasoningEffort,
-};
-use droska_infer::{DEFAULT_MODEL_REPO, resolve_hf_snapshot};
+use droska_infer::tokenizer::{ParsedAssistantResponse, ReasoningEffort};
 use droska_protocol::{
     BashArgs, BashOutput, Role, SimAction, SimGetArgs, SimListArgs, SimMarkExecutedArgs,
     SimMarkRevertedArgs, SimOutput, SimStatus, SimTicket, ToolBackendKind, ToolCall, ToolError,
     ToolErrorCode, ToolOutput,
 };
-use droska_tools::{DEFAULT_BASH_TIMEOUT_MS, ToolRegistry, WizardExecutor, WizardToolRequest, sim};
+use droska_tools::{DEFAULT_BASH_TIMEOUT_MS, ToolRegistry, WizardToolRequest, sim};
 
-use crate::error::AgentError;
-use crate::openai::{OpenAiChatBackend, OpenAiClient, OpenAiConfig, OpenAiWizardExecutor};
-use crate::review::{
-    Qwen4ReviewBackend, ReviewBackend, ToolResultMessage, attach_final_turn_warning,
-    turn_budget_exhausted_result,
+use crate::backend::{
+    AgentWizardExecutor, BackendProvider, ChatBackend, Qwen4ChatBackend, ToolResultMessage,
+    tool_descriptor_to_schema, truncate_with_marker,
 };
+use crate::error::AgentError;
+use crate::openai::{OpenAiChatBackend, OpenAiClient, OpenAiConfig};
+use crate::review::{attach_final_turn_warning, turn_budget_exhausted_result};
 use crate::shared_model::SharedQwen4;
 use crate::transcript_recorder::TranscriptRecorder;
 
-const DEFAULT_TOP_K: usize = 20;
-const DEFAULT_TOP_P: f32 = 0.95;
 pub const DEFAULT_MULTI_SHOT_WIZARD_MAX_TURNS: usize = 12;
 pub const MULTI_SHOT_WIZARD_MAX_TOOL_TURNS: usize = 10;
 const MAX_MULTI_SHOT_WIZARD_TOOL_RESULT_BYTES: usize = 24 * 1024;
@@ -65,85 +59,6 @@ pub enum WootOutcome {
         ticket: SimTicket,
         revert_summary: String,
     },
-}
-
-/// Abstract single-turn model backend for driving the WoOT tool call.
-pub trait WootBackend {
-    fn generate_bash_call(
-        &mut self,
-        system_prompt: &str,
-        user_prompt: &str,
-        tools: &[serde_json::Value],
-        on_chunk: &mut dyn FnMut(&str),
-    ) -> Result<ParsedAssistantResponse, AgentError>;
-}
-
-/// Local Qwen4 backend for [`WootBackend`].
-pub struct Qwen4WootBackend<'a> {
-    model: &'a Qwen4Model,
-    tokenizer: &'a Qwen4Tokenizer,
-    effort: ReasoningEffort,
-    max_tokens: usize,
-    sampling: SamplingConfig,
-}
-
-impl<'a> Qwen4WootBackend<'a> {
-    pub fn new(
-        model: &'a Qwen4Model,
-        tokenizer: &'a Qwen4Tokenizer,
-        effort: ReasoningEffort,
-        max_tokens: usize,
-        temperature: f32,
-    ) -> Self {
-        let sampling = if temperature <= 0.0 {
-            SamplingConfig::greedy()
-        } else {
-            SamplingConfig {
-                temperature,
-                top_k: DEFAULT_TOP_K,
-                top_p: DEFAULT_TOP_P,
-                seed: None,
-            }
-        };
-        Self {
-            model,
-            tokenizer,
-            effort,
-            max_tokens,
-            sampling,
-        }
-    }
-}
-
-impl WootBackend for Qwen4WootBackend<'_> {
-    fn generate_bash_call(
-        &mut self,
-        system_prompt: &str,
-        user_prompt: &str,
-        tools: &[serde_json::Value],
-        on_chunk: &mut dyn FnMut(&str),
-    ) -> Result<ParsedAssistantResponse, AgentError> {
-        let msgs = [
-            ChatMessage::system(system_prompt),
-            ChatMessage::user(user_prompt),
-        ];
-        let prompt_ids = self
-            .tokenizer
-            .encode_chat(&msgs, tools, true, self.effort, true)?;
-        let mut cache = self.model.new_cache();
-        let stats = generate(
-            self.model,
-            self.tokenizer,
-            &mut cache,
-            &prompt_ids,
-            self.max_tokens,
-            &self.sampling,
-            on_chunk,
-        )?;
-        Ok(self
-            .tokenizer
-            .parse_generated_turn(&stats.generated_ids, self.effort)?)
-    }
 }
 
 /// Build the sole `bash` JSON schema exposed to the WoOT model.
@@ -207,11 +122,11 @@ pub(crate) fn agent_err_to_tool_err(err: AgentError) -> ToolError {
 fn generate_single_bash_command(
     system_prompt: &str,
     user_prompt: &str,
-    backend: &mut dyn WootBackend,
+    backend: &mut dyn ChatBackend,
     on_chunk: &mut dyn FnMut(&str),
 ) -> Result<String, AgentError> {
     let tools = [woot_bash_tool_schema()];
-    let turn0 = backend.generate_bash_call(system_prompt, user_prompt, &tools, on_chunk)?;
+    let turn0 = backend.start_turn(system_prompt, user_prompt, &tools, on_chunk)?;
 
     if turn0.tool_calls.len() != 1 {
         return Err(AgentError::ContractViolation(format!(
@@ -243,7 +158,7 @@ fn generate_single_bash_command(
 pub fn execute_single_shot_wizard_tool_with_backend(
     root: &Path,
     req: &WizardToolRequest<'_>,
-    backend: &mut dyn WootBackend,
+    backend: &mut dyn ChatBackend,
     on_chunk: &mut dyn FnMut(&str),
 ) -> Result<serde_json::Value, ToolError> {
     if !req.descriptor.allowed_tools.iter().any(|t| t == "bash") {
@@ -284,17 +199,6 @@ pub fn execute_single_shot_wizard_tool_with_backend(
     Ok(value)
 }
 
-fn truncate_utf8_prefix(text: &str, max_bytes: usize) -> &str {
-    if text.len() <= max_bytes {
-        return text;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
-}
-
 /// Build the OpenAI-style schemas exposed to a MultiShotWizard tool (strictly restricted to `allowed_tools`).
 pub fn multi_shot_wizard_tool_schemas(
     req: &WizardToolRequest<'_>,
@@ -332,14 +236,7 @@ pub fn multi_shot_wizard_tool_schemas(
                 tool_name, req.descriptor.name
             ),
         })?;
-        tools.push(serde_json::json!({
-            "type": "function",
-            "function": {
-                "name": desc.name,
-                "description": desc.description,
-                "parameters": desc.parameters,
-            }
-        }));
+        tools.push(tool_descriptor_to_schema(&desc));
     }
     Ok(tools)
 }
@@ -375,7 +272,7 @@ fn normalize_multi_shot_wizard_subtool_args(
 pub fn execute_multi_shot_wizard_tool_with_backend(
     root: &Path,
     req: &WizardToolRequest<'_>,
-    backend: &mut dyn ReviewBackend,
+    backend: &mut dyn ChatBackend,
     on_chunk: &mut dyn FnMut(&str),
 ) -> Result<serde_json::Value, ToolError> {
     let tools = multi_shot_wizard_tool_schemas(req)?;
@@ -486,15 +383,7 @@ pub fn execute_multi_shot_wizard_tool_with_backend(
                     code: ToolErrorCode::IoError,
                     message: format!("failed to serialize multi-shot wizard tool result: {err}"),
                 })?;
-                let content = if raw_json.len() > MAX_MULTI_SHOT_WIZARD_TOOL_RESULT_BYTES {
-                    format!(
-                        "{}\n...[truncated to {} bytes]",
-                        truncate_utf8_prefix(&raw_json, MAX_MULTI_SHOT_WIZARD_TOOL_RESULT_BYTES),
-                        MAX_MULTI_SHOT_WIZARD_TOOL_RESULT_BYTES
-                    )
-                } else {
-                    raw_json
-                };
+                let content = truncate_with_marker(raw_json, MAX_MULTI_SHOT_WIZARD_TOOL_RESULT_BYTES);
                 results.push(ToolResultMessage {
                     call_id: call.id.clone(),
                     content,
@@ -510,113 +399,6 @@ pub fn execute_multi_shot_wizard_tool_with_backend(
     unreachable!(
         "MultiShotWizard turn loop always returns within 1..=DEFAULT_MULTI_SHOT_WIZARD_MAX_TURNS"
     )
-}
-
-/// Lazy-loaded local Qwen4 executor implementing [`WizardExecutor`] for Wizard-backed tools.
-pub struct Qwen4WizardExecutor {
-    root: PathBuf,
-    model: Arc<SharedQwen4>,
-    reasoning_effort: ReasoningEffort,
-    max_tokens: usize,
-    temperature: f32,
-}
-
-impl Qwen4WizardExecutor {
-    pub fn new(
-        root: PathBuf,
-        model_dir: Option<PathBuf>,
-        reasoning_effort: ReasoningEffort,
-        max_tokens: usize,
-        temperature: f32,
-    ) -> Self {
-        Self::with_shared_model(
-            root,
-            Arc::new(SharedQwen4::new(model_dir)),
-            reasoning_effort,
-            max_tokens,
-            temperature,
-        )
-    }
-
-    pub fn with_shared_model(
-        root: PathBuf,
-        model: Arc<SharedQwen4>,
-        reasoning_effort: ReasoningEffort,
-        max_tokens: usize,
-        temperature: f32,
-    ) -> Self {
-        Self {
-            root,
-            model,
-            reasoning_effort,
-            max_tokens,
-            temperature,
-        }
-    }
-}
-
-impl WizardExecutor for Qwen4WizardExecutor {
-    fn execute_wizard_tool(
-        &self,
-        req: &WizardToolRequest<'_>,
-    ) -> Result<serde_json::Value, ToolError> {
-        let cwd = req.cwd.unwrap_or(&self.root);
-        let label = match req.descriptor.backend {
-            ToolBackendKind::SingleShotWizard => "single-shot-wizard",
-            ToolBackendKind::MultiShotWizard => "multi-shot-wizard",
-            ToolBackendKind::Rust => {
-                unreachable!("Rust-backed tool must not be dispatched to WizardExecutor")
-            }
-        };
-        eprintln!(
-            "[{label}] executing '{}' in {}",
-            req.descriptor.name,
-            cwd.display()
-        );
-        let (tokenizer, model) = self.model.get_or_load().map_err(agent_err_to_tool_err)?;
-        let mut on_chunk = |chunk: &str| {
-            use std::io::Write;
-            let mut err = std::io::stderr().lock();
-            let _ = err.write_all(chunk.as_bytes());
-            let _ = err.flush();
-        };
-        let res = match req.descriptor.backend {
-            ToolBackendKind::SingleShotWizard => {
-                let mut backend = Qwen4WootBackend::new(
-                    model,
-                    tokenizer,
-                    self.reasoning_effort,
-                    self.max_tokens,
-                    self.temperature,
-                );
-                execute_single_shot_wizard_tool_with_backend(cwd, req, &mut backend, &mut on_chunk)
-            }
-            ToolBackendKind::MultiShotWizard => {
-                let mut backend = Qwen4ReviewBackend::new(
-                    model,
-                    tokenizer,
-                    self.reasoning_effort,
-                    self.max_tokens,
-                    self.temperature,
-                )
-                .map_err(agent_err_to_tool_err)?;
-                execute_multi_shot_wizard_tool_with_backend(cwd, req, &mut backend, &mut on_chunk)
-            }
-            ToolBackendKind::Rust => {
-                unreachable!("Rust-backed tool must not be dispatched to WizardExecutor")
-            }
-        };
-        eprintln!();
-        match &res {
-            Ok(out) => eprintln!(
-                "[{label}] completed '{}' (exit_code={})",
-                req.descriptor.name,
-                out.get("exit_code").and_then(|v| v.as_i64()).unwrap_or(0)
-            ),
-            Err(err) => eprintln!("[{label}] failed '{}': {}", req.descriptor.name, err.message),
-        }
-        res
-    }
 }
 
 fn max_backtick_run(text: &str) -> usize {
@@ -923,7 +705,7 @@ fn execute_bash_prompt_and_mark_executed(
     root_str: &str,
     ticket: &SimTicket,
     user_prompt: &str,
-    backend: &mut dyn WootBackend,
+    backend: &mut dyn ChatBackend,
     on_chunk: &mut dyn FnMut(&str),
 ) -> Result<WootOutcome, AgentError> {
     require_clean_before_action(repo_root)?;
@@ -1012,7 +794,7 @@ fn handle_open(
     repo_root: &Path,
     root_str: &str,
     ticket: &SimTicket,
-    backend: &mut dyn WootBackend,
+    backend: &mut dyn ChatBackend,
     on_chunk: &mut dyn FnMut(&str),
 ) -> Result<WootOutcome, AgentError> {
     let Some(sim_tc) = &ticket.tool_call else {
@@ -1138,11 +920,11 @@ fn handle_open(
     }
 }
 
-/// Drive a single WoOT ticket cycle using an explicit [`WootBackend`].
+/// Drive a single WoOT ticket cycle using an explicit [`ChatBackend`].
 pub fn run_woot_with_backend(
     root: &Path,
     ticket_id: Option<&str>,
-    backend: &mut dyn WootBackend,
+    backend: &mut dyn ChatBackend,
     on_chunk: &mut dyn FnMut(&str),
 ) -> Result<WootOutcome, AgentError> {
     let root_str = root.to_string_lossy().into_owned();
@@ -1161,12 +943,20 @@ pub fn run_woot_with_backend(
 
 struct UnusedRustBackend;
 
-impl WootBackend for UnusedRustBackend {
-    fn generate_bash_call(
+impl ChatBackend for UnusedRustBackend {
+    fn start_turn(
         &mut self,
         _: &str,
         _: &str,
         _: &[serde_json::Value],
+        _: &mut dyn FnMut(&str),
+    ) -> Result<ParsedAssistantResponse, AgentError> {
+        unreachable!("Rust-backed SIM tool_call must not invoke LLM backend")
+    }
+
+    fn continue_with_tool_results(
+        &mut self,
+        _: &[ToolResultMessage],
         _: &mut dyn FnMut(&str),
     ) -> Result<ParsedAssistantResponse, AgentError> {
         unreachable!("Rust-backed SIM tool_call must not invoke LLM backend")
@@ -1191,22 +981,21 @@ pub fn run_woot(
                     .map(|d| d.backend),
                 None => None,
             };
+            let provider = match &cfg.openai {
+                Some(oa_cfg) => BackendProvider::OpenAi {
+                    client: Arc::new(OpenAiClient::new(oa_cfg.clone())),
+                    max_tokens: Some(cfg.max_tokens),
+                    temperature: Some(cfg.temperature),
+                },
+                None => BackendProvider::Qwen4 {
+                    model: Arc::new(SharedQwen4::new(cfg.model_dir.clone())),
+                    reasoning_effort: cfg.reasoning_effort,
+                    max_tokens: cfg.max_tokens,
+                    temperature: cfg.temperature,
+                },
+            };
             if tool_backend == Some(ToolBackendKind::MultiShotWizard) {
-                let exec: Arc<dyn WizardExecutor> = match &cfg.openai {
-                    Some(oa_cfg) => Arc::new(OpenAiWizardExecutor::new(
-                        repo_root.clone(),
-                        Arc::new(OpenAiClient::new(oa_cfg.clone())),
-                        Some(cfg.max_tokens),
-                        Some(cfg.temperature),
-                    )),
-                    None => Arc::new(Qwen4WizardExecutor::new(
-                        repo_root.clone(),
-                        cfg.model_dir.clone(),
-                        cfg.reasoning_effort,
-                        cfg.max_tokens,
-                        cfg.temperature,
-                    )),
-                };
+                let exec = Arc::new(AgentWizardExecutor::new(repo_root.clone(), provider));
                 let reg = ToolRegistry::with_builtin_tools_for_repo(&repo_root, Some(exec))?;
                 let (updated, diff_stat) =
                     execute_sim_tool_call_with_stat(&reg, &repo_root, &ticket)?;
@@ -1226,48 +1015,39 @@ pub fn run_woot(
                 || tool_backend == Some(ToolBackendKind::SingleShotWizard);
             if !needs_llm {
                 let mut unused = UnusedRustBackend;
-                return handle_open(
-                    &repo_root,
-                    &root_str,
-                    &ticket,
-                    &mut unused,
-                    on_chunk,
-                );
+                return handle_open(&repo_root, &root_str, &ticket, &mut unused, on_chunk);
             }
 
-            if let Some(oa_cfg) = &cfg.openai {
-                let client = Arc::new(OpenAiClient::new(oa_cfg.clone()));
-                let mut backend =
-                    OpenAiChatBackend::new(client, Some(cfg.max_tokens), Some(cfg.temperature));
-                return handle_open(
-                    &repo_root,
-                    &root_str,
-                    &ticket,
-                    &mut backend,
-                    on_chunk,
-                );
+            match &provider {
+                BackendProvider::OpenAi {
+                    client,
+                    max_tokens,
+                    temperature,
+                } => {
+                    let mut backend =
+                        OpenAiChatBackend::new(Arc::clone(client), *max_tokens, *temperature);
+                    handle_open(&repo_root, &root_str, &ticket, &mut backend, on_chunk)
+                }
+                BackendProvider::Qwen4 {
+                    model,
+                    reasoning_effort,
+                    max_tokens,
+                    temperature,
+                } => {
+                    let (tokenizer, loaded_model) = model.get_or_load()?;
+                    let mut backend = Qwen4ChatBackend::new(
+                        loaded_model,
+                        tokenizer,
+                        *reasoning_effort,
+                        *max_tokens,
+                        *temperature,
+                    );
+                    handle_open(&repo_root, &root_str, &ticket, &mut backend, on_chunk)
+                }
+                BackendProvider::Pi(_) => {
+                    unreachable!("WootConfig never constructs BackendProvider::Pi")
+                }
             }
-
-            let model_dir = match &cfg.model_dir {
-                Some(dir) => dir.clone(),
-                None => resolve_hf_snapshot(DEFAULT_MODEL_REPO)?,
-            };
-            let tokenizer = Qwen4Tokenizer::load(&model_dir)?;
-            let model = Qwen4Model::load(&model_dir)?;
-            let mut backend = Qwen4WootBackend::new(
-                &model,
-                &tokenizer,
-                cfg.reasoning_effort,
-                cfg.max_tokens,
-                cfg.temperature,
-            );
-            handle_open(
-                &repo_root,
-                &root_str,
-                &ticket,
-                &mut backend,
-                on_chunk,
-            )
         }
         other => Err(AgentError::ContractViolation(format!(
             "ticket {} has status {other:?}; WoOT handles only open or revert_requested",
@@ -1283,6 +1063,7 @@ mod tests {
     use std::sync::Mutex;
 
     use droska_protocol::{SimOpenArgs, SimRequestRevertArgs, SimToolCall};
+    use droska_tools::WizardExecutor;
 
     use super::*;
 
@@ -1306,8 +1087,8 @@ mod tests {
         }
     }
 
-    impl WootBackend for ScriptedBackend {
-        fn generate_bash_call(
+    impl ChatBackend for ScriptedBackend {
+        fn start_turn(
             &mut self,
             system_prompt: &str,
             user_prompt: &str,
@@ -1322,6 +1103,14 @@ mod tests {
                 .unwrap_or("")
                 .to_owned();
             Ok(self.turn0.take().unwrap())
+        }
+
+        fn continue_with_tool_results(
+            &mut self,
+            _: &[ToolResultMessage],
+            _: &mut dyn FnMut(&str),
+        ) -> Result<ParsedAssistantResponse, AgentError> {
+            unreachable!("ScriptedBackend is single-turn only")
         }
     }
 
@@ -1486,12 +1275,20 @@ mod tests {
 
         // Dummy backend that panics if called (revert must NOT invoke LLM)
         struct NeverCalledBackend;
-        impl WootBackend for NeverCalledBackend {
-            fn generate_bash_call(
+        impl ChatBackend for NeverCalledBackend {
+            fn start_turn(
                 &mut self,
                 _: &str,
                 _: &str,
                 _: &[serde_json::Value],
+                _: &mut dyn FnMut(&str),
+            ) -> Result<ParsedAssistantResponse, AgentError> {
+                panic!("revert should not invoke LLM");
+            }
+
+            fn continue_with_tool_results(
+                &mut self,
+                _: &[ToolResultMessage],
                 _: &mut dyn FnMut(&str),
             ) -> Result<ParsedAssistantResponse, AgentError> {
                 panic!("revert should not invoke LLM");
@@ -2130,7 +1927,7 @@ mod tests {
         }
     }
 
-    impl ReviewBackend for ScriptedReviewBackend {
+    impl ChatBackend for ScriptedReviewBackend {
         fn start_turn(
             &mut self,
             system_prompt: &str,

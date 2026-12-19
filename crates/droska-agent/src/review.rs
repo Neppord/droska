@@ -1,11 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use droska_infer::generate::{ChatSession, SamplingConfig};
-use droska_infer::model::Qwen4Model;
-use droska_infer::tokenizer::{
-    ChatMessage, ParsedAssistantResponse, Qwen4Tokenizer, ReasoningEffort,
-};
+use droska_infer::tokenizer::ReasoningEffort;
 use droska_protocol::{
     Actor, Role, SimAction, SimGetArgs, SimKeepArgs, SimListArgs, SimOutput,
     SimRequestRevertArgs, SimStatus, SimTicket, TranscriptOutcome,
@@ -13,6 +9,10 @@ use droska_protocol::{
 use droska_tools::sim::{self, ActionDiff};
 use droska_tools::{DEFAULT_BASH_TIMEOUT_MS, ToolRegistry};
 
+use crate::backend::{
+    AgentWizardExecutor, BackendProvider, ChatBackend, Qwen4ChatBackend, ToolResultMessage,
+    require_non_blank_str, tool_descriptor_to_schema, truncate_utf8, truncate_with_marker,
+};
 use crate::error::AgentError;
 use crate::openai::{OpenAiChatBackend, OpenAiClient, OpenAiConfig};
 use crate::shared_model::SharedQwen4;
@@ -23,8 +23,6 @@ pub const DEFAULT_REVIEW_MAX_TURNS: usize = 16;
 pub const REVIEW_MAX_TOOL_TURNS: usize = 12;
 const MAX_DIFF_BYTES: usize = 16 * 1024;
 const MAX_TOOL_OUTPUT_BYTES: usize = 24 * 1024;
-const DEFAULT_TOP_K: usize = 20;
-const DEFAULT_TOP_P: f32 = 0.95;
 
 pub const REVIEW_SYSTEM_PROMPT: &str = "\
 You are the Reviewer (Verifier) for a droska SIM ticket. \
@@ -44,13 +42,6 @@ pub struct ReviewConfig {
     pub reasoning_effort: ReasoningEffort,
     pub max_tokens: usize,
     pub temperature: f32,
-}
-
-/// One serialized tool execution result paired back to its optional model call ID.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ToolResultMessage {
-    pub call_id: Option<String>,
-    pub content: String,
 }
 
 /// Outcome produced after verifying one `awaiting_verification` SIM ticket.
@@ -82,143 +73,15 @@ pub enum ReviewOutcome {
     },
 }
 
-/// Multi-turn model backend for driving the Reviewer verification loop.
-pub trait ReviewBackend {
-    fn start_turn(
-        &mut self,
-        system_prompt: &str,
-        user_prompt: &str,
-        tools: &[serde_json::Value],
-        on_chunk: &mut dyn FnMut(&str),
-    ) -> Result<ParsedAssistantResponse, AgentError>;
-
-    fn continue_with_tool_results(
-        &mut self,
-        results: &[ToolResultMessage],
-        on_chunk: &mut dyn FnMut(&str),
-    ) -> Result<ParsedAssistantResponse, AgentError>;
-}
-
-/// Local Qwen4 multi-turn backend preserving KV/GDN/PLE state via [`ChatSession`].
-pub struct Qwen4ReviewBackend<'a> {
-    tokenizer: &'a Qwen4Tokenizer,
-    session: ChatSession<'a>,
-    effort: ReasoningEffort,
-    max_tokens: usize,
-    sampling: SamplingConfig,
-}
-
-impl<'a> Qwen4ReviewBackend<'a> {
-    pub fn new(
-        model: &'a Qwen4Model,
-        tokenizer: &'a Qwen4Tokenizer,
-        effort: ReasoningEffort,
-        max_tokens: usize,
-        temperature: f32,
-    ) -> Result<Self, AgentError> {
-        let sampling = if temperature <= 0.0 {
-            SamplingConfig::greedy()
-        } else {
-            SamplingConfig {
-                temperature,
-                top_k: DEFAULT_TOP_K,
-                top_p: DEFAULT_TOP_P,
-                seed: None,
-            }
-        };
-        Ok(Self {
-            tokenizer,
-            session: ChatSession::new(model, tokenizer, None)?,
-            effort,
-            max_tokens,
-            sampling,
-        })
-    }
-}
-
-impl ReviewBackend for Qwen4ReviewBackend<'_> {
-    fn start_turn(
-        &mut self,
-        system_prompt: &str,
-        user_prompt: &str,
-        tools: &[serde_json::Value],
-        on_chunk: &mut dyn FnMut(&str),
-    ) -> Result<ParsedAssistantResponse, AgentError> {
-        let msgs = [
-            ChatMessage::system(system_prompt),
-            ChatMessage::user(user_prompt),
-        ];
-        let prompt_ids = self
-            .tokenizer
-            .encode_chat(&msgs, tools, true, self.effort, true)?;
-        let _ = self.session.append_tokens(&prompt_ids)?;
-        let turn = self
-            .session
-            .generate_turn(self.max_tokens, &self.sampling, on_chunk)?;
-        if turn.stop_token.is_none() {
-            return Err(AgentError::ContractViolation(
-                "local Qwen4 response hit max_tokens before stop token".to_owned(),
-            ));
-        }
-        Ok(self
-            .tokenizer
-            .parse_generated_turn(&turn.generated_ids, self.effort)?)
-    }
-
-    fn continue_with_tool_results(
-        &mut self,
-        results: &[ToolResultMessage],
-        on_chunk: &mut dyn FnMut(&str),
-    ) -> Result<ParsedAssistantResponse, AgentError> {
-        let combined;
-        let tool_output = if results.len() == 1 {
-            &results[0].content
-        } else {
-            let values: Vec<serde_json::Value> = results
-                .iter()
-                .map(|r| {
-                    serde_json::from_str::<serde_json::Value>(&r.content)
-                        .unwrap_or_else(|_| serde_json::Value::String(r.content.clone()))
-                })
-                .collect();
-            combined = serde_json::to_string_pretty(&values)?;
-            &combined
-        };
-        let suffix_ids = self
-            .tokenizer
-            .encode_tool_turn_suffix(tool_output, self.effort)?;
-        let _ = self.session.append_tokens(&suffix_ids)?;
-        let turn = self
-            .session
-            .generate_turn(self.max_tokens, &self.sampling, on_chunk)?;
-        if turn.stop_token.is_none() {
-            return Err(AgentError::ContractViolation(
-                "local Qwen4 response hit max_tokens before stop token".to_owned(),
-            ));
-        }
-        Ok(self
-            .tokenizer
-            .parse_generated_turn(&turn.generated_ids, self.effort)?)
-    }
-}
-
-/// Build the Qwen4 tool schemas exposed to the Reviewer (`Verifier` tools + `keep` / `revert`).
-pub fn review_tool_schemas() -> Vec<serde_json::Value> {
-    let registry = ToolRegistry::with_builtin_tools(None);
+/// Build the Qwen4 tool schemas exposed to the Reviewer (`Verifier` tools from `registry` + `keep` / `revert`).
+pub fn review_tool_schemas(registry: &ToolRegistry) -> Vec<serde_json::Value> {
     let mut tools = Vec::new();
 
     for desc in registry.descriptors_for_role(Role::Verifier) {
         if desc.name == "bash" {
             continue;
         }
-        tools.push(serde_json::json!({
-            "type": "function",
-            "function": {
-                "name": desc.name,
-                "description": desc.description,
-                "parameters": desc.parameters,
-            }
-        }));
+        tools.push(tool_descriptor_to_schema(&desc));
     }
 
     tools.push(serde_json::json!({
@@ -286,17 +149,6 @@ pub fn review_tool_schemas() -> Vec<serde_json::Value> {
     tools
 }
 
-fn truncate_utf8(text: &str, max_bytes: usize) -> (&str, bool) {
-    if text.len() <= max_bytes {
-        return (text, false);
-    }
-    let mut end = max_bytes;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    (&text[..end], true)
-}
-
 /// Build the user prompt delivering the SIM ticket, execution summary, and git action diff.
 pub fn build_review_user_prompt(root: &str, ticket: &SimTicket, diff: &ActionDiff) -> String {
     let tool_call_block = match &ticket.tool_call {
@@ -358,40 +210,31 @@ enum Verdict {
     },
 }
 
-fn require_non_blank_field(
-    args: &serde_json::Value,
-    tool_name: &str,
-    field: &str,
-) -> Result<String, AgentError> {
-    args.get(field)
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .ok_or_else(|| {
-            AgentError::ContractViolation(format!(
-                "{tool_name} call missing non-empty '{field}'"
-            ))
-        })
-}
-
 fn parse_verdict_call(call: &droska_infer::tokenizer::ToolCall) -> Result<Option<Verdict>, AgentError> {
     match call.name.as_str() {
-        "keep" => Ok(Some(Verdict::Keep {
-            observed_outcome: require_non_blank_field(&call.arguments, "keep", "observed_outcome")?,
-        })),
-        "revert" => Ok(Some(Verdict::Revert {
-            observed_outcome: require_non_blank_field(
-                &call.arguments,
-                "revert",
-                "observed_outcome",
-            )?,
-            failure_hypothesis: require_non_blank_field(
-                &call.arguments,
-                "revert",
-                "failure_hypothesis",
-            )?,
-        })),
+        "keep" => {
+            let obj = call.arguments.as_object().ok_or_else(|| {
+                AgentError::ContractViolation("keep call arguments must be a JSON object".to_owned())
+            })?;
+            Ok(Some(Verdict::Keep {
+                observed_outcome: require_non_blank_str(obj, "keep call", "observed_outcome")?,
+            }))
+        }
+        "revert" => {
+            let obj = call.arguments.as_object().ok_or_else(|| {
+                AgentError::ContractViolation(
+                    "revert call arguments must be a JSON object".to_owned(),
+                )
+            })?;
+            Ok(Some(Verdict::Revert {
+                observed_outcome: require_non_blank_str(obj, "revert call", "observed_outcome")?,
+                failure_hypothesis: require_non_blank_str(
+                    obj,
+                    "revert call",
+                    "failure_hypothesis",
+                )?,
+            }))
+        }
         _ => Ok(None),
     }
 }
@@ -434,10 +277,14 @@ fn select_review_ticket(root: &str, ticket_id: Option<&str>) -> Result<SimTicket
     }
 }
 
-fn prepare_review_inputs(
-    root: &Path,
-    ticket_id: Option<&str>,
-) -> Result<(PathBuf, String, SimTicket, ActionDiff), AgentError> {
+struct PreparedReview {
+    repo_root: PathBuf,
+    root_str: String,
+    ticket: SimTicket,
+    diff: ActionDiff,
+}
+
+fn prepare_review_inputs(root: &Path, ticket_id: Option<&str>) -> Result<PreparedReview, AgentError> {
     let root_str = root.to_string_lossy().into_owned();
     let repo_root = sim::resolve_git_root(root)?;
     let ticket = select_review_ticket(&root_str, ticket_id)?;
@@ -448,7 +295,12 @@ fn prepare_review_inputs(
         )));
     }
     let diff = sim::action_diff(&repo_root, &ticket.id)?;
-    Ok((repo_root, root_str, ticket, diff))
+    Ok(PreparedReview {
+        repo_root,
+        root_str,
+        ticket,
+        diff,
+    })
 }
 
 /// Attach an urgent final-turn warning onto a JSON object tool result payload.
@@ -511,16 +363,16 @@ fn invoke_review_tool(
 }
 
 fn run_review_turns(
+    registry: &ToolRegistry,
     root_str: &str,
     ticket: &SimTicket,
     diff: &ActionDiff,
-    backend: &mut dyn ReviewBackend,
+    backend: &mut dyn ChatBackend,
     recorder: &mut TranscriptRecorder,
     on_chunk: &mut dyn FnMut(&str),
 ) -> (Result<Verdict, AgentError>, usize) {
-    let tools = review_tool_schemas();
+    let tools = review_tool_schemas(registry);
     let user_prompt = build_review_user_prompt(root_str, ticket, diff);
-    let registry = ToolRegistry::with_builtin_tools(None);
 
     recorder.push_system(REVIEW_SYSTEM_PROMPT);
     recorder.push_user(&user_prompt);
@@ -631,12 +483,7 @@ fn run_review_turns(
                     Ok(s) => s,
                     Err(err) => return (Err(err.into()), turn),
                 };
-                let (head, was_trunc) = truncate_utf8(&raw_content, MAX_TOOL_OUTPUT_BYTES);
-                let content = if was_trunc {
-                    format!("{head}\n...[truncated]")
-                } else {
-                    raw_content
-                };
+                let content = truncate_with_marker(raw_content, MAX_TOOL_OUTPUT_BYTES);
                 recorder.push_tool_result(&call.name, call.id.clone(), content.clone(), None);
                 results.push(ToolResultMessage {
                     call_id: call.id.clone(),
@@ -646,7 +493,7 @@ fn run_review_turns(
         } else {
             eprintln!("[review] executing tool(s): {}", tool_names.join(", "));
             for call in tool_calls {
-                let mut val = invoke_review_tool(&registry, root_str, call);
+                let mut val = invoke_review_tool(registry, root_str, call);
                 if turn == REVIEW_MAX_TOOL_TURNS {
                     attach_final_turn_warning(
                         &mut val,
@@ -659,12 +506,7 @@ fn run_review_turns(
                     Ok(s) => s,
                     Err(err) => return (Err(err.into()), turn),
                 };
-                let (head, was_trunc) = truncate_utf8(&raw_content, MAX_TOOL_OUTPUT_BYTES);
-                let content = if was_trunc {
-                    format!("{head}\n...[truncated]")
-                } else {
-                    raw_content
-                };
+                let content = truncate_with_marker(raw_content, MAX_TOOL_OUTPUT_BYTES);
                 recorder.push_tool_result(&call.name, call.id.clone(), content.clone(), None);
                 results.push(ToolResultMessage {
                     call_id: call.id.clone(),
@@ -734,19 +576,28 @@ fn invalidate_and_revert(
 }
 
 fn drive_review_with_prepared(
-    repo_root: &Path,
-    root_str: &str,
-    ticket: &SimTicket,
-    diff: &ActionDiff,
-    backend: &mut dyn ReviewBackend,
+    registry: &ToolRegistry,
+    prepared: &PreparedReview,
+    backend: &mut dyn ChatBackend,
     on_chunk: &mut dyn FnMut(&str),
     auto_finalize_revert: bool,
 ) -> Result<ReviewOutcome, AgentError> {
+    let repo_root = prepared.repo_root.as_path();
+    let root_str = prepared.root_str.as_str();
+    let ticket = &prepared.ticket;
+    let diff = &prepared.diff;
     let mut recorder = TranscriptRecorder::new(Role::Verifier, "verify")
         .with_sim_ticket(Some(ticket.id.clone()));
     let head_before = sim::head_sha(repo_root)?;
-    let (verdict_res, turns) =
-        run_review_turns(root_str, ticket, diff, backend, &mut recorder, on_chunk);
+    let (verdict_res, turns) = run_review_turns(
+        registry,
+        root_str,
+        ticket,
+        diff,
+        backend,
+        &mut recorder,
+        on_chunk,
+    );
 
     // Always inspect git status and HEAD after review execution before accepting any verdict.
     let head_after = sim::head_sha(repo_root)?;
@@ -846,39 +697,40 @@ fn drive_review_with_prepared(
     res
 }
 
-/// Drive a single Reviewer cycle using an explicit [`ReviewBackend`] (auto-finalizes reverts for CLI use).
+/// Drive a single Reviewer cycle using an explicit [`ChatBackend`] (auto-finalizes reverts for CLI use).
 pub fn run_review_with_backend(
+    registry: &ToolRegistry,
     root: &Path,
     ticket_id: Option<&str>,
-    backend: &mut dyn ReviewBackend,
+    backend: &mut dyn ChatBackend,
     on_chunk: &mut dyn FnMut(&str),
 ) -> Result<ReviewOutcome, AgentError> {
-    run_review_with_backend_opts(root, ticket_id, backend, on_chunk, true)
+    run_review_with_backend_opts(registry, root, ticket_id, backend, on_chunk, true)
 }
 
 /// Drive a single Reviewer cycle for the event loop, leaving `RevertRequested -> Reverted` to the Tool Wizard phase.
 pub fn run_review_for_event_loop_with_backend(
+    registry: &ToolRegistry,
     root: &Path,
     ticket_id: Option<&str>,
-    backend: &mut dyn ReviewBackend,
+    backend: &mut dyn ChatBackend,
     on_chunk: &mut dyn FnMut(&str),
 ) -> Result<ReviewOutcome, AgentError> {
-    run_review_with_backend_opts(root, ticket_id, backend, on_chunk, false)
+    run_review_with_backend_opts(registry, root, ticket_id, backend, on_chunk, false)
 }
 
 fn run_review_with_backend_opts(
+    registry: &ToolRegistry,
     root: &Path,
     ticket_id: Option<&str>,
-    backend: &mut dyn ReviewBackend,
+    backend: &mut dyn ChatBackend,
     on_chunk: &mut dyn FnMut(&str),
     auto_finalize_revert: bool,
 ) -> Result<ReviewOutcome, AgentError> {
-    let (repo_root, root_str, ticket, diff) = prepare_review_inputs(root, ticket_id)?;
+    let prepared = prepare_review_inputs(root, ticket_id)?;
     let outcome = drive_review_with_prepared(
-        &repo_root,
-        &root_str,
-        &ticket,
-        &diff,
+        registry,
+        &prepared,
         backend,
         on_chunk,
         auto_finalize_revert,
@@ -897,128 +749,61 @@ pub trait SimReviewer: Send + Sync {
     fn review_ticket(&self, root: &Path, ticket_id: &str) -> Result<ReviewOutcome, AgentError>;
 }
 
-/// Reviewer runner sharing a lazy-loaded [`SharedQwen4`] instance.
-pub struct Qwen4ReviewRunner {
-    model: Arc<SharedQwen4>,
-    reasoning_effort: ReasoningEffort,
-    max_tokens: usize,
-    temperature: f32,
-}
-
-impl Qwen4ReviewRunner {
-    pub fn new(
-        model: Arc<SharedQwen4>,
-        reasoning_effort: ReasoningEffort,
-        max_tokens: usize,
-        temperature: f32,
-    ) -> Self {
-        Self {
-            model,
-            reasoning_effort,
-            max_tokens,
-            temperature,
-        }
-    }
-}
-
-impl SimReviewer for Qwen4ReviewRunner {
-    fn review_ticket(&self, root: &Path, ticket_id: &str) -> Result<ReviewOutcome, AgentError> {
-        let (repo_root, root_str, ticket, diff) = prepare_review_inputs(root, Some(ticket_id))?;
-        eprintln!("[review] reviewing ticket {} in {}", ticket.id, root_str);
-
-        let (tokenizer, model) = self.model.get_or_load()?;
-        let mut backend = Qwen4ReviewBackend::new(
-            model,
-            tokenizer,
-            self.reasoning_effort,
-            self.max_tokens,
-            self.temperature,
-        )?;
-
-        let outcome = drive_review_with_prepared(
-            &repo_root,
-            &root_str,
-            &ticket,
-            &diff,
-            &mut backend,
-            &mut |chunk| {
-                use std::io::Write;
-                let mut err = std::io::stderr().lock();
-                let _ = err.write_all(chunk.as_bytes());
-                let _ = err.flush();
-            },
-            false,
-        )?;
-        eprintln!();
-        match &outcome {
-            ReviewOutcome::Kept { turns, .. } => {
-                eprintln!("[review] kept {} after {turns} turn(s)", ticket.id)
-            }
-            ReviewOutcome::RevertRequested { turns, .. } => {
-                eprintln!("[review] requested revert for {} after {turns} turn(s)", ticket.id)
-            }
-            ReviewOutcome::InvalidatedAndRevertRequested { turns, .. } => {
-                eprintln!(
-                    "[review] invalidated and requested revert for {} after {turns} turn(s)",
-                    ticket.id
-                )
-            }
-            ReviewOutcome::Reverted { turns, .. } => {
-                eprintln!("[review] reverted {} after {turns} turn(s)", ticket.id)
-            }
-            ReviewOutcome::InvalidatedAndReverted { turns, .. } => {
-                eprintln!(
-                    "[review] invalidated and reverted {} after {turns} turn(s)",
-                    ticket.id
-                )
-            }
-        }
-        Ok(outcome)
-    }
-}
-
 /// Drive a single Reviewer cycle, validating ticket and clean tree before running local Qwen4 or OpenAI.
 pub fn run_review(
     cfg: &ReviewConfig,
     on_chunk: &mut dyn FnMut(&str),
 ) -> Result<ReviewOutcome, AgentError> {
-    let (repo_root, root_str, ticket, diff) =
-        prepare_review_inputs(&cfg.root, cfg.ticket_id.as_deref())?;
-
-    if let Some(oa_cfg) = &cfg.openai {
-        let client = Arc::new(OpenAiClient::new(oa_cfg.clone()));
-        let mut backend =
-            OpenAiChatBackend::new(client, Some(cfg.max_tokens), Some(cfg.temperature));
-        return drive_review_with_prepared(
-            &repo_root,
-            &root_str,
-            &ticket,
-            &diff,
-            &mut backend,
-            on_chunk,
-            true,
-        );
-    }
-
-    let shared = SharedQwen4::new(cfg.model_dir.clone());
-    let (tokenizer, model) = shared.get_or_load()?;
-    let mut backend = Qwen4ReviewBackend::new(
-        model,
-        tokenizer,
-        cfg.reasoning_effort,
-        cfg.max_tokens,
-        cfg.temperature,
+    let prepared = prepare_review_inputs(&cfg.root, cfg.ticket_id.as_deref())?;
+    let provider = match &cfg.openai {
+        Some(oa_cfg) => BackendProvider::OpenAi {
+            client: Arc::new(OpenAiClient::new(oa_cfg.clone())),
+            max_tokens: Some(cfg.max_tokens),
+            temperature: Some(cfg.temperature),
+        },
+        None => BackendProvider::Qwen4 {
+            model: Arc::new(SharedQwen4::new(cfg.model_dir.clone())),
+            reasoning_effort: cfg.reasoning_effort,
+            max_tokens: cfg.max_tokens,
+            temperature: cfg.temperature,
+        },
+    };
+    let registry = ToolRegistry::with_builtin_tools_for_repo(
+        &prepared.repo_root,
+        Some(Arc::new(AgentWizardExecutor::new(
+            prepared.repo_root.clone(),
+            provider.clone(),
+        ))),
     )?;
 
-    drive_review_with_prepared(
-        &repo_root,
-        &root_str,
-        &ticket,
-        &diff,
-        &mut backend,
-        on_chunk,
-        true,
-    )
+    match &provider {
+        BackendProvider::OpenAi {
+            client,
+            max_tokens,
+            temperature,
+        } => {
+            let mut backend =
+                OpenAiChatBackend::new(Arc::clone(client), *max_tokens, *temperature);
+            drive_review_with_prepared(&registry, &prepared, &mut backend, on_chunk, true)
+        }
+        BackendProvider::Qwen4 {
+            model,
+            reasoning_effort,
+            max_tokens,
+            temperature,
+        } => {
+            let (tokenizer, loaded_model) = model.get_or_load()?;
+            let mut backend = Qwen4ChatBackend::new(
+                loaded_model,
+                tokenizer,
+                *reasoning_effort,
+                *max_tokens,
+                *temperature,
+            );
+            drive_review_with_prepared(&registry, &prepared, &mut backend, on_chunk, true)
+        }
+        BackendProvider::Pi(_) => unreachable!("ReviewConfig never constructs BackendProvider::Pi"),
+    }
 }
 
 #[cfg(test)]
@@ -1028,11 +813,11 @@ mod tests {
     use std::process::Command;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use droska_infer::tokenizer::ToolCall as InferToolCall;
+    use droska_infer::tokenizer::{ParsedAssistantResponse, ToolCall as InferToolCall};
     use droska_protocol::{SimOpenArgs, SimToolCall};
 
     use super::*;
-    use crate::woot::{WootBackend, run_woot_with_backend};
+    use crate::woot::run_woot_with_backend;
 
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -1040,8 +825,8 @@ mod tests {
         command: String,
     }
 
-    impl WootBackend for ScriptedWootBackend {
-        fn generate_bash_call(
+    impl ChatBackend for ScriptedWootBackend {
+        fn start_turn(
             &mut self,
             _: &str,
             _: &str,
@@ -1057,6 +842,14 @@ mod tests {
                     arguments: serde_json::json!({ "command": self.command }),
                 }],
             })
+        }
+
+        fn continue_with_tool_results(
+            &mut self,
+            _: &[ToolResultMessage],
+            _: &mut dyn FnMut(&str),
+        ) -> Result<ParsedAssistantResponse, AgentError> {
+            unreachable!("ScriptedWootBackend is single-turn only")
         }
     }
 
@@ -1080,7 +873,7 @@ mod tests {
         }
     }
 
-    impl ReviewBackend for ScriptedReviewBackend {
+    impl ChatBackend for ScriptedReviewBackend {
         fn start_turn(
             &mut self,
             system_prompt: &str,
@@ -1240,8 +1033,10 @@ mod tests {
             ),
         ]);
 
+        let reg = ToolRegistry::with_builtin_tools(None);
         let outcome =
-            run_review_with_backend(&dir, Some(&ticket.id), &mut backend, &mut |_| {}).unwrap();
+            run_review_with_backend(&reg, &dir, Some(&ticket.id), &mut backend, &mut |_| {})
+                .unwrap();
         match outcome {
             ReviewOutcome::Kept { ticket: kept, turns } => {
                 assert_eq!(turns, 3);
@@ -1329,8 +1124,10 @@ mod tests {
             ),
         ]);
 
+        let reg = ToolRegistry::with_builtin_tools(None);
         let outcome =
-            run_review_with_backend(&dir, Some(&ticket.id), &mut backend, &mut |_| {}).unwrap();
+            run_review_with_backend(&reg, &dir, Some(&ticket.id), &mut backend, &mut |_| {})
+                .unwrap();
         match outcome {
             ReviewOutcome::Reverted {
                 ticket: reverted,
@@ -1398,8 +1195,10 @@ mod tests {
             ),
         ]);
 
+        let reg = ToolRegistry::with_builtin_tools(None);
         let outcome =
-            run_review_with_backend(&dir, Some(&ticket.id), &mut backend, &mut |_| {}).unwrap();
+            run_review_with_backend(&reg, &dir, Some(&ticket.id), &mut backend, &mut |_| {})
+                .unwrap();
         match outcome {
             ReviewOutcome::InvalidatedAndReverted {
                 ticket: reverted,
@@ -1448,8 +1247,10 @@ mod tests {
             ),
         ]);
 
+        let reg = ToolRegistry::with_builtin_tools(None);
         let outcome =
-            run_review_with_backend(&dir, Some(&ticket.id), &mut backend, &mut |_| {}).unwrap();
+            run_review_with_backend(&reg, &dir, Some(&ticket.id), &mut backend, &mut |_| {})
+                .unwrap();
         assert!(matches!(
             outcome,
             ReviewOutcome::Kept { ticket: kept, turns: 2 } if kept.status == SimStatus::Kept
@@ -1482,9 +1283,11 @@ mod tests {
             serde_json::json!({ "observed_outcome": "hello.txt verified after budget refusal." }),
         ));
 
+        let reg = ToolRegistry::with_builtin_tools(None);
         let mut backend = ScriptedReviewBackend::new(turns);
         let outcome =
-            run_review_with_backend(&dir, Some(&ticket.id), &mut backend, &mut |_| {}).unwrap();
+            run_review_with_backend(&reg, &dir, Some(&ticket.id), &mut backend, &mut |_| {})
+                .unwrap();
         match outcome {
             ReviewOutcome::Kept { ticket: kept, turns } => {
                 assert_eq!(kept.status, SimStatus::Kept);
@@ -1513,12 +1316,14 @@ mod tests {
             init_executed_repo("self-correct", "printf 'world\\n' > hello.txt");
 
         // Turn 1 emits blank observed_outcome; turn 2 corrects and keeps.
+        let reg = ToolRegistry::with_builtin_tools(None);
         let mut backend = ScriptedReviewBackend::new(vec![
             resp_call("keep", serde_json::json!({ "observed_outcome": "   " })),
             resp_call("keep", serde_json::json!({ "observed_outcome": "hello.txt verified" })),
         ]);
         let outcome =
-            run_review_with_backend(&dir, Some(&ticket.id), &mut backend, &mut |_| {}).unwrap();
+            run_review_with_backend(&reg, &dir, Some(&ticket.id), &mut backend, &mut |_| {})
+                .unwrap();
         assert!(matches!(outcome, ReviewOutcome::Kept { turns: 2, .. }));
         assert!(backend.seen_tool_outputs[0].contains("missing non-empty 'observed_outcome'"));
 
@@ -1534,9 +1339,14 @@ mod tests {
             ),
             resp_call("keep", serde_json::json!({ "observed_outcome": "looks fine" })),
         ]);
-        let outcome2 =
-            run_review_with_backend(&dir2, Some(&ticket2.id), &mut commit_backend, &mut |_| {})
-                .unwrap();
+        let outcome2 = run_review_with_backend(
+            &reg,
+            &dir2,
+            Some(&ticket2.id),
+            &mut commit_backend,
+            &mut |_| {},
+        )
+        .unwrap();
         match outcome2 {
             ReviewOutcome::InvalidatedAndReverted { dirty_status, .. } => {
                 assert!(dirty_status.contains("git HEAD moved"));
@@ -1548,5 +1358,31 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn review_tool_schemas_reads_custom_verifier_tools_from_shared_registry() {
+        use droska_protocol::ToolTag;
+
+        let mut registry = ToolRegistry::with_builtin_tools(None);
+        registry
+            .register_rust(
+                "custom_ro_probe",
+                "Custom read-only probe for verifier.",
+                serde_json::json!({ "type": "object", "properties": {} }),
+                vec![ToolTag::Read],
+                Arc::new(|_, _| Ok(serde_json::json!({ "ok": true }))),
+            )
+            .unwrap();
+
+        let schemas = review_tool_schemas(&registry);
+        let names: Vec<&str> = schemas
+            .iter()
+            .filter_map(|s| s["function"]["name"].as_str())
+            .collect();
+        assert!(names.contains(&"custom_ro_probe"));
+        assert!(names.contains(&"bash"));
+        assert!(names.contains(&"keep"));
+        assert!(names.contains(&"revert"));
     }
 }

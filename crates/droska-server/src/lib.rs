@@ -9,13 +9,13 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use droska_agent::openai::{
-    OpenAiClient, OpenAiConfig, OpenAiRequesterRunner, OpenAiReviewRunner, OpenAiWizardExecutor,
+use droska_agent::backend::{
+    AgentRequesterRunner, AgentReviewRunner, AgentWizardExecutor, BackendProvider,
 };
-use droska_agent::requester::{Qwen4RequesterRunner, SimRequester};
-use droska_agent::review::{Qwen4ReviewRunner, SimReviewer};
+use droska_agent::openai::{OpenAiClient, OpenAiConfig};
+use droska_agent::requester::SimRequester;
+use droska_agent::review::SimReviewer;
 use droska_agent::shared_model::SharedQwen4;
-use droska_agent::woot::Qwen4WizardExecutor;
 use droska_infer::tokenizer::ReasoningEffort;
 use droska_protocol::{
     AppContext, MikadoAction, MikadoExecutionStatus, MikadoOutput, MikadoRequest, MikadoResponse,
@@ -53,23 +53,20 @@ fn load_repo_wizards(registry: &ToolRegistry, root: &std::path::Path) {
     }
 }
 
-/// Build the shared runtime using an OpenAI endpoint when configured, or local Qwen4 otherwise.
-/// Build an [`AgentRuntime`] backed by the `pi` CLI (`PiBackend`).
-pub fn build_pi_agent_runtime(
+fn build_agent_runtime_with_provider(
     initial_dir: PathBuf,
-    pi_cfg: droska_agent::pi_backend::PiConfig,
+    provider: BackendProvider,
 ) -> AgentRuntime {
-    let wizard = Arc::new(droska_agent::pi_backend::PiWizardExecutor::new(
+    let wizard = Arc::new(AgentWizardExecutor::new(
         initial_dir.clone(),
-        pi_cfg.clone(),
+        provider.clone(),
     ));
-    let reviewer: Arc<dyn SimReviewer> =
-        Arc::new(droska_agent::pi_backend::PiReviewRunner::new(pi_cfg.clone()));
     let registry = Arc::new(ToolRegistry::with_builtin_tools(Some(wizard)));
     load_repo_wizards(&registry, &initial_dir);
-    let requester: Arc<dyn SimRequester> = Arc::new(
-        droska_agent::pi_backend::PiRequesterRunner::new(pi_cfg, Arc::clone(&registry)),
-    );
+    let reviewer: Arc<dyn SimReviewer> =
+        Arc::new(AgentReviewRunner::new(provider.clone(), Arc::clone(&registry)));
+    let requester: Arc<dyn SimRequester> =
+        Arc::new(AgentRequesterRunner::new(provider, Arc::clone(&registry)));
     AgentRuntime {
         registry,
         reviewer,
@@ -77,64 +74,35 @@ pub fn build_pi_agent_runtime(
     }
 }
 
+/// Build an [`AgentRuntime`] backed by the `pi` CLI (`PiBackend`).
+pub fn build_pi_agent_runtime(
+    initial_dir: PathBuf,
+    pi_cfg: droska_agent::pi_backend::PiConfig,
+) -> AgentRuntime {
+    build_agent_runtime_with_provider(initial_dir, BackendProvider::Pi(pi_cfg))
+}
+
+/// Build the shared runtime using an OpenAI endpoint when configured, or local Qwen4 otherwise.
 pub fn build_agent_runtime(initial_dir: PathBuf, openai: Option<OpenAiConfig>) -> AgentRuntime {
-    if let Some(cfg) = openai {
-        let client = Arc::new(OpenAiClient::new(cfg));
-        let wizard = Arc::new(OpenAiWizardExecutor::new(
-            initial_dir.clone(),
-            Arc::clone(&client),
-            None,
-            None,
-        ));
-        let reviewer: Arc<dyn SimReviewer> =
-            Arc::new(OpenAiReviewRunner::new(Arc::clone(&client), None, None));
-        let registry = Arc::new(ToolRegistry::with_builtin_tools(Some(wizard)));
-        load_repo_wizards(&registry, &initial_dir);
-        let requester: Arc<dyn SimRequester> = Arc::new(OpenAiRequesterRunner::new(
-            client,
-            Arc::clone(&registry),
-            None,
-            None,
-        ));
-        return AgentRuntime {
-            registry,
-            reviewer,
-            requester,
-        };
-    }
-
-    const DEFAULT_REASONING_EFFORT: ReasoningEffort = ReasoningEffort::Low;
-    const DEFAULT_MAX_TOKENS: usize = 512;
-    const DEFAULT_TEMPERATURE: f32 = 0.0;
-
-    let shared_model = Arc::new(SharedQwen4::new(None));
-    let wizard = Arc::new(Qwen4WizardExecutor::with_shared_model(
-        initial_dir.clone(),
-        Arc::clone(&shared_model),
-        DEFAULT_REASONING_EFFORT,
-        DEFAULT_MAX_TOKENS,
-        DEFAULT_TEMPERATURE,
-    ));
-    let reviewer: Arc<dyn SimReviewer> = Arc::new(Qwen4ReviewRunner::new(
-        Arc::clone(&shared_model),
-        DEFAULT_REASONING_EFFORT,
-        DEFAULT_MAX_TOKENS,
-        DEFAULT_TEMPERATURE,
-    ));
-    let registry = Arc::new(ToolRegistry::with_builtin_tools(Some(wizard)));
-    load_repo_wizards(&registry, &initial_dir);
-    let requester: Arc<dyn SimRequester> = Arc::new(Qwen4RequesterRunner::new(
-        shared_model,
-        Arc::clone(&registry),
-        DEFAULT_REASONING_EFFORT,
-        DEFAULT_MAX_TOKENS,
-        DEFAULT_TEMPERATURE,
-    ));
-    AgentRuntime {
-        registry,
-        reviewer,
-        requester,
-    }
+    let provider = match openai {
+        Some(cfg) => BackendProvider::OpenAi {
+            client: Arc::new(OpenAiClient::new(cfg)),
+            max_tokens: None,
+            temperature: None,
+        },
+        None => {
+            const DEFAULT_REASONING_EFFORT: ReasoningEffort = ReasoningEffort::Low;
+            const DEFAULT_MAX_TOKENS: usize = 512;
+            const DEFAULT_TEMPERATURE: f32 = 0.0;
+            BackendProvider::Qwen4 {
+                model: Arc::new(SharedQwen4::new(None)),
+                reasoning_effort: DEFAULT_REASONING_EFFORT,
+                max_tokens: DEFAULT_MAX_TOKENS,
+                temperature: DEFAULT_TEMPERATURE,
+            }
+        }
+    };
+    build_agent_runtime_with_provider(initial_dir, provider)
 }
 
 /// Builds the Axum router with built-in Rust tools serving the API and compiled WASM frontend.
@@ -1690,12 +1658,13 @@ mod tests {
 
     #[tokio::test]
     async fn sim_open_with_wizard_tool_auto_executes_via_registry_executor() {
-        use droska_agent::woot::{WootBackend, execute_single_shot_wizard_tool_with_backend};
+        use droska_agent::backend::{ChatBackend, ToolResultMessage};
+        use droska_agent::woot::execute_single_shot_wizard_tool_with_backend;
         use droska_infer::tokenizer::{ParsedAssistantResponse, ToolCall as InferToolCall};
 
         struct ScriptedBash(String);
-        impl WootBackend for ScriptedBash {
-            fn generate_bash_call(
+        impl ChatBackend for ScriptedBash {
+            fn start_turn(
                 &mut self,
                 _: &str,
                 _: &str,
@@ -1711,6 +1680,14 @@ mod tests {
                         arguments: serde_json::json!({ "command": self.0 }),
                     }],
                 })
+            }
+
+            fn continue_with_tool_results(
+                &mut self,
+                _: &[ToolResultMessage],
+                _: &mut dyn FnMut(&str),
+            ) -> Result<ParsedAssistantResponse, droska_agent::error::AgentError> {
+                unreachable!("ScriptedBash is single-turn only")
             }
         }
 
@@ -1880,12 +1857,13 @@ mod tests {
     #[tokio::test]
     async fn event_loop_runs_full_wizard_and_reviewer_cycle() {
         use droska_agent::review::ReviewOutcome;
-        use droska_agent::woot::{WootBackend, execute_single_shot_wizard_tool_with_backend};
+        use droska_agent::backend::{ChatBackend, ToolResultMessage};
+        use droska_agent::woot::execute_single_shot_wizard_tool_with_backend;
         use droska_infer::tokenizer::{ParsedAssistantResponse, ToolCall as InferToolCall};
 
         struct ScriptedBash(String);
-        impl WootBackend for ScriptedBash {
-            fn generate_bash_call(
+        impl ChatBackend for ScriptedBash {
+            fn start_turn(
                 &mut self,
                 _: &str,
                 _: &str,
@@ -1901,6 +1879,14 @@ mod tests {
                         arguments: serde_json::json!({ "command": self.0 }),
                     }],
                 })
+            }
+
+            fn continue_with_tool_results(
+                &mut self,
+                _: &[ToolResultMessage],
+                _: &mut dyn FnMut(&str),
+            ) -> Result<ParsedAssistantResponse, droska_agent::error::AgentError> {
+                unreachable!("ScriptedBash is single-turn only")
             }
         }
 
@@ -2794,8 +2780,9 @@ mod tests {
         use droska_agent::requester::{
             PrerequisiteDiscoveryOutput, SimRequester, run_requester_with_backend,
         };
-        use droska_agent::review::{ReviewBackend, ReviewOutcome, ToolResultMessage};
-        use droska_agent::woot::{WootBackend, execute_single_shot_wizard_tool_with_backend};
+        use droska_agent::backend::{ChatBackend, ToolResultMessage};
+        use droska_agent::review::ReviewOutcome;
+        use droska_agent::woot::execute_single_shot_wizard_tool_with_backend;
         use droska_infer::tokenizer::{ParsedAssistantResponse, ToolCall as InferToolCall};
         use droska_protocol::{
             MikadoCreateGoalArgs, MikadoLoopState, MikadoNodeStatus, MikadoStartExperimentOutput,
@@ -2805,7 +2792,7 @@ mod tests {
             calls: AtomicUsize,
         }
 
-        impl ReviewBackend for OneShotRequesterBackend {
+        impl ChatBackend for OneShotRequesterBackend {
             fn start_turn(
                 &mut self,
                 _: &str,
@@ -2876,8 +2863,8 @@ mod tests {
         }
 
         struct ScriptedBash(String);
-        impl WootBackend for ScriptedBash {
-            fn generate_bash_call(
+        impl ChatBackend for ScriptedBash {
+            fn start_turn(
                 &mut self,
                 _: &str,
                 _: &str,
@@ -2893,6 +2880,14 @@ mod tests {
                         arguments: serde_json::json!({ "command": self.0 }),
                     }],
                 })
+            }
+
+            fn continue_with_tool_results(
+                &mut self,
+                _: &[ToolResultMessage],
+                _: &mut dyn FnMut(&str),
+            ) -> Result<ParsedAssistantResponse, droska_agent::error::AgentError> {
+                unreachable!("ScriptedBash is single-turn only")
             }
         }
 
@@ -2995,8 +2990,9 @@ mod tests {
             PrerequisiteDiscoveryOutput, SimRequester, run_prerequisite_discovery_with_backend,
             run_requester_with_backend,
         };
-        use droska_agent::review::{ReviewBackend, ReviewOutcome, ToolResultMessage};
-        use droska_agent::woot::{WootBackend, execute_single_shot_wizard_tool_with_backend};
+        use droska_agent::backend::{ChatBackend, ToolResultMessage};
+        use droska_agent::review::ReviewOutcome;
+        use droska_agent::woot::execute_single_shot_wizard_tool_with_backend;
         use droska_infer::tokenizer::{ParsedAssistantResponse, ToolCall as InferToolCall};
         use droska_protocol::{
             MikadoCreateGoalArgs, MikadoGetArgs, MikadoLoopState, MikadoNodeStatus,
@@ -3004,7 +3000,7 @@ mod tests {
         };
 
         struct QueuedBackend(VecDeque<ParsedAssistantResponse>);
-        impl ReviewBackend for QueuedBackend {
+        impl ChatBackend for QueuedBackend {
             fn start_turn(
                 &mut self,
                 _: &str,
@@ -3130,8 +3126,8 @@ mod tests {
         }
 
         struct ScriptedBash(String);
-        impl WootBackend for ScriptedBash {
-            fn generate_bash_call(
+        impl ChatBackend for ScriptedBash {
+            fn start_turn(
                 &mut self,
                 _: &str,
                 _: &str,
@@ -3147,6 +3143,14 @@ mod tests {
                         arguments: serde_json::json!({ "command": self.0 }),
                     }],
                 })
+            }
+
+            fn continue_with_tool_results(
+                &mut self,
+                _: &[ToolResultMessage],
+                _: &mut dyn FnMut(&str),
+            ) -> Result<ParsedAssistantResponse, AgentError> {
+                unreachable!("ScriptedBash is single-turn only")
             }
         }
 

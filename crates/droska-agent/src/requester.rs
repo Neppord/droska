@@ -1,7 +1,5 @@
 use std::path::Path;
-use std::sync::Arc;
 
-use droska_infer::tokenizer::ReasoningEffort;
 use droska_protocol::{
     Actor, CreateWizardToolArgs, MikadoAction, MikadoAddPrerequisitesArgs, MikadoGetArgs,
     MikadoGoalGraph, MikadoLoopState, MikadoNode, MikadoNodeStatus, MikadoOutput,
@@ -11,12 +9,12 @@ use droska_protocol::{
 };
 use droska_tools::{ToolRegistry, mikado, sim};
 
-use crate::error::AgentError;
-use crate::review::{
-    Qwen4ReviewBackend, ReviewBackend, ToolResultMessage, attach_final_turn_warning,
-    turn_budget_exhausted_result,
+use crate::backend::{
+    ChatBackend, ToolResultMessage, require_non_blank_str, tool_descriptor_to_schema,
+    truncate_with_marker,
 };
-use crate::shared_model::SharedQwen4;
+use crate::error::AgentError;
+use crate::review::{attach_final_turn_warning, turn_budget_exhausted_result};
 use crate::transcript_recorder::TranscriptRecorder;
 
 pub const DEFAULT_REQUESTER_MAX_TURNS: usize = 16;
@@ -37,17 +35,6 @@ Inspect the reverted SIM ticket (especially Observed Outcome and Failure Hypothe
 Keep inspection brief (you have a strict inspection turn budget) and emit `add_prerequisites` as soon as you identify the concrete blocking prerequisites. \
 Then emit strictly ONE `add_prerequisites` tool call containing one or more smaller, concrete prerequisite child nodes (each with a non-empty `description`) that unblock this node when solved in order. \
 Do not repeat already-completed prerequisites, and never mix workspace tool calls and `add_prerequisites` in the same turn.";
-
-fn truncate_output_utf8(raw: String) -> String {
-    if raw.len() <= MAX_TOOL_OUTPUT_BYTES {
-        return raw;
-    }
-    let mut end = MAX_TOOL_OUTPUT_BYTES;
-    while end > 0 && !raw.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}\n...[truncated]", &raw[..end])
-}
 
 /// Result returned when the Requester discovers and adds Mikado prerequisites.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,16 +64,7 @@ fn read_only_requester_tool_schemas(registry: &ToolRegistry) -> Vec<serde_json::
     registry
         .descriptors_for_role(Role::Requester)
         .into_iter()
-        .map(|desc| {
-            serde_json::json!({
-                "type": "function",
-                "function": {
-                    "name": desc.name,
-                    "description": desc.description,
-                    "parameters": desc.parameters,
-                }
-            })
-        })
+        .map(|desc| tool_descriptor_to_schema(&desc))
         .collect()
 }
 
@@ -344,17 +322,15 @@ pub fn build_prerequisite_discovery_user_prompt(
     )
 }
 
-fn require_non_blank_field(
+fn require_field(
     obj: &serde_json::Map<String, serde_json::Value>,
     context: &str,
     field: &str,
 ) -> Result<String, String> {
-    obj.get(field)
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .ok_or_else(|| format!("{context} missing non-empty string '{field}'"))
+    require_non_blank_str(obj, context, field).map_err(|err| match err {
+        AgentError::ContractViolation(msg) => msg,
+        other => other.to_string(),
+    })
 }
 
 fn parse_and_validate_prerequisites(
@@ -377,23 +353,11 @@ fn parse_and_validate_prerequisites(
         let item_obj = item
             .as_object()
             .ok_or_else(|| format!("{context} must be a JSON object"))?;
-        let description = require_non_blank_field(item_obj, &context, "description")?;
+        let description = require_field(item_obj, &context, "description")?;
         specs.push(MikadoPrerequisiteSpec { description });
     }
 
     Ok(specs)
-}
-
-fn require_non_blank_str(
-    obj: &serde_json::Map<String, serde_json::Value>,
-    field: &str,
-) -> Result<String, String> {
-    obj.get(field)
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .ok_or_else(|| format!("open_sim_ticket missing non-empty string '{field}'"))
 }
 
 fn schema_allows_null(prop: Option<&serde_json::Value>) -> bool {
@@ -415,10 +379,10 @@ fn parse_and_validate_ticket_proposal(
         .as_object()
         .ok_or_else(|| "open_sim_ticket arguments must be a JSON object".to_owned())?;
 
-    let subject = require_non_blank_str(obj, "subject")?;
-    let rationale = require_non_blank_str(obj, "rationale")?;
-    let predicted_outcome = require_non_blank_str(obj, "predicted_outcome")?;
-    let tool = require_non_blank_str(obj, "tool")?;
+    let subject = require_field(obj, "open_sim_ticket", "subject")?;
+    let rationale = require_field(obj, "open_sim_ticket", "rationale")?;
+    let predicted_outcome = require_field(obj, "open_sim_ticket", "predicted_outcome")?;
+    let tool = require_field(obj, "open_sim_ticket", "tool")?;
 
     let allowed_list: Vec<&str> = write_tools.iter().map(|d| d.name.as_str()).collect();
     if tool == "bash" {
@@ -523,7 +487,7 @@ fn run_terminal_requester_turns<T>(
     repo_root: &Path,
     spec: &RequesterTurnSpec<'_>,
     validate: impl Fn(&serde_json::Value) -> Result<T, String>,
-    backend: &mut dyn ReviewBackend,
+    backend: &mut dyn ChatBackend,
     recorder: &mut TranscriptRecorder,
     on_chunk: &mut dyn FnMut(&str),
 ) -> Result<T, AgentError> {
@@ -626,7 +590,10 @@ fn run_terminal_requester_turns<T>(
                         "Read-only inspection budget exhausted (turn {turn}/{DEFAULT_REQUESTER_MAX_TURNS}). Do NOT call read tools again; emit `{terminal_tool_name}` immediately."
                     ),
                 );
-                let content = truncate_output_utf8(serde_json::to_string_pretty(&val)?);
+                let content = truncate_with_marker(
+                    serde_json::to_string_pretty(&val)?,
+                    MAX_TOOL_OUTPUT_BYTES,
+                );
                 recorder.push_tool_result(&call.name, call.id.clone(), content.clone(), None);
                 results.push(ToolResultMessage {
                     call_id: call.id.clone(),
@@ -645,7 +612,10 @@ fn run_terminal_requester_turns<T>(
                         ),
                     );
                 }
-                let content = truncate_output_utf8(serde_json::to_string_pretty(&val)?);
+                let content = truncate_with_marker(
+                    serde_json::to_string_pretty(&val)?,
+                    MAX_TOOL_OUTPUT_BYTES,
+                );
                 recorder.push_tool_result(&call.name, call.id.clone(), content.clone(), None);
                 results.push(ToolResultMessage {
                     call_id: call.id.clone(),
@@ -685,13 +655,13 @@ fn load_requester_goal_and_node(root_str: &str, goal_id: &str) -> Result<MikadoG
     }
 }
 
-/// Drive a single Mikado SIM-ticket creation cycle using an explicit [`ReviewBackend`].
+/// Drive a single Mikado SIM-ticket creation cycle using an explicit [`ChatBackend`].
 pub fn run_requester_with_backend(
     registry: &ToolRegistry,
     root: &Path,
     goal_id: &str,
     node_id: &str,
-    backend: &mut dyn ReviewBackend,
+    backend: &mut dyn ChatBackend,
     on_chunk: &mut dyn FnMut(&str),
 ) -> Result<MikadoStartExperimentOutput, AgentError> {
     let (repo_root, root_str) = require_clean_requester_root(root)?;
@@ -797,7 +767,7 @@ pub fn run_prerequisite_discovery_with_backend(
     goal_id: &str,
     node_id: &str,
     failed_sim_ticket_id: &str,
-    backend: &mut dyn ReviewBackend,
+    backend: &mut dyn ChatBackend,
     on_chunk: &mut dyn FnMut(&str),
 ) -> Result<PrerequisiteDiscoveryOutput, AgentError> {
     let (repo_root, root_str) = require_clean_requester_root(root)?;
@@ -922,117 +892,6 @@ pub trait SimRequester: Send + Sync {
     ) -> Result<PrerequisiteDiscoveryOutput, AgentError>;
 }
 
-/// Requester runner sharing a lazy-loaded [`SharedQwen4`] instance.
-pub struct Qwen4RequesterRunner {
-    model: Arc<SharedQwen4>,
-    registry: Arc<ToolRegistry>,
-    reasoning_effort: ReasoningEffort,
-    max_tokens: usize,
-    temperature: f32,
-}
-
-impl Qwen4RequesterRunner {
-    pub fn new(
-        model: Arc<SharedQwen4>,
-        registry: Arc<ToolRegistry>,
-        reasoning_effort: ReasoningEffort,
-        max_tokens: usize,
-        temperature: f32,
-    ) -> Self {
-        Self {
-            model,
-            registry,
-            reasoning_effort,
-            max_tokens,
-            temperature,
-        }
-    }
-
-    fn run_with_qwen4<T>(
-        &self,
-        f: impl FnOnce(&mut Qwen4ReviewBackend<'_>, &mut dyn FnMut(&str)) -> Result<T, AgentError>,
-    ) -> Result<T, AgentError> {
-        let (tokenizer, model) = self.model.get_or_load()?;
-        let mut backend = Qwen4ReviewBackend::new(
-            model,
-            tokenizer,
-            self.reasoning_effort,
-            self.max_tokens,
-            self.temperature,
-        )?;
-        let out = f(&mut backend, &mut |chunk| {
-            use std::io::Write;
-            let mut err = std::io::stderr().lock();
-            let _ = err.write_all(chunk.as_bytes());
-            let _ = err.flush();
-        })?;
-        eprintln!();
-        Ok(out)
-    }
-}
-
-impl SimRequester for Qwen4RequesterRunner {
-    fn create_experiment_ticket(
-        &self,
-        root: &Path,
-        goal_id: &str,
-        node_id: &str,
-    ) -> Result<MikadoStartExperimentOutput, AgentError> {
-        let repo_root = sim::resolve_git_root(root)?;
-        eprintln!(
-            "[requester] creating SIM ticket for Mikado {goal_id}/{node_id} in {}",
-            repo_root.display()
-        );
-
-        let out = self.run_with_qwen4(|backend, on_chunk| {
-            run_requester_with_backend(
-                &self.registry,
-                &repo_root,
-                goal_id,
-                node_id,
-                backend,
-                on_chunk,
-            )
-        })?;
-        eprintln!(
-            "[requester] opened SIM ticket {} for Mikado {goal_id}/{node_id}",
-            out.ticket.id
-        );
-        Ok(out)
-    }
-
-    fn discover_prerequisites(
-        &self,
-        root: &Path,
-        goal_id: &str,
-        node_id: &str,
-        failed_sim_ticket_id: &str,
-    ) -> Result<PrerequisiteDiscoveryOutput, AgentError> {
-        let repo_root = sim::resolve_git_root(root)?;
-        eprintln!(
-            "[requester] discovering prerequisites for Mikado {goal_id}/{node_id} after SIM revert {failed_sim_ticket_id} in {}",
-            repo_root.display()
-        );
-
-        let out = self.run_with_qwen4(|backend, on_chunk| {
-            run_prerequisite_discovery_with_backend(
-                &self.registry,
-                &repo_root,
-                goal_id,
-                node_id,
-                failed_sim_ticket_id,
-                backend,
-                on_chunk,
-            )
-        })?;
-        eprintln!(
-            "[requester] added {} prerequisite(s) for Mikado {goal_id}/{node_id}",
-            out.added_count
-        );
-        Ok(out)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
@@ -1069,7 +928,7 @@ mod tests {
         }
     }
 
-    impl ReviewBackend for ScriptedRequesterBackend {
+    impl ChatBackend for ScriptedRequesterBackend {
         fn start_turn(
             &mut self,
             _: &str,

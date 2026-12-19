@@ -1,37 +1,20 @@
-//! `pi` CLI LLM backend implementing [`WootBackend`] and [`ReviewBackend`].
+//! `pi` CLI LLM backend implementing [`ChatBackend`].
 //!
 //! Invokes `pi --mode json --print --no-session --no-tools --no-mcp` so `pi` acts purely as an
 //! LLM engine using whatever provider/auth/model is configured in `pi`, while Droska retains full
 //! control over tool execution, role gating, and SIM reverts.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
 use droska_infer::tokenizer::{ParsedAssistantResponse, ToolCall};
-use droska_protocol::{
-    MikadoStartExperimentOutput, ToolBackendKind, ToolError, ToolErrorCode,
-};
-use droska_tools::{ToolRegistry, WizardExecutor, WizardToolRequest, sim};
 use serde_json::Value;
 
+use crate::backend::{ChatBackend, ToolResultMessage};
 use crate::error::AgentError;
-use crate::requester::{
-    PrerequisiteDiscoveryOutput, SimRequester, run_prerequisite_discovery_with_backend,
-    run_requester_with_backend,
-};
-use crate::review::{
-    ReviewBackend, ReviewOutcome, SimReviewer, ToolResultMessage,
-    run_review_for_event_loop_with_backend,
-};
-use crate::woot::{
-    WootBackend, execute_multi_shot_wizard_tool_with_backend,
-    execute_single_shot_wizard_tool_with_backend,
-};
 
 /// Configuration for invoking `pi` as an LLM engine.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -352,20 +335,7 @@ fn parse_pi_json_events_checked(lines: &[String]) -> Result<ParsedAssistantRespo
     })
 }
 
-impl WootBackend for PiBackend {
-    fn generate_bash_call(
-        &mut self,
-        system_prompt: &str,
-        user_prompt: &str,
-        tools: &[Value],
-        on_chunk: &mut dyn FnMut(&str),
-    ) -> Result<ParsedAssistantResponse, AgentError> {
-        let full_sys = format!("{system_prompt}{}", Self::format_tools_instructions(tools));
-        self.invoke_pi(&full_sys, user_prompt, on_chunk)
-    }
-}
-
-impl ReviewBackend for PiBackend {
+impl ChatBackend for PiBackend {
     fn start_turn(
         &mut self,
         system_prompt: &str,
@@ -400,112 +370,6 @@ impl ReviewBackend for PiBackend {
             self.history.push(("assistant".to_owned(), c.clone()));
         }
         Ok(parsed)
-    }
-}
-
-/// [`WizardExecutor`] backed by the `pi` CLI.
-pub struct PiWizardExecutor {
-    root: PathBuf,
-    cfg: PiConfig,
-}
-
-impl PiWizardExecutor {
-    pub fn new(root: PathBuf, cfg: PiConfig) -> Self {
-        Self { root, cfg }
-    }
-}
-
-impl WizardExecutor for PiWizardExecutor {
-    fn execute_wizard_tool(&self, req: &WizardToolRequest<'_>) -> Result<Value, ToolError> {
-        let cwd = req.cwd.unwrap_or(&self.root);
-        let mut backend = PiBackend::new(self.cfg.clone());
-        let mut noop = |_: &str| {};
-        match req.descriptor.backend {
-            ToolBackendKind::SingleShotWizard => {
-                execute_single_shot_wizard_tool_with_backend(cwd, req, &mut backend, &mut noop)
-            }
-            ToolBackendKind::MultiShotWizard => {
-                execute_multi_shot_wizard_tool_with_backend(cwd, req, &mut backend, &mut noop)
-            }
-            ToolBackendKind::Rust => Err(ToolError {
-                code: ToolErrorCode::InvalidInput,
-                message: "Rust-backed tool must not be dispatched to WizardExecutor".to_owned(),
-            }),
-        }
-    }
-}
-
-/// [`SimReviewer`] backed by the `pi` CLI.
-pub struct PiReviewRunner {
-    cfg: PiConfig,
-}
-
-impl PiReviewRunner {
-    pub fn new(cfg: PiConfig) -> Self {
-        Self { cfg }
-    }
-}
-
-impl SimReviewer for PiReviewRunner {
-    fn review_ticket(&self, root: &Path, ticket_id: &str) -> Result<ReviewOutcome, AgentError> {
-        let repo_root = sim::resolve_git_root(root)?;
-        let mut backend = PiBackend::new(self.cfg.clone());
-        let mut noop = |_: &str| {};
-        run_review_for_event_loop_with_backend(&repo_root, Some(ticket_id), &mut backend, &mut noop)
-    }
-}
-
-/// [`SimRequester`] backed by the `pi` CLI.
-pub struct PiRequesterRunner {
-    cfg: PiConfig,
-    registry: Arc<ToolRegistry>,
-}
-
-impl PiRequesterRunner {
-    pub fn new(cfg: PiConfig, registry: Arc<ToolRegistry>) -> Self {
-        Self { cfg, registry }
-    }
-}
-
-impl SimRequester for PiRequesterRunner {
-    fn create_experiment_ticket(
-        &self,
-        root: &Path,
-        goal_id: &str,
-        node_id: &str,
-    ) -> Result<MikadoStartExperimentOutput, AgentError> {
-        let repo_root = sim::resolve_git_root(root)?;
-        let mut backend = PiBackend::new(self.cfg.clone());
-        let mut noop = |_: &str| {};
-        run_requester_with_backend(
-            &self.registry,
-            &repo_root,
-            goal_id,
-            node_id,
-            &mut backend,
-            &mut noop,
-        )
-    }
-
-    fn discover_prerequisites(
-        &self,
-        root: &Path,
-        goal_id: &str,
-        node_id: &str,
-        failed_sim_ticket_id: &str,
-    ) -> Result<PrerequisiteDiscoveryOutput, AgentError> {
-        let repo_root = sim::resolve_git_root(root)?;
-        let mut backend = PiBackend::new(self.cfg.clone());
-        let mut noop = |_: &str| {};
-        run_prerequisite_discovery_with_backend(
-            &self.registry,
-            &repo_root,
-            goal_id,
-            node_id,
-            failed_sim_ticket_id,
-            &mut backend,
-            &mut noop,
-        )
     }
 }
 
