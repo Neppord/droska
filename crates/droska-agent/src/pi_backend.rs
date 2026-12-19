@@ -4,10 +4,13 @@
 //! LLM engine using whatever provider/auth/model is configured in `pi`, while Droska retains full
 //! control over tool execution, role gating, and SIM reverts.
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
 
 use droska_infer::tokenizer::{ParsedAssistantResponse, ToolCall};
 use droska_protocol::{
@@ -45,6 +48,18 @@ impl Default for PiConfig {
             model: None,
             provider: None,
         }
+    }
+}
+
+const PI_TURN_TIMEOUT: Duration = Duration::from_secs(300);
+const MAX_PI_STDERR_BYTES: u64 = 64 * 1024;
+
+struct KillOnDrop(Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
     }
 }
 
@@ -108,48 +123,90 @@ impl PiBackend {
             cmd.args(["--model", model]);
         }
         let full_prompt = format!(
-            "{user_prompt}\n\nIMPORTANT: Native tool calling is disabled in this mode. You MUST output plain text containing one or more `<tool_call>{{\"name\": \"...\", \"arguments\": {{...}}}}</tool_call>` blocks. Never return empty text."
+            "{user_prompt}\n\nIMPORTANT: Native tool calling is disabled in this mode. Whenever you call a tool, wrap each call in `<tool_call>{{\"name\": \"...\", \"arguments\": {{...}}}}</tool_call>`. When you are finished and no more tools are needed, respond with a concise plain-text summary (no `<tool_call>` blocks). Never return empty text."
         );
-        cmd.arg(&full_prompt)
-            .stdin(Stdio::null())
+        cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        let mut child = cmd.spawn().map_err(|err| {
+        let mut child = KillOnDrop(cmd.spawn().map_err(|err| {
             AgentError::InvalidArgs(format!(
                 "failed to spawn pi CLI '{}': {err}",
                 self.cfg.pi_bin
             ))
-        })?;
+        })?);
 
-        let stdout = child.stdout.take().ok_or_else(|| {
+        let mut stdin = child.0.stdin.take().ok_or_else(|| {
+            AgentError::ContractViolation("failed to capture pi stdin".to_owned())
+        })?;
+        let stdout = child.0.stdout.take().ok_or_else(|| {
             AgentError::ContractViolation("failed to capture pi stdout".to_owned())
         })?;
-        let reader = BufReader::new(stdout);
-        let mut lines = Vec::new();
-        for line_res in reader.lines() {
-            let line = line_res.map_err(|err| {
-                AgentError::ContractViolation(format!("failed reading pi stdout: {err}"))
-            })?;
-            if let Some(delta) = extract_stream_delta(&line) {
-                on_chunk(&delta);
+        let stderr = child.0.stderr.take().ok_or_else(|| {
+            AgentError::ContractViolation("failed to capture pi stderr".to_owned())
+        })?;
+
+        let prompt_bytes = full_prompt.into_bytes();
+        let stdin_handle = thread::spawn(move || {
+            let _ = stdin.write_all(&prompt_bytes);
+        });
+        let stderr_handle = thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stderr.take(MAX_PI_STDERR_BYTES).read_to_end(&mut buf);
+            buf
+        });
+        let (tx, rx) = mpsc::channel();
+        let stdout_handle = thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line_res in reader.lines() {
+                if tx.send(line_res).is_err() {
+                    break;
+                }
             }
-            lines.push(line);
+        });
+
+        let mut lines = Vec::new();
+        loop {
+            match rx.recv_timeout(PI_TURN_TIMEOUT) {
+                Ok(Ok(line)) => {
+                    if let Some(delta) = extract_stream_delta(&line) {
+                        on_chunk(&delta);
+                    }
+                    lines.push(line);
+                }
+                Ok(Err(err)) => {
+                    let _ = stdin_handle.join();
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
+                    return Err(AgentError::Io(err));
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {
+                    drop(child);
+                    let _ = stdin_handle.join();
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
+                    return Err(AgentError::Http(format!(
+                        "pi CLI timed out after {}s",
+                        PI_TURN_TIMEOUT.as_secs()
+                    )));
+                }
+            }
         }
 
-        let output = child.wait_with_output().map_err(|err| {
-            AgentError::ContractViolation(format!("failed waiting for pi: {err}"))
-        })?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(AgentError::ContractViolation(format!(
-                "pi exited with {}: {}",
-                output.status,
+        let status = child.0.wait().map_err(AgentError::Io)?;
+        let _ = stdin_handle.join();
+        let _ = stdout_handle.join();
+        let stderr_bytes = stderr_handle.join().unwrap_or_default();
+        if !status.success() {
+            let stderr = String::from_utf8_lossy(&stderr_bytes);
+            return Err(AgentError::Http(format!(
+                "pi exited with {status}: {}",
                 stderr.trim()
             )));
         }
 
-        Ok(parse_pi_json_events(&lines))
+        parse_pi_json_events_checked(&lines)
     }
 }
 
@@ -166,40 +223,72 @@ fn extract_stream_delta(line: &str) -> Option<String> {
     None
 }
 
-/// Extract `<tool_call>{...}</tool_call>` blocks from assistant text into [`ToolCall`]s.
-pub fn extract_tool_calls_from_text(text: &str) -> Vec<ToolCall> {
+fn extract_tool_calls_checked(text: &str) -> Result<Vec<ToolCall>, AgentError> {
     let mut calls = Vec::new();
     let mut rest = text;
     let mut idx = 0usize;
     while let Some(start) = rest.find("<tool_call>") {
-        let after = &rest[start + "<tool_call>".len()..];
-        let Some(end) = after.find("</tool_call>") else {
-            break;
+        let after = rest[start + "<tool_call>".len()..].trim_start();
+        let mut de = serde_json::Deserializer::from_str(after).into_iter::<Value>();
+        let val = match de.next() {
+            Some(Ok(v)) => v,
+            Some(Err(err)) => {
+                return Err(AgentError::ContractViolation(format!(
+                    "malformed JSON inside <tool_call> block from pi: {err}"
+                )));
+            }
+            None => {
+                return Err(AgentError::ContractViolation(
+                    "empty <tool_call> block from pi".to_owned(),
+                ));
+            }
         };
-        let raw = after[..end].trim();
-        if let Ok(val) = serde_json::from_str::<Value>(raw)
-            && let Some(name) = val.get("name").and_then(Value::as_str)
-        {
-            let arguments = val
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| serde_json::json!({}));
-            idx += 1;
-            calls.push(ToolCall {
-                id: Some(format!("pi_call_{idx}")),
-                name: name.to_owned(),
-                arguments,
-            });
-        }
-        rest = &after[end + "</tool_call>".len()..];
+        let byte_offset = de.byte_offset();
+        let trailing = after[byte_offset..].trim_start();
+        let Some(next_rest) = trailing.strip_prefix("</tool_call>") else {
+            return Err(AgentError::ContractViolation(
+                "unterminated <tool_call> block from pi (expected </tool_call>)".to_owned(),
+            ));
+        };
+        let Some(name) = val.get("name").and_then(Value::as_str) else {
+            return Err(AgentError::ContractViolation(
+                "<tool_call> JSON missing string field 'name'".to_owned(),
+            ));
+        };
+        let arguments = val
+            .get("arguments")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({}));
+        idx += 1;
+        calls.push(ToolCall {
+            id: Some(format!("pi_call_{idx}")),
+            name: name.to_owned(),
+            arguments,
+        });
+        rest = next_rest;
     }
-    calls
+    Ok(calls)
+}
+
+/// Extract `<tool_call>{...}</tool_call>` blocks from assistant text into [`ToolCall`]s.
+pub fn extract_tool_calls_from_text(text: &str) -> Vec<ToolCall> {
+    extract_tool_calls_checked(text).unwrap_or_default()
 }
 
 /// Parse NDJSON lines emitted by `pi --mode json --print` into a [`ParsedAssistantResponse`].
 pub fn parse_pi_json_events(lines: &[String]) -> ParsedAssistantResponse {
+    parse_pi_json_events_checked(lines).unwrap_or(ParsedAssistantResponse {
+        reasoning_content: None,
+        content: None,
+        tool_calls: Vec::new(),
+    })
+}
+
+fn parse_pi_json_events_checked(lines: &[String]) -> Result<ParsedAssistantResponse, AgentError> {
     let mut text_acc = String::new();
     let mut reasoning_acc = String::new();
+    let mut saw_text_delta = false;
+    let mut saw_thinking_delta = false;
 
     for line in lines {
         let Ok(val) = serde_json::from_str::<Value>(line) else {
@@ -211,8 +300,10 @@ pub fn parse_pi_json_events(lines: &[String]) -> ParsedAssistantResponse {
                     let ev_type = ev.get("type").and_then(Value::as_str).unwrap_or("");
                     if let Some(delta) = ev.get("delta").and_then(Value::as_str) {
                         if ev_type.contains("thinking") || ev_type.contains("reasoning") {
+                            saw_thinking_delta = true;
                             reasoning_acc.push_str(delta);
                         } else if ev_type.contains("text") {
+                            saw_text_delta = true;
                             text_acc.push_str(delta);
                         }
                     }
@@ -225,7 +316,6 @@ pub fn parse_pi_json_events(lines: &[String]) -> ParsedAssistantResponse {
                     .and_then(Value::as_str)
                     == Some("assistant");
                 if is_assistant
-                    && text_acc.is_empty()
                     && let Some(content) = val
                         .get("message")
                         .and_then(|m| m.get("content"))
@@ -233,12 +323,12 @@ pub fn parse_pi_json_events(lines: &[String]) -> ParsedAssistantResponse {
                 {
                     for part in content {
                         match part.get("type").and_then(Value::as_str) {
-                            Some("text") => {
+                            Some("text") if !saw_text_delta => {
                                 if let Some(t) = part.get("text").and_then(Value::as_str) {
                                     text_acc.push_str(t);
                                 }
                             }
-                            Some("thinking") => {
+                            Some("thinking") if !saw_thinking_delta => {
                                 if let Some(t) = part.get("thinking").and_then(Value::as_str) {
                                     reasoning_acc.push_str(t);
                                 }
@@ -252,20 +342,14 @@ pub fn parse_pi_json_events(lines: &[String]) -> ParsedAssistantResponse {
         }
     }
 
-    let tool_calls = extract_tool_calls_from_text(&text_acc);
-    ParsedAssistantResponse {
-        reasoning_content: if reasoning_acc.is_empty() {
-            None
-        } else {
-            Some(reasoning_acc)
-        },
-        content: if text_acc.is_empty() {
-            None
-        } else {
-            Some(text_acc)
-        },
+    let tool_calls = extract_tool_calls_checked(&text_acc)?;
+    let trimmed_content = text_acc.trim();
+    let trimmed_reasoning = reasoning_acc.trim();
+    Ok(ParsedAssistantResponse {
+        reasoning_content: (!trimmed_reasoning.is_empty()).then(|| trimmed_reasoning.to_owned()),
+        content: (!trimmed_content.is_empty()).then(|| trimmed_content.to_owned()),
         tool_calls,
-    }
+    })
 }
 
 impl WootBackend for PiBackend {
@@ -440,6 +524,24 @@ mod tests {
         assert_eq!(parsed.tool_calls.len(), 1);
         assert_eq!(parsed.tool_calls[0].name, "keep");
         assert_eq!(parsed.tool_calls[0].arguments["observed_outcome"], "ok");
+    }
+
+    #[test]
+    fn parse_pi_json_events_avoids_duplicate_thinking_and_handles_nested_closing_tag() {
+        let lines = vec![
+            r#"{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","delta":"Plan."}}"#.to_owned(),
+            r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"Plan."},{"type":"text","text":"<tool_call>{\"name\":\"edit_file\",\"arguments\":{\"new_text\":\"</tool_call>\"}}</tool_call>"}]}}"#.to_owned(),
+        ];
+        let parsed = parse_pi_json_events_checked(&lines).unwrap();
+        assert_eq!(parsed.reasoning_content.as_deref(), Some("Plan."));
+        assert_eq!(parsed.tool_calls.len(), 1);
+        assert_eq!(parsed.tool_calls[0].name, "edit_file");
+        assert_eq!(parsed.tool_calls[0].arguments["new_text"], "</tool_call>");
+
+        let malformed = vec![
+            r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"<tool_call>{bad json}</tool_call>"}]}}"#.to_owned(),
+        ];
+        assert!(parse_pi_json_events_checked(&malformed).is_err());
     }
 
     #[test]

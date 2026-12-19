@@ -34,11 +34,21 @@ const DEFAULT_RETRY_BASE_DELAY: Duration = Duration::from_secs(2);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
 
 /// Configuration for an OpenAI-compatible Chat Completions inference endpoint.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct OpenAiConfig {
     pub api_base: String,
     pub model: String,
     pub api_key: Option<String>,
+}
+
+impl std::fmt::Debug for OpenAiConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenAiConfig")
+            .field("api_base", &self.api_base)
+            .field("model", &self.model)
+            .field("api_key", &self.api_key.as_deref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 impl OpenAiConfig {
@@ -120,11 +130,21 @@ pub fn resolve_openai_config_with_env(
 }
 
 /// Shared CLI `--api-base` / `--model` / `--api-key` parser helper.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Default, Clone, PartialEq, Eq)]
 pub struct OpenAiCliFlags {
     pub api_base: Option<String>,
     pub model: Option<String>,
     pub api_key: Option<String>,
+}
+
+impl std::fmt::Debug for OpenAiCliFlags {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenAiCliFlags")
+            .field("api_base", &self.api_base)
+            .field("model", &self.model)
+            .field("api_key", &self.api_key.as_deref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 impl OpenAiCliFlags {
@@ -332,7 +352,11 @@ impl OpenAiClient {
 fn is_rate_limit_message(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     [
-        "429",
+        "status 429",
+        "http 429",
+        "error 429",
+        "\"code\":429",
+        "\"code\": 429",
         "rate-limit",
         "rate limit",
         "rate_limit",
@@ -353,7 +377,7 @@ fn parse_retry_after(header_val: Option<&ureq::http::HeaderValue>) -> Option<Dur
     header_val
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<u64>().ok())
-        .map(|secs| Duration::from_secs(secs).min(MAX_RETRY_DELAY))
+        .map(|secs| Duration::from_secs(secs).clamp(Duration::from_secs(1), MAX_RETRY_DELAY))
 }
 
 fn parse_retry_after_from_body(text: &str) -> Option<Duration> {
@@ -520,11 +544,22 @@ fn parse_choice_message(
     turn_idx: usize,
 ) -> Result<(ParsedAssistantResponse, Value, Vec<String>), AgentError> {
     let root = unwrap_response_data(response_json);
-    let msg = root
+    let choice = root
         .get("choices")
         .and_then(|v| v.as_array())
         .and_then(|arr| arr.first())
-        .and_then(|choice| choice.get("message"))
+        .ok_or_else(|| {
+            AgentError::ContractViolation(format!(
+                "OpenAI response missing choices[0]: {response_json}"
+            ))
+        })?;
+    if choice.get("finish_reason").and_then(Value::as_str) == Some("length") {
+        return Err(AgentError::ContractViolation(
+            "OpenAI response truncated due to max_tokens (finish_reason=length)".to_owned(),
+        ));
+    }
+    let msg = choice
+        .get("message")
         .and_then(|m| m.as_object())
         .ok_or_else(|| {
             AgentError::ContractViolation(format!(
@@ -607,6 +642,8 @@ struct SseAccumulator {
     content_buf: String,
     in_thinking: bool,
     saw_choice: bool,
+    saw_done: bool,
+    finish_reason: Option<String>,
     emitted_any_output: bool,
     tool_calls: BTreeMap<usize, StreamingToolCall>,
 }
@@ -618,6 +655,8 @@ impl SseAccumulator {
             content_buf: String::new(),
             in_thinking: false,
             saw_choice: false,
+            saw_done: false,
+            finish_reason: None,
             emitted_any_output: false,
             tool_calls: BTreeMap::new(),
         }
@@ -634,6 +673,7 @@ impl SseAccumulator {
             return SseStep::Continue;
         }
         if trimmed == "[DONE]" {
+            self.saw_done = true;
             return SseStep::Done;
         }
 
@@ -662,7 +702,14 @@ impl SseAccumulator {
         if choices.is_empty() {
             return SseStep::Continue;
         }
-        self.saw_choice = true;
+        if let Some(reason) = choices[0]
+            .get("finish_reason")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            self.finish_reason = Some(reason.to_owned());
+            self.saw_choice = true;
+        }
 
         let Some(delta) = choices[0].get("delta").and_then(|v| v.as_object()) else {
             return SseStep::Continue;
@@ -686,6 +733,7 @@ impl SseAccumulator {
             }
             on_chunk(piece);
             self.reasoning_buf.push_str(piece);
+            self.saw_choice = true;
         }
 
         if let Some(piece) = delta
@@ -700,25 +748,39 @@ impl SseAccumulator {
             on_chunk(piece);
             self.content_buf.push_str(piece);
             self.emitted_any_output = true;
+            self.saw_choice = true;
         }
 
         if let Some(tc_deltas) = delta.get("tool_calls").and_then(|v| v.as_array()) {
+            if !tc_deltas.is_empty() {
+                self.saw_choice = true;
+                self.emitted_any_output = true;
+            }
             for (pos, tc_val) in tc_deltas.iter().enumerate() {
                 let Some(tc_obj) = tc_val.as_object() else {
                     return SseStep::FatalError(AgentError::ContractViolation(format!(
                         "OpenAI SSE tool_calls[{pos}] must be an object, got {tc_val}"
                     )));
                 };
+                let delta_id = tc_obj
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
                 let slot = tc_obj
                     .get("index")
                     .and_then(|v| v.as_u64())
                     .map(|n| n as usize)
                     .unwrap_or_else(|| {
-                        let has_id = tc_obj
-                            .get("id")
-                            .and_then(|v| v.as_str())
-                            .is_some_and(|s| !s.trim().is_empty());
-                        if !has_id && !self.tool_calls.is_empty() && tc_deltas.len() == 1 {
+                        if let Some(id) = delta_id
+                            && let Some((&existing_slot, _)) = self
+                                .tool_calls
+                                .iter()
+                                .find(|(_, tc)| tc.id.as_deref() == Some(id))
+                        {
+                            return existing_slot;
+                        }
+                        if delta_id.is_none() && !self.tool_calls.is_empty() && tc_deltas.len() == 1 {
                             *self.tool_calls.keys().last().unwrap()
                         } else {
                             self.tool_calls
@@ -729,12 +791,7 @@ impl SseAccumulator {
                     });
 
                 let entry = self.tool_calls.entry(slot).or_default();
-                if let Some(id) = tc_obj
-                    .get("id")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
+                if let Some(id) = delta_id {
                     entry.id = Some(id.to_owned());
                 }
                 if let Some(func_obj) = tc_obj.get("function").and_then(|v| v.as_object()) {
@@ -745,8 +802,14 @@ impl SseAccumulator {
                     {
                         entry.name.push_str(name_chunk);
                     }
-                    if let Some(args_chunk) = func_obj.get("arguments").and_then(|v| v.as_str()) {
-                        entry.arguments.push_str(args_chunk);
+                    if let Some(args_val) = func_obj.get("arguments") {
+                        if let Some(args_chunk) = args_val.as_str() {
+                            entry.arguments.push_str(args_chunk);
+                        } else if args_val.is_object()
+                            && let Ok(serialized) = serde_json::to_string(args_val)
+                        {
+                            entry.arguments.push_str(&serialized);
+                        }
                     }
                 }
             }
@@ -756,9 +819,22 @@ impl SseAccumulator {
     }
 
     fn finish(self, turn_idx: usize, on_chunk: &mut dyn FnMut(&str)) -> SseOutcome {
+        if !self.saw_done && self.finish_reason.is_none() {
+            let msg =
+                "OpenAI SSE stream ended prematurely before [DONE] or finish_reason".to_owned();
+            if !self.emitted_any_output {
+                return SseOutcome::RetryableError(msg);
+            }
+            return SseOutcome::FatalError(AgentError::Http(msg));
+        }
         if !self.saw_choice {
             return SseOutcome::FatalError(AgentError::ContractViolation(
                 "OpenAI SSE stream ended without any choices".to_owned(),
+            ));
+        }
+        if self.finish_reason.as_deref() == Some("length") {
+            return SseOutcome::FatalError(AgentError::ContractViolation(
+                "OpenAI response truncated due to max_tokens (finish_reason=length)".to_owned(),
             ));
         }
 
@@ -1877,5 +1953,60 @@ mod tests {
             None
         );
         assert_eq!(parse_retry_after_from_body("overloaded"), None);
+    }
+
+    #[test]
+    fn config_redacts_api_key_and_sse_validates_eof_length_and_tool_deltas() {
+        let cfg = OpenAiConfig {
+            api_base: "https://example.com/v1".to_owned(),
+            model: "m".to_owned(),
+            api_key: Some("sk-secret-123".to_owned()),
+        };
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("sk-secret-123"));
+        assert!(dbg.contains("[REDACTED]"));
+
+        let flags = OpenAiCliFlags {
+            api_key: Some("sk-flag-456".to_owned()),
+            ..Default::default()
+        };
+        let fdbg = format!("{flags:?}");
+        assert!(!fdbg.contains("sk-flag-456"));
+        assert!(fdbg.contains("[REDACTED]"));
+
+        assert_eq!(
+            parse_retry_after(ureq::http::HeaderValue::from_str("0").ok().as_ref()),
+            Some(Duration::from_secs(1))
+        );
+
+        // Premature EOF after partial content fails loudly.
+        let truncated_sse = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n";
+        let mut sink = String::new();
+        assert!(matches!(
+            read_sse_completion(truncated_sse.as_bytes(), "u", 0, &mut |c| sink.push_str(c)),
+            SseOutcome::FatalError(AgentError::Http(_))
+        ));
+
+        // finish_reason=length fails loudly.
+        let length_sse = "data: {\"choices\":[{\"delta\":{\"content\":\"cut\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n";
+        assert!(matches!(
+            read_sse_completion(length_sse.as_bytes(), "u", 0, &mut |_| {}),
+            SseOutcome::FatalError(AgentError::ContractViolation(_))
+        ));
+
+        // Object arguments & repeated id without index merge cleanly.
+        let obj_sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_a\",\"function\":{\"name\":\"grep\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_a\",\"function\":{\"arguments\":{\"pattern\":\"foo\"}}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        match read_sse_completion(obj_sse.as_bytes(), "u", 0, &mut |_| {}) {
+            SseOutcome::Done((parsed, _, _)) => {
+                assert_eq!(parsed.tool_calls.len(), 1);
+                assert_eq!(parsed.tool_calls[0].name, "grep");
+                assert_eq!(parsed.tool_calls[0].arguments["pattern"], "foo");
+            }
+            _ => panic!("expected SseOutcome::Done"),
+        }
     }
 }

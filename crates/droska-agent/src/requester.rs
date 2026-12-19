@@ -21,21 +21,33 @@ use crate::transcript_recorder::TranscriptRecorder;
 
 pub const DEFAULT_REQUESTER_MAX_TURNS: usize = 16;
 pub const REQUESTER_MAX_INSPECTION_TURNS: usize = 10;
+const MAX_TOOL_OUTPUT_BYTES: usize = 24 * 1024;
 
 pub const REQUESTER_SYSTEM_PROMPT: &str = "\
 You are the `Requester` for a droska Mikado leaf node. \
 Create a single naive SIM experiment ticket that directly attempts to solve the active Mikado node. \
-Do NOT try to break the work into a plan beforehand: inspect what you need using read-only workspace tools (`list_dir`, `read_file`, `grep`, `recursive_grep`), then emit strictly ONE `open_sim_ticket` tool call attaching one of the allowed non-`bash` write tools. \
+Do NOT try to break the work into a plan beforehand: inspect what you need using read-only workspace tools (`list_dir`, `read_file`, `grep`, `recursive_grep`, `find_files`, `git_log`, `git_diff`, `search_transcripts`, `get_transcript`, `rust__diagnostics`, `rust__find_references`), then emit strictly ONE `open_sim_ticket` tool call attaching one of the allowed non-`bash` write tools. \
 Keep inspection brief (you have a strict inspection turn budget; typically 2-5 read turns suffice): do not audit droska's internal engine files when the tool schemas in the prompt already define the contract — a SIM ticket is a fast, reversible experiment, so emit `open_sim_ticket` promptly once you have enough context. \
-Raw `bash` is strictly forbidden — pick a named write tool matching the edit, or define a missing tool using `create_single_shot_wizard_tool` (single-command atomic edit) or `create_multi_shot_wizard_tool` (multi-step tool that inspects workspace state and runs multiple allowed tools). \
+Raw `bash` is strictly forbidden — pick a named write tool matching the edit, or define a missing tool using `create_single_shot_wizard_tool` (single-command atomic edit; `allowed_tools` must include `bash`) or `create_multi_shot_wizard_tool` (multi-step tool that inspects workspace state and runs multiple allowed tools). \
 Never mix workspace tool calls and `open_sim_ticket` in the same turn.";
 
 pub const PREREQUISITE_DISCOVERY_SYSTEM_PROMPT: &str = "\
 You are the `Requester` for a droska Mikado node whose direct SIM experiment failed and was reverted. \
-Inspect the reverted SIM ticket (especially Observed Outcome and Failure Hypothesis) and investigate the repository using read-only workspace tools (`list_dir`, `read_file`, `grep`, `recursive_grep`). \
+Inspect the reverted SIM ticket (especially Observed Outcome and Failure Hypothesis) and investigate the repository using read-only workspace tools (`list_dir`, `read_file`, `grep`, `recursive_grep`, `find_files`, `git_log`, `git_diff`, `search_transcripts`, `get_transcript`, `rust__diagnostics`, `rust__find_references`). \
 Keep inspection brief (you have a strict inspection turn budget) and emit `add_prerequisites` as soon as you identify the concrete blocking prerequisites. \
 Then emit strictly ONE `add_prerequisites` tool call containing one or more smaller, concrete prerequisite child nodes (each with a non-empty `description`) that unblock this node when solved in order. \
 Do not repeat already-completed prerequisites, and never mix workspace tool calls and `add_prerequisites` in the same turn.";
+
+fn truncate_output_utf8(raw: String) -> String {
+    if raw.len() <= MAX_TOOL_OUTPUT_BYTES {
+        return raw;
+    }
+    let mut end = MAX_TOOL_OUTPUT_BYTES;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n...[truncated]", &raw[..end])
+}
 
 /// Result returned when the Requester discovers and adds Mikado prerequisites.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -457,6 +469,13 @@ fn parse_and_validate_ticket_proposal(
             .map_err(|err| format!("invalid args for tool '{tool}': {err}"))?;
         droska_tools::validate_create_wizard_tool_args(registry, &create_args)
             .map_err(|err| err.message)?;
+        if tool == "create_single_shot_wizard_tool"
+            && !create_args.allowed_tools.iter().any(|t| t == "bash")
+        {
+            return Err(
+                "create_single_shot_wizard_tool requires 'bash' in allowed_tools".to_owned(),
+            );
+        }
     }
 
     Ok(TicketProposal {
@@ -607,7 +626,7 @@ fn run_terminal_requester_turns<T>(
                         "Read-only inspection budget exhausted (turn {turn}/{DEFAULT_REQUESTER_MAX_TURNS}). Do NOT call read tools again; emit `{terminal_tool_name}` immediately."
                     ),
                 );
-                let content = serde_json::to_string_pretty(&val)?;
+                let content = truncate_output_utf8(serde_json::to_string_pretty(&val)?);
                 recorder.push_tool_result(&call.name, call.id.clone(), content.clone(), None);
                 results.push(ToolResultMessage {
                     call_id: call.id.clone(),
@@ -626,7 +645,7 @@ fn run_terminal_requester_turns<T>(
                         ),
                     );
                 }
-                let content = serde_json::to_string_pretty(&val)?;
+                let content = truncate_output_utf8(serde_json::to_string_pretty(&val)?);
                 recorder.push_tool_result(&call.name, call.id.clone(), content.clone(), None);
                 results.push(ToolResultMessage {
                     call_id: call.id.clone(),

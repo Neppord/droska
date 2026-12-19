@@ -22,14 +22,15 @@ use crate::woot::finalize_revert;
 pub const DEFAULT_REVIEW_MAX_TURNS: usize = 16;
 pub const REVIEW_MAX_TOOL_TURNS: usize = 12;
 const MAX_DIFF_BYTES: usize = 16 * 1024;
+const MAX_TOOL_OUTPUT_BYTES: usize = 24 * 1024;
 const DEFAULT_TOP_K: usize = 20;
 const DEFAULT_TOP_P: f32 = 0.95;
 
 pub const REVIEW_SYSTEM_PROMPT: &str = "\
 You are the Reviewer (Verifier) for a droska SIM ticket. \
 Inspect the SIM ticket, execution summary, and git action diff, then verify whether the Predicted Outcome actually holds cleanly with no unintended side effects. \
-You have read-only workspace tools (`list_dir`, `read_file`, `grep`, `recursive_grep`) as well as `bash` to run tests or the application under development. \
-CRITICAL: Keep the source directory clean — do NOT create, edit, or delete tracked or non-gitignored files. If any source or non-ignored file is left dirty when review finishes, the review and ticket are invalidated and reverted automatically. \
+You have read-only workspace tools (`list_dir`, `read_file`, `grep`, `recursive_grep`, `find_files`, `git_log`, `git_diff`, `search_transcripts`, `get_transcript`, `rust__diagnostics`, `rust__find_references`) as well as `bash` to run tests or the application under development. \
+CRITICAL: Keep the source directory clean — do NOT create, edit, delete, or commit tracked or non-gitignored files. If any source or non-ignored file is left dirty or git HEAD changes when review finishes, the review and ticket are invalidated and reverted automatically. \
 Keep verification focused (you have a strict tool turn budget) and emit `keep` or `revert` as soon as you have verified the Predicted Outcome. \
 When you finish verifying, emit strictly one verdict tool call: `keep` (if the predicted outcome holds cleanly) or `revert` (if it failed or had side effects).";
 
@@ -154,6 +155,11 @@ impl ReviewBackend for Qwen4ReviewBackend<'_> {
         let turn = self
             .session
             .generate_turn(self.max_tokens, &self.sampling, on_chunk)?;
+        if turn.stop_token.is_none() {
+            return Err(AgentError::ContractViolation(
+                "local Qwen4 response hit max_tokens before stop token".to_owned(),
+            ));
+        }
         Ok(self
             .tokenizer
             .parse_generated_turn(&turn.generated_ids, self.effort)?)
@@ -185,6 +191,11 @@ impl ReviewBackend for Qwen4ReviewBackend<'_> {
         let turn = self
             .session
             .generate_turn(self.max_tokens, &self.sampling, on_chunk)?;
+        if turn.stop_token.is_none() {
+            return Err(AgentError::ContractViolation(
+                "local Qwen4 response hit max_tokens before stop token".to_owned(),
+            ));
+        }
         Ok(self
             .tokenizer
             .parse_generated_turn(&turn.generated_ids, self.effort)?)
@@ -469,12 +480,14 @@ fn invoke_review_tool(
     if call.name == "bash"
         && let Some(obj) = args.as_object_mut()
     {
-        if obj.get("cwd").is_none_or(|v| v.is_null()) {
-            obj.insert(
-                "cwd".to_owned(),
-                serde_json::Value::String(root_str.to_owned()),
-            );
-        }
+        let resolved_cwd = match obj.get("cwd").and_then(|v| v.as_str()).map(str::trim) {
+            None | Some("") => root_str.to_owned(),
+            Some(c) if Path::new(c).is_relative() => {
+                Path::new(root_str).join(c).to_string_lossy().into_owned()
+            }
+            Some(c) => c.to_owned(),
+        };
+        obj.insert("cwd".to_owned(), serde_json::Value::String(resolved_cwd));
         if obj.get("timeout_ms").is_none_or(|v| v.is_null()) {
             obj.insert(
                 "timeout_ms".to_owned(),
@@ -483,7 +496,7 @@ fn invoke_review_tool(
         }
     }
 
-    match registry.invoke_json(Role::Verifier, &call.name, args) {
+    match registry.invoke_json_in(Role::Verifier, &call.name, args, Some(Path::new(root_str))) {
         Ok(output) => serde_json::json!({
             "tool": call.name,
             "status": "ok",
@@ -532,12 +545,40 @@ fn run_review_turns(
 
         let mut verdicts = Vec::new();
         let mut tool_calls = Vec::new();
+        let mut verdict_errors: Vec<ToolResultMessage> = Vec::new();
         for call in &parsed.tool_calls {
             match parse_verdict_call(call) {
                 Ok(Some(v)) => verdicts.push(v),
                 Ok(None) => tool_calls.push(call),
-                Err(err) => return (Err(err), turn),
+                Err(err) => {
+                    if turn == DEFAULT_REVIEW_MAX_TURNS {
+                        return (Err(err), turn);
+                    }
+                    let content = serde_json::json!({
+                        "tool": call.name,
+                        "status": "err",
+                        "error": err.to_string(),
+                        "hint": "Fix the verdict tool arguments and emit strictly one valid `keep` or `revert` call."
+                    })
+                    .to_string();
+                    recorder.push_tool_result(&call.name, call.id.clone(), content.clone(), None);
+                    verdict_errors.push(ToolResultMessage {
+                        call_id: call.id.clone(),
+                        content,
+                    });
+                }
             }
+        }
+
+        if !verdict_errors.is_empty() && verdicts.is_empty() && tool_calls.is_empty() {
+            parsed = match backend.continue_with_tool_results(&verdict_errors, on_chunk) {
+                Ok(resp) => {
+                    recorder.push_assistant_parsed(&resp);
+                    resp
+                }
+                Err(err) => return (Err(err), turn + 1),
+            };
+            continue;
         }
 
         if verdicts.len() > 1 {
@@ -586,9 +627,15 @@ fn run_review_turns(
                         "Verification tool budget exhausted (turn {turn}/{DEFAULT_REVIEW_MAX_TURNS}). Do NOT call workspace tools again; emit `keep` or `revert` immediately."
                     ),
                 );
-                let content = match serde_json::to_string_pretty(&val) {
+                let raw_content = match serde_json::to_string_pretty(&val) {
                     Ok(s) => s,
                     Err(err) => return (Err(err.into()), turn),
+                };
+                let (head, was_trunc) = truncate_utf8(&raw_content, MAX_TOOL_OUTPUT_BYTES);
+                let content = if was_trunc {
+                    format!("{head}\n...[truncated]")
+                } else {
+                    raw_content
                 };
                 recorder.push_tool_result(&call.name, call.id.clone(), content.clone(), None);
                 results.push(ToolResultMessage {
@@ -608,9 +655,15 @@ fn run_review_turns(
                         ),
                     );
                 }
-                let content = match serde_json::to_string_pretty(&val) {
+                let raw_content = match serde_json::to_string_pretty(&val) {
                     Ok(s) => s,
                     Err(err) => return (Err(err.into()), turn),
+                };
+                let (head, was_trunc) = truncate_utf8(&raw_content, MAX_TOOL_OUTPUT_BYTES);
+                let content = if was_trunc {
+                    format!("{head}\n...[truncated]")
+                } else {
+                    raw_content
                 };
                 recorder.push_tool_result(&call.name, call.id.clone(), content.clone(), None);
                 results.push(ToolResultMessage {
@@ -691,24 +744,39 @@ fn drive_review_with_prepared(
 ) -> Result<ReviewOutcome, AgentError> {
     let mut recorder = TranscriptRecorder::new(Role::Verifier, "verify")
         .with_sim_ticket(Some(ticket.id.clone()));
+    let head_before = sim::head_sha(repo_root)?;
     let (verdict_res, turns) =
         run_review_turns(root_str, ticket, diff, backend, &mut recorder, on_chunk);
 
-    // Always inspect git status after review execution before accepting any verdict.
+    // Always inspect git status and HEAD after review execution before accepting any verdict.
+    let head_after = sim::head_sha(repo_root)?;
     let dirty_after = sim::worktree_status(repo_root)?;
-    if !dirty_after.is_empty() {
+    if head_after != head_before || !dirty_after.is_empty() {
+        let reason = if head_after != head_before {
+            let _ = sim::reset_to_commit(repo_root, &head_before);
+            format!(
+                "git HEAD moved during review ({head_before} -> {head_after}){}",
+                if dirty_after.is_empty() {
+                    String::new()
+                } else {
+                    format!("\n{dirty_after}")
+                }
+            )
+        } else {
+            dirty_after
+        };
         let out = invalidate_and_revert(
             repo_root,
             root_str,
             &ticket.id,
-            dirty_after,
+            reason,
             turns,
             auto_finalize_revert,
         );
         recorder.finish_and_record(
             repo_root,
             TranscriptOutcome::Failed,
-            Some("review invalidated: source directory modified".to_owned()),
+            Some("review invalidated: repository state modified".to_owned()),
         );
         return out;
     }
@@ -720,7 +788,7 @@ fn drive_review_with_prepared(
             return Err(err);
         }
     };
-    let res: Result<ReviewOutcome, AgentError> = match verdict {
+    let res: Result<ReviewOutcome, AgentError> = (|| match verdict {
         Verdict::Keep { observed_outcome } => {
             let kept = match sim::dispatch(
                 Role::Verifier,
@@ -768,7 +836,7 @@ fn drive_review_with_prepared(
                 })
             }
         }
-    };
+    })();
     match &res {
         Ok(_) => recorder.finish_and_record(repo_root, TranscriptOutcome::Succeeded, None),
         Err(err) => {
@@ -1437,5 +1505,48 @@ mod tests {
         assert!(backend.seen_tool_outputs[REVIEW_MAX_TOOL_TURNS].contains("turn_budget_exhausted"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn review_self_corrects_invalid_verdict_and_invalidates_if_head_moves() {
+        let (dir, _, _, ticket) =
+            init_executed_repo("self-correct", "printf 'world\\n' > hello.txt");
+
+        // Turn 1 emits blank observed_outcome; turn 2 corrects and keeps.
+        let mut backend = ScriptedReviewBackend::new(vec![
+            resp_call("keep", serde_json::json!({ "observed_outcome": "   " })),
+            resp_call("keep", serde_json::json!({ "observed_outcome": "hello.txt verified" })),
+        ]);
+        let outcome =
+            run_review_with_backend(&dir, Some(&ticket.id), &mut backend, &mut |_| {}).unwrap();
+        assert!(matches!(outcome, ReviewOutcome::Kept { turns: 2, .. }));
+        assert!(backend.seen_tool_outputs[0].contains("missing non-empty 'observed_outcome'"));
+
+        // Second ticket: reviewer commits during review (HEAD moves with clean worktree).
+        let (dir2, _, _, ticket2) =
+            init_executed_repo("head-moved", "printf 'ok\\n' > second.txt");
+        let mut commit_backend = ScriptedReviewBackend::new(vec![
+            resp_call(
+                "bash",
+                serde_json::json!({
+                    "command": "echo stray > stray.txt && git add stray.txt && git commit -q -m stray"
+                }),
+            ),
+            resp_call("keep", serde_json::json!({ "observed_outcome": "looks fine" })),
+        ]);
+        let outcome2 =
+            run_review_with_backend(&dir2, Some(&ticket2.id), &mut commit_backend, &mut |_| {})
+                .unwrap();
+        match outcome2 {
+            ReviewOutcome::InvalidatedAndReverted { dirty_status, .. } => {
+                assert!(dirty_status.contains("git HEAD moved"));
+            }
+            other => panic!("expected InvalidatedAndReverted, got {other:?}"),
+        }
+        assert!(!dir2.join("stray.txt").exists());
+        assert!(!dir2.join("second.txt").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir2);
     }
 }

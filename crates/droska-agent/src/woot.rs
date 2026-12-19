@@ -353,17 +353,14 @@ fn normalize_multi_shot_wizard_subtool_args(
     if tool_name == "bash"
         && let Some(obj) = out.as_object_mut()
     {
-        let cwd_missing = obj
-            .get("cwd")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .is_none_or(str::is_empty);
-        if cwd_missing {
-            obj.insert(
-                "cwd".to_owned(),
-                serde_json::Value::String(root_str.to_owned()),
-            );
-        }
+        let resolved_cwd = match obj.get("cwd").and_then(|v| v.as_str()).map(str::trim) {
+            None | Some("") => root_str.to_owned(),
+            Some(c) if Path::new(c).is_relative() => {
+                Path::new(root_str).join(c).to_string_lossy().into_owned()
+            }
+            Some(c) => c.to_owned(),
+        };
+        obj.insert("cwd".to_owned(), serde_json::Value::String(resolved_cwd));
         if obj.get("timeout_ms").is_none_or(|v| v.is_null()) {
             obj.insert(
                 "timeout_ms".to_owned(),
@@ -393,10 +390,10 @@ pub fn execute_multi_shot_wizard_tool_with_backend(
     for turn in 1..=DEFAULT_MULTI_SHOT_WIZARD_MAX_TURNS {
         if parsed.tool_calls.is_empty() {
             let summary = parsed.content.unwrap_or_default();
-            if steps.is_empty() && summary.trim().is_empty() {
+            if steps.is_empty() {
                 return Err(agent_err_to_tool_err(AgentError::ContractViolation(
                     format!(
-                        "MultiShotWizard tool '{}' stopped without executing any tool or producing a summary",
+                        "MultiShotWizard tool '{}' stopped without executing any tool",
                         req.descriptor.name
                     ),
                 )));
@@ -748,6 +745,10 @@ fn execute_sim_tool_call_with_stat(
     let repo_root = sim::resolve_git_root(root)?;
     require_clean_before_action(&repo_root)?;
     let pre_action_head = sim::head_sha(&repo_root)?;
+    let mut recorder = TranscriptRecorder::new(Role::WootWizard, "execute_sim_tool")
+        .with_sim_ticket(Some(ticket.id.clone()));
+    let args_json = serde_json::to_string_pretty(&sim_tc.args).unwrap_or_else(|_| sim_tc.args.to_string());
+    recorder.push_user(format!("Execute SIM tool `{}` with args:\n{args_json}", sim_tc.tool));
     let output = match registry.invoke_json_in(
         Role::WootWizard,
         &sim_tc.tool,
@@ -763,20 +764,42 @@ fn execute_sim_tool_call_with_stat(
                     reset_err.message
                 );
             }
+            let err_msg = format!("tool error ({:?}): {}", err.code, err.message);
+            recorder.push_tool_result(&sim_tc.tool, None, err_msg.clone(), None);
+            recorder.finish_and_record(
+                &repo_root,
+                droska_protocol::TranscriptOutcome::Failed,
+                Some(err_msg),
+            );
             return Err(err.into());
         }
     };
 
     let root_str = repo_root.to_string_lossy().into_owned();
-    match commit_and_mark_executed(&repo_root, &root_str, ticket, &pre_action_head, |diff_stat| {
-        format_sim_tool_execution_summary(&sim_tc.tool, &sim_tc.args, &output, diff_stat)
-    }) {
-        Ok(res) => Ok(res),
-        Err(err) => {
-            let _ = sim::reset_to_commit(&repo_root, &pre_action_head);
-            Err(err)
-        }
-    }
+    let (updated, stat) =
+        match commit_and_mark_executed(&repo_root, &root_str, ticket, &pre_action_head, |diff_stat| {
+            format_sim_tool_execution_summary(&sim_tc.tool, &sim_tc.args, &output, diff_stat)
+        }) {
+            Ok(res) => res,
+            Err(err) => {
+                let _ = sim::reset_to_commit(&repo_root, &pre_action_head);
+                recorder.push_tool_result(&sim_tc.tool, None, err.to_string(), None);
+                recorder.finish_and_record(
+                    &repo_root,
+                    droska_protocol::TranscriptOutcome::Failed,
+                    Some(err.to_string()),
+                );
+                return Err(err);
+            }
+        };
+    let summary = format_sim_tool_execution_summary(&sim_tc.tool, &sim_tc.args, &output, &stat);
+    recorder.push_tool_result(&sim_tc.tool, None, summary, None);
+    recorder.finish_and_record(
+        &repo_root,
+        droska_protocol::TranscriptOutcome::Succeeded,
+        None,
+    );
+    Ok((updated, stat))
 }
 
 fn select_ticket(root: &str, ticket_id: Option<&str>) -> Result<SimTicket, AgentError> {
@@ -909,7 +932,18 @@ fn execute_bash_prompt_and_mark_executed(
     recorder.push_system(WOOT_SYSTEM_PROMPT);
     recorder.push_user(user_prompt);
     let command = match generate_single_bash_command(WOOT_SYSTEM_PROMPT, user_prompt, backend, on_chunk) {
-        Ok(cmd) => cmd,
+        Ok(cmd) => {
+            recorder.push_assistant_parsed(&ParsedAssistantResponse {
+                reasoning_content: None,
+                content: None,
+                tool_calls: vec![droska_infer::tokenizer::ToolCall {
+                    id: None,
+                    name: "bash".to_owned(),
+                    arguments: serde_json::json!({ "command": cmd }),
+                }],
+            });
+            cmd
+        }
         Err(err) => {
             recorder.finish_and_record(
                 repo_root,
@@ -933,6 +967,12 @@ fn execute_bash_prompt_and_mark_executed(
         Ok(other) => unreachable!("unexpected Bash output: {other:?}"),
         Err(err) => {
             let _ = sim::reset_to_commit(repo_root, &pre_action_head);
+            let err_msg = format!("tool error ({:?}): {}", err.code, err.message);
+            recorder.finish_and_record(
+                repo_root,
+                droska_protocol::TranscriptOutcome::Failed,
+                Some(err_msg),
+            );
             return Err(err.into());
         }
     };
@@ -950,6 +990,11 @@ fn execute_bash_prompt_and_mark_executed(
             Ok(res) => res,
             Err(err) => {
                 let _ = sim::reset_to_commit(repo_root, &pre_action_head);
+                recorder.finish_and_record(
+                    repo_root,
+                    droska_protocol::TranscriptOutcome::Failed,
+                    Some(err.to_string()),
+                );
                 return Err(err);
             }
         };
@@ -2434,6 +2479,44 @@ mod tests {
             .content
             .contains("turn_budget_exhausted"));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_shot_wizard_rejects_turn_one_prose_without_tool_calls() {
+        use std::sync::Arc;
+        struct Exec(Mutex<ScriptedReviewBackend>);
+        impl WizardExecutor for Exec {
+            fn execute_wizard_tool(
+                &self,
+                req: &WizardToolRequest<'_>,
+            ) -> Result<serde_json::Value, ToolError> {
+                let cwd = req.cwd.expect("multi-shot wizard must receive cwd");
+                let mut guard = self.0.lock().unwrap();
+                execute_multi_shot_wizard_tool_with_backend(cwd, req, &mut *guard, &mut |_| {})
+            }
+        }
+        let (dir, _, _) = init_repo("msw-prose-only");
+        let exec = Arc::new(Exec(Mutex::new(ScriptedReviewBackend::new(vec![
+            ParsedAssistantResponse {
+                reasoning_content: None,
+                content: Some("Let me inspect the repository.".to_owned()),
+                tool_calls: Vec::new(),
+            },
+        ]))));
+        let mut reg = ToolRegistry::with_builtin_tools(Some(exec));
+        reg.register_multi_shot_wizard(
+            "demo_multi",
+            "demo",
+            serde_json::json!({ "type": "object" }),
+            vec!["read_file".to_owned()],
+            "Read a file first.",
+        )
+        .unwrap();
+        let err = reg
+            .invoke_json_in(Role::Requester, "demo_multi", serde_json::json!({}), Some(&dir))
+            .unwrap_err();
+        assert_eq!(err.code, ToolErrorCode::InvalidInput);
         let _ = fs::remove_dir_all(&dir);
     }
 }

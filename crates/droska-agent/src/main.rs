@@ -69,6 +69,11 @@ fn parse_cli_args(mut args: impl Iterator<Item = String>) -> Result<CliArgs, Age
                 max_tokens = val.parse().map_err(|_| {
                     AgentError::InvalidArgs(format!("invalid --max-tokens '{val}'"))
                 })?;
+                if max_tokens == 0 {
+                    return Err(AgentError::InvalidArgs(
+                        "--max-tokens must be greater than zero".into(),
+                    ));
+                }
             }
             "--temperature" => {
                 let val = args.next().ok_or_else(|| {
@@ -77,6 +82,11 @@ fn parse_cli_args(mut args: impl Iterator<Item = String>) -> Result<CliArgs, Age
                 temperature = val.parse().map_err(|_| {
                     AgentError::InvalidArgs(format!("invalid --temperature '{val}'"))
                 })?;
+                if !temperature.is_finite() || temperature < 0.0 {
+                    return Err(AgentError::InvalidArgs(
+                        "--temperature must be finite and >= 0.0".into(),
+                    ));
+                }
             }
             other => {
                 return Err(AgentError::InvalidArgs(format!(
