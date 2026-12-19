@@ -20,6 +20,7 @@ pub fn git_log(args: &GitLogArgs) -> Result<GitLogOutput, ToolError> {
     let mut cmd = Command::new("git");
     cmd.arg("-C")
         .arg(&repo_root)
+        .arg("--no-optional-locks")
         .arg("log")
         .arg(format!("-n{max_count}"))
         .arg("--format=%H%x1f%an%x1f%aI%x1f%s%x1e");
@@ -88,7 +89,10 @@ pub fn git_diff(args: &GitDiffArgs) -> Result<GitDiffOutput, ToolError> {
         .clamp(256, MAX_GIT_DIFF_BYTES);
 
     let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(&repo_root).arg("diff");
+    cmd.arg("-C")
+        .arg(&repo_root)
+        .arg("--no-optional-locks")
+        .arg("diff");
     if let Some(ref from) = args.from_ref
         && !from.trim().is_empty()
     {

@@ -119,7 +119,7 @@ pub fn resolve_git_root(root: &Path) -> Result<PathBuf, ToolError> {
 pub fn worktree_status(repo_root: &Path) -> Result<String, ToolError> {
     let raw = run_git(
         repo_root,
-        &["status", "--porcelain=v1", "--untracked-files=all"],
+        &["--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=all"],
         false,
     )?;
     if raw.trim().is_empty() {
