@@ -15,9 +15,14 @@ use crate::create_wizard_tool::{
     LoadedWizardTool, WIZARDS_DIR_NAME, load_wizard_tools_from_dir, resolve_wizards_root,
 };
 use crate::{
-    bash, create_wizard_tool, file_edit, find_files, git_read, grep, list_dir, read_file, rust_lsp,
-    transcript,
+    bash, create_wizard_tool, file_edit, find_files, git_read, grep, list_dir, read_file,
+    resolve_path_in_cwd, rust_lsp, transcript,
 };
+
+fn resolve_arg_in_cwd(raw: &str, cwd: Option<&Path>) -> Result<String, ToolError> {
+    let resolved = resolve_path_in_cwd(raw, cwd)?;
+    Ok(resolved.to_string_lossy().into_owned())
+}
 
 /// Invocation request delivered to a configured [`WizardExecutor`] for SingleShotWizard or MultiShotWizard tools.
 #[derive(Clone, Copy)]
@@ -463,6 +468,17 @@ impl ToolRegistry {
         args: serde_json::Value,
         cwd: Option<&Path>,
     ) -> Result<serde_json::Value, ToolError> {
+        self.invoke_json_with_effective_role(role, false, tool_name, args, cwd)
+    }
+
+    fn invoke_json_with_effective_role(
+        &self,
+        effective_role: Role,
+        bypass_role_gate: bool,
+        tool_name: &str,
+        args: serde_json::Value,
+        cwd: Option<&Path>,
+    ) -> Result<serde_json::Value, ToolError> {
         let registered = {
             let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
             guard
@@ -475,13 +491,13 @@ impl ToolRegistry {
                 })?
         };
 
-        if !is_allowed_descriptor(role, &registered.descriptor) {
+        if !bypass_role_gate && !is_allowed_descriptor(effective_role, &registered.descriptor) {
             let message = if registered.descriptor.is_write() {
                 format!(
-                    "role {role:?} is not permitted to invoke write tool '{tool_name}' (requires write mode / SIM ticket)"
+                    "role {effective_role:?} is not permitted to invoke write tool '{tool_name}' (requires write mode / SIM ticket)"
                 )
             } else {
-                format!("role {role:?} is not permitted to invoke tool '{tool_name}'")
+                format!("role {effective_role:?} is not permitted to invoke tool '{tool_name}'")
             };
             return Err(ToolError {
                 code: ToolErrorCode::PermissionDenied,
@@ -492,7 +508,7 @@ impl ToolRegistry {
         match &registered.implementation {
             ToolImplementation::Rust(handler) => handler(
                 RustToolContext {
-                    role,
+                    role: effective_role,
                     cwd,
                     registry: self,
                 },
@@ -510,7 +526,7 @@ impl ToolRegistry {
                     descriptor: &registered.descriptor,
                     instructions: &spec.instructions,
                     args: &args,
-                    role,
+                    role: effective_role,
                     cwd,
                     registry: self,
                 })
@@ -554,7 +570,7 @@ impl ToolRegistry {
                 });
             }
         }
-        self.invoke_json_in(Role::Human, subtool_name, args, cwd)
+        self.invoke_json_with_effective_role(Role::WootWizard, true, subtool_name, args, cwd)
     }
 
     /// Invoke a strongly-typed [`ToolCall`] through the canonical registry path.
@@ -603,7 +619,10 @@ impl ToolRegistry {
                 "required": ["path", "show_hidden"]
             }),
             vec![ToolTag::Read],
-            typed_handler(|_, args: ListDirArgs| list_dir::list_dir(&args)),
+            typed_ctx_handler(|ctx, mut args: ListDirArgs| {
+                args.path = resolve_arg_in_cwd(&args.path, ctx.cwd)?;
+                list_dir::list_dir(&args)
+            }),
         )?;
 
         self.register_rust(
@@ -619,7 +638,10 @@ impl ToolRegistry {
                 "required": ["path"]
             }),
             vec![ToolTag::Read],
-            typed_handler(|_, args: ReadFileArgs| read_file::read_file(&args)),
+            typed_ctx_handler(|ctx, mut args: ReadFileArgs| {
+                args.path = resolve_arg_in_cwd(&args.path, ctx.cwd)?;
+                read_file::read_file(&args)
+            }),
         )?;
 
         let grep_schema = serde_json::json!({
@@ -642,7 +664,10 @@ impl ToolRegistry {
             "Search for a pattern in a file or immediate files in a directory (non-recursive, paginated).",
             grep_schema.clone(),
             vec![ToolTag::Read],
-            typed_handler(|_, args: GrepArgs| grep::grep(&args)),
+            typed_ctx_handler(|ctx, mut args: GrepArgs| {
+                args.path = resolve_arg_in_cwd(&args.path, ctx.cwd)?;
+                grep::grep(&args)
+            }),
         )?;
 
         self.register_rust(
@@ -650,7 +675,10 @@ impl ToolRegistry {
             "Search for a pattern recursively across files in subdirectories (skips .git, target/, and .gitignore entries; paginated).",
             grep_schema,
             vec![ToolTag::Read],
-            typed_handler(|_, args: GrepArgs| grep::recursive_grep(&args)),
+            typed_ctx_handler(|ctx, mut args: GrepArgs| {
+                args.path = resolve_arg_in_cwd(&args.path, ctx.cwd)?;
+                grep::recursive_grep(&args)
+            }),
         )?;
 
         self.register_rust(
@@ -666,7 +694,10 @@ impl ToolRegistry {
                 "required": ["path"]
             }),
             vec![ToolTag::Read],
-            typed_handler(|_, args: FindFilesArgs| find_files::find_files(&args)),
+            typed_ctx_handler(|ctx, mut args: FindFilesArgs| {
+                args.path = resolve_arg_in_cwd(&args.path, ctx.cwd)?;
+                find_files::find_files(&args)
+            }),
         )?;
 
         self.register_rust(
@@ -687,7 +718,10 @@ impl ToolRegistry {
                 "required": ["root"]
             }),
             vec![ToolTag::Read],
-            typed_handler(|_, args: SearchTranscriptsArgs| transcript::search_transcripts(&args)),
+            typed_ctx_handler(|ctx, mut args: SearchTranscriptsArgs| {
+                args.root = resolve_arg_in_cwd(&args.root, ctx.cwd)?;
+                transcript::search_transcripts(&args)
+            }),
         )?;
 
         self.register_rust(
@@ -704,7 +738,10 @@ impl ToolRegistry {
                 "required": ["root", "transcript_id"]
             }),
             vec![ToolTag::Read],
-            typed_handler(|_, args: GetTranscriptArgs| transcript::get_transcript(&args)),
+            typed_ctx_handler(|ctx, mut args: GetTranscriptArgs| {
+                args.root = resolve_arg_in_cwd(&args.root, ctx.cwd)?;
+                transcript::get_transcript(&args)
+            }),
         )?;
 
         self.register_rust(
@@ -720,7 +757,10 @@ impl ToolRegistry {
                 "required": ["root"]
             }),
             vec![ToolTag::Read],
-            typed_handler(|_, args: GitLogArgs| git_read::git_log(&args)),
+            typed_ctx_handler(|ctx, mut args: GitLogArgs| {
+                args.root = resolve_arg_in_cwd(&args.root, ctx.cwd)?;
+                git_read::git_log(&args)
+            }),
         )?;
 
         self.register_rust(
@@ -738,7 +778,10 @@ impl ToolRegistry {
                 "required": ["root"]
             }),
             vec![ToolTag::Read],
-            typed_handler(|_, args: GitDiffArgs| git_read::git_diff(&args)),
+            typed_ctx_handler(|ctx, mut args: GitDiffArgs| {
+                args.root = resolve_arg_in_cwd(&args.root, ctx.cwd)?;
+                git_read::git_diff(&args)
+            }),
         )?;
 
         self.register_rust(
@@ -755,7 +798,7 @@ impl ToolRegistry {
                 "required": ["path", "old_text", "new_text"]
             }),
             vec![ToolTag::Read, ToolTag::Write],
-            typed_handler(|_, args: EditFileArgs| file_edit::edit_file(&args)),
+            typed_ctx_handler(|ctx, args: EditFileArgs| file_edit::edit_file_in(&args, ctx.role, ctx.cwd)),
         )?;
 
         self.register_rust(
@@ -770,7 +813,7 @@ impl ToolRegistry {
                 "required": ["path", "content"]
             }),
             vec![ToolTag::Read, ToolTag::Write],
-            typed_handler(|_, args: WriteFileArgs| file_edit::write_file(&args)),
+            typed_ctx_handler(|ctx, args: WriteFileArgs| file_edit::write_file_in(&args, ctx.role, ctx.cwd)),
         )?;
 
         self.register_rust(
@@ -787,7 +830,10 @@ impl ToolRegistry {
                 "required": ["root"]
             }),
             vec![ToolTag::Read],
-            typed_handler(|_, args: RustDiagnosticsArgs| rust_lsp::rust_diagnostics(&args)),
+            typed_ctx_handler(|ctx, mut args: RustDiagnosticsArgs| {
+                args.root = resolve_arg_in_cwd(&args.root, ctx.cwd)?;
+                rust_lsp::rust_diagnostics(&args)
+            }),
         )?;
 
         self.register_rust(
@@ -805,7 +851,12 @@ impl ToolRegistry {
                 "required": ["root", "file", "line", "col"]
             }),
             vec![ToolTag::Read],
-            typed_handler(|_, args: RustFindReferencesArgs| rust_lsp::rust_find_references(&args)),
+            typed_ctx_handler(|ctx, mut args: RustFindReferencesArgs| {
+                let root = resolve_path_in_cwd(&args.root, ctx.cwd)?;
+                args.root = root.to_string_lossy().into_owned();
+                args.file = resolve_arg_in_cwd(&args.file, Some(&root))?;
+                rust_lsp::rust_find_references(&args)
+            }),
         )?;
 
         self.register_rust(
@@ -823,7 +874,12 @@ impl ToolRegistry {
                 "required": ["root", "file", "line", "col", "new_name"]
             }),
             vec![ToolTag::Read, ToolTag::Write],
-            typed_handler(|_, args: RustRenameSymbolArgs| rust_lsp::rust_rename_symbol(&args)),
+            typed_ctx_handler(|ctx, mut args: RustRenameSymbolArgs| {
+                let root = resolve_path_in_cwd(&args.root, ctx.cwd)?;
+                args.root = root.to_string_lossy().into_owned();
+                args.file = resolve_arg_in_cwd(&args.file, Some(&root))?;
+                rust_lsp::rust_rename_symbol_in(&args, ctx.role, ctx.cwd)
+            }),
         )?;
 
         self.register_rust(
@@ -839,7 +895,10 @@ impl ToolRegistry {
                 "required": ["command", "cwd", "timeout_ms"]
             }),
             vec![ToolTag::Read, ToolTag::Write],
-            typed_handler(|_, args: BashArgs| bash::run_bash(&args)),
+            typed_ctx_handler(|ctx, mut args: BashArgs| {
+                args.cwd = resolve_arg_in_cwd(&args.cwd, ctx.cwd)?;
+                bash::run_bash(&args)
+            }),
         )?;
 
         self.register_single_shot_wizard(
@@ -959,15 +1018,6 @@ impl ToolRegistry {
 
         Ok(())
     }
-}
-
-fn typed_handler<A, R, F>(f: F) -> RustToolHandler
-where
-    A: DeserializeOwned + 'static,
-    R: Serialize + 'static,
-    F: Fn(Role, A) -> Result<R, ToolError> + Send + Sync + 'static,
-{
-    typed_ctx_handler(move |ctx, args| f(ctx.role, args))
 }
 
 fn typed_ctx_handler<A, R, F>(f: F) -> RustToolHandler

@@ -4,6 +4,8 @@ use ignore::WalkBuilder;
 use crate::resolve_non_empty_path;
 
 pub const DEFAULT_MAX_FILES: usize = 200;
+pub const MAX_FIND_FILES: usize = 5_000;
+const MAX_FIND_SCAN: usize = 20_000;
 
 /// Recursively discover files under `args.path` (respecting `.gitignore`, skipping `.git` and `target/`).
 pub fn find_files(args: &FindFilesArgs) -> Result<FindFilesOutput, ToolError> {
@@ -21,7 +23,10 @@ pub fn find_files(args: &FindFilesArgs) -> Result<FindFilesOutput, ToolError> {
         });
     }
 
-    let max_results = args.max_results.unwrap_or(DEFAULT_MAX_FILES).max(1);
+    let max_results = args
+        .max_results
+        .unwrap_or(DEFAULT_MAX_FILES)
+        .clamp(1, MAX_FIND_FILES);
     let needle = args
         .pattern
         .as_deref()
@@ -41,6 +46,7 @@ pub fn find_files(args: &FindFilesArgs) -> Result<FindFilesOutput, ToolError> {
         });
 
     let mut all_matches = Vec::new();
+    let mut scan_truncated = false;
     for entry in walker.build().flatten() {
         if !entry.file_type().is_some_and(|ft| ft.is_file()) {
             continue;
@@ -56,12 +62,16 @@ pub fn find_files(args: &FindFilesArgs) -> Result<FindFilesOutput, ToolError> {
         {
             continue;
         }
+        if all_matches.len() >= MAX_FIND_SCAN {
+            scan_truncated = true;
+            break;
+        }
         all_matches.push(rel);
     }
 
     all_matches.sort();
     let total_matches = all_matches.len();
-    let truncated = total_matches > max_results;
+    let truncated = scan_truncated || total_matches > max_results;
     all_matches.truncate(max_results);
 
     Ok(FindFilesOutput {

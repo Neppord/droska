@@ -1,4 +1,5 @@
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use droska_protocol::{
@@ -309,6 +310,8 @@ fn parse_wizard_markdown(
     })
 }
 
+const MAX_WIZARD_MD_BYTES: u64 = 256 * 1024;
+
 pub(crate) fn load_wizard_tools_from_dir(
     wizards_dir: &Path,
 ) -> Result<Vec<LoadedWizardTool>, ToolError> {
@@ -328,12 +331,23 @@ pub(crate) fn load_wizard_tools_from_dir(
         let Some(expected_name) = name.strip_suffix(".md") else {
             continue;
         };
-        let path = entry.path();
-        if !fs::metadata(&path)
-            .map_err(|err| map_io_error(err, &path))?
-            .is_file()
-        {
+        let ft = entry.file_type().map_err(|err| map_io_error(err, &entry.path()))?;
+        if ft.is_symlink() || !ft.is_file() {
             continue;
+        }
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path).map_err(|err| map_io_error(err, &path))?;
+        if !meta.is_file() {
+            continue;
+        }
+        if meta.len() > MAX_WIZARD_MD_BYTES {
+            return Err(invalid_data(
+                &path,
+                format!(
+                    "wizard definition exceeds max size ({} bytes > {MAX_WIZARD_MD_BYTES})",
+                    meta.len()
+                ),
+            ));
         }
         let raw = fs::read_to_string(&path).map_err(|err| map_io_error(err, &path))?;
         wizards.push(parse_wizard_markdown(expected_name, &path, &raw)?);
@@ -360,15 +374,6 @@ fn create_generated_tool(
     let repo_root = resolve_wizards_root(&base_dir);
     let wizards_dir = repo_root.join(WIZARDS_DIR_NAME);
     let tool_path = wizards_dir.join(format!("{}.md", validated.name));
-    if tool_path.exists() {
-        return Err(ToolError {
-            code: ToolErrorCode::Conflict,
-            message: format!(
-                "wizard tool definition file already exists: {}",
-                tool_path.display()
-            ),
-        });
-    }
 
     fs::create_dir_all(&wizards_dir).map_err(|err| map_io_error(err, &wizards_dir))?;
     let loaded = LoadedWizardTool {
@@ -380,7 +385,32 @@ fn create_generated_tool(
         instructions: validated.instructions,
     };
     let rendered = render_wizard_markdown(&loaded)?;
-    crate::sim::write_rendered_atomic(&wizards_dir, &validated.name, &tool_path, &rendered)?;
+    let mut file = match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tool_path)
+    {
+        Ok(f) => f,
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+            return Err(ToolError {
+                code: ToolErrorCode::Conflict,
+                message: format!(
+                    "wizard tool definition file already exists: {}",
+                    tool_path.display()
+                ),
+            });
+        }
+        Err(err) => return Err(map_io_error(err, &tool_path)),
+    };
+    if let Err(err) = file
+        .write_all(rendered.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        drop(file);
+        let _ = fs::remove_file(&tool_path);
+        return Err(map_io_error(err, &tool_path));
+    }
+    drop(file);
 
     if let Err(err) = ctx.registry.reload_wizards(&repo_root) {
         let _ = fs::remove_file(&tool_path);

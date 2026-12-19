@@ -25,6 +25,13 @@ impl WorktreeSandbox {
         worktree_dir: PathBuf,
         base_ref: &str,
     ) -> Result<Self, ToolError> {
+        let base_ref = base_ref.trim();
+        if base_ref.is_empty() || base_ref.starts_with('-') {
+            return Err(ToolError {
+                code: ToolErrorCode::InvalidInput,
+                message: "worktree base_ref must be non-empty and must not start with '-'".to_owned(),
+            });
+        }
         let repo_root = sim_git::resolve_git_root(source_repo)?;
         if let Some(parent) = worktree_dir.parent() {
             fs::create_dir_all(parent).map_err(|err| map_io_error(err, parent))?;
@@ -62,13 +69,21 @@ impl WorktreeSandbox {
 
 impl Drop for WorktreeSandbox {
     fn drop(&mut self) {
-        let _ = Command::new("git")
+        let remove_ok = Command::new("git")
             .arg("-C")
             .arg(&self.source_repo)
             .args(["worktree", "remove", "--force"])
             .arg(&self.worktree_dir)
-            .status();
+            .status()
+            .is_ok_and(|st| st.success());
         let _ = fs::remove_dir_all(&self.worktree_dir);
+        if !remove_ok {
+            let _ = Command::new("git")
+                .arg("-C")
+                .arg(&self.source_repo)
+                .args(["worktree", "prune"])
+                .status();
+        }
     }
 }
 

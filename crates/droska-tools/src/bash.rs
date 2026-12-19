@@ -1,5 +1,5 @@
 use std::io::Read;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -9,7 +9,18 @@ use droska_protocol::{BashArgs, BashOutput, ToolError, ToolErrorCode};
 use crate::{map_io_error, resolve_non_empty_path};
 
 pub const DEFAULT_BASH_TIMEOUT_MS: u64 = 30_000;
+pub const MAX_BASH_TIMEOUT_MS: u64 = 600_000;
 pub const MAX_BASH_STREAM_BYTES: usize = 64 * 1024;
+
+fn kill_child_tree(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let pgid = format!("-{}", child.id());
+        let _ = Command::new("kill").args(["-KILL", &pgid]).status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
 
 type StreamBuffer = Arc<Mutex<(Vec<u8>, bool)>>;
 
@@ -56,10 +67,10 @@ pub(crate) fn run_bash(args: &BashArgs) -> Result<BashOutput, ToolError> {
             message: "command must not be empty".to_owned(),
         });
     }
-    if args.timeout_ms == 0 {
+    if args.timeout_ms == 0 || args.timeout_ms > MAX_BASH_TIMEOUT_MS {
         return Err(ToolError {
             code: ToolErrorCode::InvalidInput,
-            message: "timeout_ms must be greater than zero".to_owned(),
+            message: format!("timeout_ms must be between 1 and {MAX_BASH_TIMEOUT_MS}"),
         });
     }
 
@@ -72,17 +83,22 @@ pub(crate) fn run_bash(args: &BashArgs) -> Result<BashOutput, ToolError> {
         });
     }
 
-    let mut child = Command::new("bash")
-        .arg("-c")
+    let mut cmd = Command::new("bash");
+    cmd.arg("-c")
         .arg(&args.command)
         .current_dir(&cwd)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|err| ToolError {
-            code: ToolErrorCode::IoError,
-            message: format!("failed to spawn bash: {err}"),
-        })?;
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn().map_err(|err| ToolError {
+        code: ToolErrorCode::IoError,
+        message: format!("failed to spawn bash: {err}"),
+    })?;
 
     let (stdout_buf, stdout_handle) = spawn_pipe_reader(child.stdout.take().expect("piped stdout"));
     let (stderr_buf, stderr_handle) = spawn_pipe_reader(child.stderr.take().expect("piped stderr"));
@@ -105,8 +121,9 @@ pub(crate) fn run_bash(args: &BashArgs) -> Result<BashOutput, ToolError> {
             }
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_child_tree(&mut child);
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
                     let (stdout, out_trunc) = snapshot_stream(&stdout_buf);
                     let (stderr, err_trunc) = snapshot_stream(&stderr_buf);
                     return Ok(BashOutput {
@@ -120,8 +137,9 @@ pub(crate) fn run_bash(args: &BashArgs) -> Result<BashOutput, ToolError> {
                 thread::sleep(Duration::from_millis(10));
             }
             Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_child_tree(&mut child);
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
                 return Err(ToolError {
                     code: ToolErrorCode::IoError,
                     message: format!("failed waiting on bash child: {err}"),
@@ -213,6 +231,14 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(zero_timeout.code, ToolErrorCode::InvalidInput);
+
+        let huge_timeout = run_bash(&BashArgs {
+            command: "echo hi".to_owned(),
+            cwd: dir.path.to_string_lossy().into_owned(),
+            timeout_ms: MAX_BASH_TIMEOUT_MS + 1,
+        })
+        .unwrap_err();
+        assert_eq!(huge_timeout.code, ToolErrorCode::InvalidInput);
 
         let missing = run_bash(&BashArgs {
             command: "echo hi".to_owned(),

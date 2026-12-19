@@ -15,9 +15,11 @@ pub mod sim;
 mod sim_git;
 pub mod transcript;
 
-use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use droska_protocol::{Role, ToolCall, ToolError, ToolErrorCode, ToolOutput};
 
@@ -71,6 +73,142 @@ pub(crate) fn resolve_non_empty_path(path: &str) -> Result<PathBuf, ToolError> {
         });
     }
     Ok(expand_tilde(path))
+}
+
+pub(crate) fn resolve_path_in_cwd(raw: &str, cwd: Option<&Path>) -> Result<PathBuf, ToolError> {
+    let path = resolve_non_empty_path(raw)?;
+    if path.is_relative()
+        && let Some(base) = cwd
+    {
+        return Ok(base.join(path));
+    }
+    Ok(path)
+}
+
+fn normalize_target_path(path: &Path) -> Result<PathBuf, ToolError> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|err| ToolError {
+                code: ToolErrorCode::IoError,
+                message: format!("failed to resolve current directory: {err}"),
+            })?
+            .join(path)
+    };
+
+    let mut existing = abs.as_path();
+    let mut tail = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = existing.parent() else {
+            break;
+        };
+        existing = parent;
+    }
+
+    let mut normalized = fs::canonicalize(existing).map_err(|err| map_io_error(err, existing))?;
+    let base_depth = normalized.components().count();
+    for seg in tail.into_iter().rev() {
+        for comp in Path::new(&seg).components() {
+            match comp {
+                Component::Normal(part) => normalized.push(part),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if normalized.components().count() <= base_depth {
+                        return Err(ToolError {
+                            code: ToolErrorCode::PermissionDenied,
+                            message: format!(
+                                "target path '{}' escapes its existing ancestor",
+                                path.display()
+                            ),
+                        });
+                    }
+                    normalized.pop();
+                }
+                Component::RootDir | Component::Prefix(_) => {}
+            }
+        }
+    }
+    Ok(normalized)
+}
+
+/// Normalize `path` and enforce write-target boundaries for `.git`, metadata dirs, and `cwd`.
+pub(crate) fn validate_write_target(
+    path: &Path,
+    role: Role,
+    cwd: Option<&Path>,
+) -> Result<PathBuf, ToolError> {
+    let normalized = normalize_target_path(path)?;
+    for comp in normalized.components() {
+        if let Component::Normal(name) = comp {
+            if name == ".git" {
+                return Err(ToolError {
+                    code: ToolErrorCode::PermissionDenied,
+                    message: format!("refusing to modify .git path '{}'", normalized.display()),
+                });
+            }
+            if role != Role::Human && (name == ".sim" || name == ".mikado" || name == ".droska") {
+                return Err(ToolError {
+                    code: ToolErrorCode::PermissionDenied,
+                    message: format!(
+                        "role {role:?} is not permitted to modify protected metadata path '{}'",
+                        normalized.display()
+                    ),
+                });
+            }
+        }
+    }
+    if role != Role::Human
+        && let Some(root) = cwd
+    {
+        let canon_root = fs::canonicalize(root).map_err(|err| map_io_error(err, root))?;
+        if !normalized.starts_with(&canon_root) {
+            return Err(ToolError {
+                code: ToolErrorCode::PermissionDenied,
+                message: format!(
+                    "role {role:?} cannot write '{}' outside workspace root '{}'",
+                    normalized.display(),
+                    canon_root.display()
+                ),
+            });
+        }
+    }
+    Ok(normalized)
+}
+
+pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), ToolError> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(dir) = parent {
+        fs::create_dir_all(dir).map_err(|err| map_io_error(err, dir))?;
+    }
+    let tmp_dir = parent.unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = tmp_dir.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut tmp_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        tmp_file.write_all(bytes)?;
+        tmp_file.sync_all()?;
+        drop(tmp_file);
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(map_io_error(err, path));
+    }
+    Ok(())
 }
 
 pub(crate) fn map_io_error(err: std::io::Error, path: &Path) -> ToolError {

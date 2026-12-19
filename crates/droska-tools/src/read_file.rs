@@ -153,6 +153,7 @@ pub fn read_file(args: &ReadFileArgs) -> Result<ReadFileOutput, ToolError> {
             break;
         }
     }
+    let truncated_at_line_start = at_line_start;
 
     let total_lines = if hit_eof {
         Some(if at_line_start {
@@ -189,7 +190,7 @@ pub fn read_file(args: &ReadFileArgs) -> Result<ReadFileOutput, ToolError> {
         None
     };
 
-    if truncated && output_bytes.len() == MAX_OUTPUT_BYTES && !at_line_start {
+    if truncated && output_bytes.len() == MAX_OUTPUT_BYTES && !truncated_at_line_start {
         trim_incomplete_utf8_tail(&mut output_bytes);
     } else if output_bytes.ends_with(b"\n") {
         output_bytes.pop();
@@ -411,6 +412,22 @@ mod tests {
         assert!(out.truncated);
         assert_eq!(out.content.len(), MAX_OUTPUT_BYTES - 2);
         assert!(!out.content.contains('\u{FFFD}'));
+
+        // Same boundary check when the file ends with a trailing newline (<= 4 MB counting loop).
+        let huge_line_nl = dir.path.join("huge_nl.txt");
+        let mut content_nl = line;
+        content_nl.push('\n');
+        fs::write(&huge_line_nl, content_nl.as_bytes()).unwrap();
+        let out_nl = read_file(&ReadFileArgs {
+            path: huge_line_nl.to_string_lossy().into_owned(),
+            start_line: None,
+            end_line: None,
+        })
+        .unwrap();
+        assert_eq!(out_nl.total_lines, Some(1));
+        assert!(out_nl.truncated);
+        assert_eq!(out_nl.content.len(), MAX_OUTPUT_BYTES - 2);
+        assert!(!out_nl.content.contains('\u{FFFD}'));
     }
 
     #[test]

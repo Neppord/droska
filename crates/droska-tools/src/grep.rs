@@ -13,6 +13,7 @@ pub const MAX_GREP_MATCHES: usize = 500;
 pub const MAX_GREP_LINE_BYTES: usize = 512;
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 16 * 1024;
 pub const MAX_GREP_OUTPUT_BYTES: usize = 64 * 1024;
+const MAX_GREP_READ_LINE_BYTES: usize = 1_048_576;
 const BINARY_PROBE_BYTES: usize = 8192;
 
 struct SearchState {
@@ -322,14 +323,45 @@ fn search_file(
 
     loop {
         line_buf.clear();
-        let n = match reader.read_until(b'\n', &mut line_buf) {
-            Ok(n) => n,
-            Err(err) if strict_open => return Err(map_io_error(err, path)),
-            Err(_) => break,
-        };
-        if n == 0 {
+        let mut saw_bytes = false;
+        let mut hit_newline = false;
+        let mut read_err = None;
+        loop {
+            let avail = match reader.fill_buf() {
+                Ok(b) => b,
+                Err(err) => {
+                    read_err = Some(err);
+                    break;
+                }
+            };
+            if avail.is_empty() {
+                break;
+            }
+            saw_bytes = true;
+            let (take, found_nl) = match avail.iter().position(|&b| b == b'\n') {
+                Some(pos) => (pos + 1, true),
+                None => (avail.len(), false),
+            };
+            if line_buf.len() < MAX_GREP_READ_LINE_BYTES {
+                let keep = take.min(MAX_GREP_READ_LINE_BYTES - line_buf.len());
+                line_buf.extend_from_slice(&avail[..keep]);
+            }
+            reader.consume(take);
+            if found_nl {
+                hit_newline = true;
+                break;
+            }
+        }
+        if let Some(err) = read_err {
+            if strict_open {
+                return Err(map_io_error(err, path));
+            }
             break;
         }
+        if !saw_bytes {
+            break;
+        }
+        let _ = hit_newline;
         line_number += 1;
         if line_buf.ends_with(b"\n") {
             line_buf.pop();

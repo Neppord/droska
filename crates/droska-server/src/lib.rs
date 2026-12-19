@@ -2408,6 +2408,8 @@ mod tests {
                 output: MikadoOutput::Get(graph),
             } = resp.result
                 && pred(&graph.loop_state)
+                && droska_tools::sim::worktree_status(std::path::Path::new(root))
+                    .is_ok_and(|s| s.is_empty())
             {
                 return graph;
             }
