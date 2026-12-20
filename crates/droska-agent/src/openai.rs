@@ -1024,6 +1024,19 @@ impl ChatBackend for OpenAiChatBackend {
         }
         self.execute_turn(on_chunk)
     }
+
+    fn continue_with_user_message(
+        &mut self,
+        message: &str,
+        on_chunk: &mut dyn FnMut(&str),
+    ) -> Result<ParsedAssistantResponse, AgentError> {
+        self.messages.push(serde_json::json!({
+            "role": "user",
+            "content": message,
+        }));
+        self.last_tool_call_ids.clear();
+        self.execute_turn(on_chunk)
+    }
 }
 
 #[cfg(test)]

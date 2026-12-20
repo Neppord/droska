@@ -436,6 +436,20 @@ impl ChatBackend for PiBackend {
         }
         Ok(parsed)
     }
+
+    fn continue_with_user_message(
+        &mut self,
+        message: &str,
+        on_chunk: &mut dyn FnMut(&str),
+    ) -> Result<ParsedAssistantResponse, AgentError> {
+        self.history.push(("user".to_owned(), message.to_owned()));
+        let prompt = self.build_full_prompt();
+        let parsed = self.invoke_pi(&self.system_prompt, &prompt, on_chunk)?;
+        if let Some(ref c) = parsed.content {
+            self.history.push(("assistant".to_owned(), c.clone()));
+        }
+        Ok(parsed)
+    }
 }
 
 #[cfg(test)]

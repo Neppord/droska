@@ -442,6 +442,21 @@ impl Qwen4Tokenizer {
         self.encode_tool_turns_suffix(&[tool_output], reasoning_effort)
     }
 
+    /// Encode only the incremental suffix appending a single `user` turn and assistant prompt after `<|im_end|>`.
+    pub fn encode_user_turn_suffix(
+        &self,
+        user_message: &str,
+        reasoning_effort: ReasoningEffort,
+    ) -> Result<Vec<u32>, InferError> {
+        let mut segs: Vec<Segment<'_>> = Vec::new();
+        push_sp(&mut segs, "\n".to_string());
+        push_sp(&mut segs, format!("{IM_START}user\n"));
+        push_dt(&mut segs, user_message.to_string());
+        push_sp(&mut segs, format!("{IM_END}\n"));
+        push_generation_prompt(&mut segs, reasoning_effort);
+        self.tokenize_segments(&segs)
+    }
+
     fn tokenize_segments(&self, segs: &[Segment<'_>]) -> Result<Vec<u32>, InferError> {
         let mut token_ids = Vec::new();
         for seg in segs {
@@ -1107,6 +1122,47 @@ mod tests {
             tok.encode_tool_turns_suffix(&[], ReasoningEffort::Low)
                 .is_err()
         );
+
+        for effort in [
+            ReasoningEffort::Off,
+            ReasoningEffort::Low,
+            ReasoningEffort::High,
+        ] {
+            let sys = ChatMessage::system("sys");
+            let usr = ChatMessage::user("hello");
+            let asst = ChatMessage {
+                role: ChatRole::Assistant,
+                content: Some("thinking".to_owned()),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            };
+            let nudge = "Emit a tool call.";
+            let mut inc = tok
+                .encode_chat(
+                    &[sys.clone(), usr.clone(), asst.clone()],
+                    &[],
+                    false,
+                    effort,
+                    false,
+                )
+                .unwrap();
+            // Simulate generate_turn stopping on <|im_end|> without the trailing '\n'.
+            assert_eq!(inc.pop(), tok.tokenize_segment("\n", false).unwrap().pop());
+            let suffix = tok.encode_user_turn_suffix(nudge, effort).unwrap();
+            inc.extend_from_slice(&suffix);
+
+            let full = tok
+                .encode_chat(
+                    &[sys, usr, asst, ChatMessage::user(nudge)],
+                    &[],
+                    true,
+                    effort,
+                    true,
+                )
+                .unwrap();
+            assert_eq!(inc, full, "user-turn suffix mismatch for {effort:?}");
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

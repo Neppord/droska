@@ -961,6 +961,14 @@ impl ChatBackend for UnusedRustBackend {
     ) -> Result<ParsedAssistantResponse, AgentError> {
         unreachable!("Rust-backed SIM tool_call must not invoke LLM backend")
     }
+
+    fn continue_with_user_message(
+        &mut self,
+        _: &str,
+        _: &mut dyn FnMut(&str),
+    ) -> Result<ParsedAssistantResponse, AgentError> {
+        unreachable!("Rust-backed SIM tool_call must not invoke LLM backend")
+    }
 }
 
 /// Drive a single WoOT ticket cycle, lazy-loading local Qwen4 only for LLM-backed `open` tickets.
@@ -1108,6 +1116,14 @@ mod tests {
         fn continue_with_tool_results(
             &mut self,
             _: &[ToolResultMessage],
+            _: &mut dyn FnMut(&str),
+        ) -> Result<ParsedAssistantResponse, AgentError> {
+            unreachable!("ScriptedBackend is single-turn only")
+        }
+
+        fn continue_with_user_message(
+            &mut self,
+            _: &str,
             _: &mut dyn FnMut(&str),
         ) -> Result<ParsedAssistantResponse, AgentError> {
             unreachable!("ScriptedBackend is single-turn only")
@@ -1289,6 +1305,14 @@ mod tests {
             fn continue_with_tool_results(
                 &mut self,
                 _: &[ToolResultMessage],
+                _: &mut dyn FnMut(&str),
+            ) -> Result<ParsedAssistantResponse, AgentError> {
+                panic!("revert should not invoke LLM");
+            }
+
+            fn continue_with_user_message(
+                &mut self,
+                _: &str,
                 _: &mut dyn FnMut(&str),
             ) -> Result<ParsedAssistantResponse, AgentError> {
                 panic!("revert should not invoke LLM");
@@ -1951,6 +1975,17 @@ mod tests {
                 .turns
                 .pop_front()
                 .expect("unexpected continue_with_tool_results"))
+        }
+
+        fn continue_with_user_message(
+            &mut self,
+            _: &str,
+            _on_chunk: &mut dyn FnMut(&str),
+        ) -> Result<ParsedAssistantResponse, AgentError> {
+            Ok(self
+                .turns
+                .pop_front()
+                .expect("unexpected continue_with_user_message"))
         }
     }
 

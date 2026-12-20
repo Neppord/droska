@@ -21,6 +21,7 @@ use crate::woot::finalize_revert;
 
 pub const DEFAULT_REVIEW_MAX_TURNS: usize = 16;
 pub const REVIEW_MAX_TOOL_TURNS: usize = 12;
+const MAX_NO_TOOL_NUDGES: usize = 2;
 const MAX_DIFF_BYTES: usize = 16 * 1024;
 const MAX_TOOL_OUTPUT_BYTES: usize = 24 * 1024;
 
@@ -384,8 +385,22 @@ fn run_review_turns(
         Err(err) => return (Err(err), 1),
     };
 
+    let mut no_tool_nudges = 0usize;
     for turn in 1..=DEFAULT_REVIEW_MAX_TURNS {
         if parsed.tool_calls.is_empty() {
+            if turn < DEFAULT_REVIEW_MAX_TURNS && no_tool_nudges < MAX_NO_TOOL_NUDGES {
+                no_tool_nudges += 1;
+                let nudge = "You did not emit any tool call. Either invoke a verification tool (such as `bash`, `read_file`, or `git_diff`) or finish by calling strictly one verdict tool: `keep` or `revert`.";
+                recorder.push_user(nudge);
+                parsed = match backend.continue_with_user_message(nudge, on_chunk) {
+                    Ok(resp) => {
+                        recorder.push_assistant_parsed(&resp);
+                        resp
+                    }
+                    Err(err) => return (Err(err), turn + 1),
+                };
+                continue;
+            }
             return (
                 Err(AgentError::ContractViolation(
                     "Reviewer stopped without emitting a tool call or keep/revert verdict"
@@ -394,6 +409,7 @@ fn run_review_turns(
                 turn,
             );
         }
+        no_tool_nudges = 0;
 
         let mut verdicts = Vec::new();
         let mut tool_calls = Vec::new();
@@ -851,6 +867,14 @@ mod tests {
         ) -> Result<ParsedAssistantResponse, AgentError> {
             unreachable!("ScriptedWootBackend is single-turn only")
         }
+
+        fn continue_with_user_message(
+            &mut self,
+            _: &str,
+            _: &mut dyn FnMut(&str),
+        ) -> Result<ParsedAssistantResponse, AgentError> {
+            unreachable!("ScriptedWootBackend is single-turn only")
+        }
     }
 
     struct ScriptedReviewBackend {
@@ -903,6 +927,17 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n");
             self.seen_tool_outputs.push(joined);
+            self.responses
+                .pop_front()
+                .ok_or_else(|| AgentError::ContractViolation("no more scripted responses".into()))
+        }
+
+        fn continue_with_user_message(
+            &mut self,
+            message: &str,
+            _: &mut dyn FnMut(&str),
+        ) -> Result<ParsedAssistantResponse, AgentError> {
+            self.seen_tool_outputs.push(message.to_owned());
             self.responses
                 .pop_front()
                 .ok_or_else(|| AgentError::ContractViolation("no more scripted responses".into()))
@@ -1384,5 +1419,51 @@ mod tests {
         assert!(names.contains(&"bash"));
         assert!(names.contains(&"keep"));
         assert!(names.contains(&"revert"));
+    }
+
+    #[test]
+    fn reviewer_nudges_empty_tool_calls_and_fails_after_budget() {
+        let (dir, _, _, ticket) = init_executed_repo("nudge-ok", "echo ok > out.txt");
+        let reg = ToolRegistry::with_builtin_tools(None);
+        let empty_resp = || ParsedAssistantResponse {
+            reasoning_content: Some("thinking".to_owned()),
+            content: Some("Let me check.".to_owned()),
+            tool_calls: Vec::new(),
+        };
+        let mut recover_backend = ScriptedReviewBackend::new(vec![
+            empty_resp(),
+            resp_call("keep", serde_json::json!({ "observed_outcome": "verified after nudge" })),
+        ]);
+        let outcome = run_review_with_backend(
+            &reg,
+            &dir,
+            Some(&ticket.id),
+            &mut recover_backend,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(matches!(outcome, ReviewOutcome::Kept { .. }));
+        assert_eq!(recover_backend.seen_tool_outputs.len(), 1);
+        assert!(recover_backend.seen_tool_outputs[0].contains("did not emit any tool call"));
+
+        let (dir2, _, _, ticket2) = init_executed_repo("nudge-exhaust", "echo ok > out2.txt");
+        let mut fail_backend = ScriptedReviewBackend::new(vec![
+            empty_resp(),
+            empty_resp(),
+            empty_resp(),
+        ]);
+        let err = run_review_with_backend(
+            &reg,
+            &dir2,
+            Some(&ticket2.id),
+            &mut fail_backend,
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert!(matches!(err, AgentError::ContractViolation(_)));
+        assert_eq!(fail_backend.seen_tool_outputs.len(), MAX_NO_TOOL_NUDGES);
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir2);
     }
 }

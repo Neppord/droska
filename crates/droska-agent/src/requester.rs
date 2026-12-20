@@ -19,6 +19,7 @@ use crate::transcript_recorder::TranscriptRecorder;
 
 pub const DEFAULT_REQUESTER_MAX_TURNS: usize = 16;
 pub const REQUESTER_MAX_INSPECTION_TURNS: usize = 10;
+const MAX_NO_TOOL_NUDGES: usize = 2;
 const MAX_TOOL_OUTPUT_BYTES: usize = 24 * 1024;
 
 pub const REQUESTER_SYSTEM_PROMPT: &str = "\
@@ -26,6 +27,7 @@ You are the `Requester` for a droska Mikado leaf node. \
 Create a single naive SIM experiment ticket that directly attempts to solve the active Mikado node. \
 Do NOT try to break the work into a plan beforehand: inspect what you need using read-only workspace tools (`list_dir`, `read_file`, `grep`, `recursive_grep`, `find_files`, `git_log`, `git_diff`, `search_transcripts`, `get_transcript`, `rust__diagnostics`, `rust__find_references`), then emit strictly ONE `open_sim_ticket` tool call attaching one of the allowed non-`bash` write tools. \
 Keep inspection brief (you have a strict inspection turn budget; typically 2-5 read turns suffice): do not audit droska's internal engine files when the tool schemas in the prompt already define the contract — a SIM ticket is a fast, reversible experiment, so emit `open_sim_ticket` promptly once you have enough context. \
+Write `predicted_outcome` strictly as the desired successful end state for this Mikado node (for example, that the change compiles and `cargo test` passes) — NEVER hedge with 'either succeeds or surfaces compiler errors', because the Reviewer uses `predicted_outcome` to decide whether to `keep` or `revert` the commit. \
 Raw `bash` is strictly forbidden — pick a named write tool matching the edit, or define a missing tool using `create_single_shot_wizard_tool` (single-command atomic edit; `allowed_tools` must include `bash`) or `create_multi_shot_wizard_tool` (multi-step tool that inspects workspace state and runs multiple allowed tools). \
 Never mix workspace tool calls and `open_sim_ticket` in the same turn.";
 
@@ -498,12 +500,24 @@ fn run_terminal_requester_turns<T>(
         backend.start_turn(spec.system_prompt, spec.user_prompt, spec.schemas, on_chunk)?;
     recorder.push_assistant_parsed(&parsed);
 
+    let mut no_tool_nudges = 0usize;
     for turn in 1..=DEFAULT_REQUESTER_MAX_TURNS {
         if parsed.tool_calls.is_empty() {
+            if turn < DEFAULT_REQUESTER_MAX_TURNS && no_tool_nudges < MAX_NO_TOOL_NUDGES {
+                no_tool_nudges += 1;
+                let nudge = format!(
+                    "You did not emit any tool call. Either invoke a read-only workspace tool or finish by calling strictly one `{terminal_tool_name}` tool call."
+                );
+                recorder.push_user(&nudge);
+                parsed = backend.continue_with_user_message(&nudge, on_chunk)?;
+                recorder.push_assistant_parsed(&parsed);
+                continue;
+            }
             return Err(AgentError::ContractViolation(format!(
                 "Requester stopped without emitting a tool call or {terminal_tool_name}"
             )));
         }
+        no_tool_nudges = 0;
 
         let mut terminal_calls = Vec::new();
         let mut read_calls = Vec::new();
@@ -962,6 +976,18 @@ mod tests {
                 .turns
                 .pop_front()
                 .expect("missing scripted turn for continue_with_tool_results"))
+        }
+
+        fn continue_with_user_message(
+            &mut self,
+            message: &str,
+            _: &mut dyn FnMut(&str),
+        ) -> Result<ParsedAssistantResponse, AgentError> {
+            self.seen_user_prompts.push(message.to_owned());
+            Ok(self
+                .turns
+                .pop_front()
+                .expect("missing scripted turn for continue_with_user_message"))
         }
     }
 
@@ -1664,6 +1690,58 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("expected DiscoveringPrerequisites"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn requester_recovers_after_empty_tool_call_nudge() {
+        let dir = temp_git_repo("nudge-open");
+        let root = dir.to_string_lossy().into_owned();
+        let goal = match mikado::dispatch(
+            Role::Human,
+            &MikadoAction::CreateGoal(MikadoCreateGoalArgs {
+                root,
+                description: "Create AGENTS.md".to_owned(),
+            }),
+        )
+        .unwrap()
+        {
+            MikadoOutput::CreateGoal(g) => g,
+            other => panic!("expected CreateGoal, got {other:?}"),
+        };
+
+        let reg = ToolRegistry::with_builtin_tools(None);
+        let mut backend = ScriptedRequesterBackend::new(vec![
+            ParsedAssistantResponse {
+                reasoning_content: Some("thinking".to_owned()),
+                content: Some("Let me open a ticket.".to_owned()),
+                tool_calls: Vec::new(),
+            },
+            resp_call(
+                "open_sim_ticket",
+                serde_json::json!({
+                    "subject": "Create AGENTS.md",
+                    "rationale": "Direct attempt via touch_file.",
+                    "tool": "touch_file",
+                    "args": { "path": "AGENTS.md" },
+                    "predicted_outcome": "AGENTS.md exists cleanly."
+                }),
+            ),
+        ]);
+
+        let out = run_requester_with_backend(
+            &reg,
+            &dir,
+            &goal.goal_id,
+            &goal.goal_id,
+            &mut backend,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(out.ticket.subject, "Create AGENTS.md");
+        assert_eq!(backend.seen_user_prompts.len(), 2);
+        assert!(backend.seen_user_prompts[1].contains("open_sim_ticket"));
 
         let _ = fs::remove_dir_all(&dir);
     }

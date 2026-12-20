@@ -52,6 +52,12 @@ pub trait ChatBackend {
         results: &[ToolResultMessage],
         on_chunk: &mut dyn FnMut(&str),
     ) -> Result<ParsedAssistantResponse, AgentError>;
+
+    fn continue_with_user_message(
+        &mut self,
+        message: &str,
+        on_chunk: &mut dyn FnMut(&str),
+    ) -> Result<ParsedAssistantResponse, AgentError>;
 }
 
 /// Local Qwen4 backend preserving KV/GDN/PLE state across turns via [`ChatSession`].
@@ -154,6 +160,30 @@ impl ChatBackend for Qwen4ChatBackend<'_> {
         let suffix_ids = self
             .tokenizer
             .encode_tool_turns_suffix(&outputs, self.effort)?;
+        let _ = session.append_tokens(&suffix_ids)?;
+        Self::finish_turn(
+            session,
+            self.tokenizer,
+            self.effort,
+            self.max_tokens,
+            &self.sampling,
+            on_chunk,
+        )
+    }
+
+    fn continue_with_user_message(
+        &mut self,
+        message: &str,
+        on_chunk: &mut dyn FnMut(&str),
+    ) -> Result<ParsedAssistantResponse, AgentError> {
+        let session = self.session.as_mut().ok_or_else(|| {
+            AgentError::ContractViolation(
+                "continue_with_user_message called before start_turn".to_owned(),
+            )
+        })?;
+        let suffix_ids = self
+            .tokenizer
+            .encode_user_turn_suffix(message, self.effort)?;
         let _ = session.append_tokens(&suffix_ids)?;
         Self::finish_turn(
             session,

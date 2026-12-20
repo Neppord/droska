@@ -1689,6 +1689,14 @@ mod tests {
             ) -> Result<ParsedAssistantResponse, droska_agent::error::AgentError> {
                 unreachable!("ScriptedBash is single-turn only")
             }
+
+            fn continue_with_user_message(
+                &mut self,
+                _: &str,
+                _: &mut dyn FnMut(&str),
+            ) -> Result<ParsedAssistantResponse, droska_agent::error::AgentError> {
+                unreachable!("ScriptedBash is single-turn only")
+            }
         }
 
         struct DeleteLinesMockWizard;
@@ -1884,6 +1892,14 @@ mod tests {
             fn continue_with_tool_results(
                 &mut self,
                 _: &[ToolResultMessage],
+                _: &mut dyn FnMut(&str),
+            ) -> Result<ParsedAssistantResponse, droska_agent::error::AgentError> {
+                unreachable!("ScriptedBash is single-turn only")
+            }
+
+            fn continue_with_user_message(
+                &mut self,
+                _: &str,
                 _: &mut dyn FnMut(&str),
             ) -> Result<ParsedAssistantResponse, droska_agent::error::AgentError> {
                 unreachable!("ScriptedBash is single-turn only")
@@ -2825,6 +2841,14 @@ mod tests {
             ) -> Result<ParsedAssistantResponse, droska_agent::error::AgentError> {
                 unreachable!("unexpected follow-up requester turn")
             }
+
+            fn continue_with_user_message(
+                &mut self,
+                _: &str,
+                _: &mut dyn FnMut(&str),
+            ) -> Result<ParsedAssistantResponse, droska_agent::error::AgentError> {
+                unreachable!("unexpected follow-up requester turn")
+            }
         }
 
         struct TestRequester {
@@ -2885,6 +2909,14 @@ mod tests {
             fn continue_with_tool_results(
                 &mut self,
                 _: &[ToolResultMessage],
+                _: &mut dyn FnMut(&str),
+            ) -> Result<ParsedAssistantResponse, droska_agent::error::AgentError> {
+                unreachable!("ScriptedBash is single-turn only")
+            }
+
+            fn continue_with_user_message(
+                &mut self,
+                _: &str,
                 _: &mut dyn FnMut(&str),
             ) -> Result<ParsedAssistantResponse, droska_agent::error::AgentError> {
                 unreachable!("ScriptedBash is single-turn only")
@@ -3027,6 +3059,17 @@ mod tests {
                     .pop_front()
                     .expect("missing continue_with_tool_results response"))
             }
+
+            fn continue_with_user_message(
+                &mut self,
+                _: &str,
+                _: &mut dyn FnMut(&str),
+            ) -> Result<ParsedAssistantResponse, AgentError> {
+                Ok(self
+                    .0
+                    .pop_front()
+                    .expect("missing continue_with_user_message response"))
+            }
         }
 
         fn call_resp(name: &str, arguments: serde_json::Value) -> ParsedAssistantResponse {
@@ -3148,6 +3191,14 @@ mod tests {
             fn continue_with_tool_results(
                 &mut self,
                 _: &[ToolResultMessage],
+                _: &mut dyn FnMut(&str),
+            ) -> Result<ParsedAssistantResponse, AgentError> {
+                unreachable!("ScriptedBash is single-turn only")
+            }
+
+            fn continue_with_user_message(
+                &mut self,
+                _: &str,
                 _: &mut dyn FnMut(&str),
             ) -> Result<ParsedAssistantResponse, AgentError> {
                 unreachable!("ScriptedBash is single-turn only")
