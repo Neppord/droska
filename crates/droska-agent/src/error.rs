@@ -63,3 +63,31 @@ impl From<ToolError> for AgentError {
         Self::Tool(err)
     }
 }
+
+/// Return `true` when an error message represents a transient LLM/network failure worth retrying.
+pub fn is_transient_error_message(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    [
+        "interaction ended with status failed",
+        "429",
+        "rate limit",
+        "rate-limit",
+        "too many requests",
+        "overloaded",
+        "500",
+        "502",
+        "503",
+        "504",
+        "internal server error",
+        "service unavailable",
+        "bad gateway",
+        "gateway timeout",
+        "temporarily unavailable",
+        "timed out",
+        "timeout",
+        "connection reset",
+        "connection refused",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}

@@ -18,25 +18,7 @@ const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_TRANSIENT_RETRIES: u8 = 3;
 
 fn is_transient_error(error: &str) -> bool {
-    let lower = error.to_ascii_lowercase();
-    lower.contains("429")
-        || lower.contains("rate limit")
-        || lower.contains("rate-limit")
-        || lower.contains("overloaded")
-        || lower.contains("too many requests")
-        || lower.contains("502")
-        || lower.contains("503")
-        || lower.contains("504")
-        || lower.contains("service unavailable")
-        || lower.contains("bad gateway")
-        || lower.contains("gateway timeout")
-        || lower.contains("timed out")
-        || lower.contains("timeout")
-        || lower.contains("connection reset")
-        || lower.contains("connection refused")
-        || lower.contains("temporarily unavailable")
-        || lower.contains("interaction ended with status failed")
-        || lower.contains("internal server error")
+    droska_agent::error::is_transient_error_message(error)
 }
 
 /// Result of a single polling iteration in [`SimEventLoop`].

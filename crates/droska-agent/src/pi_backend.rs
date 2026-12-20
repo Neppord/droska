@@ -214,32 +214,6 @@ impl PiBackend {
     }
 }
 
-fn is_retryable_pi_http_error(msg: &str) -> bool {
-    let lower = msg.to_ascii_lowercase();
-    [
-        "interaction ended with status failed",
-        "429",
-        "rate limit",
-        "rate-limit",
-        "too many requests",
-        "overloaded",
-        "500",
-        "502",
-        "503",
-        "504",
-        "internal server error",
-        "service unavailable",
-        "bad gateway",
-        "gateway timeout",
-        "temporarily unavailable",
-        "timed out",
-        "timeout",
-        "connection reset",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
-}
-
 fn invoke_with_retries(
     base_prompt: &str,
     max_format_retries: usize,
@@ -279,7 +253,8 @@ fn invoke_with_retries(
                 );
             }
             Err(AgentError::Http(msg))
-                if is_retryable_pi_http_error(&msg) && transient_retries < max_transient_retries =>
+                if crate::error::is_transient_error_message(&msg)
+                    && transient_retries < max_transient_retries =>
             {
                 let delay = PI_TRANSIENT_BASE_DELAY.saturating_mul(1u32 << transient_retries);
                 transient_retries += 1;

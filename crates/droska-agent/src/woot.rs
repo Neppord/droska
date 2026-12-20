@@ -499,6 +499,25 @@ pub fn format_sim_tool_execution_summary(
     format_rust_tool_execution_summary(tool_name, args, output, diff_stat)
 }
 
+/// Format a deterministic runtime error from a registered SIM tool for Reviewer inspection.
+pub fn format_sim_tool_error_summary(
+    tool_name: &str,
+    args: &serde_json::Value,
+    err: &ToolError,
+) -> String {
+    let args_json = serde_json::to_string_pretty(args).unwrap_or_else(|_| args.to_string());
+    [
+        format!("### Tool\n\n`{tool_name}`"),
+        format!("### Arguments\n\n{}", fenced_block("json", &args_json)),
+        format!(
+            "### Tool Error\n\nCode: `{:?}`\n\n{}",
+            err.code, err.message
+        ),
+        "### Git Diff Stat\n\n_(no file changes)_".to_owned(),
+    ]
+    .join("\n\n")
+}
+
 /// Execute an open SIM ticket's `tool_call` directly through `registry` and commit `action` + `executed` fixups.
 pub fn execute_sim_tool_call(
     registry: &ToolRegistry,
@@ -531,6 +550,8 @@ fn execute_sim_tool_call_with_stat(
         .with_sim_ticket(Some(ticket.id.clone()));
     let args_json = serde_json::to_string_pretty(&sim_tc.args).unwrap_or_else(|_| sim_tc.args.to_string());
     recorder.push_user(format!("Execute SIM tool `{}` with args:\n{args_json}", sim_tc.tool));
+    let root_str = repo_root.to_string_lossy().into_owned();
+    let tool_registered = registry.descriptor(&sim_tc.tool).is_some();
     let output = match registry.invoke_json_in(
         Role::WootWizard,
         &sim_tc.tool,
@@ -547,17 +568,42 @@ fn execute_sim_tool_call_with_stat(
                 );
             }
             let err_msg = format!("tool error ({:?}): {}", err.code, err.message);
+            if !tool_registered || crate::error::is_transient_error_message(&err.message) {
+                recorder.push_tool_result(&sim_tc.tool, None, err_msg.clone(), None);
+                recorder.finish_and_record(
+                    &repo_root,
+                    droska_protocol::TranscriptOutcome::Failed,
+                    Some(err_msg),
+                );
+                return Err(err.into());
+            }
+            let error_summary = format_sim_tool_error_summary(&sim_tc.tool, &sim_tc.args, &err);
+            let (updated, stat) =
+                match commit_and_mark_executed(&repo_root, &root_str, ticket, &pre_action_head, |_| {
+                    error_summary.clone()
+                }) {
+                    Ok(res) => res,
+                    Err(mark_err) => {
+                        let _ = sim::reset_to_commit(&repo_root, &pre_action_head);
+                        recorder.push_tool_result(&sim_tc.tool, None, mark_err.to_string(), None);
+                        recorder.finish_and_record(
+                            &repo_root,
+                            droska_protocol::TranscriptOutcome::Failed,
+                            Some(mark_err.to_string()),
+                        );
+                        return Err(mark_err);
+                    }
+                };
             recorder.push_tool_result(&sim_tc.tool, None, err_msg.clone(), None);
             recorder.finish_and_record(
                 &repo_root,
                 droska_protocol::TranscriptOutcome::Failed,
                 Some(err_msg),
             );
-            return Err(err.into());
+            return Ok((updated, stat));
         }
     };
 
-    let root_str = repo_root.to_string_lossy().into_owned();
     let (updated, stat) =
         match commit_and_mark_executed(&repo_root, &root_str, ticket, &pre_action_head, |diff_stat| {
             format_sim_tool_execution_summary(&sim_tc.tool, &sim_tc.args, &output, diff_stat)
@@ -2349,6 +2395,122 @@ mod tests {
             .invoke_json_in(Role::Requester, "demo_multi", serde_json::json!({}), Some(&dir))
             .unwrap_err();
         assert_eq!(err.code, ToolErrorCode::InvalidInput);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn execute_sim_tool_call_records_deterministic_tool_error_for_review() {
+        use droska_protocol::ToolTag;
+
+        let (dir, root, _) = init_repo("det-tool-err");
+        let target_file = dir.join("half_written.txt");
+        let mut reg = ToolRegistry::with_builtin_tools(None);
+        reg.register_rust(
+            "failing_mutator",
+            "Mutates a file then fails deterministically.",
+            serde_json::json!({ "type": "object", "properties": {} }),
+            vec![ToolTag::Write],
+            Arc::new(move |_, _| {
+                fs::write(&target_file, "partial").unwrap();
+                Err(ToolError {
+                    code: ToolErrorCode::InvalidInput,
+                    message: "old_text not found".to_owned(),
+                })
+            }),
+        )
+        .unwrap();
+
+        let opened = match sim::dispatch(
+            Role::Human,
+            &SimAction::Open(SimOpenArgs {
+                root: root.clone(),
+                subject: "Try failing mutator".to_owned(),
+                rationale: "Ensure deterministic tool errors advance to review.".to_owned(),
+                tool_call: Some(SimToolCall {
+                    tool: "failing_mutator".to_owned(),
+                    args: serde_json::json!({}),
+                }),
+                predicted_outcome: "Completes cleanly.".to_owned(),
+                parents: None,
+                model: None,
+            }),
+        )
+        .unwrap()
+        {
+            SimOutput::Open(t) => t,
+            other => panic!("expected Open, got {other:?}"),
+        };
+
+        let updated = execute_sim_tool_call(&reg, &dir, &opened).unwrap();
+        assert_eq!(updated.status, SimStatus::AwaitingVerification);
+        assert!(!dir.join("half_written.txt").exists());
+        let summary = updated.execution_summary.as_deref().unwrap();
+        assert!(summary.contains("### Tool Error"));
+        assert!(summary.contains("old_text not found"));
+
+        sim::dispatch(
+            Role::Verifier,
+            &SimAction::RequestRevert(SimRequestRevertArgs {
+                root: root.clone(),
+                id: updated.id.clone(),
+                observed_outcome: "Tool failed with old_text not found.".to_owned(),
+                failure_hypothesis: "Search text did not match file.".to_owned(),
+            }),
+        )
+        .unwrap();
+        let (reverted, _) = finalize_revert(&dir, &root, &updated.id).unwrap();
+        assert_eq!(reverted.status, SimStatus::Reverted);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn execute_sim_tool_call_keeps_ticket_open_on_transient_tool_error() {
+        use droska_protocol::ToolTag;
+
+        let (dir, root, _) = init_repo("transient-tool-err");
+        let mut reg = ToolRegistry::with_builtin_tools(None);
+        reg.register_rust(
+            "flaky_tool",
+            "Fails with transient rate-limit error.",
+            serde_json::json!({ "type": "object", "properties": {} }),
+            vec![ToolTag::Write],
+            Arc::new(|_, _| {
+                Err(ToolError {
+                    code: ToolErrorCode::IoError,
+                    message: "429 rate-limited".to_owned(),
+                })
+            }),
+        )
+        .unwrap();
+
+        let opened = match sim::dispatch(
+            Role::Human,
+            &SimAction::Open(SimOpenArgs {
+                root: root.clone(),
+                subject: "Try flaky tool".to_owned(),
+                rationale: "Ensure transient tool errors leave ticket open for retry.".to_owned(),
+                tool_call: Some(SimToolCall {
+                    tool: "flaky_tool".to_owned(),
+                    args: serde_json::json!({}),
+                }),
+                predicted_outcome: "Completes cleanly.".to_owned(),
+                parents: None,
+                model: None,
+            }),
+        )
+        .unwrap()
+        {
+            SimOutput::Open(t) => t,
+            other => panic!("expected Open, got {other:?}"),
+        };
+
+        assert!(execute_sim_tool_call(&reg, &dir, &opened).is_err());
+        assert_eq!(
+            select_ticket(&root, Some(&opened.id)).unwrap().status,
+            SimStatus::Open
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
