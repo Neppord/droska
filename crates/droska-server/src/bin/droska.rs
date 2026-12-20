@@ -577,6 +577,13 @@ fn format_transcript_body(
     )
 }
 
+fn format_mikado_state(state: &MikadoLoopState) -> String {
+    match state {
+        MikadoLoopState::Completed { .. } => "✅".to_owned(),
+        other => format!("({})", mikado_state_label(other)),
+    }
+}
+
 fn format_node_status(status: droska_protocol::MikadoNodeStatus) -> String {
     match status {
         droska_protocol::MikadoNodeStatus::Done => "✅".to_owned(),
@@ -726,9 +733,9 @@ fn format_graph_log(
                 .find(|l| !l.is_empty())
                 .unwrap_or("(no description)");
             let root_body = format!(
-                "[mikado]{} ({}) {first}",
+                "[mikado]{} {} {first}",
                 id_segment(&graph.goal_id, show_ids),
-                mikado_state_label(&graph.loop_state)
+                format_mikado_state(&graph.loop_state)
             );
             push_wrapped_line(&mut out, "* ", "| ", &root_body, width);
             emitted += 1;
@@ -1434,6 +1441,13 @@ mod tests {
         assert_eq!(slines[1], "| ❌b");
         assert!(slines.iter().all(|l| display_width(l) <= 40));
 
+        assert_eq!(
+            format_mikado_state(&MikadoLoopState::Completed {
+                goal_id: "g".to_owned()
+            }),
+            "✅"
+        );
+        assert_eq!(format_mikado_state(&MikadoLoopState::Idle), "(idle)");
         assert_eq!(
             format_node_status(droska_protocol::MikadoNodeStatus::Done),
             "✅"
