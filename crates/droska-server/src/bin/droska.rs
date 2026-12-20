@@ -18,7 +18,7 @@ Commands:
   goal [--root PATH] [--] <DESCRIPTION...>                               Add a Mikado goal
   run  [--root PATH] [--pi [--pi-model MODEL]] [--api-base URL --model NAME [--api-key KEY]]
                                                                          Run the headless loop until Ctrl-C
-  log  [--root PATH] [--graph] [--oneline] [-n N] [--only mikado|sim|transcript] [--goal ID]
+  log  [--root PATH] [--graph] [--oneline] [-n N] [-w|--width COLS] [--only mikado|sim|transcript] [--goal ID]
                                                                          Show unified Mikado, SIM, and trajectory log
 
 Environment fallbacks for `droska run`:
@@ -50,6 +50,7 @@ enum DroskaCommand {
         graph: bool,
         oneline: bool,
         limit: Option<usize>,
+        width: Option<usize>,
         only: LogKindFilter,
         goal_id: Option<String>,
     },
@@ -162,6 +163,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<DroskaCommand, S
             let mut graph = false;
             let mut oneline = false;
             let mut limit = None;
+            let mut width = None;
             let mut only = LogKindFilter::All;
             let mut goal_id = None;
 
@@ -179,6 +181,19 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<DroskaCommand, S
                             .parse::<usize>()
                             .map_err(|_| format!("invalid limit '{val}'\n\n{USAGE}"))?;
                         limit = Some(n);
+                    }
+                    "-w" | "--width" => {
+                        let val = args
+                            .next()
+                            .ok_or_else(|| format!("{arg} requires an integer >= 1\n\n{USAGE}"))?;
+                        let cols = val
+                            .parse::<usize>()
+                            .ok()
+                            .filter(|&c| c >= 1)
+                            .ok_or_else(|| {
+                                format!("invalid width '{val}' (expected integer >= 1)\n\n{USAGE}")
+                            })?;
+                        width = Some(cols);
                     }
                     "--only" => {
                         let val = args
@@ -208,6 +223,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<DroskaCommand, S
                 graph,
                 oneline,
                 limit,
+                width,
                 only,
                 goal_id,
             })
@@ -374,23 +390,103 @@ fn collect_log_entries(
     Ok(entries)
 }
 
-fn format_log_entries(entries: &[UnifiedLogEntry], oneline: bool) -> String {
+fn push_wrapped_line(
+    out: &mut String,
+    first_prefix: &str,
+    cont_prefix: &str,
+    body: &str,
+    width: Option<usize>,
+) {
+    let Some(max_width) = width else {
+        out.push_str(first_prefix);
+        out.push_str(body);
+        out.push('\n');
+        return;
+    };
+
+    let words: Vec<&str> = body.split_whitespace().collect();
+    if words.is_empty() {
+        out.push_str(first_prefix);
+        out.push('\n');
+        return;
+    }
+
+    let mut current_prefix = first_prefix;
+    let mut line = String::new();
+    let mut line_len = 0usize;
+
+    for word in words {
+        let avail = max_width
+            .saturating_sub(current_prefix.chars().count())
+            .max(1);
+        let word_len = word.chars().count();
+
+        if line_len > 0 && line_len + 1 + word_len <= avail {
+            line.push(' ');
+            line.push_str(word);
+            line_len += 1 + word_len;
+            continue;
+        }
+
+        if line_len > 0 {
+            out.push_str(current_prefix);
+            out.push_str(&line);
+            out.push('\n');
+            line.clear();
+            current_prefix = cont_prefix;
+        }
+
+        let mut remaining = word;
+        loop {
+            let chunk_avail = max_width
+                .saturating_sub(current_prefix.chars().count())
+                .max(1);
+            let rem_len = remaining.chars().count();
+            if rem_len <= chunk_avail {
+                line.push_str(remaining);
+                line_len = rem_len;
+                break;
+            }
+            let split_byte = remaining
+                .char_indices()
+                .nth(chunk_avail)
+                .map(|(i, _)| i)
+                .unwrap_or(remaining.len());
+            out.push_str(current_prefix);
+            out.push_str(&remaining[..split_byte]);
+            out.push('\n');
+            current_prefix = cont_prefix;
+            remaining = &remaining[split_byte..];
+        }
+    }
+
+    if line_len > 0 {
+        out.push_str(current_prefix);
+        out.push_str(&line);
+        out.push('\n');
+    }
+}
+
+fn format_log_entries(entries: &[UnifiedLogEntry], oneline: bool, width: Option<usize>) -> String {
     let mut out = String::new();
     for e in entries {
         if oneline {
-            out.push_str(&format!(
-                "{} [{:<10}] {} {:<12} {}\n",
+            let line = format!(
+                "{} [{:<10}] {} {:<12} {}",
                 e.timestamp, e.kind, e.id, e.status, e.summary
-            ));
+            );
+            push_wrapped_line(&mut out, "", "  ", &line, width);
         } else {
-            out.push_str(&format!(
-                "{:<10} {}  [{}]  {}\n    {}\n",
-                e.kind, e.id, e.status, e.timestamp, e.summary
-            ));
+            let header = format!(
+                "{:<10} {}  [{}]  {}",
+                e.kind, e.id, e.status, e.timestamp
+            );
+            push_wrapped_line(&mut out, "", "  ", &header, width);
+            push_wrapped_line(&mut out, "    ", "    ", &e.summary, width);
             if let Some(ref d) = e.detail {
                 let first = d.lines().next().unwrap_or("");
                 if !first.is_empty() {
-                    out.push_str(&format!("    > {first}\n"));
+                    push_wrapped_line(&mut out, "    > ", "      ", first, width);
                 }
             }
             out.push('\n');
@@ -406,6 +502,7 @@ struct GraphRenderCtx<'a> {
     all_transcripts: &'a [droska_protocol::ConversationTranscript],
     seen_sims: &'a mut std::collections::HashSet<String>,
     seen_transcripts: &'a mut std::collections::HashSet<String>,
+    width: Option<usize>,
     out: &'a mut String,
 }
 
@@ -418,33 +515,36 @@ fn render_mikado_node(ctx: &mut GraphRenderCtx<'_>, node_id: &str, depth: usize)
             .map(str::trim)
             .find(|l| !l.is_empty())
             .unwrap_or("(no description)");
-        ctx.out.push_str(&format!(
-            "{}|\\ [node] {} ({:?}) {node_first}\n",
-            "| ".repeat(depth - 1),
-            node.id,
-            node.status
-        ));
+        let first_prefix = format!("{}|\\ ", "| ".repeat(depth - 1));
+        let cont_prefix = "| ".repeat(depth + 1);
+        let body = format!("[node] {} ({:?}) {node_first}", node.id, node.status);
+        push_wrapped_line(ctx.out, &first_prefix, &cont_prefix, &body, ctx.width);
     }
     let prefix = "| ".repeat(depth + 1);
+    let sim_first = format!("{prefix}* ");
+    let sim_cont = format!("{prefix}| ");
+    let sim_tr_first = format!("{prefix}| * ");
+    let sim_tr_cont = format!("{prefix}|   ");
+    let node_tr_first = format!("{prefix}* ");
+    let node_tr_cont = format!("{prefix}  ");
     for sid in &node.sim_tickets {
         ctx.seen_sims.insert(sid.clone());
         if let Some(t) = ctx.sim_by_id.get(sid.as_str()) {
-            ctx.out.push_str(&format!(
-                "{prefix}* [sim] {} ({:?}) {}\n",
-                t.id, t.status, t.subject
-            ));
+            let body = format!("[sim] {} ({:?}) {}", t.id, t.status, t.subject);
+            push_wrapped_line(ctx.out, &sim_first, &sim_cont, &body, ctx.width);
         }
         for tr in ctx.all_transcripts {
             if tr.sim_ticket_id.as_deref() == Some(sid.as_str()) {
                 ctx.seen_transcripts.insert(tr.id.clone());
-                ctx.out.push_str(&format!(
-                    "{prefix}| * [transcript] {} ({:?}) {:?}/{} ({} msgs)\n",
+                let body = format!(
+                    "[transcript] {} ({:?}) {:?}/{} ({} msgs)",
                     tr.id,
                     tr.outcome,
                     tr.role,
                     tr.phase,
                     tr.messages.len()
-                ));
+                );
+                push_wrapped_line(ctx.out, &sim_tr_first, &sim_tr_cont, &body, ctx.width);
             }
         }
     }
@@ -454,14 +554,15 @@ fn render_mikado_node(ctx: &mut GraphRenderCtx<'_>, node_id: &str, depth: usize)
             && tr.mikado_node_id.as_deref() == Some(node.id.as_str())
         {
             ctx.seen_transcripts.insert(tr.id.clone());
-            ctx.out.push_str(&format!(
-                "{prefix}* [transcript] {} ({:?}) {:?}/{} ({} msgs)\n",
+            let body = format!(
+                "[transcript] {} ({:?}) {:?}/{} ({} msgs)",
                 tr.id,
                 tr.outcome,
                 tr.role,
                 tr.phase,
                 tr.messages.len()
-            ));
+            );
+            push_wrapped_line(ctx.out, &node_tr_first, &node_tr_cont, &body, ctx.width);
         }
     }
     for child_id in &node.children {
@@ -474,6 +575,7 @@ fn format_graph_log(
     only: LogKindFilter,
     goal_filter: Option<&str>,
     limit: Option<usize>,
+    width: Option<usize>,
 ) -> String {
     use std::collections::{HashMap, HashSet};
 
@@ -537,11 +639,12 @@ fn format_graph_log(
                 .map(str::trim)
                 .find(|l| !l.is_empty())
                 .unwrap_or("(no description)");
-            out.push_str(&format!(
-                "* [mikado] {} ({}) {first}\n",
+            let root_body = format!(
+                "[mikado] {} ({}) {first}",
                 graph.goal_id,
                 mikado_state_label(&graph.loop_state)
-            ));
+            );
+            push_wrapped_line(&mut out, "* ", "| ", &root_body, width);
             emitted += 1;
 
             let node_by_id: HashMap<&str, &droska_protocol::MikadoNode> =
@@ -553,6 +656,7 @@ fn format_graph_log(
                 all_transcripts: &all_transcripts,
                 seen_sims: &mut seen_sims,
                 seen_transcripts: &mut seen_transcripts,
+                width,
                 out: &mut out,
             };
             render_mikado_node(&mut ctx, &graph.goal_id, 0);
@@ -572,25 +676,24 @@ fn format_graph_log(
             {
                 return out;
             }
-            let glyph = if t.parents.len() > 1 { "*\\" } else { "*" };
-            out.push_str(&format!(
-                "{glyph} [sim] {} ({:?}) {}\n",
-                t.id, t.status, t.subject
-            ));
+            let glyph = if t.parents.len() > 1 { "*\\ " } else { "* " };
+            let body = format!("[sim] {} ({:?}) {}", t.id, t.status, t.subject);
+            push_wrapped_line(&mut out, glyph, "| ", &body, width);
             emitted += 1;
             for tr in &all_transcripts {
                 if !seen_transcripts.contains(&tr.id)
                     && tr.sim_ticket_id.as_deref() == Some(t.id.as_str())
                 {
                     seen_transcripts.insert(tr.id.clone());
-                    out.push_str(&format!(
-                        "| * [transcript] {} ({:?}) {:?}/{} ({} msgs)\n",
+                    let body = format!(
+                        "[transcript] {} ({:?}) {:?}/{} ({} msgs)",
                         tr.id,
                         tr.outcome,
                         tr.role,
                         tr.phase,
                         tr.messages.len()
-                    ));
+                    );
+                    push_wrapped_line(&mut out, "| * ", "|   ", &body, width);
                 }
             }
         }
@@ -611,14 +714,15 @@ fn format_graph_log(
             {
                 return out;
             }
-            out.push_str(&format!(
-                "* [transcript] {} ({:?}) {:?}/{} ({} msgs)\n",
+            let body = format!(
+                "[transcript] {} ({:?}) {:?}/{} ({} msgs)",
                 tr.id,
                 tr.outcome,
                 tr.role,
                 tr.phase,
                 tr.messages.len()
-            ));
+            );
+            push_wrapped_line(&mut out, "* ", "  ", &body, width);
             emitted += 1;
         }
     }
@@ -631,13 +735,14 @@ fn run_log(
     graph: bool,
     oneline: bool,
     limit: Option<usize>,
+    width: Option<usize>,
     only: LogKindFilter,
     goal_id: Option<&str>,
 ) -> Result<(), String> {
     let root_path = resolve_root_arg(root)?;
     let repo_root = sim::resolve_git_root(&root_path).map_err(|err| err.message)?;
     if graph && !oneline {
-        let rendered = format_graph_log(&repo_root, only, goal_id, limit);
+        let rendered = format_graph_log(&repo_root, only, goal_id, limit, width);
         if rendered.is_empty() {
             println!("(no mikado goals, sim tickets, or transcripts found)");
         } else {
@@ -652,7 +757,7 @@ fn run_log(
     if entries.is_empty() {
         println!("(no mikado goals, sim tickets, or transcripts found)");
     } else {
-        print!("{}", format_log_entries(&entries, oneline));
+        print!("{}", format_log_entries(&entries, oneline, width));
     }
     Ok(())
 }
@@ -773,9 +878,10 @@ async fn main() {
             graph,
             oneline,
             limit,
+            width,
             only,
             goal_id,
-        } => run_log(root, graph, oneline, limit, only, goal_id.as_deref()),
+        } => run_log(root, graph, oneline, limit, width, only, goal_id.as_deref()),
     };
 
     if let Err(err) = outcome {
@@ -1083,7 +1189,7 @@ mod tests {
         )
         .unwrap();
 
-        let rendered = format_graph_log(&dir, LogKindFilter::All, None, None);
+        let rendered = format_graph_log(&dir, LogKindFilter::All, None, None, None);
         let lines: Vec<&str> = rendered.lines().collect();
         let pos_root = lines
             .iter()
@@ -1107,6 +1213,83 @@ mod tests {
             .expect("missing child B");
         assert!(pos_root < pos_a && pos_a < pos_gc && pos_gc < pos_sim && pos_sim < pos_b);
 
+        let wrapped = format_graph_log(&dir, LogKindFilter::All, None, None, Some(40));
+        assert!(wrapped.lines().all(|l| l.chars().count() <= 40));
+        assert!(wrapped.contains("|\\ [node]"));
+        assert!(wrapped.contains("| |\\ [node]"));
+        assert!(wrapped.contains("| | | * [sim]"));
+
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn log_width_flag_parsing_and_wrapping() {
+        let parse_vec = |items: &[&str]| {
+            parse_args(items.iter().map(|s| (*s).to_owned()))
+        };
+        assert_eq!(
+            parse_vec(&["log", "--graph", "--width", "40"]).unwrap(),
+            DroskaCommand::Log {
+                root: None,
+                graph: true,
+                oneline: false,
+                limit: None,
+                width: Some(40),
+                only: LogKindFilter::All,
+                goal_id: None,
+            }
+        );
+        assert_eq!(
+            parse_vec(&["log", "-w", "40"]).unwrap(),
+            DroskaCommand::Log {
+                root: None,
+                graph: false,
+                oneline: false,
+                limit: None,
+                width: Some(40),
+                only: LogKindFilter::All,
+                goal_id: None,
+            }
+        );
+        assert!(parse_vec(&["log", "--width", "0"]).is_err());
+        assert!(parse_vec(&["log", "--width", "abc"]).is_err());
+        assert!(parse_vec(&["log", "--width"]).is_err());
+
+        let mut unwrapped = String::new();
+        push_wrapped_line(
+            &mut unwrapped,
+            "* ",
+            "| ",
+            "a very long line that should remain untouched without width",
+            None,
+        );
+        assert_eq!(
+            unwrapped,
+            "* a very long line that should remain untouched without width\n"
+        );
+
+        let mut wrapped = String::new();
+        push_wrapped_line(
+            &mut wrapped,
+            "* ",
+            "| ",
+            "Consolidate formatting into src/format.rs and remove obsolete files cleanly",
+            Some(40),
+        );
+        let wlines: Vec<&str> = wrapped.lines().collect();
+        assert!(wlines.len() >= 2);
+        assert!(wlines[0].starts_with("* "));
+        assert!(wlines[1..].iter().all(|l| l.starts_with("| ")));
+        assert!(wlines.iter().all(|l| l.chars().count() <= 40));
+
+        let mut split_long = String::new();
+        let long_tok = format!("{} end", "x".repeat(55));
+        push_wrapped_line(&mut split_long, "* ", "| ", &long_tok, Some(40));
+        let slines: Vec<&str> = split_long.lines().collect();
+        assert!(slines.len() == 2);
+        assert!(slines[0].starts_with("* "));
+        assert!(slines[1].starts_with("| "));
+        assert!(slines[1].ends_with(" end"));
+        assert!(slines.iter().all(|l| l.chars().count() <= 40));
     }
 }
