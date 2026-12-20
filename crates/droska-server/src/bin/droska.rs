@@ -18,7 +18,7 @@ Commands:
   goal [--root PATH] [--] <DESCRIPTION...>                               Add a Mikado goal
   run  [--root PATH] [--pi [--pi-model MODEL]] [--api-base URL --model NAME [--api-key KEY]]
                                                                          Run the headless loop until Ctrl-C
-  log  [--root PATH] [--graph] [--oneline] [-n N] [-w|--width COLS] [--only mikado|sim|transcript] [--goal ID]
+  log  [--root PATH] [--graph] [--oneline] [-n N] [-w|--width COLS] [--ids] [--only mikado|sim|transcript] [--goal ID]
                                                                          Show unified Mikado, SIM, and trajectory log
 
 Environment fallbacks for `droska run`:
@@ -30,6 +30,18 @@ enum LogKindFilter {
     Mikado,
     Sim,
     Transcript,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LogOptions {
+    root: Option<PathBuf>,
+    graph: bool,
+    oneline: bool,
+    limit: Option<usize>,
+    width: Option<usize>,
+    show_ids: bool,
+    only: LogKindFilter,
+    goal_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,15 +57,7 @@ enum DroskaCommand {
         use_pi: bool,
         pi_model: Option<String>,
     },
-    Log {
-        root: Option<PathBuf>,
-        graph: bool,
-        oneline: bool,
-        limit: Option<usize>,
-        width: Option<usize>,
-        only: LogKindFilter,
-        goal_id: Option<String>,
-    },
+    Log(LogOptions),
 }
 
 fn parse_root_flag(
@@ -164,6 +168,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<DroskaCommand, S
             let mut oneline = false;
             let mut limit = None;
             let mut width = None;
+            let mut show_ids = false;
             let mut only = LogKindFilter::All;
             let mut goal_id = None;
 
@@ -173,6 +178,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<DroskaCommand, S
                     "--root" => parse_root_flag(args.next(), &mut root)?,
                     "--graph" => graph = true,
                     "--oneline" => oneline = true,
+                    "--ids" => show_ids = true,
                     "-n" | "--limit" => {
                         let val = args
                             .next()
@@ -218,15 +224,16 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<DroskaCommand, S
                 }
             }
 
-            Ok(DroskaCommand::Log {
+            Ok(DroskaCommand::Log(LogOptions {
                 root,
                 graph,
                 oneline,
                 limit,
                 width,
+                show_ids,
                 only,
                 goal_id,
-            })
+            }))
         }
         other => Err(format!("unknown command '{other}'\n\n{USAGE}")),
     }
@@ -259,10 +266,19 @@ fn mikado_state_label(state: &MikadoLoopState) -> &'static str {
     }
 }
 
+fn id_segment(id: &str, show_ids: bool) -> String {
+    if show_ids {
+        format!(" {id}")
+    } else {
+        String::new()
+    }
+}
+
 fn collect_log_entries(
     root_path: &std::path::Path,
     only: LogKindFilter,
     goal_filter: Option<&str>,
+    show_ids: bool,
 ) -> Result<Vec<UnifiedLogEntry>, String> {
     let root_str = root_path.to_string_lossy().into_owned();
     let mut entries = Vec::new();
@@ -368,11 +384,13 @@ fn collect_log_entries(
                 continue;
             }
             let mut tags = vec![format!("{} msgs", t.messages.len())];
-            if let Some(ref gid) = t.mikado_goal_id {
-                tags.push(format!("goal={gid}"));
-            }
-            if let Some(ref sid) = t.sim_ticket_id {
-                tags.push(format!("sim={sid}"));
+            if show_ids {
+                if let Some(ref gid) = t.mikado_goal_id {
+                    tags.push(format!("goal={gid}"));
+                }
+                if let Some(ref sid) = t.sim_ticket_id {
+                    tags.push(format!("sim={sid}"));
+                }
             }
             entries.push(UnifiedLogEntry {
                 timestamp: t.started_at,
@@ -467,19 +485,33 @@ fn push_wrapped_line(
     }
 }
 
-fn format_log_entries(entries: &[UnifiedLogEntry], oneline: bool, width: Option<usize>) -> String {
+fn format_log_entries(
+    entries: &[UnifiedLogEntry],
+    oneline: bool,
+    width: Option<usize>,
+    show_ids: bool,
+) -> String {
     let mut out = String::new();
     for e in entries {
         if oneline {
             let line = format!(
-                "{} [{:<10}] {} {:<12} {}",
-                e.timestamp, e.kind, e.id, e.status, e.summary
+                "{} [{:<10}]{} {:<12} {}",
+                e.timestamp,
+                e.kind,
+                id_segment(&e.id, show_ids),
+                e.status,
+                e.summary
             );
             push_wrapped_line(&mut out, "", "  ", &line, width);
         } else {
+            let id_part = if show_ids {
+                format!(" {} ", e.id)
+            } else {
+                String::new()
+            };
             let header = format!(
-                "{:<10} {}  [{}]  {}",
-                e.kind, e.id, e.status, e.timestamp
+                "{:<10}{id_part} [{}]  {}",
+                e.kind, e.status, e.timestamp
             );
             push_wrapped_line(&mut out, "", "  ", &header, width);
             push_wrapped_line(&mut out, "    ", "    ", &e.summary, width);
@@ -503,6 +535,7 @@ struct GraphRenderCtx<'a> {
     seen_sims: &'a mut std::collections::HashSet<String>,
     seen_transcripts: &'a mut std::collections::HashSet<String>,
     width: Option<usize>,
+    show_ids: bool,
     out: &'a mut String,
 }
 
@@ -517,7 +550,11 @@ fn render_mikado_node(ctx: &mut GraphRenderCtx<'_>, node_id: &str, depth: usize)
             .unwrap_or("(no description)");
         let first_prefix = format!("{}|\\ ", "| ".repeat(depth - 1));
         let cont_prefix = "| ".repeat(depth + 1);
-        let body = format!("[node] {} ({:?}) {node_first}", node.id, node.status);
+        let body = format!(
+            "[node]{} ({:?}) {node_first}",
+            id_segment(&node.id, ctx.show_ids),
+            node.status
+        );
         push_wrapped_line(ctx.out, &first_prefix, &cont_prefix, &body, ctx.width);
     }
     let prefix = "| ".repeat(depth + 1);
@@ -530,15 +567,20 @@ fn render_mikado_node(ctx: &mut GraphRenderCtx<'_>, node_id: &str, depth: usize)
     for sid in &node.sim_tickets {
         ctx.seen_sims.insert(sid.clone());
         if let Some(t) = ctx.sim_by_id.get(sid.as_str()) {
-            let body = format!("[sim] {} ({:?}) {}", t.id, t.status, t.subject);
+            let body = format!(
+                "[sim]{} ({:?}) {}",
+                id_segment(&t.id, ctx.show_ids),
+                t.status,
+                t.subject
+            );
             push_wrapped_line(ctx.out, &sim_first, &sim_cont, &body, ctx.width);
         }
         for tr in ctx.all_transcripts {
             if tr.sim_ticket_id.as_deref() == Some(sid.as_str()) {
                 ctx.seen_transcripts.insert(tr.id.clone());
                 let body = format!(
-                    "[transcript] {} ({:?}) {:?}/{} ({} msgs)",
-                    tr.id,
+                    "[transcript]{} ({:?}) {:?}/{} ({} msgs)",
+                    id_segment(&tr.id, ctx.show_ids),
                     tr.outcome,
                     tr.role,
                     tr.phase,
@@ -555,8 +597,8 @@ fn render_mikado_node(ctx: &mut GraphRenderCtx<'_>, node_id: &str, depth: usize)
         {
             ctx.seen_transcripts.insert(tr.id.clone());
             let body = format!(
-                "[transcript] {} ({:?}) {:?}/{} ({} msgs)",
-                tr.id,
+                "[transcript]{} ({:?}) {:?}/{} ({} msgs)",
+                id_segment(&tr.id, ctx.show_ids),
                 tr.outcome,
                 tr.role,
                 tr.phase,
@@ -576,6 +618,7 @@ fn format_graph_log(
     goal_filter: Option<&str>,
     limit: Option<usize>,
     width: Option<usize>,
+    show_ids: bool,
 ) -> String {
     use std::collections::{HashMap, HashSet};
 
@@ -640,8 +683,8 @@ fn format_graph_log(
                 .find(|l| !l.is_empty())
                 .unwrap_or("(no description)");
             let root_body = format!(
-                "[mikado] {} ({}) {first}",
-                graph.goal_id,
+                "[mikado]{} ({}) {first}",
+                id_segment(&graph.goal_id, show_ids),
                 mikado_state_label(&graph.loop_state)
             );
             push_wrapped_line(&mut out, "* ", "| ", &root_body, width);
@@ -657,6 +700,7 @@ fn format_graph_log(
                 seen_sims: &mut seen_sims,
                 seen_transcripts: &mut seen_transcripts,
                 width,
+                show_ids,
                 out: &mut out,
             };
             render_mikado_node(&mut ctx, &graph.goal_id, 0);
@@ -677,7 +721,12 @@ fn format_graph_log(
                 return out;
             }
             let glyph = if t.parents.len() > 1 { "*\\ " } else { "* " };
-            let body = format!("[sim] {} ({:?}) {}", t.id, t.status, t.subject);
+            let body = format!(
+                "[sim]{} ({:?}) {}",
+                id_segment(&t.id, show_ids),
+                t.status,
+                t.subject
+            );
             push_wrapped_line(&mut out, glyph, "| ", &body, width);
             emitted += 1;
             for tr in &all_transcripts {
@@ -686,8 +735,8 @@ fn format_graph_log(
                 {
                     seen_transcripts.insert(tr.id.clone());
                     let body = format!(
-                        "[transcript] {} ({:?}) {:?}/{} ({} msgs)",
-                        tr.id,
+                        "[transcript]{} ({:?}) {:?}/{} ({} msgs)",
+                        id_segment(&tr.id, show_ids),
                         tr.outcome,
                         tr.role,
                         tr.phase,
@@ -715,8 +764,8 @@ fn format_graph_log(
                 return out;
             }
             let body = format!(
-                "[transcript] {} ({:?}) {:?}/{} ({} msgs)",
-                tr.id,
+                "[transcript]{} ({:?}) {:?}/{} ({} msgs)",
+                id_segment(&tr.id, show_ids),
                 tr.outcome,
                 tr.role,
                 tr.phase,
@@ -730,19 +779,18 @@ fn format_graph_log(
     out
 }
 
-fn run_log(
-    root: Option<PathBuf>,
-    graph: bool,
-    oneline: bool,
-    limit: Option<usize>,
-    width: Option<usize>,
-    only: LogKindFilter,
-    goal_id: Option<&str>,
-) -> Result<(), String> {
-    let root_path = resolve_root_arg(root)?;
+fn run_log(opts: &LogOptions) -> Result<(), String> {
+    let root_path = resolve_root_arg(opts.root.clone())?;
     let repo_root = sim::resolve_git_root(&root_path).map_err(|err| err.message)?;
-    if graph && !oneline {
-        let rendered = format_graph_log(&repo_root, only, goal_id, limit, width);
+    if opts.graph && !opts.oneline {
+        let rendered = format_graph_log(
+            &repo_root,
+            opts.only,
+            opts.goal_id.as_deref(),
+            opts.limit,
+            opts.width,
+            opts.show_ids,
+        );
         if rendered.is_empty() {
             println!("(no mikado goals, sim tickets, or transcripts found)");
         } else {
@@ -750,14 +798,15 @@ fn run_log(
         }
         return Ok(());
     }
-    let mut entries = collect_log_entries(&repo_root, only, goal_id)?;
-    if let Some(n) = limit {
+    let mut entries =
+        collect_log_entries(&repo_root, opts.only, opts.goal_id.as_deref(), opts.show_ids)?;
+    if let Some(n) = opts.limit {
         entries.truncate(n);
     }
     if entries.is_empty() {
         println!("(no mikado goals, sim tickets, or transcripts found)");
     } else {
-        print!("{}", format_log_entries(&entries, oneline, width));
+        print!("{}", format_log_entries(&entries, opts.oneline, opts.width, opts.show_ids));
     }
     Ok(())
 }
@@ -873,15 +922,7 @@ async fn main() {
                 }
             }
         }
-        DroskaCommand::Log {
-            root,
-            graph,
-            oneline,
-            limit,
-            width,
-            only,
-            goal_id,
-        } => run_log(root, graph, oneline, limit, width, only, goal_id.as_deref()),
+        DroskaCommand::Log(ref opts) => run_log(opts),
     };
 
     if let Err(err) = outcome {
@@ -1189,35 +1230,45 @@ mod tests {
         )
         .unwrap();
 
-        let rendered = format_graph_log(&dir, LogKindFilter::All, None, None, None);
+        let rendered = format_graph_log(&dir, LogKindFilter::All, None, None, None, false);
+        assert!(!rendered.contains(&goal.goal_id));
+        assert!(!rendered.contains(&child_a_id));
+        assert!(!rendered.contains(&grandchild_id));
+        assert!(!rendered.contains(&child_b_id));
         let lines: Vec<&str> = rendered.lines().collect();
         let pos_root = lines
             .iter()
-            .position(|l| l.starts_with("* [mikado] ") && l.contains(&goal.goal_id))
+            .position(|l| l == &"* [mikado] (experimenting) Root goal")
             .expect("missing root");
         let pos_a = lines
             .iter()
-            .position(|l| l.starts_with("|\\ [node] ") && l.contains(&child_a_id))
+            .position(|l| l == &"|\\ [node] (Pending) Child A")
             .expect("missing child A");
         let pos_gc = lines
             .iter()
-            .position(|l| l.starts_with("| |\\ [node] ") && l.contains(&grandchild_id))
+            .position(|l| l == &"| |\\ [node] (Experimenting) Grandchild A1")
             .expect("missing indented grandchild");
         let pos_sim = lines
             .iter()
-            .position(|l| l.starts_with("| | | * [sim] ") && l.contains("Try grandchild"))
+            .position(|l| l == &"| | | * [sim] (Open) Try grandchild")
             .expect("missing indented grandchild SIM");
         let pos_b = lines
             .iter()
-            .position(|l| l.starts_with("|\\ [node] ") && l.contains(&child_b_id))
+            .position(|l| l == &"|\\ [node] (Pending) Child B")
             .expect("missing child B");
         assert!(pos_root < pos_a && pos_a < pos_gc && pos_gc < pos_sim && pos_sim < pos_b);
 
-        let wrapped = format_graph_log(&dir, LogKindFilter::All, None, None, Some(40));
+        let wrapped = format_graph_log(&dir, LogKindFilter::All, None, None, Some(40), false);
         assert!(wrapped.lines().all(|l| l.chars().count() <= 40));
         assert!(wrapped.contains("|\\ [node]"));
         assert!(wrapped.contains("| |\\ [node]"));
         assert!(wrapped.contains("| | | * [sim]"));
+
+        let with_ids = format_graph_log(&dir, LogKindFilter::All, None, None, None, true);
+        assert!(with_ids.contains(&goal.goal_id));
+        assert!(with_ids.contains(&child_a_id));
+        assert!(with_ids.contains(&grandchild_id));
+        assert!(with_ids.contains(&child_b_id));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1229,27 +1280,29 @@ mod tests {
         };
         assert_eq!(
             parse_vec(&["log", "--graph", "--width", "40"]).unwrap(),
-            DroskaCommand::Log {
+            DroskaCommand::Log(LogOptions {
                 root: None,
                 graph: true,
                 oneline: false,
                 limit: None,
                 width: Some(40),
+                show_ids: false,
                 only: LogKindFilter::All,
                 goal_id: None,
-            }
+            })
         );
         assert_eq!(
-            parse_vec(&["log", "-w", "40"]).unwrap(),
-            DroskaCommand::Log {
+            parse_vec(&["log", "-w", "40", "--ids"]).unwrap(),
+            DroskaCommand::Log(LogOptions {
                 root: None,
                 graph: false,
                 oneline: false,
                 limit: None,
                 width: Some(40),
+                show_ids: true,
                 only: LogKindFilter::All,
                 goal_id: None,
-            }
+            })
         );
         assert!(parse_vec(&["log", "--width", "0"]).is_err());
         assert!(parse_vec(&["log", "--width", "abc"]).is_err());
