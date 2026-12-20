@@ -408,6 +408,18 @@ fn collect_log_entries(
     Ok(entries)
 }
 
+fn char_display_width(c: char) -> usize {
+    match c {
+        '✅' | '❌' | '↩' => 2,
+        '\u{FE0F}' => 0,
+        _ => 1,
+    }
+}
+
+fn display_width(s: &str) -> usize {
+    s.chars().map(char_display_width).sum()
+}
+
 fn push_wrapped_line(
     out: &mut String,
     first_prefix: &str,
@@ -435,9 +447,9 @@ fn push_wrapped_line(
 
     for word in words {
         let avail = max_width
-            .saturating_sub(current_prefix.chars().count())
+            .saturating_sub(display_width(current_prefix))
             .max(1);
-        let word_len = word.chars().count();
+        let word_len = display_width(word);
 
         if line_len > 0 && line_len + 1 + word_len <= avail {
             line.push(' ');
@@ -457,19 +469,24 @@ fn push_wrapped_line(
         let mut remaining = word;
         loop {
             let chunk_avail = max_width
-                .saturating_sub(current_prefix.chars().count())
+                .saturating_sub(display_width(current_prefix))
                 .max(1);
-            let rem_len = remaining.chars().count();
+            let rem_len = display_width(remaining);
             if rem_len <= chunk_avail {
                 line.push_str(remaining);
                 line_len = rem_len;
                 break;
             }
-            let split_byte = remaining
-                .char_indices()
-                .nth(chunk_avail)
-                .map(|(i, _)| i)
-                .unwrap_or(remaining.len());
+            let mut acc = 0usize;
+            let mut split_byte = remaining.len();
+            for (idx, ch) in remaining.char_indices() {
+                let w = char_display_width(ch);
+                if w > 0 && acc > 0 && acc + w > chunk_avail {
+                    split_byte = idx;
+                    break;
+                }
+                acc += w;
+            }
             out.push_str(current_prefix);
             out.push_str(&remaining[..split_byte]);
             out.push('\n');
@@ -539,6 +556,50 @@ struct GraphRenderCtx<'a> {
     out: &'a mut String,
 }
 
+fn transcript_outcome_icon(outcome: droska_protocol::TranscriptOutcome) -> &'static str {
+    match outcome {
+        droska_protocol::TranscriptOutcome::Succeeded => "✅",
+        droska_protocol::TranscriptOutcome::Failed => "❌",
+    }
+}
+
+fn format_transcript_body(
+    tr: &droska_protocol::ConversationTranscript,
+    show_ids: bool,
+) -> String {
+    format!(
+        "{}{} {:?}/{} ({} msgs)",
+        transcript_outcome_icon(tr.outcome),
+        id_segment(&tr.id, show_ids),
+        tr.role,
+        tr.phase,
+        tr.messages.len()
+    )
+}
+
+fn format_node_status(status: droska_protocol::MikadoNodeStatus) -> String {
+    match status {
+        droska_protocol::MikadoNodeStatus::Done => "✅".to_owned(),
+        other => format!("({other:?})"),
+    }
+}
+
+fn format_sim_status(status: droska_protocol::SimStatus) -> String {
+    match status {
+        droska_protocol::SimStatus::Reverted => "↩️".to_owned(),
+        other => format!("({other:?})"),
+    }
+}
+
+fn format_sim_body(t: &droska_protocol::SimTicket, show_ids: bool) -> String {
+    format!(
+        "[sim]{} {} {}",
+        id_segment(&t.id, show_ids),
+        format_sim_status(t.status),
+        t.subject
+    )
+}
+
 fn render_mikado_node(ctx: &mut GraphRenderCtx<'_>, node_id: &str, depth: usize) {
     let node = ctx.node_by_id[node_id];
     if depth > 0 {
@@ -551,41 +612,29 @@ fn render_mikado_node(ctx: &mut GraphRenderCtx<'_>, node_id: &str, depth: usize)
         let first_prefix = format!("{}|\\ ", "| ".repeat(depth - 1));
         let cont_prefix = "| ".repeat(depth + 1);
         let body = format!(
-            "[node]{} ({:?}) {node_first}",
+            "[node]{} {} {node_first}",
             id_segment(&node.id, ctx.show_ids),
-            node.status
+            format_node_status(node.status)
         );
         push_wrapped_line(ctx.out, &first_prefix, &cont_prefix, &body, ctx.width);
     }
     let prefix = "| ".repeat(depth + 1);
     let sim_first = format!("{prefix}* ");
     let sim_cont = format!("{prefix}| ");
-    let sim_tr_first = format!("{prefix}| * ");
-    let sim_tr_cont = format!("{prefix}|   ");
-    let node_tr_first = format!("{prefix}* ");
-    let node_tr_cont = format!("{prefix}  ");
+    let sim_tr_first = format!("{prefix}| ");
+    let sim_tr_cont = format!("{prefix}|    ");
+    let node_tr_first = prefix.clone();
+    let node_tr_cont = format!("{prefix}   ");
     for sid in &node.sim_tickets {
         ctx.seen_sims.insert(sid.clone());
         if let Some(t) = ctx.sim_by_id.get(sid.as_str()) {
-            let body = format!(
-                "[sim]{} ({:?}) {}",
-                id_segment(&t.id, ctx.show_ids),
-                t.status,
-                t.subject
-            );
+            let body = format_sim_body(t, ctx.show_ids);
             push_wrapped_line(ctx.out, &sim_first, &sim_cont, &body, ctx.width);
         }
         for tr in ctx.all_transcripts {
             if tr.sim_ticket_id.as_deref() == Some(sid.as_str()) {
                 ctx.seen_transcripts.insert(tr.id.clone());
-                let body = format!(
-                    "[transcript]{} ({:?}) {:?}/{} ({} msgs)",
-                    id_segment(&tr.id, ctx.show_ids),
-                    tr.outcome,
-                    tr.role,
-                    tr.phase,
-                    tr.messages.len()
-                );
+                let body = format_transcript_body(tr, ctx.show_ids);
                 push_wrapped_line(ctx.out, &sim_tr_first, &sim_tr_cont, &body, ctx.width);
             }
         }
@@ -596,14 +645,7 @@ fn render_mikado_node(ctx: &mut GraphRenderCtx<'_>, node_id: &str, depth: usize)
             && tr.mikado_node_id.as_deref() == Some(node.id.as_str())
         {
             ctx.seen_transcripts.insert(tr.id.clone());
-            let body = format!(
-                "[transcript]{} ({:?}) {:?}/{} ({} msgs)",
-                id_segment(&tr.id, ctx.show_ids),
-                tr.outcome,
-                tr.role,
-                tr.phase,
-                tr.messages.len()
-            );
+            let body = format_transcript_body(tr, ctx.show_ids);
             push_wrapped_line(ctx.out, &node_tr_first, &node_tr_cont, &body, ctx.width);
         }
     }
@@ -721,12 +763,7 @@ fn format_graph_log(
                 return out;
             }
             let glyph = if t.parents.len() > 1 { "*\\ " } else { "* " };
-            let body = format!(
-                "[sim]{} ({:?}) {}",
-                id_segment(&t.id, show_ids),
-                t.status,
-                t.subject
-            );
+            let body = format_sim_body(&t, show_ids);
             push_wrapped_line(&mut out, glyph, "| ", &body, width);
             emitted += 1;
             for tr in &all_transcripts {
@@ -734,15 +771,8 @@ fn format_graph_log(
                     && tr.sim_ticket_id.as_deref() == Some(t.id.as_str())
                 {
                     seen_transcripts.insert(tr.id.clone());
-                    let body = format!(
-                        "[transcript]{} ({:?}) {:?}/{} ({} msgs)",
-                        id_segment(&tr.id, show_ids),
-                        tr.outcome,
-                        tr.role,
-                        tr.phase,
-                        tr.messages.len()
-                    );
-                    push_wrapped_line(&mut out, "| * ", "|   ", &body, width);
+                    let body = format_transcript_body(tr, show_ids);
+                    push_wrapped_line(&mut out, "| ", "|    ", &body, width);
                 }
             }
         }
@@ -763,15 +793,8 @@ fn format_graph_log(
             {
                 return out;
             }
-            let body = format!(
-                "[transcript]{} ({:?}) {:?}/{} ({} msgs)",
-                id_segment(&tr.id, show_ids),
-                tr.outcome,
-                tr.role,
-                tr.phase,
-                tr.messages.len()
-            );
-            push_wrapped_line(&mut out, "* ", "  ", &body, width);
+            let body = format_transcript_body(tr, show_ids);
+            push_wrapped_line(&mut out, "", "   ", &body, width);
             emitted += 1;
         }
     }
@@ -1344,5 +1367,102 @@ mod tests {
         assert!(slines[1].starts_with("| "));
         assert!(slines[1].ends_with(" end"));
         assert!(slines.iter().all(|l| l.chars().count() <= 40));
+    }
+
+    #[test]
+    fn graph_status_icons_and_display_width_wrapping() {
+        let make_tr = |id: &str, role: Role, phase: &str, outcome| {
+            droska_protocol::ConversationTranscript {
+                id: id.to_owned(),
+                role,
+                phase: phase.to_owned(),
+                mikado_goal_id: None,
+                mikado_node_id: None,
+                sim_ticket_id: None,
+                model: None,
+                temperature: None,
+                max_tokens: None,
+                seed: None,
+                started_at: "2026-01-01T00:00:00Z".to_owned(),
+                finished_at: "2026-01-01T00:00:01Z".to_owned(),
+                outcome,
+                error: None,
+                messages: Vec::new(),
+            }
+        };
+
+        let ok = make_tr(
+            "tr-ok",
+            Role::Requester,
+            "plan_experiment",
+            droska_protocol::TranscriptOutcome::Succeeded,
+        );
+        let fail = make_tr(
+            "tr-fail",
+            Role::WootWizard,
+            "execute_sim_tool",
+            droska_protocol::TranscriptOutcome::Failed,
+        );
+
+        assert_eq!(
+            format_transcript_body(&ok, false),
+            "✅ Requester/plan_experiment (0 msgs)"
+        );
+        assert_eq!(
+            format_transcript_body(&fail, false),
+            "❌ WootWizard/execute_sim_tool (0 msgs)"
+        );
+        assert_eq!(
+            format_transcript_body(&ok, true),
+            "✅ tr-ok Requester/plan_experiment (0 msgs)"
+        );
+
+        let mut boundary_word = String::new();
+        let word_input = format!("{} ✅", "a".repeat(36));
+        push_wrapped_line(&mut boundary_word, "* ", "| ", &word_input, Some(40));
+        let blines: Vec<&str> = boundary_word.lines().collect();
+        assert_eq!(blines.len(), 2);
+        assert_eq!(blines[1], "| ✅");
+        assert!(blines.iter().all(|l| display_width(l) <= 40));
+
+        let mut boundary_split = String::new();
+        let split_input = format!("{}❌b", "a".repeat(37));
+        push_wrapped_line(&mut boundary_split, "* ", "| ", &split_input, Some(40));
+        let slines: Vec<&str> = boundary_split.lines().collect();
+        assert_eq!(slines.len(), 2);
+        assert_eq!(slines[1], "| ❌b");
+        assert!(slines.iter().all(|l| display_width(l) <= 40));
+
+        assert_eq!(
+            format_node_status(droska_protocol::MikadoNodeStatus::Done),
+            "✅"
+        );
+        assert_eq!(
+            format_node_status(droska_protocol::MikadoNodeStatus::Pending),
+            "(Pending)"
+        );
+        assert_eq!(
+            format_sim_status(droska_protocol::SimStatus::Reverted),
+            "↩️"
+        );
+        assert_eq!(
+            format_sim_status(droska_protocol::SimStatus::Kept),
+            "(Kept)"
+        );
+
+        assert_eq!(display_width("↩️"), 2);
+        let mut uturn_split = String::new();
+        let uturn_input = format!("{}↩️b", "a".repeat(37));
+        push_wrapped_line(&mut uturn_split, "* ", "| ", &uturn_input, Some(40));
+        let ulines: Vec<&str> = uturn_split.lines().collect();
+        assert_eq!(ulines.len(), 2);
+        assert_eq!(ulines[1], "| ↩️b");
+        assert!(ulines.iter().all(|l| display_width(l) <= 40));
+
+        let mut uturn_tight = String::new();
+        push_wrapped_line(&mut uturn_tight, "* ", "| ", "↩️x", Some(3));
+        let tlines: Vec<&str> = uturn_tight.lines().collect();
+        assert_eq!(tlines[0], "* ↩️");
+        assert_eq!(tlines[1], "| x");
     }
 }
