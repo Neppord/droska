@@ -35,6 +35,8 @@ fn is_transient_error(error: &str) -> bool {
         || lower.contains("connection reset")
         || lower.contains("connection refused")
         || lower.contains("temporarily unavailable")
+        || lower.contains("interaction ended with status failed")
+        || lower.contains("internal server error")
 }
 
 /// Result of a single polling iteration in [`SimEventLoop`].

@@ -37,6 +37,8 @@ impl Default for PiConfig {
 const PI_TURN_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_PI_STDERR_BYTES: u64 = 64 * 1024;
 const MAX_PI_FORMAT_RETRIES: usize = 2;
+const MAX_PI_TRANSIENT_RETRIES: usize = 3;
+const PI_TRANSIENT_BASE_DELAY: Duration = Duration::from_secs(2);
 const PI_PROTOCOL_FOOTER: &str = r#"IMPORTANT: Native tool calling is disabled in this mode. Whenever your instructions require calling a tool (including terminal tools), emit each call verbatim as `<tool_call>{"name": "...", "arguments": {...}}</tool_call>` in your visible response text. Do NOT leave your response text empty after thinking."#;
 
 struct KillOnDrop(Child);
@@ -90,9 +92,13 @@ impl PiBackend {
         user_prompt: &str,
         on_chunk: &mut dyn FnMut(&str),
     ) -> Result<ParsedAssistantResponse, AgentError> {
-        invoke_with_format_retries(user_prompt, MAX_PI_FORMAT_RETRIES, |prompt| {
-            self.invoke_pi_once(system_prompt, prompt, on_chunk)
-        })
+        invoke_with_retries(
+            user_prompt,
+            MAX_PI_FORMAT_RETRIES,
+            MAX_PI_TRANSIENT_RETRIES,
+            thread::sleep,
+            |prompt| self.invoke_pi_once(system_prompt, prompt, on_chunk),
+        )
     }
 
     fn invoke_pi_once(
@@ -208,20 +214,53 @@ impl PiBackend {
     }
 }
 
-fn invoke_with_format_retries(
+fn is_retryable_pi_http_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    [
+        "interaction ended with status failed",
+        "429",
+        "rate limit",
+        "rate-limit",
+        "too many requests",
+        "overloaded",
+        "500",
+        "502",
+        "503",
+        "504",
+        "internal server error",
+        "service unavailable",
+        "bad gateway",
+        "gateway timeout",
+        "temporarily unavailable",
+        "timed out",
+        "timeout",
+        "connection reset",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn invoke_with_retries(
     base_prompt: &str,
-    max_retries: usize,
+    max_format_retries: usize,
+    max_transient_retries: usize,
+    mut sleep_fn: impl FnMut(Duration),
     mut attempt_fn: impl FnMut(&str) -> Result<ParsedAssistantResponse, AgentError>,
 ) -> Result<ParsedAssistantResponse, AgentError> {
     let mut prompt = base_prompt.to_owned();
-    let total_attempts = max_retries + 1;
-    for attempt in 0..=max_retries {
+    let mut format_retries = 0usize;
+    let mut transient_retries = 0usize;
+    let total_format_attempts = max_format_retries + 1;
+    loop {
         match attempt_fn(&prompt) {
             Ok(resp) => {
-                if resp.content.is_none() && resp.tool_calls.is_empty() && attempt < max_retries {
+                if resp.content.is_none()
+                    && resp.tool_calls.is_empty()
+                    && format_retries < max_format_retries
+                {
+                    format_retries += 1;
                     eprintln!(
-                        "[pi] empty assistant text after thinking (attempt {}/{total_attempts}); retrying...",
-                        attempt + 1
+                        "[pi] empty assistant text after thinking (attempt {format_retries}/{total_format_attempts}); retrying..."
                     );
                     prompt = format!(
                         "{base_prompt}\n\nREMINDER: Your previous attempt produced empty text after thinking. Emit your visible response or `<tool_call>{{\"name\": \"...\", \"arguments\": {{...}}}}</tool_call>` block in plain text now."
@@ -230,19 +269,28 @@ fn invoke_with_format_retries(
                 }
                 return Ok(resp);
             }
-            Err(AgentError::ContractViolation(msg)) if attempt < max_retries => {
+            Err(AgentError::ContractViolation(msg)) if format_retries < max_format_retries => {
+                format_retries += 1;
                 eprintln!(
-                    "[pi] malformed <tool_call> from pi (attempt {}/{total_attempts}): {msg}; retrying...",
-                    attempt + 1
+                    "[pi] malformed <tool_call> from pi (attempt {format_retries}/{total_format_attempts}): {msg}; retrying..."
                 );
                 prompt = format!(
                     "{base_prompt}\n\nREMINDER: Your previous `<tool_call>` block could not be parsed ({msg}). Emit strictly valid JSON inside `<tool_call>{{\"name\": \"...\", \"arguments\": {{...}}}}</tool_call>`."
                 );
             }
+            Err(AgentError::Http(msg))
+                if is_retryable_pi_http_error(&msg) && transient_retries < max_transient_retries =>
+            {
+                let delay = PI_TRANSIENT_BASE_DELAY.saturating_mul(1u32 << transient_retries);
+                transient_retries += 1;
+                eprintln!(
+                    "[pi] transient error (attempt {transient_retries}/{max_transient_retries}): {msg}; retrying in {delay:?}..."
+                );
+                sleep_fn(delay);
+            }
             Err(err) => return Err(err),
         }
     }
-    unreachable!("retry loop always returns on final attempt")
 }
 
 fn extract_stream_delta(line: &str) -> Option<String> {
@@ -508,10 +556,10 @@ mod tests {
     }
 
     #[test]
-    fn invoke_with_format_retries_recovers_from_empty_and_malformed_but_not_http() {
+    fn invoke_with_retries_handles_format_and_transient_http_errors() {
         let mut empty_attempts = 0usize;
         let mut seen_prompts = Vec::new();
-        let resp = invoke_with_format_retries("base prompt", 2, |prompt| {
+        let resp = invoke_with_retries("base prompt", 2, 3, |_| {}, |prompt| {
             seen_prompts.push(prompt.to_owned());
             empty_attempts += 1;
             if empty_attempts == 1 {
@@ -535,7 +583,7 @@ mod tests {
         assert_eq!(resp.content.as_deref(), Some("done"));
 
         let mut malformed_attempts = 0usize;
-        let resp2 = invoke_with_format_retries("base", 2, |prompt| {
+        let resp2 = invoke_with_retries("base", 2, 3, |_| {}, |prompt| {
             malformed_attempts += 1;
             if malformed_attempts == 1 {
                 Err(AgentError::ContractViolation("bad json".to_owned()))
@@ -552,12 +600,47 @@ mod tests {
         assert_eq!(malformed_attempts, 2);
         assert_eq!(resp2.content.as_deref(), Some("fixed"));
 
-        let mut http_attempts = 0usize;
-        let err = invoke_with_format_retries("base", 2, |_| {
-            http_attempts += 1;
-            Err(AgentError::Http("connection reset".to_owned()))
-        });
-        assert_eq!(http_attempts, 1);
+        let mut transient_attempts = 0usize;
+        let mut delays = Vec::new();
+        let resp3 = invoke_with_retries(
+            "base",
+            2,
+            3,
+            |d| delays.push(d),
+            |_| {
+                transient_attempts += 1;
+                if transient_attempts <= 2 {
+                    Err(AgentError::Http(
+                        "pi error: Interaction ended with status failed".to_owned(),
+                    ))
+                } else {
+                    Ok(ParsedAssistantResponse {
+                        reasoning_content: None,
+                        content: Some("recovered".to_owned()),
+                        tool_calls: Vec::new(),
+                    })
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(transient_attempts, 3);
+        assert_eq!(delays, vec![Duration::from_secs(2), Duration::from_secs(4)]);
+        assert_eq!(resp3.content.as_deref(), Some("recovered"));
+
+        let mut non_retryable_attempts = 0usize;
+        let mut non_retryable_delays = Vec::new();
+        let err = invoke_with_retries(
+            "base",
+            2,
+            3,
+            |d| non_retryable_delays.push(d),
+            |_| {
+                non_retryable_attempts += 1;
+                Err(AgentError::Http("pi error: invalid api key".to_owned()))
+            },
+        );
+        assert_eq!(non_retryable_attempts, 1);
+        assert!(non_retryable_delays.is_empty());
         assert!(matches!(err, Err(AgentError::Http(_))));
     }
 
