@@ -586,6 +586,7 @@ fn format_node_status(status: droska_protocol::MikadoNodeStatus) -> String {
 
 fn format_sim_status(status: droska_protocol::SimStatus) -> String {
     match status {
+        droska_protocol::SimStatus::Kept => "✅".to_owned(),
         droska_protocol::SimStatus::Reverted => "↩️".to_owned(),
         other => format!("({other:?})"),
     }
@@ -1447,7 +1448,11 @@ mod tests {
         );
         assert_eq!(
             format_sim_status(droska_protocol::SimStatus::Kept),
-            "(Kept)"
+            "✅"
+        );
+        assert_eq!(
+            format_sim_status(droska_protocol::SimStatus::Open),
+            "(Open)"
         );
 
         assert_eq!(display_width("↩️"), 2);
