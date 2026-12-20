@@ -399,6 +399,76 @@ fn format_log_entries(entries: &[UnifiedLogEntry], oneline: bool) -> String {
     out
 }
 
+struct GraphRenderCtx<'a> {
+    goal_id: &'a str,
+    node_by_id: &'a std::collections::HashMap<&'a str, &'a droska_protocol::MikadoNode>,
+    sim_by_id: &'a std::collections::HashMap<&'a str, &'a droska_protocol::SimTicket>,
+    all_transcripts: &'a [droska_protocol::ConversationTranscript],
+    seen_sims: &'a mut std::collections::HashSet<String>,
+    seen_transcripts: &'a mut std::collections::HashSet<String>,
+    out: &'a mut String,
+}
+
+fn render_mikado_node(ctx: &mut GraphRenderCtx<'_>, node_id: &str, depth: usize) {
+    let node = ctx.node_by_id[node_id];
+    if depth > 0 {
+        let node_first = node
+            .description
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("(no description)");
+        ctx.out.push_str(&format!(
+            "{}|\\ [node] {} ({:?}) {node_first}\n",
+            "| ".repeat(depth - 1),
+            node.id,
+            node.status
+        ));
+    }
+    let prefix = "| ".repeat(depth + 1);
+    for sid in &node.sim_tickets {
+        ctx.seen_sims.insert(sid.clone());
+        if let Some(t) = ctx.sim_by_id.get(sid.as_str()) {
+            ctx.out.push_str(&format!(
+                "{prefix}* [sim] {} ({:?}) {}\n",
+                t.id, t.status, t.subject
+            ));
+        }
+        for tr in ctx.all_transcripts {
+            if tr.sim_ticket_id.as_deref() == Some(sid.as_str()) {
+                ctx.seen_transcripts.insert(tr.id.clone());
+                ctx.out.push_str(&format!(
+                    "{prefix}| * [transcript] {} ({:?}) {:?}/{} ({} msgs)\n",
+                    tr.id,
+                    tr.outcome,
+                    tr.role,
+                    tr.phase,
+                    tr.messages.len()
+                ));
+            }
+        }
+    }
+    for tr in ctx.all_transcripts {
+        if !ctx.seen_transcripts.contains(&tr.id)
+            && tr.mikado_goal_id.as_deref() == Some(ctx.goal_id)
+            && tr.mikado_node_id.as_deref() == Some(node.id.as_str())
+        {
+            ctx.seen_transcripts.insert(tr.id.clone());
+            ctx.out.push_str(&format!(
+                "{prefix}* [transcript] {} ({:?}) {:?}/{} ({} msgs)\n",
+                tr.id,
+                tr.outcome,
+                tr.role,
+                tr.phase,
+                tr.messages.len()
+            ));
+        }
+    }
+    for child_id in &node.children {
+        render_mikado_node(ctx, child_id, depth + 1);
+    }
+}
+
 fn format_graph_log(
     root_path: &std::path::Path,
     only: LogKindFilter,
@@ -474,60 +544,18 @@ fn format_graph_log(
             ));
             emitted += 1;
 
-            for node in &graph.nodes {
-                let is_root = node.id == graph.goal_id;
-                let node_first = node
-                    .description
-                    .lines()
-                    .map(str::trim)
-                    .find(|l| !l.is_empty())
-                    .unwrap_or("(no description)");
-                if !is_root {
-                    out.push_str(&format!(
-                        "|\\ [node] {} ({:?}) {node_first}\n",
-                        node.id, node.status
-                    ));
-                }
-                let prefix = if is_root { "| " } else { "| | " };
-                for sid in &node.sim_tickets {
-                    seen_sims.insert(sid.clone());
-                    if let Some(t) = sim_by_id.get(sid.as_str()) {
-                        out.push_str(&format!(
-                            "{prefix}* [sim] {} ({:?}) {}\n",
-                            t.id, t.status, t.subject
-                        ));
-                    }
-                    for tr in &all_transcripts {
-                        if tr.sim_ticket_id.as_deref() == Some(sid.as_str()) {
-                            seen_transcripts.insert(tr.id.clone());
-                            out.push_str(&format!(
-                                "{prefix}| * [transcript] {} ({:?}) {:?}/{} ({} msgs)\n",
-                                tr.id,
-                                tr.outcome,
-                                tr.role,
-                                tr.phase,
-                                tr.messages.len()
-                            ));
-                        }
-                    }
-                }
-                for tr in &all_transcripts {
-                    if !seen_transcripts.contains(&tr.id)
-                        && tr.mikado_goal_id.as_deref() == Some(graph.goal_id.as_str())
-                        && tr.mikado_node_id.as_deref() == Some(node.id.as_str())
-                    {
-                        seen_transcripts.insert(tr.id.clone());
-                        out.push_str(&format!(
-                            "{prefix}* [transcript] {} ({:?}) {:?}/{} ({} msgs)\n",
-                            tr.id,
-                            tr.outcome,
-                            tr.role,
-                            tr.phase,
-                            tr.messages.len()
-                        ));
-                    }
-                }
-            }
+            let node_by_id: HashMap<&str, &droska_protocol::MikadoNode> =
+                graph.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+            let mut ctx = GraphRenderCtx {
+                goal_id: &graph.goal_id,
+                node_by_id: &node_by_id,
+                sim_by_id: &sim_by_id,
+                all_transcripts: &all_transcripts,
+                seen_sims: &mut seen_sims,
+                seen_transcripts: &mut seen_transcripts,
+                out: &mut out,
+            };
+            render_mikado_node(&mut ctx, &graph.goal_id, 0);
             out.push_str("|\n");
         }
     }
@@ -954,6 +982,130 @@ mod tests {
         assert!(markdown.contains("## Description\n\nAdd AGENTS.md to repo root\n"));
         assert!(!markdown.contains("Acceptance Criteria"));
         assert_eq!(sim::worktree_status(&dir).unwrap(), "");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn graph_log_renders_nested_mikado_prerequisites_recursively() {
+        use droska_protocol::{
+            MikadoAddPrerequisitesArgs, MikadoPrerequisiteSpec, MikadoStartExperimentArgs,
+        };
+
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("droska-cli-graph-{}-{id}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for git_args in [
+            vec!["init", "-q"],
+            vec!["config", "user.name", "Droska Graph Test"],
+            vec!["config", "user.email", "graph@droska.local"],
+            vec!["commit", "-q", "--allow-empty", "-m", "init"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(&dir)
+                    .args(git_args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+
+        let root = dir.to_string_lossy().into_owned();
+        let goal = run_goal(Some(dir.clone()), "Root goal".to_owned()).unwrap();
+        let after_children = match mikado::dispatch(
+            Role::Requester,
+            &MikadoAction::AddPrerequisites(MikadoAddPrerequisitesArgs {
+                root: root.clone(),
+                goal_id: goal.goal_id.clone(),
+                parent_node_id: goal.goal_id.clone(),
+                prerequisites: vec![
+                    MikadoPrerequisiteSpec {
+                        description: "Child A".to_owned(),
+                    },
+                    MikadoPrerequisiteSpec {
+                        description: "Child B".to_owned(),
+                    },
+                ],
+            }),
+        )
+        .unwrap()
+        {
+            MikadoOutput::AddPrerequisites(g) => g,
+            other => panic!("expected AddPrerequisites, got {other:?}"),
+        };
+        let root_node = after_children
+            .nodes
+            .iter()
+            .find(|n| n.id == goal.goal_id)
+            .unwrap();
+        let child_a_id = root_node.children[0].clone();
+        let child_b_id = root_node.children[1].clone();
+
+        let after_grandchild = match mikado::dispatch(
+            Role::Requester,
+            &MikadoAction::AddPrerequisites(MikadoAddPrerequisitesArgs {
+                root: root.clone(),
+                goal_id: goal.goal_id.clone(),
+                parent_node_id: child_a_id.clone(),
+                prerequisites: vec![MikadoPrerequisiteSpec {
+                    description: "Grandchild A1".to_owned(),
+                }],
+            }),
+        )
+        .unwrap()
+        {
+            MikadoOutput::AddPrerequisites(g) => g,
+            other => panic!("expected AddPrerequisites, got {other:?}"),
+        };
+        let grandchild_id = after_grandchild
+            .nodes
+            .iter()
+            .find(|n| n.id == child_a_id)
+            .unwrap()
+            .children[0]
+            .clone();
+
+        mikado::dispatch(
+            Role::Requester,
+            &MikadoAction::StartExperiment(MikadoStartExperimentArgs {
+                root,
+                goal_id: goal.goal_id.clone(),
+                node_id: grandchild_id.clone(),
+                subject: "Try grandchild".to_owned(),
+                rationale: "Graph nesting test.".to_owned(),
+                tool_call: None,
+                predicted_outcome: "Nested cleanly.".to_owned(),
+                model: None,
+            }),
+        )
+        .unwrap();
+
+        let rendered = format_graph_log(&dir, LogKindFilter::All, None, None);
+        let lines: Vec<&str> = rendered.lines().collect();
+        let pos_root = lines
+            .iter()
+            .position(|l| l.starts_with("* [mikado] ") && l.contains(&goal.goal_id))
+            .expect("missing root");
+        let pos_a = lines
+            .iter()
+            .position(|l| l.starts_with("|\\ [node] ") && l.contains(&child_a_id))
+            .expect("missing child A");
+        let pos_gc = lines
+            .iter()
+            .position(|l| l.starts_with("| |\\ [node] ") && l.contains(&grandchild_id))
+            .expect("missing indented grandchild");
+        let pos_sim = lines
+            .iter()
+            .position(|l| l.starts_with("| | | * [sim] ") && l.contains("Try grandchild"))
+            .expect("missing indented grandchild SIM");
+        let pos_b = lines
+            .iter()
+            .position(|l| l.starts_with("|\\ [node] ") && l.contains(&child_b_id))
+            .expect("missing child B");
+        assert!(pos_root < pos_a && pos_a < pos_gc && pos_gc < pos_sim && pos_sim < pos_b);
 
         let _ = fs::remove_dir_all(&dir);
     }
