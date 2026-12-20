@@ -21,6 +21,8 @@ fn is_transient_error(error: &str) -> bool {
     let lower = error.to_ascii_lowercase();
     lower.contains("429")
         || lower.contains("rate limit")
+        || lower.contains("rate-limit")
+        || lower.contains("overloaded")
         || lower.contains("too many requests")
         || lower.contains("502")
         || lower.contains("503")

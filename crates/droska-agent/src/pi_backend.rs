@@ -36,6 +36,8 @@ impl Default for PiConfig {
 
 const PI_TURN_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_PI_STDERR_BYTES: u64 = 64 * 1024;
+const MAX_PI_FORMAT_RETRIES: usize = 2;
+const PI_PROTOCOL_FOOTER: &str = r#"IMPORTANT: Native tool calling is disabled in this mode. Whenever your instructions require calling a tool (including terminal tools), emit each call verbatim as `<tool_call>{"name": "...", "arguments": {...}}</tool_call>` in your visible response text. Do NOT leave your response text empty after thinking."#;
 
 struct KillOnDrop(Child);
 
@@ -88,6 +90,17 @@ impl PiBackend {
         user_prompt: &str,
         on_chunk: &mut dyn FnMut(&str),
     ) -> Result<ParsedAssistantResponse, AgentError> {
+        invoke_with_format_retries(user_prompt, MAX_PI_FORMAT_RETRIES, |prompt| {
+            self.invoke_pi_once(system_prompt, prompt, on_chunk)
+        })
+    }
+
+    fn invoke_pi_once(
+        &self,
+        system_prompt: &str,
+        user_prompt: &str,
+        on_chunk: &mut dyn FnMut(&str),
+    ) -> Result<ParsedAssistantResponse, AgentError> {
         let mut cmd = Command::new(&self.cfg.pi_bin);
         cmd.args([
             "--mode",
@@ -96,6 +109,10 @@ impl PiBackend {
             "--no-session",
             "--no-tools",
             "--no-mcp",
+            "--no-extensions",
+            "--no-skills",
+            "--no-prompt-templates",
+            "--no-context-files",
             "--system-prompt",
             system_prompt,
         ]);
@@ -105,9 +122,7 @@ impl PiBackend {
         if let Some(ref model) = self.cfg.model {
             cmd.args(["--model", model]);
         }
-        let full_prompt = format!(
-            "{user_prompt}\n\nIMPORTANT: Native tool calling is disabled in this mode. Whenever you call a tool, wrap each call in `<tool_call>{{\"name\": \"...\", \"arguments\": {{...}}}}</tool_call>`. When you are finished and no more tools are needed, respond with a concise plain-text summary (no `<tool_call>` blocks). Never return empty text."
-        );
+        let full_prompt = format!("{user_prompt}\n\n{PI_PROTOCOL_FOOTER}");
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -191,6 +206,43 @@ impl PiBackend {
 
         parse_pi_json_events_checked(&lines)
     }
+}
+
+fn invoke_with_format_retries(
+    base_prompt: &str,
+    max_retries: usize,
+    mut attempt_fn: impl FnMut(&str) -> Result<ParsedAssistantResponse, AgentError>,
+) -> Result<ParsedAssistantResponse, AgentError> {
+    let mut prompt = base_prompt.to_owned();
+    let total_attempts = max_retries + 1;
+    for attempt in 0..=max_retries {
+        match attempt_fn(&prompt) {
+            Ok(resp) => {
+                if resp.content.is_none() && resp.tool_calls.is_empty() && attempt < max_retries {
+                    eprintln!(
+                        "[pi] empty assistant text after thinking (attempt {}/{total_attempts}); retrying...",
+                        attempt + 1
+                    );
+                    prompt = format!(
+                        "{base_prompt}\n\nREMINDER: Your previous attempt produced empty text after thinking. Emit your visible response or `<tool_call>{{\"name\": \"...\", \"arguments\": {{...}}}}</tool_call>` block in plain text now."
+                    );
+                    continue;
+                }
+                return Ok(resp);
+            }
+            Err(AgentError::ContractViolation(msg)) if attempt < max_retries => {
+                eprintln!(
+                    "[pi] malformed <tool_call> from pi (attempt {}/{total_attempts}): {msg}; retrying...",
+                    attempt + 1
+                );
+                prompt = format!(
+                    "{base_prompt}\n\nREMINDER: Your previous `<tool_call>` block could not be parsed ({msg}). Emit strictly valid JSON inside `<tool_call>{{\"name\": \"...\", \"arguments\": {{...}}}}</tool_call>`."
+                );
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!("retry loop always returns on final attempt")
 }
 
 fn extract_stream_delta(line: &str) -> Option<String> {
@@ -278,6 +330,15 @@ fn parse_pi_json_events_checked(lines: &[String]) -> Result<ParsedAssistantRespo
             continue;
         };
         match val.get("type").and_then(Value::as_str) {
+            Some("error") => {
+                let err_msg = val
+                    .get("errorMessage")
+                    .or_else(|| val.get("message"))
+                    .or_else(|| val.get("error"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown pi error");
+                return Err(AgentError::Http(format!("pi error: {err_msg}")));
+            }
             Some("message_update") => {
                 if let Some(ev) = val.get("assistantMessageEvent") {
                     let ev_type = ev.get("type").and_then(Value::as_str).unwrap_or("");
@@ -293,30 +354,34 @@ fn parse_pi_json_events_checked(lines: &[String]) -> Result<ParsedAssistantRespo
                 }
             }
             Some("message_end") => {
-                let is_assistant = val
-                    .get("message")
-                    .and_then(|m| m.get("role"))
-                    .and_then(Value::as_str)
-                    == Some("assistant");
-                if is_assistant
-                    && let Some(content) = val
-                        .get("message")
-                        .and_then(|m| m.get("content"))
-                        .and_then(Value::as_array)
-                {
-                    for part in content {
-                        match part.get("type").and_then(Value::as_str) {
-                            Some("text") if !saw_text_delta => {
-                                if let Some(t) = part.get("text").and_then(Value::as_str) {
-                                    text_acc.push_str(t);
+                let msg = val.get("message");
+                let is_assistant =
+                    msg.and_then(|m| m.get("role")).and_then(Value::as_str) == Some("assistant");
+                if is_assistant && let Some(m) = msg {
+                    if let Some(stop_reason @ ("error" | "aborted")) =
+                        m.get("stopReason").and_then(Value::as_str)
+                    {
+                        let err_msg = m
+                            .get("errorMessage")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown pi error");
+                        return Err(AgentError::Http(format!("pi {stop_reason}: {err_msg}")));
+                    }
+                    if let Some(content) = m.get("content").and_then(Value::as_array) {
+                        for part in content {
+                            match part.get("type").and_then(Value::as_str) {
+                                Some("text") if !saw_text_delta => {
+                                    if let Some(t) = part.get("text").and_then(Value::as_str) {
+                                        text_acc.push_str(t);
+                                    }
                                 }
-                            }
-                            Some("thinking") if !saw_thinking_delta => {
-                                if let Some(t) = part.get("thinking").and_then(Value::as_str) {
-                                    reasoning_acc.push_str(t);
+                                Some("thinking") if !saw_thinking_delta => {
+                                    if let Some(t) = part.get("thinking").and_then(Value::as_str) {
+                                        reasoning_acc.push_str(t);
+                                    }
                                 }
+                                _ => {}
                             }
-                            _ => {}
                         }
                     }
                 }
@@ -406,6 +471,80 @@ mod tests {
             r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"<tool_call>{bad json}</tool_call>"}]}}"#.to_owned(),
         ];
         assert!(parse_pi_json_events_checked(&malformed).is_err());
+    }
+
+    #[test]
+    fn parse_pi_json_events_checked_reports_error_stop_reason_as_http() {
+        let lines = vec![
+            r#"{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"429 overloaded","content":[]}}"#.to_owned(),
+        ];
+        match parse_pi_json_events_checked(&lines) {
+            Err(AgentError::Http(msg)) => {
+                assert!(msg.contains("pi error"));
+                assert!(msg.contains("429 overloaded"));
+            }
+            other => panic!("expected AgentError::Http, got {other:?}"),
+        }
+
+        let top_level_err = vec![r#"{"type":"error","message":"upstream reset"}"#.to_owned()];
+        match parse_pi_json_events_checked(&top_level_err) {
+            Err(AgentError::Http(msg)) => assert!(msg.contains("upstream reset")),
+            other => panic!("expected AgentError::Http, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn invoke_with_format_retries_recovers_from_empty_and_malformed_but_not_http() {
+        let mut empty_attempts = 0usize;
+        let mut seen_prompts = Vec::new();
+        let resp = invoke_with_format_retries("base prompt", 2, |prompt| {
+            seen_prompts.push(prompt.to_owned());
+            empty_attempts += 1;
+            if empty_attempts == 1 {
+                Ok(ParsedAssistantResponse {
+                    reasoning_content: Some("thinking only".to_owned()),
+                    content: None,
+                    tool_calls: Vec::new(),
+                })
+            } else {
+                Ok(ParsedAssistantResponse {
+                    reasoning_content: None,
+                    content: Some("done".to_owned()),
+                    tool_calls: Vec::new(),
+                })
+            }
+        })
+        .unwrap();
+        assert_eq!(empty_attempts, 2);
+        assert_eq!(seen_prompts[0], "base prompt");
+        assert!(seen_prompts[1].contains("empty text after thinking"));
+        assert_eq!(resp.content.as_deref(), Some("done"));
+
+        let mut malformed_attempts = 0usize;
+        let resp2 = invoke_with_format_retries("base", 2, |prompt| {
+            malformed_attempts += 1;
+            if malformed_attempts == 1 {
+                Err(AgentError::ContractViolation("bad json".to_owned()))
+            } else {
+                assert!(prompt.contains("bad json"));
+                Ok(ParsedAssistantResponse {
+                    reasoning_content: None,
+                    content: Some("fixed".to_owned()),
+                    tool_calls: Vec::new(),
+                })
+            }
+        })
+        .unwrap();
+        assert_eq!(malformed_attempts, 2);
+        assert_eq!(resp2.content.as_deref(), Some("fixed"));
+
+        let mut http_attempts = 0usize;
+        let err = invoke_with_format_retries("base", 2, |_| {
+            http_attempts += 1;
+            Err(AgentError::Http("connection reset".to_owned()))
+        });
+        assert_eq!(http_attempts, 1);
+        assert!(matches!(err, Err(AgentError::Http(_))));
     }
 
     #[test]
