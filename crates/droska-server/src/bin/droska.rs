@@ -410,7 +410,7 @@ fn collect_log_entries(
 
 fn char_display_width(c: char) -> usize {
     match c {
-        '✅' | '❌' | '↩' => 2,
+        '✅' | '❌' | '↩' | '📝' => 2,
         '\u{FE0F}' => 0,
         _ => 1,
     }
@@ -593,6 +593,7 @@ fn format_node_status(status: droska_protocol::MikadoNodeStatus) -> String {
 
 fn format_sim_status(status: droska_protocol::SimStatus) -> String {
     match status {
+        droska_protocol::SimStatus::Open => "📝".to_owned(),
         droska_protocol::SimStatus::Kept => "✅".to_owned(),
         droska_protocol::SimStatus::Reverted => "↩️".to_owned(),
         other => format!("({other:?})"),
@@ -1281,7 +1282,7 @@ mod tests {
             .expect("missing indented grandchild");
         let pos_sim = lines
             .iter()
-            .position(|l| l == &"| | | * [sim] (Open) Try grandchild")
+            .position(|l| l == &"| | | * [sim] 📝 Try grandchild")
             .expect("missing indented grandchild SIM");
         let pos_b = lines
             .iter()
@@ -1290,7 +1291,7 @@ mod tests {
         assert!(pos_root < pos_a && pos_a < pos_gc && pos_gc < pos_sim && pos_sim < pos_b);
 
         let wrapped = format_graph_log(&dir, LogKindFilter::All, None, None, Some(40), false);
-        assert!(wrapped.lines().all(|l| l.chars().count() <= 40));
+        assert!(wrapped.lines().all(|l| display_width(l) <= 40));
         assert!(wrapped.contains("|\\ [node]"));
         assert!(wrapped.contains("| |\\ [node]"));
         assert!(wrapped.contains("| | | * [sim]"));
@@ -1466,8 +1467,13 @@ mod tests {
         );
         assert_eq!(
             format_sim_status(droska_protocol::SimStatus::Open),
-            "(Open)"
+            "📝"
         );
+        assert_eq!(
+            format_sim_status(droska_protocol::SimStatus::AwaitingVerification),
+            "(AwaitingVerification)"
+        );
+        assert_eq!(display_width("📝"), 2);
 
         assert_eq!(display_width("↩️"), 2);
         let mut uturn_split = String::new();
