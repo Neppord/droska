@@ -36,6 +36,8 @@ struct MikadoFrontmatter {
     goal_id: String,
     #[serde(default)]
     parent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    order: Option<u32>,
     status: MikadoNodeStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     active_sim_ticket: Option<String>,
@@ -293,6 +295,7 @@ fn create_goal(args: &MikadoCreateGoalArgs) -> Result<MikadoGoalGraph, ToolError
             id: goal_id.clone(),
             goal_id: goal_id.clone(),
             parent_id: None,
+            order: None,
             status: MikadoNodeStatus::Active,
             active_sim_ticket: None,
             last_reverted_sim_ticket: None,
@@ -529,6 +532,7 @@ fn add_prerequisites(args: &MikadoAddPrerequisitesArgs) -> Result<MikadoGoalGrap
                 id: child_id,
                 goal_id: goal_id.clone(),
                 parent_id: Some(parent_node_id.clone()),
+                order: Some(idx as u32),
                 status: if idx == 0 {
                     MikadoNodeStatus::Active
                 } else {
@@ -813,12 +817,20 @@ fn build_children_map(nodes: &[&StoredNode]) -> HashMap<String, Vec<String>> {
     }
     for children in children_map.values_mut() {
         children.sort_by(|a, b| {
-            let ca = node_by_id
-                .get(a.as_str())
-                .map(|n| (n.frontmatter.created_at.as_str(), n.frontmatter.id.as_str()));
-            let cb = node_by_id
-                .get(b.as_str())
-                .map(|n| (n.frontmatter.created_at.as_str(), n.frontmatter.id.as_str()));
+            let ca = node_by_id.get(a.as_str()).map(|n| {
+                (
+                    n.frontmatter.created_at.as_str(),
+                    n.frontmatter.order.unwrap_or(u32::MAX),
+                    n.frontmatter.id.as_str(),
+                )
+            });
+            let cb = node_by_id.get(b.as_str()).map(|n| {
+                (
+                    n.frontmatter.created_at.as_str(),
+                    n.frontmatter.order.unwrap_or(u32::MAX),
+                    n.frontmatter.id.as_str(),
+                )
+            });
             ca.cmp(&cb)
         });
     }
@@ -846,8 +858,16 @@ fn build_goal_graph_from_refs(
     }
 
     goal_refs.sort_by(|a, b| {
-        (a.frontmatter.created_at.as_str(), a.frontmatter.id.as_str())
-            .cmp(&(b.frontmatter.created_at.as_str(), b.frontmatter.id.as_str()))
+        (
+            a.frontmatter.created_at.as_str(),
+            a.frontmatter.order.unwrap_or(u32::MAX),
+            a.frontmatter.id.as_str(),
+        )
+            .cmp(&(
+                b.frontmatter.created_at.as_str(),
+                b.frontmatter.order.unwrap_or(u32::MAX),
+                b.frontmatter.id.as_str(),
+            ))
     });
 
     // Validate that every parent_id references a node within the same goal and there are no cycles.
@@ -1798,6 +1818,7 @@ mod tests {
                     id: "a".to_owned(),
                     goal_id: "a".to_owned(),
                     parent_id: Some("b".to_owned()),
+                    order: None,
                     status: MikadoNodeStatus::Active,
                     active_sim_ticket: None,
                     last_reverted_sim_ticket: None,
@@ -1814,6 +1835,7 @@ mod tests {
                     id: "b".to_owned(),
                     goal_id: "a".to_owned(),
                     parent_id: Some("a".to_owned()),
+                    order: None,
                     status: MikadoNodeStatus::Pending,
                     active_sim_ticket: None,
                     last_reverted_sim_ticket: None,
@@ -1827,5 +1849,134 @@ mod tests {
         ];
         let err = build_goal_graph(&nodes, "a").unwrap_err();
         assert_eq!(err.code, ToolErrorCode::InvalidData);
+    }
+
+    #[test]
+    fn prerequisite_insertion_order_is_preserved_across_children_and_advancement() {
+        let repo = TempRepo::new("prereq-order");
+        let goal = match dispatch(
+            Role::Human,
+            &MikadoAction::CreateGoal(MikadoCreateGoalArgs {
+                root: repo.root(),
+                description: "Root goal".to_owned(),
+            }),
+        )
+        .unwrap()
+        {
+            MikadoOutput::CreateGoal(g) => g,
+            other => panic!("expected CreateGoal, got {other:?}"),
+        };
+        let goal_id = goal.goal_id;
+
+        let expected: Vec<String> = (0..6).map(|i| format!("step {i}")).collect();
+        let after_add = match dispatch(
+            Role::Requester,
+            &MikadoAction::AddPrerequisites(MikadoAddPrerequisitesArgs {
+                root: repo.root(),
+                goal_id: goal_id.clone(),
+                parent_node_id: goal_id.clone(),
+                prerequisites: expected
+                    .iter()
+                    .map(|desc| MikadoPrerequisiteSpec {
+                        description: desc.clone(),
+                    })
+                    .collect(),
+            }),
+        )
+        .unwrap()
+        {
+            MikadoOutput::AddPrerequisites(g) => g,
+            other => panic!("expected AddPrerequisites, got {other:?}"),
+        };
+
+        let root_node = after_add.nodes.iter().find(|n| n.id == goal_id).unwrap();
+        let actual_descs: Vec<String> = root_node
+            .children
+            .iter()
+            .map(|cid| {
+                after_add
+                    .nodes
+                    .iter()
+                    .find(|n| &n.id == cid)
+                    .unwrap()
+                    .description
+                    .clone()
+            })
+            .collect();
+        assert_eq!(actual_descs, expected);
+
+        let mut graph = after_add;
+        for (idx, exp_desc) in expected.iter().enumerate() {
+            let active_id = match &graph.loop_state {
+                MikadoLoopState::Planning { node_id, .. } => node_id.clone(),
+                other => panic!("expected Planning at step {idx}, got {other:?}"),
+            };
+            let active_desc = graph
+                .nodes
+                .iter()
+                .find(|n| n.id == active_id)
+                .unwrap()
+                .description
+                .clone();
+            assert_eq!(&active_desc, exp_desc);
+
+            let exp = match dispatch(
+                Role::Requester,
+                &MikadoAction::StartExperiment(MikadoStartExperimentArgs {
+                    root: repo.root(),
+                    goal_id: goal_id.clone(),
+                    node_id: active_id.clone(),
+                    subject: format!("Do {exp_desc}"),
+                    rationale: "Order test.".to_owned(),
+                    tool_call: None,
+                    predicted_outcome: "Step done.".to_owned(),
+                    model: None,
+                }),
+            )
+            .unwrap()
+            {
+                MikadoOutput::StartExperiment(out) => out,
+                other => panic!("expected StartExperiment, got {other:?}"),
+            };
+            sim::dispatch(
+                Role::WootWizard,
+                &SimAction::MarkExecuted(SimMarkExecutedArgs {
+                    root: repo.root(),
+                    id: exp.ticket.id.clone(),
+                    execution_summary: "ok".to_owned(),
+                }),
+            )
+            .unwrap();
+            sim::dispatch(
+                Role::Verifier,
+                &SimAction::Keep(SimKeepArgs {
+                    root: repo.root(),
+                    id: exp.ticket.id.clone(),
+                    observed_outcome: "ok".to_owned(),
+                }),
+            )
+            .unwrap();
+            let synced = sync_active_experiment(&repo.path).unwrap().unwrap();
+            graph = match dispatch(
+                Role::Human,
+                &MikadoAction::Get(MikadoGetArgs {
+                    root: repo.root(),
+                    goal_id: goal_id.clone(),
+                }),
+            )
+            .unwrap()
+            {
+                MikadoOutput::Get(g) => g,
+                other => panic!("expected Get, got {other:?}"),
+            };
+            assert_eq!(synced.node_id, active_id);
+        }
+        assert_eq!(
+            graph.loop_state,
+            MikadoLoopState::Planning {
+                goal_id: goal_id.clone(),
+                node_id: goal_id,
+            }
+        );
     }
 }
