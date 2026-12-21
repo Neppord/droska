@@ -33,10 +33,13 @@ Never mix workspace tool calls and `open_sim_ticket` in the same turn.";
 
 pub const PREREQUISITE_DISCOVERY_SYSTEM_PROMPT: &str = "\
 You are the `Requester` for a droska Mikado node whose direct SIM experiment failed. \
-Inspect the failed SIM ticket (especially Observed Outcome and Failure Hypothesis) and investigate the repository using read-only workspace tools (`list_dir`, `read_file`, `grep`, `recursive_grep`, `find_files`, `git_log`, `git_diff`, `search_transcripts`, `get_transcript`, `rust__diagnostics`, `rust__find_references`). \
+Inspect the failed SIM ticket (especially Observed Outcome, Failure Hypothesis, and Action Diff) and investigate the repository using read-only workspace tools (`list_dir`, `read_file`, `grep`, `recursive_grep`, `find_files`, `git_log`, `git_diff`, `search_transcripts`, `get_transcript`, `rust__diagnostics`, `rust__find_references`). \
 When the failed SIM ticket is in revert_requested status, the failed experiment's workspace changes are still on disk so you can inspect them directly before droska reverts them. \
-Keep inspection brief (you have a strict inspection turn budget) and emit `add_prerequisites` as soon as you identify the concrete blocking prerequisites. \
-Then emit strictly ONE `add_prerequisites` tool call containing one or more smaller, concrete prerequisite child nodes (each with a non-empty `description`) that unblock this node when solved in order. \
+Follow the Mikado Method strictly: emit ONLY the direct, empirically observed blocker(s) revealed by this failed experiment. \
+Do NOT decompose the work into a speculative upfront step-by-step recipe or sequential multi-step plan (where step 2 depends on step 1, step 3 depends on step 2, etc.) — if a prerequisite itself turns out to have sub-blockers, those will be discovered when droska attempts that prerequisite. \
+Prefer a single direct blocker when one cause blocked the experiment; emit multiple sibling prerequisites ONLY when the failure directly surfaced multiple independent blockers (for example, distinct compiler/test failures in separate callers). \
+Describe each prerequisite as a concise desired end-state outcome (not an implementation recipe). \
+Keep inspection brief (you have a strict inspection turn budget) and emit strictly ONE `add_prerequisites` tool call as soon as you identify the direct blocker(s). \
 Do not repeat already-completed prerequisites, and never mix workspace tool calls and `add_prerequisites` in the same turn.";
 
 /// Result returned when the Requester discovers and adds Mikado prerequisites.
@@ -125,20 +128,20 @@ pub fn prerequisite_discovery_tool_schemas(registry: &ToolRegistry) -> Vec<serde
         "type": "function",
         "function": {
             "name": "add_prerequisites",
-            "description": "Terminal action: add one or more prerequisite Mikado child nodes required before retrying the blocked node.",
+            "description": "Terminal action: record the direct, empirically observed blocking prerequisite node(s) revealed by the failed experiment.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "prerequisites": {
                         "type": "array",
                         "minItems": 1,
-                        "description": "Ordered list of smaller prerequisite steps that unblock this node.",
+                        "description": "Direct blocking prerequisite(s) observed from this failure (prefer 1; emit multiple only for independent blockers directly evidenced by the failure — never an upfront sequential step-by-step plan).",
                         "items": {
                             "type": "object",
                             "properties": {
                                 "description": {
                                     "type": "string",
-                                    "description": "Concrete description of this prerequisite step that unblocks the parent node."
+                                    "description": "Concise outcome-oriented description of this direct blocking prerequisite."
                                 }
                             },
                             "required": ["description"]
@@ -1565,6 +1568,12 @@ mod tests {
             add_schema["function"]["parameters"]["required"],
             serde_json::json!(["prerequisites"])
         );
+        assert!(PREREQUISITE_DISCOVERY_SYSTEM_PROMPT.contains("empirically observed"));
+        let prereqs_desc = add_schema["function"]["parameters"]["properties"]["prerequisites"]
+            ["description"]
+            .as_str()
+            .unwrap();
+        assert!(!prereqs_desc.contains("Ordered list of smaller prerequisite steps"));
     }
 
     #[test]
