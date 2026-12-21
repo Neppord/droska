@@ -37,6 +37,8 @@ struct MikadoFrontmatter {
     #[serde(default)]
     parent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    discovered_by_sim_ticket: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     order: Option<u32>,
     status: MikadoNodeStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -84,6 +86,7 @@ impl StoredNode {
             id: self.frontmatter.id.clone(),
             goal_id: self.frontmatter.goal_id.clone(),
             parent_id: self.frontmatter.parent_id.clone(),
+            discovered_by_sim_ticket: self.frontmatter.discovered_by_sim_ticket.clone(),
             children,
             status: self.frontmatter.status,
             description: self.description.clone(),
@@ -298,6 +301,7 @@ fn create_goal(args: &MikadoCreateGoalArgs) -> Result<MikadoGoalGraph, ToolError
             id: goal_id.clone(),
             goal_id: goal_id.clone(),
             parent_id: None,
+            discovered_by_sim_ticket: None,
             order: None,
             status: MikadoNodeStatus::Active,
             active_sim_ticket: None,
@@ -505,8 +509,12 @@ fn add_prerequisites(args: &MikadoAddPrerequisitesArgs) -> Result<MikadoGoalGrap
             message: format!("Mikado node {parent_node_id} not found in goal {goal_id}"),
         })?;
 
-    match &graph.loop_state {
-        MikadoLoopState::DiscoveringPrerequisites { node_id, .. } => {
+    let discovered_by_sim_ticket = match &graph.loop_state {
+        MikadoLoopState::DiscoveringPrerequisites {
+            node_id,
+            failed_sim_ticket_id,
+            ..
+        } => {
             if node_id != &parent_node_id
                 || nodes[parent_idx].frontmatter.status != MikadoNodeStatus::NeedsPrerequisites
             {
@@ -517,6 +525,7 @@ fn add_prerequisites(args: &MikadoAddPrerequisitesArgs) -> Result<MikadoGoalGrap
                     ),
                 });
             }
+            Some(failed_sim_ticket_id.clone())
         }
         MikadoLoopState::Planning { node_id, .. } => {
             if node_id != &parent_node_id
@@ -529,6 +538,7 @@ fn add_prerequisites(args: &MikadoAddPrerequisitesArgs) -> Result<MikadoGoalGrap
                     ),
                 });
             }
+            None
         }
         other => {
             return Err(ToolError {
@@ -538,7 +548,7 @@ fn add_prerequisites(args: &MikadoAddPrerequisitesArgs) -> Result<MikadoGoalGrap
                 ),
             });
         }
-    }
+    };
 
     let now = now_utc();
     let mut used_ids: HashSet<String> = nodes.iter().map(|n| n.frontmatter.id.clone()).collect();
@@ -552,6 +562,7 @@ fn add_prerequisites(args: &MikadoAddPrerequisitesArgs) -> Result<MikadoGoalGrap
                 id: child_id,
                 goal_id: goal_id.clone(),
                 parent_id: Some(parent_node_id.clone()),
+                discovered_by_sim_ticket: discovered_by_sim_ticket.clone(),
                 order: Some(idx as u32),
                 status: if idx == 0 {
                     MikadoNodeStatus::Active
@@ -1207,6 +1218,9 @@ fn parse_node_markdown(
     if let Some(parent_id) = &frontmatter.parent_id {
         validate_node_id(parent_id)?;
     }
+    if let Some(sim_id) = &frontmatter.discovered_by_sim_ticket {
+        validate_slug_id(sim_id, "SIM ticket")?;
+    }
 
     let mut desc_idx = None;
     for (idx, &line) in body_lines.iter().enumerate() {
@@ -1838,6 +1852,7 @@ mod tests {
                     id: "a".to_owned(),
                     goal_id: "a".to_owned(),
                     parent_id: Some("b".to_owned()),
+                    discovered_by_sim_ticket: None,
                     order: None,
                     status: MikadoNodeStatus::Active,
                     active_sim_ticket: None,
@@ -1855,6 +1870,7 @@ mod tests {
                     id: "b".to_owned(),
                     goal_id: "a".to_owned(),
                     parent_id: Some("a".to_owned()),
+                    discovered_by_sim_ticket: None,
                     order: None,
                     status: MikadoNodeStatus::Pending,
                     active_sim_ticket: None,
@@ -2089,6 +2105,15 @@ mod tests {
             MikadoLoopState::Planning { node_id, .. } => node_id,
             other => panic!("expected Planning, got {other:?}"),
         };
+        let child_view = after_prereqs
+            .nodes
+            .iter()
+            .find(|n| n.id == child_id)
+            .unwrap();
+        assert_eq!(
+            child_view.discovered_by_sim_ticket.as_deref(),
+            Some(exp.ticket.id.as_str())
+        );
 
         let conflict = dispatch(
             Role::Requester,
@@ -2111,7 +2136,7 @@ mod tests {
             Role::WootWizard,
             &SimAction::MarkReverted(SimMarkRevertedArgs {
                 root: repo.root(),
-                id: exp.ticket.id,
+                id: exp.ticket.id.clone(),
                 revert_summary: "Reverted broken.txt".to_owned(),
             }),
         )
@@ -2130,7 +2155,11 @@ mod tests {
             MikadoOutput::Get(g) => g,
             other => panic!("expected Get, got {other:?}"),
         };
-        assert!(reloaded.nodes.iter().any(|n| n.id == child_id));
+        let reloaded_child = reloaded.nodes.iter().find(|n| n.id == child_id).unwrap();
+        assert_eq!(
+            reloaded_child.discovered_by_sim_ticket.as_deref(),
+            Some(exp.ticket.id.as_str())
+        );
         assert_eq!(
             reloaded.loop_state,
             MikadoLoopState::Planning {
@@ -2139,12 +2168,39 @@ mod tests {
             }
         );
 
+        let with_planning_child = match dispatch(
+            Role::Requester,
+            &MikadoAction::AddPrerequisites(MikadoAddPrerequisitesArgs {
+                root: repo.root(),
+                goal_id: goal_id.clone(),
+                parent_node_id: child_id.clone(),
+                prerequisites: vec![MikadoPrerequisiteSpec {
+                    description: "Manual planning child".to_owned(),
+                }],
+            }),
+        )
+        .unwrap()
+        {
+            MikadoOutput::AddPrerequisites(g) => g,
+            other => panic!("expected AddPrerequisites, got {other:?}"),
+        };
+        let grandchild_id = match with_planning_child.loop_state {
+            MikadoLoopState::Planning { node_id, .. } => node_id,
+            other => panic!("expected Planning, got {other:?}"),
+        };
+        let grandchild = with_planning_child
+            .nodes
+            .iter()
+            .find(|n| n.id == grandchild_id)
+            .unwrap();
+        assert_eq!(grandchild.discovered_by_sim_ticket, None);
+
         let started_child = dispatch(
             Role::Requester,
             &MikadoAction::StartExperiment(MikadoStartExperimentArgs {
                 root: repo.root(),
                 goal_id,
-                node_id: child_id,
+                node_id: grandchild_id,
                 subject: "Start child after revert".to_owned(),
                 rationale: "Revert is complete now.".to_owned(),
                 tool_call: None,

@@ -1694,6 +1694,7 @@ mod tests {
             id: id.to_owned(),
             goal_id: "goal".to_owned(),
             parent_id: parent_id.map(str::to_owned),
+            discovered_by_sim_ticket: None,
             children: children.iter().map(|s| (*s).to_owned()).collect(),
             status: MikadoNodeStatus::Pending,
             description: description.to_owned(),

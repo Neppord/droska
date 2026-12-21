@@ -632,7 +632,17 @@ fn format_sim_body(t: &droska_protocol::SimTicket, show_ids: bool) -> String {
     )
 }
 
+fn timestamp_sort_key(ts: &str) -> (&str, &str) {
+    let trimmed = ts.strip_suffix('Z').unwrap_or(ts);
+    match trimmed.split_once('.') {
+        Some((sec, frac)) => (sec, frac),
+        None => (trimmed, ""),
+    }
+}
+
 fn render_mikado_node(ctx: &mut GraphRenderCtx<'_>, node_id: &str, depth: usize) {
+    use std::collections::HashMap;
+
     let node = ctx.node_by_id[node_id];
     if depth > 0 {
         let node_first = node
@@ -657,37 +667,88 @@ fn render_mikado_node(ctx: &mut GraphRenderCtx<'_>, node_id: &str, depth: usize)
     let sim_tr_cont = format!("{prefix}|    ");
     let node_tr_first = prefix.clone();
     let node_tr_cont = format!("{prefix}   ");
-    for sid in &node.sim_tickets {
-        ctx.seen_sims.insert(sid.clone());
-        if let Some(t) = ctx.sim_by_id.get(sid.as_str()) {
-            let body = format_sim_body(t, ctx.show_ids);
-            push_wrapped_line(ctx.out, &sim_first, &sim_cont, &body, ctx.width);
-        }
-        for tr in ctx.all_transcripts {
-            if tr.sim_ticket_id.as_deref() == Some(sid.as_str()) {
-                ctx.seen_transcripts.insert(tr.id.clone());
-                let linked_sim = ctx.sim_by_id.get(sid.as_str()).copied();
-                let body = format_transcript_body(tr, linked_sim, ctx.show_ids);
-                push_wrapped_line(ctx.out, &sim_tr_first, &sim_tr_cont, &body, ctx.width);
-            }
+
+    let mut children_by_sim: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut direct_children: Vec<&str> = Vec::new();
+    for child_id in &node.children {
+        let child = ctx.node_by_id[child_id.as_str()];
+        if let Some(sid) = child.discovered_by_sim_ticket.as_deref()
+            && node.sim_tickets.iter().any(|s| s == sid)
+        {
+            children_by_sim.entry(sid).or_default().push(child_id.as_str());
+        } else {
+            direct_children.push(child_id.as_str());
         }
     }
-    for tr in ctx.all_transcripts {
-        if !ctx.seen_transcripts.contains(&tr.id)
+
+    enum NodeItem<'a> {
+        Sim(&'a str),
+        NodeTranscript(&'a droska_protocol::ConversationTranscript),
+        DirectChild(&'a str),
+    }
+
+    type NodeSortKey<'a> = ((&'a str, &'a str), usize, usize);
+    let mut items: Vec<(NodeSortKey<'_>, NodeItem<'_>)> = Vec::new();
+    for (idx, sid) in node.sim_tickets.iter().enumerate() {
+        let ts = ctx
+            .sim_by_id
+            .get(sid.as_str())
+            .map(|t| timestamp_sort_key(&t.created_at))
+            .unwrap_or(("", ""));
+        items.push(((ts, 0, idx), NodeItem::Sim(sid.as_str())));
+    }
+    for (idx, tr) in ctx.all_transcripts.iter().enumerate() {
+        if tr.sim_ticket_id.is_none()
+            && !ctx.seen_transcripts.contains(&tr.id)
             && tr.mikado_goal_id.as_deref() == Some(ctx.goal_id)
             && tr.mikado_node_id.as_deref() == Some(node.id.as_str())
         {
-            ctx.seen_transcripts.insert(tr.id.clone());
-            let linked_sim = tr
-                .sim_ticket_id
-                .as_deref()
-                .and_then(|sid| ctx.sim_by_id.get(sid).copied());
-            let body = format_transcript_body(tr, linked_sim, ctx.show_ids);
-            push_wrapped_line(ctx.out, &node_tr_first, &node_tr_cont, &body, ctx.width);
+            items.push((
+                (timestamp_sort_key(&tr.started_at), 1, idx),
+                NodeItem::NodeTranscript(tr),
+            ));
         }
     }
-    for child_id in &node.children {
-        render_mikado_node(ctx, child_id, depth + 1);
+    for (idx, child_id) in direct_children.into_iter().enumerate() {
+        let child = ctx.node_by_id[child_id];
+        items.push((
+            (timestamp_sort_key(&child.created_at), 2, idx),
+            NodeItem::DirectChild(child_id),
+        ));
+    }
+    items.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (_, item) in items {
+        match item {
+            NodeItem::Sim(sid) => {
+                ctx.seen_sims.insert(sid.to_owned());
+                if let Some(t) = ctx.sim_by_id.get(sid) {
+                    let body = format_sim_body(t, ctx.show_ids);
+                    push_wrapped_line(ctx.out, &sim_first, &sim_cont, &body, ctx.width);
+                }
+                for tr in ctx.all_transcripts {
+                    if tr.sim_ticket_id.as_deref() == Some(sid) {
+                        ctx.seen_transcripts.insert(tr.id.clone());
+                        let linked_sim = ctx.sim_by_id.get(sid).copied();
+                        let body = format_transcript_body(tr, linked_sim, ctx.show_ids);
+                        push_wrapped_line(ctx.out, &sim_tr_first, &sim_tr_cont, &body, ctx.width);
+                    }
+                }
+                if let Some(discovered) = children_by_sim.get(sid) {
+                    for child_id in discovered {
+                        render_mikado_node(ctx, child_id, depth + 2);
+                    }
+                }
+            }
+            NodeItem::NodeTranscript(tr) => {
+                ctx.seen_transcripts.insert(tr.id.clone());
+                let body = format_transcript_body(tr, None, ctx.show_ids);
+                push_wrapped_line(ctx.out, &node_tr_first, &node_tr_cont, &body, ctx.width);
+            }
+            NodeItem::DirectChild(child_id) => {
+                render_mikado_node(ctx, child_id, depth + 1);
+            }
+        }
     }
 }
 
@@ -725,7 +786,11 @@ fn format_graph_log(
     .unwrap_or_default();
     let sim_by_id: HashMap<&str, _> = all_sims.iter().map(|t| (t.id.as_str(), t)).collect();
 
-    let all_transcripts = transcript::list_transcripts(root_path).unwrap_or_default();
+    let mut all_transcripts = transcript::list_transcripts(root_path).unwrap_or_default();
+    all_transcripts.sort_by(|a, b| {
+        (timestamp_sort_key(&a.started_at), a.id.as_str())
+            .cmp(&(timestamp_sort_key(&b.started_at), b.id.as_str()))
+    });
 
     if matches!(only, LogKindFilter::All | LogKindFilter::Mikado)
         && let Ok(MikadoOutput::List(list)) = mikado::dispatch(
@@ -1600,5 +1665,214 @@ mod tests {
         let tlines: Vec<&str> = uturn_tight.lines().collect();
         assert_eq!(tlines[0], "* ↩️");
         assert_eq!(tlines[1], "| x");
+    }
+
+    #[test]
+    fn graph_log_nests_discovered_prerequisites_under_triggering_sim_edge() {
+        use droska_protocol::{
+            MikadoAddPrerequisitesArgs, MikadoPrerequisiteSpec, MikadoStartExperimentArgs,
+            SimKeepArgs, SimMarkExecutedArgs, SimMarkRevertedArgs, SimRequestRevertArgs,
+        };
+
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "droska-cli-edge-graph-{}-{id}",
+            process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for git_args in [
+            vec!["init", "-q"],
+            vec!["config", "user.name", "Droska Edge Graph Test"],
+            vec!["config", "user.email", "edge@droska.local"],
+            vec!["commit", "-q", "--allow-empty", "-m", "init"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(&dir)
+                    .args(git_args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+
+        let root = dir.to_string_lossy().into_owned();
+        let goal = run_goal(Some(dir.clone()), "Root goal".to_owned()).unwrap();
+        let sim1 = match mikado::dispatch(
+            Role::Requester,
+            &MikadoAction::StartExperiment(MikadoStartExperimentArgs {
+                root: root.clone(),
+                goal_id: goal.goal_id.clone(),
+                node_id: goal.goal_id.clone(),
+                subject: "Attempt 1".to_owned(),
+                rationale: "Initial attempt.".to_owned(),
+                tool_call: None,
+                predicted_outcome: "Goal works.".to_owned(),
+                model: None,
+            }),
+        )
+        .unwrap()
+        {
+            MikadoOutput::StartExperiment(out) => out.ticket.id,
+            other => panic!("expected StartExperiment, got {other:?}"),
+        };
+        sim::dispatch(
+            Role::WootWizard,
+            &SimAction::MarkExecuted(SimMarkExecutedArgs {
+                root: root.clone(),
+                id: sim1.clone(),
+                execution_summary: "Attempt 1 ran.".to_owned(),
+            }),
+        )
+        .unwrap();
+        sim::dispatch(
+            Role::Verifier,
+            &SimAction::RequestRevert(SimRequestRevertArgs {
+                root: root.clone(),
+                id: sim1.clone(),
+                observed_outcome: "Missing prerequisites.".to_owned(),
+                failure_hypothesis: "Need Child A and Child B.".to_owned(),
+            }),
+        )
+        .unwrap();
+        mikado::sync_active_experiment(&dir).unwrap().unwrap();
+
+        let after_prereqs = match mikado::dispatch(
+            Role::Requester,
+            &MikadoAction::AddPrerequisites(MikadoAddPrerequisitesArgs {
+                root: root.clone(),
+                goal_id: goal.goal_id.clone(),
+                parent_node_id: goal.goal_id.clone(),
+                prerequisites: vec![
+                    MikadoPrerequisiteSpec {
+                        description: "Child A".to_owned(),
+                    },
+                    MikadoPrerequisiteSpec {
+                        description: "Child B".to_owned(),
+                    },
+                ],
+            }),
+        )
+        .unwrap()
+        {
+            MikadoOutput::AddPrerequisites(g) => g,
+            other => panic!("expected AddPrerequisites, got {other:?}"),
+        };
+        sim::dispatch(
+            Role::WootWizard,
+            &SimAction::MarkReverted(SimMarkRevertedArgs {
+                root: root.clone(),
+                id: sim1,
+                revert_summary: "Reverted Attempt 1.".to_owned(),
+            }),
+        )
+        .unwrap();
+
+        let root_node = after_prereqs
+            .nodes
+            .iter()
+            .find(|n| n.id == goal.goal_id)
+            .unwrap();
+        let child_a_id = root_node.children[0].clone();
+        let child_b_id = root_node.children[1].clone();
+
+        for (child_id, subject) in [(&child_a_id, "Solve A"), (&child_b_id, "Solve B")] {
+            let sid = match mikado::dispatch(
+                Role::Requester,
+                &MikadoAction::StartExperiment(MikadoStartExperimentArgs {
+                    root: root.clone(),
+                    goal_id: goal.goal_id.clone(),
+                    node_id: child_id.clone(),
+                    subject: subject.to_owned(),
+                    rationale: "Solve prereq.".to_owned(),
+                    tool_call: None,
+                    predicted_outcome: "Prereq done.".to_owned(),
+                    model: None,
+                }),
+            )
+            .unwrap()
+            {
+                MikadoOutput::StartExperiment(out) => out.ticket.id,
+                other => panic!("expected StartExperiment, got {other:?}"),
+            };
+            sim::dispatch(
+                Role::WootWizard,
+                &SimAction::MarkExecuted(SimMarkExecutedArgs {
+                    root: root.clone(),
+                    id: sid.clone(),
+                    execution_summary: "Done.".to_owned(),
+                }),
+            )
+            .unwrap();
+            sim::dispatch(
+                Role::Verifier,
+                &SimAction::Keep(SimKeepArgs {
+                    root: root.clone(),
+                    id: sid,
+                    observed_outcome: "Verified.".to_owned(),
+                }),
+            )
+            .unwrap();
+            mikado::sync_active_experiment(&dir).unwrap().unwrap();
+        }
+
+        let sim2 = match mikado::dispatch(
+            Role::Requester,
+            &MikadoAction::StartExperiment(MikadoStartExperimentArgs {
+                root: root.clone(),
+                goal_id: goal.goal_id.clone(),
+                node_id: goal.goal_id.clone(),
+                subject: "Attempt 2".to_owned(),
+                rationale: "Retry after prereqs.".to_owned(),
+                tool_call: None,
+                predicted_outcome: "Goal works.".to_owned(),
+                model: None,
+            }),
+        )
+        .unwrap()
+        {
+            MikadoOutput::StartExperiment(out) => out.ticket.id,
+            other => panic!("expected StartExperiment, got {other:?}"),
+        };
+        sim::dispatch(
+            Role::WootWizard,
+            &SimAction::MarkExecuted(SimMarkExecutedArgs {
+                root: root.clone(),
+                id: sim2.clone(),
+                execution_summary: "Attempt 2 ran.".to_owned(),
+            }),
+        )
+        .unwrap();
+        sim::dispatch(
+            Role::Verifier,
+            &SimAction::Keep(SimKeepArgs {
+                root,
+                id: sim2,
+                observed_outcome: "Verified.".to_owned(),
+            }),
+        )
+        .unwrap();
+        mikado::sync_active_experiment(&dir).unwrap().unwrap();
+
+        let rendered = format_graph_log(&dir, LogKindFilter::All, None, None, None, false);
+        let expected = [
+            "* [mikado] ✅ Root goal",
+            "| * [sim] ↩️ Attempt 1",
+            "| |\\ [node] ✅ Child A",
+            "| | | * [sim] ✅ Solve A",
+            "| |\\ [node] ✅ Child B",
+            "| | | * [sim] ✅ Solve B",
+            "| * [sim] ✅ Attempt 2",
+            "|",
+        ];
+        let lines: Vec<&str> = rendered.lines().collect();
+        assert_eq!(lines, expected);
+
+        let wrapped = format_graph_log(&dir, LogKindFilter::All, None, None, Some(40), false);
+        assert!(wrapped.lines().all(|l| display_width(l) <= 40));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

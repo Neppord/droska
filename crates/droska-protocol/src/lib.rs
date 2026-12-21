@@ -603,6 +603,8 @@ pub struct MikadoNode {
     pub id: String,
     pub goal_id: String,
     pub parent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovered_by_sim_ticket: Option<String>,
     pub children: Vec<String>,
     pub status: MikadoNodeStatus,
     pub description: String,
@@ -1818,6 +1820,7 @@ mod tests {
             id: "20261215T183000Z-abcdef".to_owned(),
             goal_id: "20261215T183000Z-abcdef".to_owned(),
             parent_id: None,
+            discovered_by_sim_ticket: None,
             children: vec!["20261215T183100Z-123456".to_owned()],
             status: MikadoNodeStatus::NeedsPrerequisites,
             description: "Expose user profile endpoint and UI so GET /api/profile returns 200."
@@ -1840,6 +1843,27 @@ mod tests {
             },
             nodes: vec![node],
         };
+        let child = MikadoNode {
+            id: "20261215T183100Z-123456".to_owned(),
+            goal_id: "20261215T183000Z-abcdef".to_owned(),
+            parent_id: Some("20261215T183000Z-abcdef".to_owned()),
+            discovered_by_sim_ticket: Some("20261215T183030Z-fedcba".to_owned()),
+            children: Vec::new(),
+            status: MikadoNodeStatus::Active,
+            description: "Prerequisite".to_owned(),
+            active_sim_ticket: None,
+            last_reverted_sim_ticket: None,
+            sim_tickets: Vec::new(),
+            is_ready_leaf: true,
+            file_path: "/tmp/repo/.mikado/20261215T183100Z-123456.md".to_owned(),
+            created_at: "2026-12-15T18:31:00Z".to_owned(),
+            updated_at: "2026-12-15T18:31:00Z".to_owned(),
+            completed_at: None,
+        };
+        assert_eq!(
+            serde_json::from_value::<MikadoNode>(serde_json::to_value(&child).unwrap()).unwrap(),
+            child
+        );
         let graph_resp = MikadoResponse {
             role: Role::Human,
             result: MikadoResult::Ok {
