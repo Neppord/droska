@@ -640,15 +640,8 @@ fn timestamp_sort_key(ts: &str) -> (&str, &str) {
     }
 }
 
-fn node_has_graph_items(ctx: &GraphRenderCtx<'_>, node: &droska_protocol::MikadoNode) -> bool {
-    !node.sim_tickets.is_empty()
-        || !node.children.is_empty()
-        || ctx.all_transcripts.iter().any(|tr| {
-            tr.sim_ticket_id.is_none()
-                && !ctx.seen_transcripts.contains(&tr.id)
-                && tr.mikado_goal_id.as_deref() == Some(ctx.goal_id)
-                && tr.mikado_node_id.as_deref() == Some(node.id.as_str())
-        })
+fn node_has_tree_children(node: &droska_protocol::MikadoNode) -> bool {
+    !node.sim_tickets.is_empty() || !node.children.is_empty()
 }
 
 fn render_mikado_child_node(
@@ -666,7 +659,7 @@ fn render_mikado_child_node(
         .unwrap_or("(no description)");
     let branch = if is_last { "└─● " } else { "├─● " };
     let child_prefix = format!("{parent_prefix}{}", if is_last { "  " } else { "│ " });
-    let cont_prefix = if node_has_graph_items(ctx, node) {
+    let cont_prefix = if node_has_tree_children(node) {
         format!("{child_prefix}│ ")
     } else {
         format!("{child_prefix}  ")
@@ -734,69 +727,73 @@ fn render_mikado_node_children(ctx: &mut GraphRenderCtx<'_>, node_id: &str, pref
     }
     items.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let total = items.len();
-    for (idx, (_, item)) in items.into_iter().enumerate() {
-        let is_last = idx + 1 == total;
-        let branch = if is_last { "└─" } else { "├─" };
-        let stem = if is_last { "   " } else { "│  " };
+    for (idx, (_, item)) in items.iter().enumerate() {
+        let has_later_branch = items[idx + 1..]
+            .iter()
+            .any(|(_, it)| matches!(it, NodeItem::Sim(_) | NodeItem::DirectChild(_)));
+        let is_last_branch = !has_later_branch;
         match item {
             NodeItem::Sim(sid) => {
-                ctx.seen_sims.insert(sid.to_owned());
-                let sub_prefix = format!("{prefix}{stem}");
+                ctx.seen_sims.insert((*sid).to_owned());
+                let branch = if is_last_branch { "└─● " } else { "├─● " };
+                let sim_child_prefix =
+                    format!("{prefix}{}", if is_last_branch { "  " } else { "│ " });
                 let sim_transcripts: Vec<&droska_protocol::ConversationTranscript> = ctx
                     .all_transcripts
                     .iter()
-                    .filter(|tr| tr.sim_ticket_id.as_deref() == Some(sid))
+                    .filter(|tr| tr.sim_ticket_id.as_deref() == Some(*sid))
                     .collect();
                 let discovered: &[&str] = children_by_sim
-                    .get(sid)
+                    .get(*sid)
                     .map(Vec::as_slice)
                     .unwrap_or(&[]);
-                let sub_total = sim_transcripts.len() + discovered.len();
-                let sim_first = format!("{prefix}{branch} ");
-                let sim_cont = if sub_total > 0 {
-                    format!("{sub_prefix}│ ")
+                let has_discovered = !discovered.is_empty();
+                let body_prefix = if has_discovered {
+                    format!("{sim_child_prefix}│ ")
                 } else {
-                    format!("{sub_prefix}  ")
+                    format!("{sim_child_prefix}  ")
                 };
-                if let Some(t) = ctx.sim_by_id.get(sid) {
+                let tr_cont = format!("{body_prefix}   ");
+                if let Some(t) = ctx.sim_by_id.get(*sid) {
                     let body = format_sim_body(t, ctx.show_ids);
-                    push_wrapped_line(ctx.out, &sim_first, &sim_cont, &body, ctx.width);
-                }
-                let linked_sim = ctx.sim_by_id.get(sid).copied();
-                for (tr_idx, tr) in sim_transcripts.into_iter().enumerate() {
-                    ctx.seen_transcripts.insert(tr.id.clone());
-                    let sub_is_last = tr_idx + 1 == sub_total;
-                    let sub_branch = if sub_is_last { "└─" } else { "├─" };
-                    let sub_stem = if sub_is_last { "   " } else { "│  " };
-                    let body = format_transcript_body(tr, linked_sim, ctx.show_ids);
                     push_wrapped_line(
                         ctx.out,
-                        &format!("{sub_prefix}{sub_branch} "),
-                        &format!("{sub_prefix}{sub_stem}   "),
+                        &format!("{prefix}{branch}"),
+                        &body_prefix,
                         &body,
                         ctx.width,
                     );
                 }
-                let base_idx = sub_total - discovered.len();
+                let linked_sim = ctx.sim_by_id.get(*sid).copied();
+                for tr in sim_transcripts {
+                    ctx.seen_transcripts.insert(tr.id.clone());
+                    let body = format_transcript_body(tr, linked_sim, ctx.show_ids);
+                    push_wrapped_line(ctx.out, &body_prefix, &tr_cont, &body, ctx.width);
+                }
                 for (child_i, child_id) in discovered.iter().enumerate() {
-                    let sub_is_last = base_idx + child_i + 1 == sub_total;
-                    render_mikado_child_node(ctx, child_id, &sub_prefix, sub_is_last);
+                    render_mikado_child_node(
+                        ctx,
+                        child_id,
+                        &sim_child_prefix,
+                        child_i + 1 == discovered.len(),
+                    );
                 }
             }
             NodeItem::NodeTranscript(tr) => {
                 ctx.seen_transcripts.insert(tr.id.clone());
+                let tr_prefix =
+                    format!("{prefix}{}", if has_later_branch { "│ " } else { "  " });
                 let body = format_transcript_body(tr, None, ctx.show_ids);
                 push_wrapped_line(
                     ctx.out,
-                    &format!("{prefix}{branch} "),
-                    &format!("{prefix}{stem}   "),
+                    &tr_prefix,
+                    &format!("{tr_prefix}   "),
                     &body,
                     ctx.width,
                 );
             }
             NodeItem::DirectChild(child_id) => {
-                render_mikado_child_node(ctx, child_id, prefix, is_last);
+                render_mikado_child_node(ctx, child_id, prefix, is_last_branch);
             }
         }
     }
@@ -897,11 +894,12 @@ fn format_graph_log(
             if !ctx.out.is_empty() {
                 ctx.out.push('\n');
             }
-            let root_cont = if node_has_graph_items(&ctx, ctx.node_by_id[graph.goal_id.as_str()]) {
-                "│ "
-            } else {
-                "  "
-            };
+            let root_cont =
+                if node_has_tree_children(ctx.node_by_id[graph.goal_id.as_str()]) {
+                    "│ "
+                } else {
+                    "  "
+                };
             push_wrapped_line(ctx.out, "● ", root_cont, &root_body, width);
             emitted += 1;
             render_mikado_node_children(&mut ctx, &graph.goal_id, "");
@@ -931,17 +929,12 @@ fn format_graph_log(
                 })
                 .collect();
             let body = format_sim_body(&t, show_ids);
-            let sim_cont = if !sim_trs.is_empty() { "│ " } else { "  " };
-            push_wrapped_line(&mut out, "● ", sim_cont, &body, width);
+            push_wrapped_line(&mut out, "● ", "  ", &body, width);
             emitted += 1;
-            let total_trs = sim_trs.len();
-            for (tr_idx, tr) in sim_trs.into_iter().enumerate() {
+            for tr in sim_trs {
                 seen_transcripts.insert(tr.id.clone());
-                let is_last = tr_idx + 1 == total_trs;
-                let branch = if is_last { "└─ " } else { "├─ " };
-                let cont = if is_last { "      " } else { "│     " };
                 let body = format_transcript_body(tr, Some(&t), show_ids);
-                push_wrapped_line(&mut out, branch, cont, &body, width);
+                push_wrapped_line(&mut out, "  ", "     ", &body, width);
             }
         }
     }
@@ -1435,7 +1428,7 @@ mod tests {
             "● [mikado] (experimenting) Root goal",
             "├─● [node] (Pending) Child A",
             "│ └─● [node] (Experimenting) Grandchild A1",
-            "│   └─ [sim] 📝 Try grandchild",
+            "│   └─● [sim] 📝 Try grandchild",
             "└─● [node] (Pending) Child B",
         ];
         assert_eq!(lines, expected);
@@ -1444,7 +1437,7 @@ mod tests {
         assert!(wrapped.lines().all(|l| display_width(l) <= 40));
         assert!(wrapped.contains("├─● [node]"));
         assert!(wrapped.contains("│ └─● [node]"));
-        assert!(wrapped.contains("│   └─ [sim]"));
+        assert!(wrapped.contains("│   └─● [sim]"));
 
         let with_ids = format_graph_log(&dir, LogKindFilter::All, None, None, None, true);
         assert!(with_ids.contains(&goal.goal_id));
@@ -1817,9 +1810,33 @@ mod tests {
             Role::WootWizard,
             &SimAction::MarkReverted(SimMarkRevertedArgs {
                 root: root.clone(),
-                id: sim1,
+                id: sim1.clone(),
                 revert_summary: "Reverted Attempt 1.".to_owned(),
             }),
+        )
+        .unwrap();
+        let make_plan_tr = |id: &str, sim_id: &str, ts: &str| {
+            droska_protocol::ConversationTranscript {
+                id: id.to_owned(),
+                role: Role::Requester,
+                phase: "plan_experiment".to_owned(),
+                mikado_goal_id: None,
+                mikado_node_id: None,
+                sim_ticket_id: Some(sim_id.to_owned()),
+                model: None,
+                temperature: None,
+                max_tokens: None,
+                seed: None,
+                started_at: ts.to_owned(),
+                finished_at: ts.to_owned(),
+                outcome: droska_protocol::TranscriptOutcome::Succeeded,
+                error: None,
+                messages: Vec::new(),
+            }
+        };
+        transcript::record_transcript(
+            &dir,
+            &make_plan_tr("20261221T000001Z-aaaaaa", &sim1, "2026-12-21T00:00:01Z"),
         )
         .unwrap();
 
@@ -1902,9 +1919,14 @@ mod tests {
             Role::Verifier,
             &SimAction::Keep(SimKeepArgs {
                 root,
-                id: sim2,
+                id: sim2.clone(),
                 observed_outcome: "Verified.".to_owned(),
             }),
+        )
+        .unwrap();
+        transcript::record_transcript(
+            &dir,
+            &make_plan_tr("20261221T000002Z-bbbbbb", &sim2, "2026-12-21T00:00:02Z"),
         )
         .unwrap();
         mikado::sync_active_experiment(&dir).unwrap().unwrap();
@@ -1912,12 +1934,14 @@ mod tests {
         let rendered = format_graph_log(&dir, LogKindFilter::All, None, None, None, false);
         let expected = [
             "● [mikado] ✅ Root goal",
-            "├─ [sim] ↩️ Attempt 1",
-            "│  ├─● [node] ✅ Child A",
-            "│  │ └─ [sim] ✅ Solve A",
-            "│  └─● [node] ✅ Child B",
-            "│    └─ [sim] ✅ Solve B",
-            "└─ [sim] ✅ Attempt 2",
+            "├─● [sim] ↩️ Attempt 1",
+            "│ │ ✅ Requester/plan_experiment (0 msgs)",
+            "│ ├─● [node] ✅ Child A",
+            "│ │ └─● [sim] ✅ Solve A",
+            "│ └─● [node] ✅ Child B",
+            "│   └─● [sim] ✅ Solve B",
+            "└─● [sim] ✅ Attempt 2",
+            "    ✅ Requester/plan_experiment (0 msgs)",
         ];
         let lines: Vec<&str> = rendered.lines().collect();
         assert_eq!(lines, expected);
