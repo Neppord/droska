@@ -6,7 +6,7 @@ use droska_protocol::{
     MikadoAction, MikadoAddPrerequisitesArgs, MikadoCreateGoalArgs, MikadoGetArgs,
     MikadoGoalGraph, MikadoGoalSummary, MikadoListArgs, MikadoListOutput, MikadoLoopState,
     MikadoNode, MikadoNodeStatus, MikadoOutput, MikadoSelectNodeArgs, MikadoStartExperimentArgs,
-    MikadoStartExperimentOutput, Role, SimGetArgs, SimOpenArgs, SimStatus, ToolError,
+    MikadoStartExperimentOutput, Role, SimGetArgs, SimListArgs, SimOpenArgs, SimStatus, ToolError,
     ToolErrorCode,
 };
 use serde::{Deserialize, Serialize};
@@ -175,9 +175,7 @@ pub fn sync_active_experiment(repo_root: &Path) -> Result<Option<MikadoSyncOutco
     })?;
 
     match ticket.status {
-        SimStatus::Open | SimStatus::AwaitingVerification | SimStatus::RevertRequested => {
-            Ok(None)
-        }
+        SimStatus::Open | SimStatus::AwaitingVerification => Ok(None),
         SimStatus::Kept => {
             sim_git::require_clean_worktree(repo_root, "advancing Mikado node after SIM keep")?;
             let now = now_utc();
@@ -218,7 +216,7 @@ pub fn sync_active_experiment(repo_root: &Path) -> Result<Option<MikadoSyncOutco
                 loop_state: graph.loop_state,
             }))
         }
-        SimStatus::Reverted => {
+        SimStatus::RevertRequested | SimStatus::Reverted => {
             sim_git::require_clean_worktree(
                 repo_root,
                 "marking Mikado node as needing prerequisites after SIM revert",
@@ -232,13 +230,18 @@ pub fn sync_active_experiment(repo_root: &Path) -> Result<Option<MikadoSyncOutco
             let rel_paths = write_nodes_and_collect_rel(&mikado_dir, &nodes, &[exp_idx])?;
             let rel_refs: Vec<&str> = rel_paths.iter().map(String::as_str).collect();
             let summary = commit_summary(&nodes[exp_idx].description).to_owned();
+            let commit_body = if ticket.status == SimStatus::RevertRequested {
+                format!("SIM ticket {sim_ticket_id} requested revert.")
+            } else {
+                format!("SIM ticket {sim_ticket_id} reverted.")
+            };
             sim_git::commit_mikado(
                 repo_root,
                 &goal_id,
                 &node_id,
                 "needs_prerequisites",
                 &format!("Mikado needs prerequisites: {summary}"),
-                &format!("SIM ticket {sim_ticket_id} reverted."),
+                &commit_body,
                 &rel_refs,
             )?;
 
@@ -387,6 +390,23 @@ fn start_experiment(
         return Err(ToolError {
             code: ToolErrorCode::Conflict,
             message: format!("Mikado node {node_id} must be an Active ready leaf"),
+        });
+    }
+
+    let pending_reverts = sim::sim_list(&SimListArgs {
+        root: repo_root.to_string_lossy().into_owned(),
+        status: Some(SimStatus::RevertRequested),
+        actor: None,
+        subject: None,
+        query: None,
+    })?;
+    if let Some(ticket) = pending_reverts.tickets.first() {
+        return Err(ToolError {
+            code: ToolErrorCode::Conflict,
+            message: format!(
+                "cannot start Mikado experiment while SIM ticket {} is awaiting revert",
+                ticket.id
+            ),
         });
     }
 
@@ -1978,5 +1998,160 @@ mod tests {
                 node_id: goal_id,
             }
         );
+    }
+
+    #[test]
+    fn mikado_discovers_prerequisites_while_revert_requested_then_reverts_cleanly() {
+        let repo = TempRepo::new("discover-before-revert");
+        let goal = match dispatch(
+            Role::Human,
+            &MikadoAction::CreateGoal(MikadoCreateGoalArgs {
+                root: repo.root(),
+                description: "Root goal needing prereq before revert".to_owned(),
+            }),
+        )
+        .unwrap()
+        {
+            MikadoOutput::CreateGoal(g) => g,
+            other => panic!("expected CreateGoal, got {other:?}"),
+        };
+        let goal_id = goal.goal_id;
+
+        let exp = match dispatch(
+            Role::Requester,
+            &MikadoAction::StartExperiment(MikadoStartExperimentArgs {
+                root: repo.root(),
+                goal_id: goal_id.clone(),
+                node_id: goal_id.clone(),
+                subject: "Try broken change".to_owned(),
+                rationale: "Leave broken file for prerequisite discovery.".to_owned(),
+                tool_call: None,
+                predicted_outcome: "Works cleanly".to_owned(),
+                model: None,
+            }),
+        )
+        .unwrap()
+        {
+            MikadoOutput::StartExperiment(out) => out,
+            other => panic!("expected StartExperiment, got {other:?}"),
+        };
+
+        fs::write(repo.path.join("broken.txt"), "broken state\n").unwrap();
+        sim::commit_action(&repo.path, &exp.ticket.id).unwrap();
+        sim::dispatch(
+            Role::WootWizard,
+            &SimAction::MarkExecuted(SimMarkExecutedArgs {
+                root: repo.root(),
+                id: exp.ticket.id.clone(),
+                execution_summary: "Wrote broken.txt".to_owned(),
+            }),
+        )
+        .unwrap();
+        sim::dispatch(
+            Role::Verifier,
+            &SimAction::RequestRevert(SimRequestRevertArgs {
+                root: repo.root(),
+                id: exp.ticket.id.clone(),
+                observed_outcome: "broken.txt fails tests".to_owned(),
+                failure_hypothesis: "Need helper first".to_owned(),
+            }),
+        )
+        .unwrap();
+
+        let synced = sync_active_experiment(&repo.path).unwrap().unwrap();
+        assert_eq!(
+            synced.loop_state,
+            MikadoLoopState::DiscoveringPrerequisites {
+                goal_id: goal_id.clone(),
+                node_id: goal_id.clone(),
+                failed_sim_ticket_id: exp.ticket.id.clone(),
+            }
+        );
+        assert!(repo.path.join("broken.txt").exists());
+
+        let after_prereqs = match dispatch(
+            Role::Requester,
+            &MikadoAction::AddPrerequisites(MikadoAddPrerequisitesArgs {
+                root: repo.root(),
+                goal_id: goal_id.clone(),
+                parent_node_id: goal_id.clone(),
+                prerequisites: vec![MikadoPrerequisiteSpec {
+                    description: "Create helper first".to_owned(),
+                }],
+            }),
+        )
+        .unwrap()
+        {
+            MikadoOutput::AddPrerequisites(g) => g,
+            other => panic!("expected AddPrerequisites, got {other:?}"),
+        };
+        let child_id = match after_prereqs.loop_state {
+            MikadoLoopState::Planning { node_id, .. } => node_id,
+            other => panic!("expected Planning, got {other:?}"),
+        };
+
+        let conflict = dispatch(
+            Role::Requester,
+            &MikadoAction::StartExperiment(MikadoStartExperimentArgs {
+                root: repo.root(),
+                goal_id: goal_id.clone(),
+                node_id: child_id.clone(),
+                subject: "Try child too early".to_owned(),
+                rationale: "Should be blocked while RevertRequested exists.".to_owned(),
+                tool_call: None,
+                predicted_outcome: "Blocked".to_owned(),
+                model: None,
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(conflict.code, ToolErrorCode::Conflict);
+        assert!(conflict.message.contains("awaiting revert"));
+
+        sim::dispatch(
+            Role::WootWizard,
+            &SimAction::MarkReverted(SimMarkRevertedArgs {
+                root: repo.root(),
+                id: exp.ticket.id,
+                revert_summary: "Reverted broken.txt".to_owned(),
+            }),
+        )
+        .unwrap();
+        assert!(!repo.path.join("broken.txt").exists());
+
+        let reloaded = match dispatch(
+            Role::Human,
+            &MikadoAction::Get(MikadoGetArgs {
+                root: repo.root(),
+                goal_id: goal_id.clone(),
+            }),
+        )
+        .unwrap()
+        {
+            MikadoOutput::Get(g) => g,
+            other => panic!("expected Get, got {other:?}"),
+        };
+        assert!(reloaded.nodes.iter().any(|n| n.id == child_id));
+        assert_eq!(
+            reloaded.loop_state,
+            MikadoLoopState::Planning {
+                goal_id: goal_id.clone(),
+                node_id: child_id.clone(),
+            }
+        );
+
+        let started_child = dispatch(
+            Role::Requester,
+            &MikadoAction::StartExperiment(MikadoStartExperimentArgs {
+                root: repo.root(),
+                goal_id,
+                node_id: child_id,
+                subject: "Start child after revert".to_owned(),
+                rationale: "Revert is complete now.".to_owned(),
+                tool_call: None,
+                predicted_outcome: "Succeeds cleanly".to_owned(),
+                model: None,
+            }),
+        );
+        assert!(started_child.is_ok());
     }
 }

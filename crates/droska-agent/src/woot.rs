@@ -4,8 +4,8 @@ use std::sync::Arc;
 use droska_infer::tokenizer::{ParsedAssistantResponse, ReasoningEffort};
 use droska_protocol::{
     BashArgs, BashOutput, Role, SimAction, SimGetArgs, SimListArgs, SimMarkExecutedArgs,
-    SimMarkRevertedArgs, SimOutput, SimStatus, SimTicket, ToolBackendKind, ToolCall, ToolError,
-    ToolErrorCode, ToolOutput,
+    SimMarkRevertedArgs, SimOutput, SimRequestRevertArgs, SimStatus, SimTicket, ToolBackendKind,
+    ToolCall, ToolError, ToolErrorCode, ToolOutput,
 };
 use droska_tools::{DEFAULT_BASH_TIMEOUT_MS, ToolRegistry, WizardToolRequest, sim};
 
@@ -499,13 +499,19 @@ pub fn format_sim_tool_execution_summary(
     format_rust_tool_execution_summary(tool_name, args, output, diff_stat)
 }
 
-/// Format a deterministic runtime error from a registered SIM tool for Reviewer inspection.
+/// Format a deterministic runtime error from a registered SIM tool along with any partial git diff stat.
 pub fn format_sim_tool_error_summary(
     tool_name: &str,
     args: &serde_json::Value,
     err: &ToolError,
+    diff_stat: &str,
 ) -> String {
     let args_json = serde_json::to_string_pretty(args).unwrap_or_else(|_| args.to_string());
+    let diff_sec = if diff_stat.trim().is_empty() {
+        "### Git Diff Stat\n\n_(no file changes)_".to_owned()
+    } else {
+        format!("### Git Diff Stat\n\n{}", fenced_block("text", diff_stat))
+    };
     [
         format!("### Tool\n\n`{tool_name}`"),
         format!("### Arguments\n\n{}", fenced_block("json", &args_json)),
@@ -513,7 +519,7 @@ pub fn format_sim_tool_error_summary(
             "### Tool Error\n\nCode: `{:?}`\n\n{}",
             err.code, err.message
         ),
-        "### Git Diff Stat\n\n_(no file changes)_".to_owned(),
+        diff_sec,
     ]
     .join("\n\n")
 }
@@ -560,15 +566,15 @@ fn execute_sim_tool_call_with_stat(
     ) {
         Ok(out) => out,
         Err(err) => {
-            if let Err(reset_err) = sim::reset_to_commit(&repo_root, &pre_action_head) {
-                eprintln!(
-                    "[woot] failed to clean worktree after tool error in {}: {}",
-                    repo_root.display(),
-                    reset_err.message
-                );
-            }
             let err_msg = format!("tool error ({:?}): {}", err.code, err.message);
             if !tool_registered || crate::error::is_transient_error_message(&err.message) {
+                if let Err(reset_err) = sim::reset_to_commit(&repo_root, &pre_action_head) {
+                    eprintln!(
+                        "[woot] failed to clean worktree after tool error in {}: {}",
+                        repo_root.display(),
+                        reset_err.message
+                    );
+                }
                 recorder.push_tool_result(&sim_tc.tool, None, err_msg.clone(), None);
                 recorder.finish_and_record(
                     &repo_root,
@@ -577,10 +583,9 @@ fn execute_sim_tool_call_with_stat(
                 );
                 return Err(err.into());
             }
-            let error_summary = format_sim_tool_error_summary(&sim_tc.tool, &sim_tc.args, &err);
             let (updated, stat) =
-                match commit_and_mark_executed(&repo_root, &root_str, ticket, &pre_action_head, |_| {
-                    error_summary.clone()
+                match commit_and_mark_executed(&repo_root, &root_str, ticket, &pre_action_head, |diff_stat| {
+                    format_sim_tool_error_summary(&sim_tc.tool, &sim_tc.args, &err, diff_stat)
                 }) {
                     Ok(res) => res,
                     Err(mark_err) => {
@@ -594,13 +599,48 @@ fn execute_sim_tool_call_with_stat(
                         return Err(mark_err);
                     }
                 };
+            let diff_note = if stat.trim().is_empty() {
+                "no file changes".to_owned()
+            } else {
+                format!("partial workspace changes committed for inspection:\n{stat}")
+            };
+            let observed_outcome = format!(
+                "Tool `{}` returned deterministic error ({:?}): {}. Worktree status: {diff_note}.",
+                sim_tc.tool, err.code, err.message
+            );
+            let failure_hypothesis = format!(
+                "Deterministic tool error during `{}` execution; inspect the error and workspace state to identify blocking prerequisites.",
+                sim_tc.tool
+            );
+            let revert_requested = match sim::dispatch(
+                Role::Verifier,
+                &SimAction::RequestRevert(SimRequestRevertArgs {
+                    root: root_str.clone(),
+                    id: updated.id.clone(),
+                    observed_outcome,
+                    failure_hypothesis,
+                }),
+            ) {
+                Ok(SimOutput::RequestRevert(t)) => t,
+                Ok(other) => unreachable!("unexpected RequestRevert output: {other:?}"),
+                Err(req_err) => {
+                    let _ = sim::reset_to_commit(&repo_root, &pre_action_head);
+                    recorder.push_tool_result(&sim_tc.tool, None, req_err.message.clone(), None);
+                    recorder.finish_and_record(
+                        &repo_root,
+                        droska_protocol::TranscriptOutcome::Failed,
+                        Some(req_err.message.clone()),
+                    );
+                    return Err(req_err.into());
+                }
+            };
             recorder.push_tool_result(&sim_tc.tool, None, err_msg.clone(), None);
             recorder.finish_and_record(
                 &repo_root,
                 droska_protocol::TranscriptOutcome::Failed,
                 Some(err_msg),
             );
-            return Ok((updated, stat));
+            return Ok((revert_requested, stat));
         }
     };
 
@@ -2399,7 +2439,7 @@ mod tests {
     }
 
     #[test]
-    fn execute_sim_tool_call_records_deterministic_tool_error_for_review() {
+    fn execute_sim_tool_call_preserves_partial_changes_and_requests_revert_on_deterministic_tool_error() {
         use droska_protocol::ToolTag;
 
         let (dir, root, _) = init_repo("det-tool-err");
@@ -2425,7 +2465,7 @@ mod tests {
             &SimAction::Open(SimOpenArgs {
                 root: root.clone(),
                 subject: "Try failing mutator".to_owned(),
-                rationale: "Ensure deterministic tool errors advance to review.".to_owned(),
+                rationale: "Ensure deterministic tool errors preserve partial changes and request revert.".to_owned(),
                 tool_call: Some(SimToolCall {
                     tool: "failing_mutator".to_owned(),
                     args: serde_json::json!({}),
@@ -2442,24 +2482,24 @@ mod tests {
         };
 
         let updated = execute_sim_tool_call(&reg, &dir, &opened).unwrap();
-        assert_eq!(updated.status, SimStatus::AwaitingVerification);
-        assert!(!dir.join("half_written.txt").exists());
+        assert_eq!(updated.status, SimStatus::RevertRequested);
+        assert!(dir.join("half_written.txt").exists());
+        assert_eq!(sim::worktree_status(&dir).unwrap(), "");
         let summary = updated.execution_summary.as_deref().unwrap();
         assert!(summary.contains("### Tool Error"));
         assert!(summary.contains("old_text not found"));
+        assert!(summary.contains("half_written.txt"));
+        assert!(
+            updated
+                .observed_outcome
+                .as_deref()
+                .unwrap()
+                .contains("old_text not found")
+        );
 
-        sim::dispatch(
-            Role::Verifier,
-            &SimAction::RequestRevert(SimRequestRevertArgs {
-                root: root.clone(),
-                id: updated.id.clone(),
-                observed_outcome: "Tool failed with old_text not found.".to_owned(),
-                failure_hypothesis: "Search text did not match file.".to_owned(),
-            }),
-        )
-        .unwrap();
         let (reverted, _) = finalize_revert(&dir, &root, &updated.id).unwrap();
         assert_eq!(reverted.status, SimStatus::Reverted);
+        assert!(!dir.join("half_written.txt").exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

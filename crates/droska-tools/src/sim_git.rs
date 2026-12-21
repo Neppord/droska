@@ -502,7 +502,7 @@ pub fn reset_to_open_commit(
     let action_idx = commits.iter().rposition(|c| {
         c.ticket_id.as_deref() == Some(ticket_id) && c.phase.as_deref() == Some("action")
     });
-    let mut preserved_transcripts = Vec::new();
+    let mut preserved_commits = Vec::new();
     let reset_target = match action_idx {
         Some(idx) => {
             let target = match &commits[idx].action_base {
@@ -518,7 +518,7 @@ pub fn reset_to_open_commit(
             };
             for commit in &commits[start_idx..idx] {
                 if commit.is_transcript {
-                    preserved_transcripts.push(commit.sha.clone());
+                    preserved_commits.push(commit.sha.clone());
                     continue;
                 }
                 if commit.ticket_id.is_some() || commit.is_mikado {
@@ -532,8 +532,8 @@ pub fn reset_to_open_commit(
                 }
             }
             for commit in &commits[idx..] {
-                if commit.is_transcript {
-                    preserved_transcripts.push(commit.sha.clone());
+                if commit.is_transcript || commit.is_mikado {
+                    preserved_commits.push(commit.sha.clone());
                     continue;
                 }
                 if commit.ticket_id.as_deref() != Some(ticket_id) {
@@ -559,8 +559,8 @@ pub fn reset_to_open_commit(
                 open_commit.to_owned()
             };
             for commit in &commits[prefix_len..] {
-                if commit.is_transcript {
-                    preserved_transcripts.push(commit.sha.clone());
+                if commit.is_transcript || commit.is_mikado {
+                    preserved_commits.push(commit.sha.clone());
                     continue;
                 }
                 if commit.ticket_id.as_deref() != Some(ticket_id) {
@@ -579,7 +579,7 @@ pub fn reset_to_open_commit(
 
     run_git(repo_root, &["reset", "--hard", &reset_target], false)?;
     run_git(repo_root, &["clean", "-fd"], false)?;
-    for sha in &preserved_transcripts {
+    for sha in &preserved_commits {
         if let Err(err) = run_git(repo_root, &["cherry-pick", sha], true) {
             let _ = run_git(repo_root, &["cherry-pick", "--abort"], true);
             let _ = run_git(repo_root, &["reset", "--hard", &pre_reset_head], false);
@@ -679,6 +679,60 @@ mod tests {
         assert!(!dir.join("wizard_commit.txt").exists());
         assert!(!dir.join("wizard_edit.txt").exists());
         assert_eq!(head_sha(&dir).unwrap(), open_sha);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reset_to_open_commit_preserves_mikado_and_transcript_commits_after_action() {
+        let dir = temp_git_repo("preserve-mikado-after-action");
+        let ticket_id = "20261219T000000Z-cccccc";
+        fs::write(dir.join(".sim").join(format!("{ticket_id}.md")), "body").unwrap();
+        let open_sha = commit_open(&dir, ticket_id, "Open", "open").unwrap();
+
+        let pre_action = head_sha(&dir).unwrap();
+        fs::write(dir.join("broken.txt"), "broken\n").unwrap();
+        commit_action_since(&dir, ticket_id, &pre_action).unwrap();
+
+        // Simulate a transcript commit recorded after the action commit.
+        fs::create_dir_all(dir.join(".droska/transcripts")).unwrap();
+        fs::write(dir.join(".droska/transcripts/tr1.json"), "{}\n").unwrap();
+        run_git(&dir, &["add", ".droska/transcripts/tr1.json"], false).unwrap();
+        run_git(
+            &dir,
+            &[
+                "commit",
+                "-m",
+                &format!("Transcript tr1\n\n{TRAILER_TRANSCRIPT} tr1"),
+            ],
+            true,
+        )
+        .unwrap();
+
+        // Simulate a Mikado prerequisite commit recorded after the action commit (before revert).
+        fs::create_dir_all(dir.join(".mikado")).unwrap();
+        fs::write(dir.join(".mikado/prereq.md"), "prereq\n").unwrap();
+        commit_mikado(
+            &dir,
+            "goal-1",
+            "prereq",
+            "add_prerequisites",
+            "Mikado prereq",
+            "Added prerequisite before revert",
+            &[".mikado/prereq.md"],
+        )
+        .unwrap();
+
+        reset_to_open_commit(&dir, &open_sha, ticket_id).unwrap();
+        assert!(!dir.join("broken.txt").exists());
+        assert_eq!(
+            fs::read_to_string(dir.join(".mikado/prereq.md")).unwrap(),
+            "prereq\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join(".droska/transcripts/tr1.json")).unwrap(),
+            "{}\n"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -174,16 +174,47 @@ impl SimEventLoop {
         self.notify_repo(root, mutated_sim_id);
     }
 
+    fn deferred_revert_sim_id(&self, root_str: &str) -> Option<String> {
+        let Ok(MikadoOutput::List(mikado_list)) = droska_tools::mikado::dispatch(
+            Role::Requester,
+            &MikadoAction::List(MikadoListArgs {
+                root: root_str.to_owned(),
+            }),
+        ) else {
+            return None;
+        };
+        match mikado_list.engine_state {
+            MikadoLoopState::DiscoveringPrerequisites {
+                goal_id,
+                node_id,
+                failed_sim_ticket_id,
+            } => {
+                let is_latched = self
+                    .failed_mikado_keys
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains(&(goal_id, node_id, MikadoWorkPhase::DiscoveringPrerequisites));
+                if is_latched {
+                    None
+                } else {
+                    Some(failed_sim_ticket_id)
+                }
+            }
+            _ => None,
+        }
+    }
+
     fn select_next_work(
         &self,
         tickets: &[SimTicket],
         failed: &HashSet<(String, SimStatus)>,
+        deferred_revert_sim_id: Option<&str>,
     ) -> Option<(SimTicket, SimWorkPhase, String)> {
-        if let Some(t) = tickets
-            .iter()
-            .rev()
-            .find(|t| t.status == SimStatus::RevertRequested && !failed.contains(&(t.id.clone(), t.status)))
-        {
+        if let Some(t) = tickets.iter().rev().find(|t| {
+            t.status == SimStatus::RevertRequested
+                && deferred_revert_sim_id != Some(t.id.as_str())
+                && !failed.contains(&(t.id.clone(), t.status))
+        }) {
             return Some((t.clone(), SimWorkPhase::Reverting, "Revert".to_owned()));
         }
 
@@ -359,7 +390,10 @@ impl SimEventLoop {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        if let Some((ticket, phase, label)) = self.select_next_work(&list_out.tickets, &failed) {
+        let deferred_revert = self.deferred_revert_sim_id(&root_str);
+        if let Some((ticket, phase, label)) =
+            self.select_next_work(&list_out.tickets, &failed, deferred_revert.as_deref())
+        {
             self.executions
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1205,6 +1239,214 @@ mod tests {
             .await
             .expect("headless loop did not shut down cleanly")
             .unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deterministic_tool_error_skips_verifier_discovers_before_revert_then_reverts() {
+        use droska_agent::error::AgentError;
+        use droska_agent::requester::PrerequisiteDiscoveryOutput;
+        use droska_agent::review::ReviewOutcome;
+        use droska_protocol::{
+            MikadoAddPrerequisitesArgs, MikadoCreateGoalArgs, MikadoPrerequisiteSpec,
+            MikadoStartExperimentArgs, MikadoStartExperimentOutput, ToolError, ToolErrorCode,
+            ToolTag,
+        };
+        use droska_tools::mikado;
+
+        struct PanicReviewer;
+        impl SimReviewer for PanicReviewer {
+            fn review_ticket(&self, _: &Path, _: &str) -> Result<ReviewOutcome, AgentError> {
+                unreachable!("Verifier must not run on deterministic tool error");
+            }
+        }
+
+        struct InspectingRequester;
+        impl SimRequester for InspectingRequester {
+            fn create_experiment_ticket(
+                &self,
+                _: &Path,
+                _: &str,
+                _: &str,
+            ) -> Result<MikadoStartExperimentOutput, AgentError> {
+                unreachable!("experiment already started");
+            }
+
+            fn discover_prerequisites(
+                &self,
+                root: &Path,
+                goal_id: &str,
+                node_id: &str,
+                _: &str,
+            ) -> Result<PrerequisiteDiscoveryOutput, AgentError> {
+                assert!(
+                    root.join("broken.txt").exists(),
+                    "broken.txt must still exist during prerequisite discovery"
+                );
+                let graph = match mikado::dispatch(
+                    Role::Requester,
+                    &MikadoAction::AddPrerequisites(MikadoAddPrerequisitesArgs {
+                        root: root.to_string_lossy().into_owned(),
+                        goal_id: goal_id.to_owned(),
+                        parent_node_id: node_id.to_owned(),
+                        prerequisites: vec![MikadoPrerequisiteSpec {
+                            description: "Fix broken precondition".to_owned(),
+                        }],
+                    }),
+                )? {
+                    MikadoOutput::AddPrerequisites(g) => g,
+                    other => unreachable!("unexpected AddPrerequisites: {other:?}"),
+                };
+                Ok(PrerequisiteDiscoveryOutput {
+                    graph,
+                    added_count: 1,
+                })
+            }
+        }
+
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "droska-det-err-loop-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for git_args in [
+            vec!["init", "-q"],
+            vec!["config", "user.name", "Droska Test"],
+            vec!["config", "user.email", "test@droska.local"],
+            vec!["commit", "-q", "--allow-empty", "-m", "init"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(&dir)
+                    .args(git_args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+
+        let broken_path = dir.join("broken.txt");
+        let mut reg = ToolRegistry::with_builtin_tools(None);
+        reg.register_rust(
+            "failing_write",
+            "Writes broken.txt then fails deterministically.",
+            serde_json::json!({ "type": "object", "properties": {} }),
+            vec![ToolTag::Write],
+            Arc::new(move |_, _| {
+                fs::write(&broken_path, "broken\n").unwrap();
+                Err(ToolError {
+                    code: ToolErrorCode::InvalidInput,
+                    message: "missing prerequisite symbol".to_owned(),
+                })
+            }),
+        )
+        .unwrap();
+
+        let root = dir.to_string_lossy().into_owned();
+        let goal = match mikado::dispatch(
+            Role::Human,
+            &MikadoAction::CreateGoal(MikadoCreateGoalArgs {
+                root: root.clone(),
+                description: "Goal hitting deterministic tool error".to_owned(),
+            }),
+        )
+        .unwrap()
+        {
+            MikadoOutput::CreateGoal(g) => g,
+            other => unreachable!("unexpected CreateGoal: {other:?}"),
+        };
+        let exp = match mikado::dispatch(
+            Role::Requester,
+            &MikadoAction::StartExperiment(MikadoStartExperimentArgs {
+                root: root.clone(),
+                goal_id: goal.goal_id.clone(),
+                node_id: goal.goal_id.clone(),
+                subject: "Try failing_write".to_owned(),
+                rationale: "Exercise deterministic error flow.".to_owned(),
+                tool_call: Some(SimToolCall {
+                    tool: "failing_write".to_owned(),
+                    args: serde_json::json!({}),
+                }),
+                predicted_outcome: "Completes cleanly.".to_owned(),
+                model: None,
+            }),
+        )
+        .unwrap()
+        {
+            MikadoOutput::StartExperiment(out) => out,
+            other => unreachable!("unexpected StartExperiment: {other:?}"),
+        };
+
+        let loop_ctl = SimEventLoop::new(
+            dir.clone(),
+            Arc::new(reg),
+            Some(Arc::new(PanicReviewer)),
+            Some(Arc::new(InspectingRequester)),
+        );
+
+        // 1. ExecutingTool commits broken.txt and moves straight to RevertRequested (no Verifier).
+        assert_eq!(
+            loop_ctl.step_once(),
+            LoopTick::Processed {
+                ticket_id: exp.ticket.id.clone(),
+                phase: SimWorkPhase::ExecutingTool,
+            }
+        );
+        assert!(dir.join("broken.txt").exists());
+
+        // 2. Mikado syncs RevertRequested -> DiscoveringPrerequisites without reverting yet.
+        assert_eq!(
+            loop_ctl.step_once(),
+            LoopTick::MikadoSynced {
+                goal_id: goal.goal_id.clone(),
+                node_id: goal.goal_id.clone(),
+            }
+        );
+        assert!(dir.join("broken.txt").exists());
+
+        // 3. Requester discovers prerequisites while broken.txt is still on disk.
+        assert_eq!(
+            loop_ctl.step_once(),
+            LoopTick::MikadoPrerequisitesAdded {
+                goal_id: goal.goal_id.clone(),
+                node_id: goal.goal_id.clone(),
+                prerequisite_count: 1,
+            }
+        );
+
+        // 4. Revert runs afterwards, removing broken.txt while preserving .mikado/ prerequisites.
+        assert_eq!(
+            loop_ctl.step_once(),
+            LoopTick::Processed {
+                ticket_id: exp.ticket.id,
+                phase: SimWorkPhase::Reverting,
+            }
+        );
+        assert!(!dir.join("broken.txt").exists());
+
+        let reloaded = match mikado::dispatch(
+            Role::Human,
+            &MikadoAction::Get(droska_protocol::MikadoGetArgs {
+                root,
+                goal_id: goal.goal_id,
+            }),
+        )
+        .unwrap()
+        {
+            MikadoOutput::Get(g) => g,
+            other => unreachable!("unexpected Get: {other:?}"),
+        };
+        assert_eq!(reloaded.nodes.len(), 2);
+        assert!(
+            reloaded
+                .nodes
+                .iter()
+                .any(|n| n.description == "Fix broken precondition")
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

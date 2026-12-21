@@ -2661,10 +2661,10 @@ mod tests {
             MikadoLoopState::DiscoveringPrerequisites {
                 goal_id: goal_id.clone(),
                 node_id: goal_id.clone(),
-                failed_sim_ticket_id: exp0_ticket_id,
+                failed_sim_ticket_id: exp0_ticket_id.clone(),
             }
         );
-        assert!(!dir.path.join("goal.txt").exists());
+        assert!(dir.path.join("goal.txt").exists());
 
         // Add 1 prerequisite -> Planning focuses prerequisite node
         let added = post_mikado(
@@ -2693,6 +2693,32 @@ mod tests {
             other => panic!("expected Planning on prerequisite, got {other:?}"),
         };
         assert_ne!(prereq_id, goal_id);
+
+        let mut reverted = false;
+        for _ in 0..300 {
+            let resp = post_sim(
+                &app,
+                &SimRequest {
+                    role: Role::Human,
+                    action: SimAction::Get(droska_protocol::SimGetArgs {
+                        root: root.clone(),
+                        id: exp0_ticket_id.clone(),
+                    }),
+                },
+            )
+            .await;
+            if let SimResult::Ok {
+                output: SimOutput::Get(t),
+            } = resp.result
+                && t.status == SimStatus::Reverted
+            {
+                reverted = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(reverted, "timed out waiting for exp0 to revert");
+        assert!(!dir.path.join("goal.txt").exists());
 
         // Execute prerequisite experiment -> Kept -> Mikado activates root goal again
         let exp1 = post_mikado(
@@ -3040,7 +3066,7 @@ mod tests {
                 _: &[serde_json::Value],
                 _: &mut dyn FnMut(&str),
             ) -> Result<ParsedAssistantResponse, AgentError> {
-                if user_prompt.contains("Reverted SIM Experiment Details") {
+                if user_prompt.contains("Failed SIM Experiment Details") {
                     assert!(user_prompt.contains("goal.txt created without prerequisites"));
                     assert!(
                         user_prompt.contains("prereq1.txt and prereq2.txt must be created before goal.txt")
@@ -3111,6 +3137,12 @@ mod tests {
                     "Create prereq2.txt" => "prereq2.txt",
                     _ => "goal.txt",
                 };
+                if target_file == "prereq1.txt" {
+                    assert!(
+                        !root.join("goal.txt").exists(),
+                        "failed goal.txt must be reverted before starting prereq1.txt"
+                    );
+                }
                 let mut backend = QueuedBackend(VecDeque::from([call_resp(
                     "open_sim_ticket",
                     serde_json::json!({
@@ -3138,6 +3170,10 @@ mod tests {
                 node_id: &str,
                 failed_sim_ticket_id: &str,
             ) -> Result<PrerequisiteDiscoveryOutput, AgentError> {
+                assert!(
+                    root.join("goal.txt").exists(),
+                    "failed goal.txt must still be live during prerequisite discovery"
+                );
                 let mut backend = QueuedBackend(VecDeque::from([
                     call_resp(
                         "list_dir",

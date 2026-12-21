@@ -32,8 +32,9 @@ Raw `bash` is strictly forbidden — pick a named write tool matching the edit, 
 Never mix workspace tool calls and `open_sim_ticket` in the same turn.";
 
 pub const PREREQUISITE_DISCOVERY_SYSTEM_PROMPT: &str = "\
-You are the `Requester` for a droska Mikado node whose direct SIM experiment failed and was reverted. \
-Inspect the reverted SIM ticket (especially Observed Outcome and Failure Hypothesis) and investigate the repository using read-only workspace tools (`list_dir`, `read_file`, `grep`, `recursive_grep`, `find_files`, `git_log`, `git_diff`, `search_transcripts`, `get_transcript`, `rust__diagnostics`, `rust__find_references`). \
+You are the `Requester` for a droska Mikado node whose direct SIM experiment failed. \
+Inspect the failed SIM ticket (especially Observed Outcome and Failure Hypothesis) and investigate the repository using read-only workspace tools (`list_dir`, `read_file`, `grep`, `recursive_grep`, `find_files`, `git_log`, `git_diff`, `search_transcripts`, `get_transcript`, `rust__diagnostics`, `rust__find_references`). \
+When the failed SIM ticket is in revert_requested status, the failed experiment's workspace changes are still on disk so you can inspect them directly before droska reverts them. \
 Keep inspection brief (you have a strict inspection turn budget) and emit `add_prerequisites` as soon as you identify the concrete blocking prerequisites. \
 Then emit strictly ONE `add_prerequisites` tool call containing one or more smaller, concrete prerequisite child nodes (each with a non-empty `description`) that unblock this node when solved in order. \
 Do not repeat already-completed prerequisites, and never mix workspace tool calls and `add_prerequisites` in the same turn.";
@@ -241,13 +242,14 @@ pub fn build_requester_user_prompt(
     )
 }
 
-/// Build the user prompt for discovering Mikado prerequisites after a SIM ticket revert.
+/// Build the user prompt for discovering Mikado prerequisites after a SIM experiment fails.
 pub fn build_prerequisite_discovery_user_prompt(
     root: &str,
     graph: &MikadoGoalGraph,
     node: &MikadoNode,
     failed_ticket: &SimTicket,
     write_tools: &[ToolDescriptor],
+    action_diff: Option<&sim::ActionDiff>,
 ) -> String {
     let lineage = format_goal_lineage(graph, node);
 
@@ -287,8 +289,18 @@ pub fn build_prerequisite_discovery_user_prompt(
         None => "Tool Call: (none)".to_owned(),
     };
 
+    let status_line = if failed_ticket.status == SimStatus::RevertRequested {
+        format!(
+            "Status: {:?} (failed experiment changes are still live on disk and will be reverted after prerequisites are added)",
+            failed_ticket.status
+        )
+    } else {
+        format!("Status: {:?}", failed_ticket.status)
+    };
+
     let mut ticket_details = vec![
         format!("Ticket ID: {}", failed_ticket.id),
+        status_line,
         format!("Subject: {}", failed_ticket.subject),
         format!("Rationale: {}", failed_ticket.rationale),
         tool_call_block,
@@ -306,6 +318,15 @@ pub fn build_prerequisite_discovery_user_prompt(
     if let Some(revert_summary) = &failed_ticket.revert_summary {
         ticket_details.push(format!("Revert Summary: {revert_summary}"));
     }
+    if let Some(diff) = action_diff {
+        if !diff.diff_stat.trim().is_empty() {
+            ticket_details.push(format!("Action Diff Stat:\n{}", diff.diff_stat));
+        }
+        if !diff.patch.trim().is_empty() {
+            let truncated = truncate_with_marker(diff.patch.clone(), MAX_TOOL_OUTPUT_BYTES);
+            ticket_details.push(format!("Action Diff:\n{truncated}"));
+        }
+    }
 
     let write_tools_summary: Vec<String> = write_tools
         .iter()
@@ -315,7 +336,7 @@ pub fn build_prerequisite_discovery_user_prompt(
     format!(
         "Working directory: {root}{lineage}\n\
          Blocked Node ({}):\n{}{existing_block}\n\n\
-         Reverted SIM Experiment Details:\n{}\n\n\
+         Failed SIM Experiment Details:\n{}\n\n\
          Available Non-Bash Write Tools for Future Leaf SIM Tickets (note: `create_single_shot_wizard_tool` defines a single-shot wizard tool and `create_multi_shot_wizard_tool` defines a multi-shot wizard tool):\n{}",
         node.id,
         node.description,
@@ -822,13 +843,19 @@ pub fn run_prerequisite_discovery_with_backend(
         SimOutput::Get(t) => t,
         other => unreachable!("unexpected SIM Get output: {other:?}"),
     };
-    if failed_ticket.status != SimStatus::Reverted {
+    if !matches!(
+        failed_ticket.status,
+        SimStatus::RevertRequested | SimStatus::Reverted
+    ) {
         return Err(AgentError::ContractViolation(format!(
-            "SIM ticket {failed_sim_ticket_id} is in status {:?}; expected Reverted",
+            "SIM ticket {failed_sim_ticket_id} is in status {:?}; expected RevertRequested or Reverted",
             failed_ticket.status
         )));
     }
 
+    let live_diff = (failed_ticket.status == SimStatus::RevertRequested)
+        .then(|| sim::action_diff(&repo_root, failed_sim_ticket_id).ok())
+        .flatten();
     let write_tools = allowed_sim_write_tools(registry);
     let schemas = prerequisite_discovery_tool_schemas(registry);
     let user_prompt = build_prerequisite_discovery_user_prompt(
@@ -837,6 +864,7 @@ pub fn run_prerequisite_discovery_with_backend(
         node,
         &failed_ticket,
         &write_tools,
+        live_diff.as_ref(),
     );
     let mut recorder = TranscriptRecorder::new(Role::Requester, "discover_prerequisites")
         .with_mikado(Some(goal_id.to_owned()), Some(node_id.to_owned()))
@@ -1742,6 +1770,106 @@ mod tests {
         assert_eq!(out.ticket.subject, "Create AGENTS.md");
         assert_eq!(backend.seen_user_prompts.len(), 2);
         assert!(backend.seen_user_prompts[1].contains("open_sim_ticket"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prerequisite_discovery_inspects_live_broken_state_while_revert_requested() {
+        let dir = temp_git_repo("discover-live-broken");
+        let root = dir.to_string_lossy().into_owned();
+        let goal = match mikado::dispatch(
+            Role::Human,
+            &MikadoAction::CreateGoal(MikadoCreateGoalArgs {
+                root: root.clone(),
+                description: "Build feature after discovering prerequisite.".to_owned(),
+            }),
+        )
+        .unwrap()
+        {
+            MikadoOutput::CreateGoal(g) => g,
+            other => panic!("expected CreateGoal, got {other:?}"),
+        };
+        let started = match mikado::dispatch(
+            Role::Requester,
+            &MikadoAction::StartExperiment(MikadoStartExperimentArgs {
+                root: root.clone(),
+                goal_id: goal.goal_id.clone(),
+                node_id: goal.goal_id.clone(),
+                subject: "Try feature".to_owned(),
+                rationale: "Leave broken file for inspection.".to_owned(),
+                tool_call: Some(SimToolCall {
+                    tool: "touch_file".to_owned(),
+                    args: serde_json::json!({ "path": "broken_draft.txt" }),
+                }),
+                predicted_outcome: "Feature works.".to_owned(),
+                model: None,
+            }),
+        )
+        .unwrap()
+        {
+            MikadoOutput::StartExperiment(out) => out,
+            other => panic!("expected StartExperiment, got {other:?}"),
+        };
+        let sim_id = started.ticket.id;
+
+        fs::write(dir.join("broken_draft.txt"), "compile error marker\n").unwrap();
+        sim::commit_action(&dir, &sim_id).unwrap();
+        sim::dispatch(
+            Role::WootWizard,
+            &SimAction::MarkExecuted(SimMarkExecutedArgs {
+                root: root.clone(),
+                id: sim_id.clone(),
+                execution_summary: "Wrote broken_draft.txt".to_owned(),
+            }),
+        )
+        .unwrap();
+        sim::dispatch(
+            Role::Verifier,
+            &SimAction::RequestRevert(SimRequestRevertArgs {
+                root,
+                id: sim_id.clone(),
+                observed_outcome: "Failed with compile error".to_owned(),
+                failure_hypothesis: "Missing prerequisite".to_owned(),
+            }),
+        )
+        .unwrap();
+        mikado::sync_active_experiment(&dir).unwrap().unwrap();
+
+        let reg = ToolRegistry::with_builtin_tools(None);
+        let mut backend = ScriptedRequesterBackend::new(vec![
+            resp_call(
+                "read_file",
+                serde_json::json!({
+                    "path": dir.join("broken_draft.txt").to_string_lossy()
+                }),
+            ),
+            resp_call(
+                "add_prerequisites",
+                serde_json::json!({
+                    "prerequisites": [
+                        { "description": "Fix prerequisite before retry" }
+                    ]
+                }),
+            ),
+        ]);
+
+        let out = run_prerequisite_discovery_with_backend(
+            &reg,
+            &dir,
+            &goal.goal_id,
+            &goal.goal_id,
+            &sim_id,
+            &mut backend,
+            &mut |_| {},
+        )
+        .unwrap();
+
+        assert_eq!(out.added_count, 1);
+        assert!(backend.seen_user_prompts[0].contains("Action Diff Stat:"));
+        assert!(backend.seen_user_prompts[0].contains("broken_draft.txt"));
+        assert!(backend.seen_user_prompts[0].contains("compile error marker"));
+        assert!(backend.seen_tool_outputs[0].contains("compile error marker"));
 
         let _ = fs::remove_dir_all(&dir);
     }
