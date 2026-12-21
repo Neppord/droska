@@ -556,20 +556,43 @@ struct GraphRenderCtx<'a> {
     out: &'a mut String,
 }
 
-fn transcript_outcome_icon(outcome: droska_protocol::TranscriptOutcome) -> &'static str {
-    match outcome {
-        droska_protocol::TranscriptOutcome::Succeeded => "✅",
-        droska_protocol::TranscriptOutcome::Failed => "❌",
+fn transcript_icon(
+    tr: &droska_protocol::ConversationTranscript,
+    linked_sim: Option<&droska_protocol::SimTicket>,
+) -> &'static str {
+    if tr.outcome == droska_protocol::TranscriptOutcome::Failed {
+        return "❌";
     }
+    if tr.role == Role::Verifier && tr.phase == "verify" {
+        let called_revert = tr.messages.iter().rev().find_map(|m| {
+            m.tool_calls.iter().rev().find_map(|tc| match tc.name.as_str() {
+                "revert" => Some(true),
+                "keep" => Some(false),
+                _ => None,
+            })
+        });
+        let sim_reverted = linked_sim.is_some_and(|t| {
+            matches!(
+                t.status,
+                droska_protocol::SimStatus::RevertRequested
+                    | droska_protocol::SimStatus::Reverted
+            )
+        });
+        if called_revert == Some(true) || sim_reverted {
+            return "↩️";
+        }
+    }
+    "✅"
 }
 
 fn format_transcript_body(
     tr: &droska_protocol::ConversationTranscript,
+    linked_sim: Option<&droska_protocol::SimTicket>,
     show_ids: bool,
 ) -> String {
     format!(
         "{}{} {:?}/{} ({} msgs)",
-        transcript_outcome_icon(tr.outcome),
+        transcript_icon(tr, linked_sim),
         id_segment(&tr.id, show_ids),
         tr.role,
         tr.phase,
@@ -643,7 +666,8 @@ fn render_mikado_node(ctx: &mut GraphRenderCtx<'_>, node_id: &str, depth: usize)
         for tr in ctx.all_transcripts {
             if tr.sim_ticket_id.as_deref() == Some(sid.as_str()) {
                 ctx.seen_transcripts.insert(tr.id.clone());
-                let body = format_transcript_body(tr, ctx.show_ids);
+                let linked_sim = ctx.sim_by_id.get(sid.as_str()).copied();
+                let body = format_transcript_body(tr, linked_sim, ctx.show_ids);
                 push_wrapped_line(ctx.out, &sim_tr_first, &sim_tr_cont, &body, ctx.width);
             }
         }
@@ -654,7 +678,11 @@ fn render_mikado_node(ctx: &mut GraphRenderCtx<'_>, node_id: &str, depth: usize)
             && tr.mikado_node_id.as_deref() == Some(node.id.as_str())
         {
             ctx.seen_transcripts.insert(tr.id.clone());
-            let body = format_transcript_body(tr, ctx.show_ids);
+            let linked_sim = tr
+                .sim_ticket_id
+                .as_deref()
+                .and_then(|sid| ctx.sim_by_id.get(sid).copied());
+            let body = format_transcript_body(tr, linked_sim, ctx.show_ids);
             push_wrapped_line(ctx.out, &node_tr_first, &node_tr_cont, &body, ctx.width);
         }
     }
@@ -780,7 +808,7 @@ fn format_graph_log(
                     && tr.sim_ticket_id.as_deref() == Some(t.id.as_str())
                 {
                     seen_transcripts.insert(tr.id.clone());
-                    let body = format_transcript_body(tr, show_ids);
+                    let body = format_transcript_body(tr, Some(&t), show_ids);
                     push_wrapped_line(&mut out, "| ", "|    ", &body, width);
                 }
             }
@@ -802,7 +830,11 @@ fn format_graph_log(
             {
                 return out;
             }
-            let body = format_transcript_body(tr, show_ids);
+            let linked_sim = tr
+                .sim_ticket_id
+                .as_deref()
+                .and_then(|sid| sim_by_id.get(sid).copied());
+            let body = format_transcript_body(tr, linked_sim, show_ids);
             push_wrapped_line(&mut out, "", "   ", &body, width);
             emitted += 1;
         }
@@ -1414,16 +1446,95 @@ mod tests {
         );
 
         assert_eq!(
-            format_transcript_body(&ok, false),
+            format_transcript_body(&ok, None, false),
             "✅ Requester/plan_experiment (0 msgs)"
         );
         assert_eq!(
-            format_transcript_body(&fail, false),
+            format_transcript_body(&fail, None, false),
             "❌ WootWizard/execute_sim_tool (0 msgs)"
         );
         assert_eq!(
-            format_transcript_body(&ok, true),
+            format_transcript_body(&ok, None, true),
             "✅ tr-ok Requester/plan_experiment (0 msgs)"
+        );
+
+        let make_verdict_tr = |id: &str, outcome, tool_name: Option<&str>| {
+            let mut tr = make_tr(id, Role::Verifier, "verify", outcome);
+            if let Some(name) = tool_name {
+                tr.messages.push(droska_protocol::TranscriptMessage {
+                    role: droska_protocol::TranscriptMessageRole::Assistant,
+                    content: None,
+                    reasoning: None,
+                    tool_calls: vec![droska_protocol::TranscriptToolCall {
+                        call_id: None,
+                        name: name.to_owned(),
+                        arguments: serde_json::json!({}),
+                    }],
+                    tool_call_id: None,
+                    tool_name: None,
+                    exit_code: None,
+                    prompt_tokens: None,
+                    generated_tokens: None,
+                });
+            }
+            tr
+        };
+        let make_sim = |status| droska_protocol::SimTicket {
+            id: "sim-1".to_owned(),
+            file_path: ".sim/sim-1.md".to_owned(),
+            parents: Vec::new(),
+            children: Vec::new(),
+            is_tip: true,
+            status,
+            subject: "s".to_owned(),
+            actor: droska_protocol::Actor::Agent,
+            model: None,
+            executed_by: None,
+            verified_by: None,
+            reverted_by: None,
+            created_at: "2026-01-01T00:00:00Z".to_owned(),
+            executed_at: None,
+            revert_requested_at: None,
+            closed_at: None,
+            rationale: "r".to_owned(),
+            tool_call: None,
+            predicted_outcome: "p".to_owned(),
+            execution_summary: None,
+            observed_outcome: None,
+            failure_hypothesis: None,
+            revert_summary: None,
+        };
+        let ver_revert = make_verdict_tr(
+            "tr-v-rev",
+            droska_protocol::TranscriptOutcome::Succeeded,
+            Some("revert"),
+        );
+        let ver_keep = make_verdict_tr(
+            "tr-v-keep",
+            droska_protocol::TranscriptOutcome::Succeeded,
+            Some("keep"),
+        );
+        let ver_fail = make_verdict_tr(
+            "tr-v-fail",
+            droska_protocol::TranscriptOutcome::Failed,
+            None,
+        );
+        let sim_rev = make_sim(droska_protocol::SimStatus::Reverted);
+        assert_eq!(
+            format_transcript_body(&ver_revert, None, false),
+            "↩️ Verifier/verify (1 msgs)"
+        );
+        assert_eq!(
+            format_transcript_body(&ver_keep, None, false),
+            "✅ Verifier/verify (1 msgs)"
+        );
+        assert_eq!(
+            format_transcript_body(&ver_keep, Some(&sim_rev), false),
+            "↩️ Verifier/verify (1 msgs)"
+        );
+        assert_eq!(
+            format_transcript_body(&ver_fail, None, false),
+            "❌ Verifier/verify (0 msgs)"
         );
 
         let mut boundary_word = String::new();
