@@ -16,8 +16,8 @@ usage: droska <command> [options]
 
 Commands:
   goal [--root PATH] [--] <DESCRIPTION...>                               Add a Mikado goal
-  run  [--root PATH] [--pi [--pi-model MODEL]] [--api-base URL --model NAME [--api-key KEY]]
-                                                                         Run the headless loop until Ctrl-C
+  run  [--root PATH] [--until-done] [--max-ticks N] [--pi [--pi-model MODEL]] [--api-base URL --model NAME [--api-key KEY]]
+                                                                         Run the headless loop (until Ctrl-C, or until done)
   log  [--root PATH] [--graph] [--oneline] [-n N] [-w|--width COLS] [--ids] [--only mikado|sim|transcript] [--goal ID]
                                                                          Show unified Mikado, SIM, and trajectory log
 
@@ -56,6 +56,8 @@ enum DroskaCommand {
         openai_flags: OpenAiCliFlags,
         use_pi: bool,
         pi_model: Option<String>,
+        until_done: bool,
+        max_ticks: Option<usize>,
     },
     Log(LogOptions),
 }
@@ -119,9 +121,30 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<DroskaCommand, S
             let mut openai_flags = OpenAiCliFlags::default();
             let mut use_pi = false;
             let mut pi_model = None;
+            let mut until_done = false;
+            let mut max_ticks = None;
             while let Some(arg) = args.next() {
                 if arg == "-h" || arg == "--help" {
                     return Ok(DroskaCommand::Help);
+                }
+                if arg == "--until-done" {
+                    until_done = true;
+                    continue;
+                }
+                if arg == "--max-ticks" {
+                    let val = args
+                        .next()
+                        .ok_or_else(|| format!("--max-ticks requires an integer >= 1\n\n{USAGE}"))?;
+                    let n = val
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|&n| n >= 1)
+                        .ok_or_else(|| {
+                            format!("invalid --max-ticks '{val}' (expected integer >= 1)\n\n{USAGE}")
+                        })?;
+                    max_ticks = Some(n);
+                    until_done = true;
+                    continue;
                 }
                 if arg == "--pi" {
                     use_pi = true;
@@ -160,6 +183,8 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<DroskaCommand, S
                 openai_flags,
                 use_pi,
                 pi_model,
+                until_done,
+                max_ticks,
             })
         }
         "log" => {
@@ -1066,6 +1091,8 @@ async fn run_headless(
     root: Option<PathBuf>,
     openai: Option<OpenAiConfig>,
     pi_cfg: Option<droska_agent::pi_backend::PiConfig>,
+    until_done: bool,
+    max_ticks: Option<usize>,
 ) -> Result<(), String> {
     let root_path = resolve_root_arg(root)?;
     let repo_root = sim::resolve_git_root(&root_path).map_err(|err| err.message)?;
@@ -1098,16 +1125,24 @@ async fn run_headless(
         Some(runtime.requester),
     ));
 
-    println!(
-        "droska headless loop running on {} ({backend_desc}; press Ctrl-C to stop)",
-        repo_root.display()
-    );
-    event_loop
-        .run_until_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-            eprintln!("\n[droska] shutting down...");
-        })
-        .await;
+    let shutdown = async {
+        let _ = tokio::signal::ctrl_c().await;
+        eprintln!("\n[droska] shutting down...");
+    };
+    if until_done {
+        println!(
+            "droska headless loop running on {} ({backend_desc}; exiting when done)",
+            repo_root.display()
+        );
+        let ticks = event_loop.run_until_done(max_ticks, shutdown).await?;
+        println!("[droska] completed in {ticks} tick(s)");
+    } else {
+        println!(
+            "droska headless loop running on {} ({backend_desc}; press Ctrl-C to stop)",
+            repo_root.display()
+        );
+        event_loop.run_until_shutdown(shutdown).await;
+    }
     Ok(())
 }
 
@@ -1132,6 +1167,8 @@ async fn main() {
             openai_flags,
             use_pi,
             pi_model,
+            until_done,
+            max_ticks,
         } => {
             if use_pi {
                 let pi_cfg = droska_agent::pi_backend::PiConfig {
@@ -1139,10 +1176,10 @@ async fn main() {
                     model: pi_model,
                     provider: None,
                 };
-                run_headless(root, None, Some(pi_cfg)).await
+                run_headless(root, None, Some(pi_cfg), until_done, max_ticks).await
             } else {
                 match openai_flags.resolve() {
-                    Ok(openai) => run_headless(root, openai, None).await,
+                    Ok(openai) => run_headless(root, openai, None, until_done, max_ticks).await,
                     Err(err) => Err(err.to_string()),
                 }
             }
@@ -1278,6 +1315,8 @@ mod tests {
                 openai_flags: OpenAiCliFlags::default(),
                 use_pi: false,
                 pi_model: None,
+                until_done: false,
+                max_ticks: None,
             }
         );
         assert_eq!(
@@ -1287,6 +1326,8 @@ mod tests {
                 openai_flags: OpenAiCliFlags::default(),
                 use_pi: false,
                 pi_model: None,
+                until_done: false,
+                max_ticks: None,
             }
         );
         assert_eq!(
@@ -1311,8 +1352,52 @@ mod tests {
                 },
                 use_pi: false,
                 pi_model: None,
+                until_done: false,
+                max_ticks: None,
             }
         );
+        assert_eq!(
+            parse_vec(&["run", "--until-done"]).unwrap(),
+            DroskaCommand::Run {
+                root: None,
+                openai_flags: OpenAiCliFlags::default(),
+                use_pi: false,
+                pi_model: None,
+                until_done: true,
+                max_ticks: None,
+            }
+        );
+        assert_eq!(
+            parse_vec(&["run", "--max-ticks", "25"]).unwrap(),
+            DroskaCommand::Run {
+                root: None,
+                openai_flags: OpenAiCliFlags::default(),
+                use_pi: false,
+                pi_model: None,
+                until_done: true,
+                max_ticks: Some(25),
+            }
+        );
+        assert_eq!(
+            parse_vec(&[
+                "run",
+                "--pi",
+                "--pi-model",
+                "google-ai-ultra/gemini-helium",
+                "--until-done",
+            ])
+            .unwrap(),
+            DroskaCommand::Run {
+                root: None,
+                openai_flags: OpenAiCliFlags::default(),
+                use_pi: true,
+                pi_model: Some("google-ai-ultra/gemini-helium".to_owned()),
+                until_done: true,
+                max_ticks: None,
+            }
+        );
+        assert!(parse_vec(&["run", "--max-ticks", "0"]).is_err());
+        assert!(parse_vec(&["run", "--max-ticks"]).is_err());
         assert!(parse_vec(&["run", "--root"]).is_err());
         assert!(parse_vec(&["run", "--api-base"]).is_err());
         assert!(parse_vec(&["run", "--model"]).is_err());

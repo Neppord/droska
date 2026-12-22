@@ -641,10 +641,116 @@ impl DroskaEventLoop {
         }
     }
 
+    /// Run the SIM & Mikado event loop until the repository is idle with no incomplete goals or pending tickets.
+    pub async fn run_until_done<F>(
+        self: Arc<Self>,
+        max_ticks: Option<usize>,
+        shutdown: F,
+    ) -> Result<usize, String>
+    where
+        F: std::future::Future<Output = ()>,
+    {
+        tokio::pin!(shutdown);
+        let mut ticks = 0usize;
+        loop {
+            let this = Arc::clone(&self);
+            let mut handle = tokio::task::spawn_blocking(move || this.step_once());
+            let tick = tokio::select! {
+                biased;
+                _ = &mut shutdown => return Err("interrupted before completion".to_owned()),
+                res = &mut handle => match res {
+                    Ok(t) => t,
+                    Err(err) => return Err(format!("step_once panicked: {err}")),
+                },
+            };
+            log_tick(&tick);
+
+            if matches!(tick, LoopTick::Idle) {
+                let repo_root =
+                    sim::resolve_git_root(&self.watched_root()).map_err(|err| err.message)?;
+                return check_repo_done(&repo_root).map(|()| ticks);
+            }
+
+            ticks += 1;
+            if let Some(limit) = max_ticks
+                && ticks >= limit
+            {
+                let repo_root =
+                    sim::resolve_git_root(&self.watched_root()).map_err(|err| err.message)?;
+                return match check_repo_done(&repo_root) {
+                    Ok(()) => Ok(ticks),
+                    Err(reason) => Err(format!(
+                        "reached --max-ticks limit ({limit}) before completion: {reason}"
+                    )),
+                };
+            }
+
+            if matches!(tick, LoopTick::Failed { .. } | LoopTick::MikadoFailed { .. }) {
+                tokio::select! {
+                    biased;
+                    _ = &mut shutdown => return Err("interrupted before completion".to_owned()),
+                    _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = &mut shutdown => return Err("interrupted before completion".to_owned()),
+                    _ = tokio::task::yield_now() => {}
+                }
+            }
+        }
+    }
+
     /// Run the SIM event loop continuously in a background Tokio task until aborted.
     pub fn spawn(self: Arc<Self>) -> tokio::task::JoinHandle<()> {
         tokio::spawn(self.run_until_shutdown(std::future::pending()))
     }
+}
+
+fn check_repo_done(repo_root: &Path) -> Result<(), String> {
+    let root_str = root_candidate_str(repo_root);
+    let mikado_list = match droska_tools::mikado::dispatch(
+        Role::Human,
+        &MikadoAction::List(MikadoListArgs {
+            root: root_str.clone(),
+        }),
+    ) {
+        Ok(MikadoOutput::List(list)) => list,
+        Ok(other) => return Err(format!("unexpected Mikado list output: {other:?}")),
+        Err(err) => return Err(err.message),
+    };
+    if mikado_list.engine_state != MikadoLoopState::Idle {
+        return Err(format!(
+            "event loop stalled with incomplete Mikado goal in state {:?}",
+            mikado_list.engine_state
+        ));
+    }
+
+    let sim_list = match sim::dispatch(
+        Role::Human,
+        &SimAction::List(SimListArgs {
+            root: root_str,
+            status: None,
+            subject: None,
+            actor: None,
+            query: None,
+        }),
+    ) {
+        Ok(SimOutput::List(list)) => list,
+        Ok(other) => return Err(format!("unexpected SIM list output: {other:?}")),
+        Err(err) => return Err(err.message),
+    };
+    if let Some(pending) = sim_list.tickets.iter().find(|t| {
+        t.status == SimStatus::RevertRequested
+            || t.status == SimStatus::AwaitingVerification
+            || (t.status == SimStatus::Open && t.tool_call.is_some())
+    }) {
+        return Err(format!(
+            "event loop stalled with pending SIM ticket {} ({:?})",
+            pending.id, pending.status
+        ));
+    }
+    Ok(())
 }
 
 fn log_tick(tick: &LoopTick) {
@@ -1462,6 +1568,360 @@ mod tests {
                 .iter()
                 .any(|n| n.description == "Fix broken precondition")
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn run_until_done_returns_ok_when_mikado_goal_completes() {
+        use std::sync::atomic::AtomicBool;
+
+        use droska_agent::error::AgentError;
+        use droska_agent::requester::PrerequisiteDiscoveryOutput;
+        use droska_agent::verifier::VerificationOutcome;
+        use droska_protocol::{
+            MikadoCreateGoalArgs, MikadoGetArgs, MikadoStartExperimentArgs,
+            MikadoStartExperimentOutput, SimKeepArgs, ToolTag,
+        };
+        use droska_tools::mikado;
+
+        struct OneShotRequester {
+            created: AtomicBool,
+        }
+        impl MikadoRequester for OneShotRequester {
+            fn create_experiment_ticket(
+                &self,
+                root: &Path,
+                goal_id: &str,
+                node_id: &str,
+            ) -> Result<MikadoStartExperimentOutput, AgentError> {
+                self.created.store(true, Ordering::Relaxed);
+                match mikado::dispatch(
+                    Role::Requester,
+                    &MikadoAction::StartExperiment(MikadoStartExperimentArgs {
+                        root: root.to_string_lossy().into_owned(),
+                        goal_id: goal_id.to_owned(),
+                        node_id: node_id.to_owned(),
+                        subject: "Write done.txt".to_owned(),
+                        rationale: "Satisfy goal directly.".to_owned(),
+                        tool_call: Some(SimToolCall {
+                            tool: "write_done".to_owned(),
+                            args: serde_json::json!({}),
+                        }),
+                        predicted_outcome: "done.txt exists".to_owned(),
+                        model: None,
+                    }),
+                )? {
+                    MikadoOutput::StartExperiment(out) => Ok(out),
+                    other => unreachable!("unexpected StartExperiment: {other:?}"),
+                }
+            }
+
+            fn discover_prerequisites(
+                &self,
+                _: &Path,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<PrerequisiteDiscoveryOutput, AgentError> {
+                unreachable!("unexpected discover_prerequisites")
+            }
+        }
+
+        struct KeepVerifier;
+        impl SimVerifier for KeepVerifier {
+            fn verify_ticket(
+                &self,
+                root: &Path,
+                ticket_id: &str,
+            ) -> Result<VerificationOutcome, AgentError> {
+                let ticket = match sim::dispatch(
+                    Role::Verifier,
+                    &SimAction::Keep(SimKeepArgs {
+                        root: root.to_string_lossy().into_owned(),
+                        id: ticket_id.to_owned(),
+                        observed_outcome: "verified".to_owned(),
+                    }),
+                )? {
+                    SimOutput::Keep(t) => t,
+                    other => unreachable!("unexpected Keep: {other:?}"),
+                };
+                Ok(VerificationOutcome::Kept { ticket, turns: 1 })
+            }
+        }
+
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "droska-until-done-ok-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for git_args in [
+            vec!["init", "-q"],
+            vec!["config", "user.name", "Droska Test"],
+            vec!["config", "user.email", "test@droska.local"],
+            vec!["commit", "-q", "--allow-empty", "-m", "init"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(&dir)
+                    .args(git_args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+
+        let done_path = dir.join("done.txt");
+        let mut reg = ToolRegistry::with_builtin_tools(None);
+        reg.register_rust(
+            "write_done",
+            "Write done.txt.",
+            serde_json::json!({ "type": "object", "properties": {} }),
+            vec![ToolTag::Write],
+            Arc::new(move |_, _| {
+                fs::write(&done_path, "ok\n").unwrap();
+                Ok(serde_json::json!({ "ok": true }))
+            }),
+        )
+        .unwrap();
+
+        let root = dir.to_string_lossy().into_owned();
+        let goal = match mikado::dispatch(
+            Role::Human,
+            &MikadoAction::CreateGoal(MikadoCreateGoalArgs {
+                root: root.clone(),
+                description: "Create done.txt".to_owned(),
+            }),
+        )
+        .unwrap()
+        {
+            MikadoOutput::CreateGoal(g) => g,
+            other => unreachable!("unexpected CreateGoal: {other:?}"),
+        };
+
+        let loop_ctl = Arc::new(DroskaEventLoop::new(
+            dir.clone(),
+            Arc::new(reg),
+            Some(Arc::new(KeepVerifier)),
+            Some(Arc::new(OneShotRequester {
+                created: AtomicBool::new(false),
+            })),
+        ));
+
+        let ticks = loop_ctl
+            .run_until_done(Some(10), std::future::pending())
+            .await
+            .unwrap();
+        assert!(ticks > 0);
+        let graph = match mikado::dispatch(
+            Role::Human,
+            &MikadoAction::Get(MikadoGetArgs {
+                root,
+                goal_id: goal.goal_id,
+            }),
+        )
+        .unwrap()
+        {
+            MikadoOutput::Get(g) => g,
+            other => unreachable!("unexpected Get: {other:?}"),
+        };
+        assert!(matches!(graph.loop_state, MikadoLoopState::Completed { .. }));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn run_until_done_returns_err_when_phase_latches_failed() {
+        use droska_agent::error::AgentError;
+        use droska_agent::requester::PrerequisiteDiscoveryOutput;
+        use droska_protocol::{MikadoCreateGoalArgs, MikadoStartExperimentOutput};
+        use droska_tools::mikado;
+
+        struct AlwaysFailRequester;
+        impl MikadoRequester for AlwaysFailRequester {
+            fn create_experiment_ticket(
+                &self,
+                _: &Path,
+                _: &str,
+                _: &str,
+            ) -> Result<MikadoStartExperimentOutput, AgentError> {
+                Err(AgentError::ContractViolation("boom".to_owned()))
+            }
+
+            fn discover_prerequisites(
+                &self,
+                _: &Path,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<PrerequisiteDiscoveryOutput, AgentError> {
+                unreachable!("unexpected discover_prerequisites")
+            }
+        }
+
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "droska-until-done-fail-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for git_args in [
+            vec!["init", "-q"],
+            vec!["config", "user.name", "Droska Test"],
+            vec!["config", "user.email", "test@droska.local"],
+            vec!["commit", "-q", "--allow-empty", "-m", "init"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(&dir)
+                    .args(git_args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+
+        let root = dir.to_string_lossy().into_owned();
+        mikado::dispatch(
+            Role::Human,
+            &MikadoAction::CreateGoal(MikadoCreateGoalArgs {
+                root,
+                description: "Goal that stalls".to_owned(),
+            }),
+        )
+        .unwrap();
+
+        let loop_ctl = Arc::new(DroskaEventLoop::new(
+            dir.clone(),
+            Arc::new(ToolRegistry::with_builtin_tools(None)),
+            None,
+            Some(Arc::new(AlwaysFailRequester)),
+        ));
+
+        let err = loop_ctl
+            .run_until_done(Some(10), std::future::pending())
+            .await
+            .unwrap_err();
+        assert!(err.contains("stalled"), "unexpected error: {err}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn run_until_done_returns_err_when_max_ticks_exceeded() {
+        use droska_agent::error::AgentError;
+        use droska_agent::requester::PrerequisiteDiscoveryOutput;
+        use droska_protocol::{
+            MikadoCreateGoalArgs, MikadoStartExperimentArgs, MikadoStartExperimentOutput,
+            ToolTag,
+        };
+        use droska_tools::mikado;
+
+        struct OneShotRequester;
+        impl MikadoRequester for OneShotRequester {
+            fn create_experiment_ticket(
+                &self,
+                root: &Path,
+                goal_id: &str,
+                node_id: &str,
+            ) -> Result<MikadoStartExperimentOutput, AgentError> {
+                match mikado::dispatch(
+                    Role::Requester,
+                    &MikadoAction::StartExperiment(MikadoStartExperimentArgs {
+                        root: root.to_string_lossy().into_owned(),
+                        goal_id: goal_id.to_owned(),
+                        node_id: node_id.to_owned(),
+                        subject: "Write wait.txt".to_owned(),
+                        rationale: "Needs more than 1 tick.".to_owned(),
+                        tool_call: Some(SimToolCall {
+                            tool: "write_wait".to_owned(),
+                            args: serde_json::json!({}),
+                        }),
+                        predicted_outcome: "wait.txt exists".to_owned(),
+                        model: None,
+                    }),
+                )? {
+                    MikadoOutput::StartExperiment(out) => Ok(out),
+                    other => unreachable!("unexpected StartExperiment: {other:?}"),
+                }
+            }
+
+            fn discover_prerequisites(
+                &self,
+                _: &Path,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<PrerequisiteDiscoveryOutput, AgentError> {
+                unreachable!("unexpected discover_prerequisites")
+            }
+        }
+
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "droska-until-done-max-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for git_args in [
+            vec!["init", "-q"],
+            vec!["config", "user.name", "Droska Test"],
+            vec!["config", "user.email", "test@droska.local"],
+            vec!["commit", "-q", "--allow-empty", "-m", "init"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(&dir)
+                    .args(git_args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+
+        let wait_path = dir.join("wait.txt");
+        let mut reg = ToolRegistry::with_builtin_tools(None);
+        reg.register_rust(
+            "write_wait",
+            "Write wait.txt.",
+            serde_json::json!({ "type": "object", "properties": {} }),
+            vec![ToolTag::Write],
+            Arc::new(move |_, _| {
+                fs::write(&wait_path, "ok\n").unwrap();
+                Ok(serde_json::json!({ "ok": true }))
+            }),
+        )
+        .unwrap();
+
+        let root = dir.to_string_lossy().into_owned();
+        mikado::dispatch(
+            Role::Human,
+            &MikadoAction::CreateGoal(MikadoCreateGoalArgs {
+                root,
+                description: "Goal needing multiple ticks".to_owned(),
+            }),
+        )
+        .unwrap();
+
+        let loop_ctl = Arc::new(DroskaEventLoop::new(
+            dir.clone(),
+            Arc::new(reg),
+            None,
+            Some(Arc::new(OneShotRequester)),
+        ));
+
+        let err = loop_ctl
+            .run_until_done(Some(1), std::future::pending())
+            .await
+            .unwrap_err();
+        assert!(err.contains("--max-ticks"), "unexpected error: {err}");
 
         let _ = fs::remove_dir_all(&dir);
     }
