@@ -26,14 +26,14 @@ use droska_tools::ToolRegistry;
 use serde::Deserialize;
 use tower_http::services::{ServeDir, ServeFile};
 
-use crate::event_loop::SimEventLoop;
+use crate::event_loop::DroskaEventLoop;
 
 #[derive(Clone)]
 struct AppState {
     initial_dir: PathBuf,
     home_dir: Option<PathBuf>,
     registry: Arc<ToolRegistry>,
-    sim_loop: Arc<SimEventLoop>,
+    event_loop: Arc<DroskaEventLoop>,
 }
 
 /// Shared tool registry, verifier, and requester runtime (local Qwen4 or remote OpenAI).
@@ -119,7 +119,7 @@ pub fn router_with_registry(
     home_dir: Option<PathBuf>,
     registry: Arc<ToolRegistry>,
 ) -> Router {
-    let sim_loop = Arc::new(SimEventLoop::new(
+    let event_loop = Arc::new(DroskaEventLoop::new(
         initial_dir.clone(),
         Arc::clone(&registry),
         None,
@@ -129,12 +129,12 @@ pub fn router_with_registry(
         initial_dir,
         home_dir,
         registry,
-        sim_loop,
+        event_loop,
     };
     build_router(dist_dir, state)
 }
 
-/// Builds the Axum router and starts the autonomous [`SimEventLoop`] background task.
+/// Builds the Axum router and starts the autonomous [`DroskaEventLoop`] background task.
 pub fn router_with_event_loop(
     dist_dir: PathBuf,
     initial_dir: PathBuf,
@@ -143,18 +143,18 @@ pub fn router_with_event_loop(
     verifier: Option<Arc<dyn SimVerifier>>,
     requester: Option<Arc<dyn MikadoRequester>>,
 ) -> (Router, tokio::task::JoinHandle<()>) {
-    let sim_loop = Arc::new(SimEventLoop::new(
+    let event_loop = Arc::new(DroskaEventLoop::new(
         initial_dir.clone(),
         Arc::clone(&registry),
         verifier,
         requester,
     ));
-    let handle = Arc::clone(&sim_loop).spawn();
+    let handle = Arc::clone(&event_loop).spawn();
     let state = AppState {
         initial_dir,
         home_dir,
         registry,
-        sim_loop,
+        event_loop,
     };
     (build_router(dist_dir, state), handle)
 }
@@ -306,7 +306,7 @@ async fn invoke_tool(
     let args = req.call.args;
     let tool_name = tool.clone();
     let registry = Arc::clone(&state.registry);
-    let cwd = state.sim_loop.watched_root();
+    let cwd = state.event_loop.watched_root();
     let outcome = tokio::task::spawn_blocking(move || {
         let is_write = registry
             .descriptors()
@@ -352,7 +352,7 @@ async fn get_sim_execution(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
 ) -> Json<SimExecutionStatus> {
-    Json(state.sim_loop.execution_status(&id))
+    Json(state.event_loop.execution_status(&id))
 }
 
 fn sim_action_root(action: &SimAction) -> &str {
@@ -371,7 +371,7 @@ async fn handle_sim(State(state): State<AppState>, Json(req): Json<SimRequest>) 
     let role = req.role;
     let action_root = PathBuf::from(sim_action_root(&req.action));
     let action = req.action;
-    let sim_loop = Arc::clone(&state.sim_loop);
+    let event_loop = Arc::clone(&state.event_loop);
     let outcome = tokio::task::spawn_blocking(move || {
         let out = droska_tools::sim::dispatch(role, &action);
         if let Ok(ref ok_out) = out {
@@ -384,7 +384,7 @@ async fn handle_sim(State(state): State<AppState>, Json(req): Json<SimRequest>) 
                 SimOutput::Get(_) | SimOutput::List(_) => None,
             };
             if mutated_id.is_some() {
-                sim_loop.notify_repo(&action_root, mutated_id);
+                event_loop.notify_repo(&action_root, mutated_id);
             }
         }
         out
@@ -420,7 +420,7 @@ async fn get_mikado_execution(
     State(state): State<AppState>,
     AxumPath(goal_id): AxumPath<String>,
 ) -> Json<MikadoExecutionStatus> {
-    Json(state.sim_loop.mikado_execution_status(&goal_id))
+    Json(state.event_loop.mikado_execution_status(&goal_id))
 }
 
 async fn handle_mikado(
@@ -430,7 +430,7 @@ async fn handle_mikado(
     let role = req.role;
     let action_root = PathBuf::from(mikado_action_root(&req.action));
     let action = req.action;
-    let sim_loop = Arc::clone(&state.sim_loop);
+    let event_loop = Arc::clone(&state.event_loop);
     let outcome = tokio::task::spawn_blocking(move || {
         let out = droska_tools::mikado::dispatch(role, &action);
         if let Ok(ref ok_out) = out {
@@ -445,7 +445,7 @@ async fn handle_mikado(
                 MikadoOutput::Get(_) | MikadoOutput::List(_) => (None, None),
             };
             if mutated_goal_id.is_some() || mutated_sim_id.is_some() {
-                sim_loop.notify_mikado(&action_root, mutated_goal_id, mutated_sim_id);
+                event_loop.notify_mikado(&action_root, mutated_goal_id, mutated_sim_id);
             }
         }
         out
@@ -2231,7 +2231,7 @@ mod tests {
         let dir = TempDir::new_git("wizard-create-revert");
         let root = dir.path.to_string_lossy().into_owned();
         let reg = Arc::new(ToolRegistry::with_builtin_tools(None));
-        let loop_ctl = SimEventLoop::new(dir.path.clone(), Arc::clone(&reg), None, None);
+        let loop_ctl = DroskaEventLoop::new(dir.path.clone(), Arc::clone(&reg), None, None);
 
         let opened = match droska_tools::sim::dispatch(
             Role::Human,
@@ -2378,7 +2378,7 @@ mod tests {
             invocations: AtomicUsize::new(0),
         });
         let reg = Arc::new(ToolRegistry::with_builtin_tools(Some(exec.clone())));
-        let loop_ctl = SimEventLoop::new(dir.path.clone(), Arc::clone(&reg), None, None);
+        let loop_ctl = DroskaEventLoop::new(dir.path.clone(), Arc::clone(&reg), None, None);
 
         // Ticket 1 creates .wizards/add_marker.md in pure Rust without calling WizardExecutor.
         let t1 = match droska_tools::sim::dispatch(
@@ -2434,7 +2434,7 @@ mod tests {
         )
         .unwrap();
 
-        // Ticket 2 invokes `add_marker` immediately on the same running SimEventLoop & ToolRegistry.
+        // Ticket 2 invokes `add_marker` immediately on the same running DroskaEventLoop & ToolRegistry.
         let t2 = match droska_tools::sim::dispatch(
             Role::Human,
             &SimAction::Open(SimOpenArgs {
@@ -2620,7 +2620,7 @@ mod tests {
             }
         );
 
-        // First experiment is reverted by Reviewer -> SimEventLoop reverts & reconciles to DiscoveringPrerequisites
+        // First experiment is reverted by Reviewer -> DroskaEventLoop reverts & reconciles to DiscoveringPrerequisites
         let exp0 = post_mikado(
             &app,
             &MikadoRequest {

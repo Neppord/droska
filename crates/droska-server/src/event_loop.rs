@@ -21,7 +21,7 @@ fn is_transient_error(error: &str) -> bool {
     droska_agent::error::is_transient_error_message(error)
 }
 
-/// Result of a single polling iteration in [`SimEventLoop`].
+/// Result of a single polling iteration in [`DroskaEventLoop`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoopTick {
     Idle,
@@ -55,7 +55,7 @@ pub enum LoopTick {
 }
 
 /// Autonomous SIM & Mikado background event loop executing ticket creation, prerequisite discovery, tools, reviews, and reverts.
-pub struct SimEventLoop {
+pub struct DroskaEventLoop {
     watched_root: Mutex<PathBuf>,
     registry: Arc<ToolRegistry>,
     verifier: Option<Arc<dyn SimVerifier>>,
@@ -69,7 +69,7 @@ pub struct SimEventLoop {
     notify: Notify,
 }
 
-impl SimEventLoop {
+impl DroskaEventLoop {
     pub fn new(
         initial_root: PathBuf,
         registry: Arc<ToolRegistry>,
@@ -738,7 +738,7 @@ mod tests {
         };
 
         let reg = Arc::new(ToolRegistry::with_builtin_tools(None));
-        let loop_ctl = SimEventLoop::new(dir.clone(), reg, None, None);
+        let loop_ctl = DroskaEventLoop::new(dir.clone(), reg, None, None);
 
         assert_eq!(
             loop_ctl.step_once(),
@@ -852,7 +852,7 @@ mod tests {
             calls: AtomicUsize::new(0),
         });
         let reg = Arc::new(ToolRegistry::with_builtin_tools(None));
-        let loop_ctl = SimEventLoop::new(dir.clone(), reg, None, Some(requester.clone()));
+        let loop_ctl = DroskaEventLoop::new(dir.clone(), reg, None, Some(requester.clone()));
 
         assert_eq!(
             loop_ctl.step_once(),
@@ -1023,7 +1023,7 @@ mod tests {
             discovery_calls: AtomicUsize::new(0),
         });
         let reg = Arc::new(ToolRegistry::with_builtin_tools(None));
-        let loop_ctl = SimEventLoop::new(dir.clone(), reg, None, Some(requester.clone()));
+        let loop_ctl = DroskaEventLoop::new(dir.clone(), reg, None, Some(requester.clone()));
 
         // First step syncs the reverted SIM ticket into DiscoveringPrerequisites.
         assert_eq!(
@@ -1198,7 +1198,7 @@ mod tests {
             created: AtomicBool::new(false),
         });
         let reg = Arc::new(ToolRegistry::with_builtin_tools(None));
-        let loop_ctl = Arc::new(SimEventLoop::new(
+        let loop_ctl = Arc::new(DroskaEventLoop::new(
             dir.clone(),
             reg,
             Some(Arc::new(KeepVerifier)),
@@ -1381,7 +1381,7 @@ mod tests {
             other => unreachable!("unexpected StartExperiment: {other:?}"),
         };
 
-        let loop_ctl = SimEventLoop::new(
+        let loop_ctl = DroskaEventLoop::new(
             dir.clone(),
             Arc::new(reg),
             Some(Arc::new(PanicVerifier)),

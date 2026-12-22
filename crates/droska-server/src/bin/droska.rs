@@ -8,7 +8,7 @@ use droska_protocol::{
     MikadoAction, MikadoCreateGoalArgs, MikadoGetArgs, MikadoGoalGraph, MikadoListArgs,
     MikadoLoopState, MikadoOutput, Role, SimAction, SimListArgs, SimOutput,
 };
-use droska_server::event_loop::SimEventLoop;
+use droska_server::event_loop::DroskaEventLoop;
 use droska_tools::{mikado, sim, transcript};
 
 const USAGE: &str = "\
@@ -1054,7 +1054,7 @@ async fn run_headless(
             droska_server::build_agent_runtime(repo_root.clone(), openai),
         )
     };
-    let sim_loop = Arc::new(SimEventLoop::new(
+    let event_loop = Arc::new(DroskaEventLoop::new(
         repo_root.clone(),
         runtime.registry,
         Some(runtime.verifier),
@@ -1065,7 +1065,7 @@ async fn run_headless(
         "droska headless loop running on {} ({backend_desc}; press Ctrl-C to stop)",
         repo_root.display()
     );
-    sim_loop
+    event_loop
         .run_until_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
             eprintln!("\n[droska] shutting down...");
