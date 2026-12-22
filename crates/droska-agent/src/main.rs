@@ -5,7 +5,7 @@ use std::process;
 
 use droska_agent::error::AgentError;
 use droska_agent::openai::{OpenAiCliFlags, OpenAiConfig};
-use droska_agent::review::{ReviewConfig, ReviewOutcome, run_review};
+use droska_agent::verifier::{VerifierConfig, VerificationOutcome, run_verifier};
 use droska_agent::executor::{ExecutorConfig, ExecutionOutcome, run_executor};
 use droska_infer::tokenizer::ReasoningEffort;
 
@@ -113,7 +113,7 @@ fn run() -> Result<(), AgentError> {
     let mut args = env::args().skip(1);
     let Some(subcmd) = args.next() else {
         return Err(AgentError::InvalidArgs(
-            "usage: droska-agent <execute|review> [--root PATH] [--ticket ID] [--model-dir PATH] [--api-base URL --model NAME [--api-key KEY]] [--reasoning-effort off|low|high|xhigh] [--max-tokens N] [--temperature F]"
+            "usage: droska-agent <execute|verify> [--root PATH] [--ticket ID] [--model-dir PATH] [--api-base URL --model NAME [--api-key KEY]] [--reasoning-effort off|low|high|xhigh] [--max-tokens N] [--temperature F]"
                 .into(),
         ));
     };
@@ -154,8 +154,8 @@ fn run() -> Result<(), AgentError> {
                 }
             }
         }
-        "review" => {
-            let cfg = ReviewConfig {
+        "verify" => {
+            let cfg = VerifierConfig {
                 root: parsed.root,
                 ticket_id: parsed.ticket_id,
                 model_dir: parsed.model_dir,
@@ -164,23 +164,23 @@ fn run() -> Result<(), AgentError> {
                 max_tokens: parsed.max_tokens,
                 temperature: parsed.temperature,
             };
-            let outcome = run_review(&cfg, &mut |chunk| {
+            let outcome = run_verifier(&cfg, &mut |chunk| {
                 let _ = stderr.write_all(chunk.as_bytes());
                 let _ = stderr.flush();
             })?;
             eprintln!();
 
             match outcome {
-                ReviewOutcome::Kept { ticket, turns } => {
+                VerificationOutcome::Kept { ticket, turns } => {
                     println!("status=kept ticket={} turns={turns}", ticket.id);
                     if let Some(observed) = ticket.observed_outcome {
                         println!("observed_outcome:\n{observed}");
                     }
                 }
-                ReviewOutcome::RevertRequested { ticket, turns } => {
+                VerificationOutcome::RevertRequested { ticket, turns } => {
                     println!("status=revert_requested ticket={} turns={turns}", ticket.id);
                 }
-                ReviewOutcome::InvalidatedAndRevertRequested {
+                VerificationOutcome::InvalidatedAndRevertRequested {
                     ticket,
                     dirty_status,
                     turns,
@@ -191,7 +191,7 @@ fn run() -> Result<(), AgentError> {
                     );
                     println!("dirty_status:\n{dirty_status}");
                 }
-                ReviewOutcome::Reverted {
+                VerificationOutcome::Reverted {
                     ticket,
                     revert_summary,
                     turns,
@@ -199,7 +199,7 @@ fn run() -> Result<(), AgentError> {
                     println!("status=reverted ticket={} turns={turns}", ticket.id);
                     println!("revert_summary:\n{revert_summary}");
                 }
-                ReviewOutcome::InvalidatedAndReverted {
+                VerificationOutcome::InvalidatedAndReverted {
                     ticket,
                     dirty_status,
                     revert_summary,
@@ -216,7 +216,7 @@ fn run() -> Result<(), AgentError> {
         }
         other => {
             return Err(AgentError::InvalidArgs(format!(
-                "unknown subcommand '{other}', expected 'execute' or 'review'"
+                "unknown subcommand '{other}', expected 'execute' or 'verify'"
             )));
         }
     }

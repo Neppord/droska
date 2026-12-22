@@ -19,23 +19,23 @@ use crate::shared_model::SharedQwen4;
 use crate::transcript_recorder::TranscriptRecorder;
 use crate::executor::finalize_revert;
 
-pub const DEFAULT_REVIEW_MAX_TURNS: usize = 16;
-pub const REVIEW_MAX_TOOL_TURNS: usize = 12;
+pub const DEFAULT_VERIFIER_MAX_TURNS: usize = 16;
+pub const VERIFIER_MAX_TOOL_TURNS: usize = 12;
 const MAX_NO_TOOL_NUDGES: usize = 2;
 const MAX_DIFF_BYTES: usize = 16 * 1024;
 const MAX_TOOL_OUTPUT_BYTES: usize = 24 * 1024;
 
-pub const REVIEW_SYSTEM_PROMPT: &str = "\
-You are the Reviewer (Verifier) for a droska SIM ticket. \
+pub const VERIFIER_SYSTEM_PROMPT: &str = "\
+You are the Verifier for a droska SIM ticket. \
 Inspect the SIM ticket, execution summary, and git action diff, then verify whether the Predicted Outcome actually holds cleanly with no unintended side effects. \
 You have read-only workspace tools (`list_dir`, `read_file`, `grep`, `recursive_grep`, `find_files`, `git_log`, `git_diff`, `search_transcripts`, `get_transcript`, `rust__diagnostics`, `rust__find_references`) as well as `bash` to run tests or the application under development. \
 CRITICAL: Keep the source directory clean — do NOT create, edit, delete, or commit tracked or non-gitignored files. If any source or non-ignored file is left dirty or git HEAD changes when review finishes, the review and ticket are invalidated and reverted automatically. \
 Keep verification focused (you have a strict tool turn budget) and emit `keep` or `revert` as soon as you have verified the Predicted Outcome. \
 When you finish verifying, emit strictly one verdict tool call: `keep` (if the predicted outcome holds cleanly) or `revert` (if it failed or had side effects).";
 
-/// Configuration for running one Reviewer cycle.
+/// Configuration for running one Verifier cycle.
 #[derive(Debug, Clone)]
-pub struct ReviewConfig {
+pub struct VerifierConfig {
     pub root: PathBuf,
     pub ticket_id: Option<String>,
     pub model_dir: Option<PathBuf>,
@@ -47,7 +47,7 @@ pub struct ReviewConfig {
 
 /// Outcome produced after verifying one `awaiting_verification` SIM ticket.
 #[derive(Debug, Clone)]
-pub enum ReviewOutcome {
+pub enum VerificationOutcome {
     Kept {
         ticket: SimTicket,
         turns: usize,
@@ -74,8 +74,8 @@ pub enum ReviewOutcome {
     },
 }
 
-/// Build the Qwen4 tool schemas exposed to the Reviewer (`Verifier` tools from `registry` + `keep` / `revert`).
-pub fn review_tool_schemas(registry: &ToolRegistry) -> Vec<serde_json::Value> {
+/// Build the tool schemas exposed to the Reviewer (`Verifier` tools from `registry` + `keep` / `revert`).
+pub fn verifier_tool_schemas(registry: &ToolRegistry) -> Vec<serde_json::Value> {
     let mut tools = Vec::new();
 
     for desc in registry.descriptors_for_role(Role::Verifier) {
@@ -151,7 +151,7 @@ pub fn review_tool_schemas(registry: &ToolRegistry) -> Vec<serde_json::Value> {
 }
 
 /// Build the user prompt delivering the SIM ticket, execution summary, and git action diff.
-pub fn build_review_user_prompt(root: &str, ticket: &SimTicket, diff: &ActionDiff) -> String {
+pub fn build_verifier_user_prompt(root: &str, ticket: &SimTicket, diff: &ActionDiff) -> String {
     let tool_call_block = match &ticket.tool_call {
         Some(tc) => {
             let args_json =
@@ -240,7 +240,7 @@ fn parse_verdict_call(call: &droska_infer::tokenizer::ToolCall) -> Result<Option
     }
 }
 
-fn select_review_ticket(root: &str, ticket_id: Option<&str>) -> Result<SimTicket, AgentError> {
+fn select_verify_ticket(root: &str, ticket_id: Option<&str>) -> Result<SimTicket, AgentError> {
     if let Some(id) = ticket_id {
         let ticket = match sim::dispatch(
             Role::Verifier,
@@ -254,7 +254,7 @@ fn select_review_ticket(root: &str, ticket_id: Option<&str>) -> Result<SimTicket
         };
         if ticket.status != SimStatus::AwaitingVerification {
             return Err(AgentError::ContractViolation(format!(
-                "ticket {} has status {:?}; Reviewer handles only awaiting_verification",
+                "ticket {} has status {:?}; Verifier handles only awaiting_verification",
                 ticket.id, ticket.status
             )));
         }
@@ -288,7 +288,7 @@ struct PreparedReview {
 fn prepare_review_inputs(root: &Path, ticket_id: Option<&str>) -> Result<PreparedReview, AgentError> {
     let root_str = root.to_string_lossy().into_owned();
     let repo_root = sim::resolve_git_root(root)?;
-    let ticket = select_review_ticket(&root_str, ticket_id)?;
+    let ticket = select_verify_ticket(&root_str, ticket_id)?;
     let dirty = sim::worktree_status(&repo_root)?;
     if !dirty.is_empty() {
         return Err(AgentError::ContractViolation(format!(
@@ -363,7 +363,7 @@ fn invoke_review_tool(
     }
 }
 
-fn run_review_turns(
+fn run_verifier_turns(
     registry: &ToolRegistry,
     root_str: &str,
     ticket: &SimTicket,
@@ -372,12 +372,12 @@ fn run_review_turns(
     recorder: &mut TranscriptRecorder,
     on_chunk: &mut dyn FnMut(&str),
 ) -> (Result<Verdict, AgentError>, usize) {
-    let tools = review_tool_schemas(registry);
-    let user_prompt = build_review_user_prompt(root_str, ticket, diff);
+    let tools = verifier_tool_schemas(registry);
+    let user_prompt = build_verifier_user_prompt(root_str, ticket, diff);
 
-    recorder.push_system(REVIEW_SYSTEM_PROMPT);
+    recorder.push_system(VERIFIER_SYSTEM_PROMPT);
     recorder.push_user(&user_prompt);
-    let mut parsed = match backend.start_turn(REVIEW_SYSTEM_PROMPT, &user_prompt, &tools, on_chunk) {
+    let mut parsed = match backend.start_turn(VERIFIER_SYSTEM_PROMPT, &user_prompt, &tools, on_chunk) {
         Ok(resp) => {
             recorder.push_assistant_parsed(&resp);
             resp
@@ -386,9 +386,9 @@ fn run_review_turns(
     };
 
     let mut no_tool_nudges = 0usize;
-    for turn in 1..=DEFAULT_REVIEW_MAX_TURNS {
+    for turn in 1..=DEFAULT_VERIFIER_MAX_TURNS {
         if parsed.tool_calls.is_empty() {
-            if turn < DEFAULT_REVIEW_MAX_TURNS && no_tool_nudges < MAX_NO_TOOL_NUDGES {
+            if turn < DEFAULT_VERIFIER_MAX_TURNS && no_tool_nudges < MAX_NO_TOOL_NUDGES {
                 no_tool_nudges += 1;
                 let nudge = "You did not emit any tool call. Either invoke a verification tool (such as `bash`, `read_file`, or `git_diff`) or finish by calling strictly one verdict tool: `keep` or `revert`.";
                 recorder.push_user(nudge);
@@ -403,7 +403,7 @@ fn run_review_turns(
             }
             return (
                 Err(AgentError::ContractViolation(
-                    "Reviewer stopped without emitting a tool call or keep/revert verdict"
+                    "Verifier stopped without emitting a tool call or keep/revert verdict"
                         .to_owned(),
                 )),
                 turn,
@@ -419,7 +419,7 @@ fn run_review_turns(
                 Ok(Some(v)) => verdicts.push(v),
                 Ok(None) => tool_calls.push(call),
                 Err(err) => {
-                    if turn == DEFAULT_REVIEW_MAX_TURNS {
+                    if turn == DEFAULT_VERIFIER_MAX_TURNS {
                         return (Err(err), turn);
                     }
                     let content = serde_json::json!({
@@ -452,7 +452,7 @@ fn run_review_turns(
         if verdicts.len() > 1 {
             return (
                 Err(AgentError::ContractViolation(format!(
-                    "Reviewer emitted {} verdict calls in one turn; expected strictly 1",
+                    "Verifier emitted {} verdict calls in one turn; expected strictly 1",
                     verdicts.len()
                 ))),
                 turn,
@@ -463,7 +463,7 @@ fn run_review_turns(
             if !tool_calls.is_empty() {
                 return (
                     Err(AgentError::ContractViolation(
-                        "Reviewer cannot mix workspace tool calls with terminal keep/revert verdict in one turn"
+                        "Verifier cannot mix workspace tool calls with terminal keep/revert verdict in one turn"
                             .to_owned(),
                     )),
                     turn,
@@ -472,10 +472,10 @@ fn run_review_turns(
             return (Ok(verdict), turn);
         }
 
-        if turn == DEFAULT_REVIEW_MAX_TURNS {
+        if turn == DEFAULT_VERIFIER_MAX_TURNS {
             return (
                 Err(AgentError::ContractViolation(format!(
-                    "Reviewer exceeded {DEFAULT_REVIEW_MAX_TURNS} turns without calling keep or revert"
+                    "Verifier exceeded {DEFAULT_VERIFIER_MAX_TURNS} turns without calling keep or revert"
                 ))),
                 turn,
             );
@@ -483,16 +483,16 @@ fn run_review_turns(
 
         let tool_names: Vec<&str> = tool_calls.iter().map(|c| c.name.as_str()).collect();
         let mut results = Vec::with_capacity(tool_calls.len());
-        if turn > REVIEW_MAX_TOOL_TURNS {
+        if turn > VERIFIER_MAX_TOOL_TURNS {
             eprintln!(
-                "[review] tool budget exhausted on turn {turn}/{DEFAULT_REVIEW_MAX_TURNS}; refusing tool(s): {}",
+                "[review] tool budget exhausted on turn {turn}/{DEFAULT_VERIFIER_MAX_TURNS}; refusing tool(s): {}",
                 tool_names.join(", ")
             );
             for call in tool_calls {
                 let val = turn_budget_exhausted_result(
                     &call.name,
                     format!(
-                        "Verification tool budget exhausted (turn {turn}/{DEFAULT_REVIEW_MAX_TURNS}). Do NOT call workspace tools again; emit `keep` or `revert` immediately."
+                        "Verification tool budget exhausted (turn {turn}/{DEFAULT_VERIFIER_MAX_TURNS}). Do NOT call workspace tools again; emit `keep` or `revert` immediately."
                     ),
                 );
                 let raw_content = match serde_json::to_string_pretty(&val) {
@@ -510,11 +510,11 @@ fn run_review_turns(
             eprintln!("[review] executing tool(s): {}", tool_names.join(", "));
             for call in tool_calls {
                 let mut val = invoke_review_tool(registry, root_str, call);
-                if turn == REVIEW_MAX_TOOL_TURNS {
+                if turn == VERIFIER_MAX_TOOL_TURNS {
                     attach_final_turn_warning(
                         &mut val,
                         format!(
-                            "Verification tool budget reached ({REVIEW_MAX_TOOL_TURNS}/{REVIEW_MAX_TOOL_TURNS}): do NOT call more workspace tools. Emit `keep` or `revert` on the next turn."
+                            "Verification tool budget reached ({VERIFIER_MAX_TOOL_TURNS}/{VERIFIER_MAX_TOOL_TURNS}): do NOT call more workspace tools. Emit `keep` or `revert` on the next turn."
                         ),
                     );
                 }
@@ -540,7 +540,7 @@ fn run_review_turns(
         };
     }
 
-    unreachable!("review turn loop always returns within 1..=DEFAULT_REVIEW_MAX_TURNS")
+    unreachable!("review turn loop always returns within 1..=DEFAULT_VERIFIER_MAX_TURNS")
 }
 
 fn invalidate_and_revert(
@@ -550,7 +550,7 @@ fn invalidate_and_revert(
     dirty_status: String,
     turns: usize,
     auto_finalize_revert: bool,
-) -> Result<ReviewOutcome, AgentError> {
+) -> Result<VerificationOutcome, AgentError> {
     // Restore clean worktree before recording revert request so subsequent git/SIM operations succeed.
     sim::reset_worktree(repo_root)?;
 
@@ -576,14 +576,14 @@ fn invalidate_and_revert(
 
     if auto_finalize_revert {
         let (reverted, revert_summary) = finalize_revert(repo_root, root_str, ticket_id)?;
-        Ok(ReviewOutcome::InvalidatedAndReverted {
+        Ok(VerificationOutcome::InvalidatedAndReverted {
             ticket: reverted,
             dirty_status,
             revert_summary,
             turns,
         })
     } else {
-        Ok(ReviewOutcome::InvalidatedAndRevertRequested {
+        Ok(VerificationOutcome::InvalidatedAndRevertRequested {
             ticket: requested,
             dirty_status,
             turns,
@@ -597,7 +597,7 @@ fn drive_review_with_prepared(
     backend: &mut dyn ChatBackend,
     on_chunk: &mut dyn FnMut(&str),
     auto_finalize_revert: bool,
-) -> Result<ReviewOutcome, AgentError> {
+) -> Result<VerificationOutcome, AgentError> {
     let repo_root = prepared.repo_root.as_path();
     let root_str = prepared.root_str.as_str();
     let ticket = &prepared.ticket;
@@ -605,7 +605,7 @@ fn drive_review_with_prepared(
     let mut recorder = TranscriptRecorder::new(Role::Verifier, "verify")
         .with_sim_ticket(Some(ticket.id.clone()));
     let head_before = sim::head_sha(repo_root)?;
-    let (verdict_res, turns) = run_review_turns(
+    let (verdict_res, turns) = run_verifier_turns(
         registry,
         root_str,
         ticket,
@@ -655,7 +655,7 @@ fn drive_review_with_prepared(
             return Err(err);
         }
     };
-    let res: Result<ReviewOutcome, AgentError> = (|| match verdict {
+    let res: Result<VerificationOutcome, AgentError> = (|| match verdict {
         Verdict::Keep { observed_outcome } => {
             let kept = match sim::dispatch(
                 Role::Verifier,
@@ -668,7 +668,7 @@ fn drive_review_with_prepared(
                 SimOutput::Keep(t) => t,
                 other => unreachable!("unexpected Keep output: {other:?}"),
             };
-            Ok(ReviewOutcome::Kept {
+            Ok(VerificationOutcome::Kept {
                 ticket: kept,
                 turns,
             })
@@ -691,13 +691,13 @@ fn drive_review_with_prepared(
             };
             if auto_finalize_revert {
                 let (reverted, revert_summary) = finalize_revert(repo_root, root_str, &ticket.id)?;
-                Ok(ReviewOutcome::Reverted {
+                Ok(VerificationOutcome::Reverted {
                     ticket: reverted,
                     revert_summary,
                     turns,
                 })
             } else {
-                Ok(ReviewOutcome::RevertRequested {
+                Ok(VerificationOutcome::RevertRequested {
                     ticket: requested,
                     turns,
                 })
@@ -713,36 +713,36 @@ fn drive_review_with_prepared(
     res
 }
 
-/// Drive a single Reviewer cycle using an explicit [`ChatBackend`] (auto-finalizes reverts for CLI use).
-pub fn run_review_with_backend(
+/// Drive a single Verifier cycle using an explicit [`ChatBackend`] (auto-finalizes reverts for CLI use).
+pub fn run_verifier_with_backend(
     registry: &ToolRegistry,
     root: &Path,
     ticket_id: Option<&str>,
     backend: &mut dyn ChatBackend,
     on_chunk: &mut dyn FnMut(&str),
-) -> Result<ReviewOutcome, AgentError> {
-    run_review_with_backend_opts(registry, root, ticket_id, backend, on_chunk, true)
+) -> Result<VerificationOutcome, AgentError> {
+    run_verifier_with_backend_opts(registry, root, ticket_id, backend, on_chunk, true)
 }
 
-/// Drive a single Reviewer cycle for the event loop, leaving `RevertRequested -> Reverted` to the Tool Wizard phase.
-pub fn run_review_for_event_loop_with_backend(
+/// Drive a single Verifier cycle for the event loop, leaving `RevertRequested -> Reverted` to the Tool Wizard phase.
+pub fn run_verifier_for_event_loop_with_backend(
     registry: &ToolRegistry,
     root: &Path,
     ticket_id: Option<&str>,
     backend: &mut dyn ChatBackend,
     on_chunk: &mut dyn FnMut(&str),
-) -> Result<ReviewOutcome, AgentError> {
-    run_review_with_backend_opts(registry, root, ticket_id, backend, on_chunk, false)
+) -> Result<VerificationOutcome, AgentError> {
+    run_verifier_with_backend_opts(registry, root, ticket_id, backend, on_chunk, false)
 }
 
-fn run_review_with_backend_opts(
+fn run_verifier_with_backend_opts(
     registry: &ToolRegistry,
     root: &Path,
     ticket_id: Option<&str>,
     backend: &mut dyn ChatBackend,
     on_chunk: &mut dyn FnMut(&str),
     auto_finalize_revert: bool,
-) -> Result<ReviewOutcome, AgentError> {
+) -> Result<VerificationOutcome, AgentError> {
     let prepared = prepare_review_inputs(root, ticket_id)?;
     let outcome = drive_review_with_prepared(
         registry,
@@ -751,7 +751,7 @@ fn run_review_with_backend_opts(
         on_chunk,
         auto_finalize_revert,
     )?;
-    if matches!(&outcome, ReviewOutcome::Kept { ticket, .. } if ticket.verified_by != Some(Actor::Agent))
+    if matches!(&outcome, VerificationOutcome::Kept { ticket, .. } if ticket.verified_by != Some(Actor::Agent))
     {
         return Err(AgentError::ContractViolation(
             "kept ticket did not record agent verifier actor".to_owned(),
@@ -761,15 +761,15 @@ fn run_review_with_backend_opts(
 }
 
 /// Runtime reviewer interface invoked by the server event loop for `awaiting_verification` tickets.
-pub trait SimReviewer: Send + Sync {
-    fn review_ticket(&self, root: &Path, ticket_id: &str) -> Result<ReviewOutcome, AgentError>;
+pub trait SimVerifier: Send + Sync {
+    fn verify_ticket(&self, root: &Path, ticket_id: &str) -> Result<VerificationOutcome, AgentError>;
 }
 
-/// Drive a single Reviewer cycle, validating ticket and clean tree before running local Qwen4 or OpenAI.
-pub fn run_review(
-    cfg: &ReviewConfig,
+/// Drive a single Verifier cycle, validating ticket and clean tree before running local Qwen4 or OpenAI.
+pub fn run_verifier(
+    cfg: &VerifierConfig,
     on_chunk: &mut dyn FnMut(&str),
-) -> Result<ReviewOutcome, AgentError> {
+) -> Result<VerificationOutcome, AgentError> {
     let prepared = prepare_review_inputs(&cfg.root, cfg.ticket_id.as_deref())?;
     let provider = match &cfg.openai {
         Some(oa_cfg) => BackendProvider::OpenAi {
@@ -818,7 +818,7 @@ pub fn run_review(
             );
             drive_review_with_prepared(&registry, &prepared, &mut backend, on_chunk, true)
         }
-        BackendProvider::Pi(_) => unreachable!("ReviewConfig never constructs BackendProvider::Pi"),
+        BackendProvider::Pi(_) => unreachable!("VerifierConfig never constructs BackendProvider::Pi"),
     }
 }
 
@@ -1070,10 +1070,10 @@ mod tests {
 
         let reg = ToolRegistry::with_builtin_tools(None);
         let outcome =
-            run_review_with_backend(&reg, &dir, Some(&ticket.id), &mut backend, &mut |_| {})
+            run_verifier_with_backend(&reg, &dir, Some(&ticket.id), &mut backend, &mut |_| {})
                 .unwrap();
         match outcome {
-            ReviewOutcome::Kept { ticket: kept, turns } => {
+            VerificationOutcome::Kept { ticket: kept, turns } => {
                 assert_eq!(turns, 3);
                 assert_eq!(kept.status, SimStatus::Kept);
                 assert_eq!(kept.verified_by, Some(Actor::Agent));
@@ -1161,10 +1161,10 @@ mod tests {
 
         let reg = ToolRegistry::with_builtin_tools(None);
         let outcome =
-            run_review_with_backend(&reg, &dir, Some(&ticket.id), &mut backend, &mut |_| {})
+            run_verifier_with_backend(&reg, &dir, Some(&ticket.id), &mut backend, &mut |_| {})
                 .unwrap();
         match outcome {
-            ReviewOutcome::Reverted {
+            VerificationOutcome::Reverted {
                 ticket: reverted,
                 revert_summary,
                 turns,
@@ -1232,10 +1232,10 @@ mod tests {
 
         let reg = ToolRegistry::with_builtin_tools(None);
         let outcome =
-            run_review_with_backend(&reg, &dir, Some(&ticket.id), &mut backend, &mut |_| {})
+            run_verifier_with_backend(&reg, &dir, Some(&ticket.id), &mut backend, &mut |_| {})
                 .unwrap();
         match outcome {
-            ReviewOutcome::InvalidatedAndReverted {
+            VerificationOutcome::InvalidatedAndReverted {
                 ticket: reverted,
                 dirty_status,
                 turns,
@@ -1284,11 +1284,11 @@ mod tests {
 
         let reg = ToolRegistry::with_builtin_tools(None);
         let outcome =
-            run_review_with_backend(&reg, &dir, Some(&ticket.id), &mut backend, &mut |_| {})
+            run_verifier_with_backend(&reg, &dir, Some(&ticket.id), &mut backend, &mut |_| {})
                 .unwrap();
         assert!(matches!(
             outcome,
-            ReviewOutcome::Kept { ticket: kept, turns: 2 } if kept.status == SimStatus::Kept
+            VerificationOutcome::Kept { ticket: kept, turns: 2 } if kept.status == SimStatus::Kept
         ));
         assert!(dir.join("target/check/out.log").is_file());
         assert_eq!(sim::worktree_status(&dir).unwrap(), "");
@@ -1301,7 +1301,7 @@ mod tests {
         let (dir, _, _, ticket) =
             init_executed_repo("tool-budget", "printf 'hello droska\\n' > hello.txt");
 
-        let mut turns: Vec<ParsedAssistantResponse> = (0..REVIEW_MAX_TOOL_TURNS)
+        let mut turns: Vec<ParsedAssistantResponse> = (0..VERIFIER_MAX_TOOL_TURNS)
             .map(|_| {
                 resp_call(
                     "read_file",
@@ -1321,26 +1321,26 @@ mod tests {
         let reg = ToolRegistry::with_builtin_tools(None);
         let mut backend = ScriptedReviewBackend::new(turns);
         let outcome =
-            run_review_with_backend(&reg, &dir, Some(&ticket.id), &mut backend, &mut |_| {})
+            run_verifier_with_backend(&reg, &dir, Some(&ticket.id), &mut backend, &mut |_| {})
                 .unwrap();
         match outcome {
-            ReviewOutcome::Kept { ticket: kept, turns } => {
+            VerificationOutcome::Kept { ticket: kept, turns } => {
                 assert_eq!(kept.status, SimStatus::Kept);
-                assert_eq!(turns, REVIEW_MAX_TOOL_TURNS + 2);
+                assert_eq!(turns, VERIFIER_MAX_TOOL_TURNS + 2);
             }
             other => panic!("expected Kept, got {other:?}"),
         }
 
         assert!(!dir.join("stray_should_not_run.txt").exists());
-        assert_eq!(backend.seen_tool_outputs.len(), REVIEW_MAX_TOOL_TURNS + 1);
-        for output in &backend.seen_tool_outputs[..REVIEW_MAX_TOOL_TURNS - 1] {
+        assert_eq!(backend.seen_tool_outputs.len(), VERIFIER_MAX_TOOL_TURNS + 1);
+        for output in &backend.seen_tool_outputs[..VERIFIER_MAX_TOOL_TURNS - 1] {
             assert!(
                 !output.contains("final_turn_warning"),
                 "unexpected warning before tool budget limit: {output}"
             );
         }
-        assert!(backend.seen_tool_outputs[REVIEW_MAX_TOOL_TURNS - 1].contains("final_turn_warning"));
-        assert!(backend.seen_tool_outputs[REVIEW_MAX_TOOL_TURNS].contains("turn_budget_exhausted"));
+        assert!(backend.seen_tool_outputs[VERIFIER_MAX_TOOL_TURNS - 1].contains("final_turn_warning"));
+        assert!(backend.seen_tool_outputs[VERIFIER_MAX_TOOL_TURNS].contains("turn_budget_exhausted"));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1357,9 +1357,9 @@ mod tests {
             resp_call("keep", serde_json::json!({ "observed_outcome": "hello.txt verified" })),
         ]);
         let outcome =
-            run_review_with_backend(&reg, &dir, Some(&ticket.id), &mut backend, &mut |_| {})
+            run_verifier_with_backend(&reg, &dir, Some(&ticket.id), &mut backend, &mut |_| {})
                 .unwrap();
-        assert!(matches!(outcome, ReviewOutcome::Kept { turns: 2, .. }));
+        assert!(matches!(outcome, VerificationOutcome::Kept { turns: 2, .. }));
         assert!(backend.seen_tool_outputs[0].contains("missing non-empty 'observed_outcome'"));
 
         // Second ticket: reviewer commits during review (HEAD moves with clean worktree).
@@ -1374,7 +1374,7 @@ mod tests {
             ),
             resp_call("keep", serde_json::json!({ "observed_outcome": "looks fine" })),
         ]);
-        let outcome2 = run_review_with_backend(
+        let outcome2 = run_verifier_with_backend(
             &reg,
             &dir2,
             Some(&ticket2.id),
@@ -1383,7 +1383,7 @@ mod tests {
         )
         .unwrap();
         match outcome2 {
-            ReviewOutcome::InvalidatedAndReverted { dirty_status, .. } => {
+            VerificationOutcome::InvalidatedAndReverted { dirty_status, .. } => {
                 assert!(dirty_status.contains("git HEAD moved"));
             }
             other => panic!("expected InvalidatedAndReverted, got {other:?}"),
@@ -1396,7 +1396,7 @@ mod tests {
     }
 
     #[test]
-    fn review_tool_schemas_reads_custom_verifier_tools_from_shared_registry() {
+    fn verifier_tool_schemas_reads_custom_verifier_tools_from_shared_registry() {
         use droska_protocol::ToolTag;
 
         let mut registry = ToolRegistry::with_builtin_tools(None);
@@ -1410,7 +1410,7 @@ mod tests {
             )
             .unwrap();
 
-        let schemas = review_tool_schemas(&registry);
+        let schemas = verifier_tool_schemas(&registry);
         let names: Vec<&str> = schemas
             .iter()
             .filter_map(|s| s["function"]["name"].as_str())
@@ -1434,7 +1434,7 @@ mod tests {
             empty_resp(),
             resp_call("keep", serde_json::json!({ "observed_outcome": "verified after nudge" })),
         ]);
-        let outcome = run_review_with_backend(
+        let outcome = run_verifier_with_backend(
             &reg,
             &dir,
             Some(&ticket.id),
@@ -1442,7 +1442,7 @@ mod tests {
             &mut |_| {},
         )
         .unwrap();
-        assert!(matches!(outcome, ReviewOutcome::Kept { .. }));
+        assert!(matches!(outcome, VerificationOutcome::Kept { .. }));
         assert_eq!(recover_backend.seen_tool_outputs.len(), 1);
         assert!(recover_backend.seen_tool_outputs[0].contains("did not emit any tool call"));
 
@@ -1452,7 +1452,7 @@ mod tests {
             empty_resp(),
             empty_resp(),
         ]);
-        let err = run_review_with_backend(
+        let err = run_verifier_with_backend(
             &reg,
             &dir2,
             Some(&ticket2.id),

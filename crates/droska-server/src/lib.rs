@@ -10,11 +10,11 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use droska_agent::backend::{
-    AgentRequesterRunner, AgentReviewRunner, AgentWizardExecutor, BackendProvider,
+    AgentRequesterRunner, AgentVerifierRunner, AgentWizardExecutor, BackendProvider,
 };
 use droska_agent::openai::{OpenAiClient, OpenAiConfig};
 use droska_agent::requester::SimRequester;
-use droska_agent::review::SimReviewer;
+use droska_agent::verifier::SimVerifier;
 use droska_agent::shared_model::SharedQwen4;
 use droska_infer::tokenizer::ReasoningEffort;
 use droska_protocol::{
@@ -36,10 +36,10 @@ struct AppState {
     sim_loop: Arc<SimEventLoop>,
 }
 
-/// Shared tool registry, reviewer, and requester runtime (local Qwen4 or remote OpenAI).
+/// Shared tool registry, verifier, and requester runtime (local Qwen4 or remote OpenAI).
 pub struct AgentRuntime {
     pub registry: Arc<ToolRegistry>,
-    pub reviewer: Arc<dyn SimReviewer>,
+    pub verifier: Arc<dyn SimVerifier>,
     pub requester: Arc<dyn SimRequester>,
 }
 
@@ -63,13 +63,13 @@ fn build_agent_runtime_with_provider(
     ));
     let registry = Arc::new(ToolRegistry::with_builtin_tools(Some(wizard)));
     load_repo_wizards(&registry, &initial_dir);
-    let reviewer: Arc<dyn SimReviewer> =
-        Arc::new(AgentReviewRunner::new(provider.clone(), Arc::clone(&registry)));
+    let verifier: Arc<dyn SimVerifier> =
+        Arc::new(AgentVerifierRunner::new(provider.clone(), Arc::clone(&registry)));
     let requester: Arc<dyn SimRequester> =
         Arc::new(AgentRequesterRunner::new(provider, Arc::clone(&registry)));
     AgentRuntime {
         registry,
-        reviewer,
+        verifier,
         requester,
     }
 }
@@ -140,13 +140,13 @@ pub fn router_with_event_loop(
     initial_dir: PathBuf,
     home_dir: Option<PathBuf>,
     registry: Arc<ToolRegistry>,
-    reviewer: Option<Arc<dyn SimReviewer>>,
+    verifier: Option<Arc<dyn SimVerifier>>,
     requester: Option<Arc<dyn SimRequester>>,
 ) -> (Router, tokio::task::JoinHandle<()>) {
     let sim_loop = Arc::new(SimEventLoop::new(
         initial_dir.clone(),
         Arc::clone(&registry),
-        reviewer,
+        verifier,
         requester,
     ));
     let handle = Arc::clone(&sim_loop).spawn();
@@ -1864,7 +1864,7 @@ mod tests {
 
     #[tokio::test]
     async fn event_loop_runs_full_wizard_and_reviewer_cycle() {
-        use droska_agent::review::ReviewOutcome;
+        use droska_agent::verifier::VerificationOutcome;
         use droska_agent::backend::{ChatBackend, ToolResultMessage};
         use droska_agent::executor::execute_single_shot_wizard_tool_with_backend;
         use droska_infer::tokenizer::{ParsedAssistantResponse, ToolCall as InferToolCall};
@@ -1923,13 +1923,13 @@ mod tests {
             }
         }
 
-        struct KeepReviewer;
-        impl SimReviewer for KeepReviewer {
-            fn review_ticket(
+        struct KeepVerifier;
+        impl SimVerifier for KeepVerifier {
+            fn verify_ticket(
                 &self,
                 root: &std::path::Path,
                 ticket_id: &str,
-            ) -> Result<ReviewOutcome, droska_agent::error::AgentError> {
+            ) -> Result<VerificationOutcome, droska_agent::error::AgentError> {
                 let ticket = match droska_tools::sim::dispatch(
                     Role::Verifier,
                     &SimAction::Keep(SimKeepArgs {
@@ -1941,7 +1941,7 @@ mod tests {
                     SimOutput::Keep(t) => t,
                     other => unreachable!("unexpected Keep output: {other:?}"),
                 };
-                Ok(ReviewOutcome::Kept { ticket, turns: 1 })
+                Ok(VerificationOutcome::Kept { ticket, turns: 1 })
             }
         }
 
@@ -1971,7 +1971,7 @@ mod tests {
             dir.path.clone(),
             None,
             reg,
-            Some(Arc::new(KeepReviewer)),
+            Some(Arc::new(KeepVerifier)),
             None,
         );
         let root = dir.path.to_string_lossy().into_owned();
@@ -2010,8 +2010,8 @@ mod tests {
             &app,
             &ticket.id,
             &SimExecutionStatus::Completed {
-                phase: SimWorkPhase::Reviewing,
-                label: "Reviewer".to_owned(),
+                phase: SimWorkPhase::Verifying,
+                label: "Verifier".to_owned(),
             },
         )
         .await;
@@ -2026,23 +2026,23 @@ mod tests {
         assert_eq!(
             exec_status,
             SimExecutionStatus::Completed {
-                phase: SimWorkPhase::Reviewing,
-                label: "Reviewer".to_owned(),
+                phase: SimWorkPhase::Verifying,
+                label: "Verifier".to_owned(),
             }
         );
     }
 
     #[tokio::test]
     async fn event_loop_picks_up_preexisting_open_ticket_without_http_call() {
-        use droska_agent::review::ReviewOutcome;
+        use droska_agent::verifier::VerificationOutcome;
 
-        struct KeepReviewer;
-        impl SimReviewer for KeepReviewer {
-            fn review_ticket(
+        struct KeepVerifier;
+        impl SimVerifier for KeepVerifier {
+            fn verify_ticket(
                 &self,
                 root: &std::path::Path,
                 ticket_id: &str,
-            ) -> Result<ReviewOutcome, droska_agent::error::AgentError> {
+            ) -> Result<VerificationOutcome, droska_agent::error::AgentError> {
                 let ticket = match droska_tools::sim::dispatch(
                     Role::Verifier,
                     &SimAction::Keep(SimKeepArgs {
@@ -2054,7 +2054,7 @@ mod tests {
                     SimOutput::Keep(t) => t,
                     other => unreachable!("unexpected Keep output: {other:?}"),
                 };
-                Ok(ReviewOutcome::Kept { ticket, turns: 1 })
+                Ok(VerificationOutcome::Kept { ticket, turns: 1 })
             }
         }
 
@@ -2092,7 +2092,7 @@ mod tests {
             dir.path.clone(),
             None,
             reg,
-            Some(Arc::new(KeepReviewer)),
+            Some(Arc::new(KeepVerifier)),
             None,
         );
 
@@ -2100,8 +2100,8 @@ mod tests {
             &app,
             &opened.id,
             &SimExecutionStatus::Completed {
-                phase: SimWorkPhase::Reviewing,
-                label: "Reviewer".to_owned(),
+                phase: SimWorkPhase::Verifying,
+                label: "Verifier".to_owned(),
             },
         )
         .await;
@@ -2527,22 +2527,22 @@ mod tests {
     async fn mikado_outer_loop_drives_sim_experiment_keep_and_revert_via_http() {
         use std::sync::atomic::AtomicUsize;
 
-        use droska_agent::review::ReviewOutcome;
+        use droska_agent::verifier::VerificationOutcome;
         use droska_protocol::{
             MikadoAddPrerequisitesArgs, MikadoCreateGoalArgs, MikadoLoopState,
             MikadoNodeStatus, MikadoPrerequisiteSpec, MikadoStartExperimentArgs,
         };
 
-        struct RevertFirstThenKeepReviewer {
+        struct RevertFirstThenKeepVerifier {
             calls: AtomicUsize,
         }
 
-        impl SimReviewer for RevertFirstThenKeepReviewer {
-            fn review_ticket(
+        impl SimVerifier for RevertFirstThenKeepVerifier {
+            fn verify_ticket(
                 &self,
                 root: &std::path::Path,
                 ticket_id: &str,
-            ) -> Result<ReviewOutcome, droska_agent::error::AgentError> {
+            ) -> Result<VerificationOutcome, droska_agent::error::AgentError> {
                 let n = self.calls.fetch_add(1, Ordering::Relaxed);
                 let root_str = root.to_string_lossy().into_owned();
                 if n == 0 {
@@ -2558,7 +2558,7 @@ mod tests {
                         SimOutput::RequestRevert(t) => t,
                         other => unreachable!("unexpected RequestRevert output: {other:?}"),
                     };
-                    Ok(ReviewOutcome::Reverted {
+                    Ok(VerificationOutcome::Reverted {
                         ticket,
                         revert_summary: "Requested revert for missing prerequisite".to_owned(),
                         turns: 1,
@@ -2575,7 +2575,7 @@ mod tests {
                         SimOutput::Keep(t) => t,
                         other => unreachable!("unexpected Keep output: {other:?}"),
                     };
-                    Ok(ReviewOutcome::Kept { ticket, turns: 1 })
+                    Ok(VerificationOutcome::Kept { ticket, turns: 1 })
                 }
             }
         }
@@ -2588,7 +2588,7 @@ mod tests {
             dir.path.clone(),
             None,
             reg,
-            Some(Arc::new(RevertFirstThenKeepReviewer {
+            Some(Arc::new(RevertFirstThenKeepVerifier {
                 calls: AtomicUsize::new(0),
             })),
             None,
@@ -2823,7 +2823,7 @@ mod tests {
             PrerequisiteDiscoveryOutput, SimRequester, run_requester_with_backend,
         };
         use droska_agent::backend::{ChatBackend, ToolResultMessage};
-        use droska_agent::review::ReviewOutcome;
+        use droska_agent::verifier::VerificationOutcome;
         use droska_agent::executor::execute_single_shot_wizard_tool_with_backend;
         use droska_infer::tokenizer::{ParsedAssistantResponse, ToolCall as InferToolCall};
         use droska_protocol::{
@@ -2965,13 +2965,13 @@ mod tests {
             }
         }
 
-        struct KeepReviewer;
-        impl SimReviewer for KeepReviewer {
-            fn review_ticket(
+        struct KeepVerifier;
+        impl SimVerifier for KeepVerifier {
+            fn verify_ticket(
                 &self,
                 root: &std::path::Path,
                 ticket_id: &str,
-            ) -> Result<ReviewOutcome, droska_agent::error::AgentError> {
+            ) -> Result<VerificationOutcome, droska_agent::error::AgentError> {
                 let ticket = match droska_tools::sim::dispatch(
                     Role::Verifier,
                     &SimAction::Keep(SimKeepArgs {
@@ -2983,7 +2983,7 @@ mod tests {
                     SimOutput::Keep(t) => t,
                     other => unreachable!("unexpected Keep output: {other:?}"),
                 };
-                Ok(ReviewOutcome::Kept { ticket, turns: 1 })
+                Ok(VerificationOutcome::Kept { ticket, turns: 1 })
             }
         }
 
@@ -3000,7 +3000,7 @@ mod tests {
             dir.path.clone(),
             None,
             reg,
-            Some(Arc::new(KeepReviewer)),
+            Some(Arc::new(KeepVerifier)),
             Some(requester),
         );
 
@@ -3049,7 +3049,7 @@ mod tests {
             run_requester_with_backend,
         };
         use droska_agent::backend::{ChatBackend, ToolResultMessage};
-        use droska_agent::review::ReviewOutcome;
+        use droska_agent::verifier::VerificationOutcome;
         use droska_agent::executor::execute_single_shot_wizard_tool_with_backend;
         use droska_infer::tokenizer::{ParsedAssistantResponse, ToolCall as InferToolCall};
         use droska_protocol::{
@@ -3258,13 +3258,13 @@ mod tests {
             }
         }
 
-        struct PrereqCheckingReviewer;
-        impl SimReviewer for PrereqCheckingReviewer {
-            fn review_ticket(
+        struct PrereqCheckingVerifier;
+        impl SimVerifier for PrereqCheckingVerifier {
+            fn verify_ticket(
                 &self,
                 root: &std::path::Path,
                 ticket_id: &str,
-            ) -> Result<ReviewOutcome, AgentError> {
+            ) -> Result<VerificationOutcome, AgentError> {
                 let root_str = root.to_string_lossy().into_owned();
                 let ticket = match droska_tools::sim::dispatch(
                     Role::Verifier,
@@ -3299,7 +3299,7 @@ mod tests {
                         SimOutput::RequestRevert(t) => t,
                         other => unreachable!("unexpected RequestRevert: {other:?}"),
                     };
-                    return Ok(ReviewOutcome::Reverted {
+                    return Ok(VerificationOutcome::Reverted {
                         ticket,
                         revert_summary: "Missing prerequisites".to_owned(),
                         turns: 1,
@@ -3318,7 +3318,7 @@ mod tests {
                     SimOutput::Keep(t) => t,
                     other => unreachable!("unexpected Keep: {other:?}"),
                 };
-                Ok(ReviewOutcome::Kept { ticket, turns: 1 })
+                Ok(VerificationOutcome::Kept { ticket, turns: 1 })
             }
         }
 
@@ -3335,7 +3335,7 @@ mod tests {
             dir.path.clone(),
             None,
             reg,
-            Some(Arc::new(PrereqCheckingReviewer)),
+            Some(Arc::new(PrereqCheckingVerifier)),
             Some(requester),
         );
 
@@ -3482,7 +3482,7 @@ mod tests {
             dir.path.clone(),
             None,
             runtime.registry,
-            Some(runtime.reviewer),
+            Some(runtime.verifier),
             Some(runtime.requester),
         );
 

@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use droska_agent::requester::SimRequester;
-use droska_agent::review::SimReviewer;
+use droska_agent::verifier::SimVerifier;
 use droska_agent::executor::{execute_sim_tool_call, finalize_revert};
 use droska_protocol::{
     MikadoAction, MikadoExecutionStatus, MikadoListArgs, MikadoLoopState, MikadoOutput,
@@ -58,7 +58,7 @@ pub enum LoopTick {
 pub struct SimEventLoop {
     watched_root: Mutex<PathBuf>,
     registry: Arc<ToolRegistry>,
-    reviewer: Option<Arc<dyn SimReviewer>>,
+    verifier: Option<Arc<dyn SimVerifier>>,
     requester: Option<Arc<dyn SimRequester>>,
     executions: Mutex<HashMap<String, SimExecutionStatus>>,
     failed_keys: Mutex<HashSet<(String, SimStatus)>>,
@@ -73,13 +73,13 @@ impl SimEventLoop {
     pub fn new(
         initial_root: PathBuf,
         registry: Arc<ToolRegistry>,
-        reviewer: Option<Arc<dyn SimReviewer>>,
+        verifier: Option<Arc<dyn SimVerifier>>,
         requester: Option<Arc<dyn SimRequester>>,
     ) -> Self {
         Self {
             watched_root: Mutex::new(initial_root),
             registry,
-            reviewer,
+            verifier,
             requester,
             executions: Mutex::new(HashMap::new()),
             failed_keys: Mutex::new(HashSet::new()),
@@ -218,13 +218,13 @@ impl SimEventLoop {
             return Some((t.clone(), SimWorkPhase::Reverting, "Revert".to_owned()));
         }
 
-        if self.reviewer.is_some()
+        if self.verifier.is_some()
             && let Some(t) = tickets.iter().rev().find(|t| {
                 t.status == SimStatus::AwaitingVerification
                     && !failed.contains(&(t.id.clone(), t.status))
             })
         {
-            return Some((t.clone(), SimWorkPhase::Reviewing, "Reviewer".to_owned()));
+            return Some((t.clone(), SimWorkPhase::Verifying, "Verifier".to_owned()));
         }
 
         if let Some(t) = tickets.iter().rev().find(|t| {
@@ -409,13 +409,13 @@ impl SimEventLoop {
                 SimWorkPhase::Reverting => finalize_revert(&repo_root, &root_str, &ticket.id)
                     .map(|_| ())
                     .map_err(|e| e.to_string()),
-                SimWorkPhase::Reviewing => {
-                    let reviewer = self
-                        .reviewer
+                SimWorkPhase::Verifying => {
+                    let verifier = self
+                        .verifier
                         .as_ref()
-                        .expect("Reviewing phase requires configured SimReviewer");
-                    reviewer
-                        .review_ticket(&repo_root, &ticket.id)
+                        .expect("Reviewing phase requires configured SimVerifier");
+                    verifier
+                        .verify_ticket(&repo_root, &ticket.id)
                         .map(|_| ())
                         .map_err(|e| e.to_string())
                 }
@@ -433,7 +433,7 @@ impl SimEventLoop {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .remove(&ticket.id);
-                    if matches!(phase, SimWorkPhase::Reviewing | SimWorkPhase::Reverting)
+                    if matches!(phase, SimWorkPhase::Verifying | SimWorkPhase::Reverting)
                         && let Err(err) = self.registry.reload_wizards(&repo_root)
                     {
                         eprintln!(
@@ -1078,7 +1078,7 @@ mod tests {
 
         use droska_agent::error::AgentError;
         use droska_agent::requester::PrerequisiteDiscoveryOutput;
-        use droska_agent::review::ReviewOutcome;
+        use droska_agent::verifier::VerificationOutcome;
         use droska_protocol::{
             MikadoCreateGoalArgs, MikadoGetArgs, MikadoStartExperimentArgs,
             MikadoStartExperimentOutput, SimKeepArgs,
@@ -1134,13 +1134,13 @@ mod tests {
             }
         }
 
-        struct KeepReviewer;
-        impl SimReviewer for KeepReviewer {
-            fn review_ticket(
+        struct KeepVerifier;
+        impl SimVerifier for KeepVerifier {
+            fn verify_ticket(
                 &self,
                 root: &Path,
                 ticket_id: &str,
-            ) -> Result<ReviewOutcome, AgentError> {
+            ) -> Result<VerificationOutcome, AgentError> {
                 let ticket = match sim::dispatch(
                     Role::Verifier,
                     &SimAction::Keep(SimKeepArgs {
@@ -1152,7 +1152,7 @@ mod tests {
                     SimOutput::Keep(t) => t,
                     other => unreachable!("unexpected Keep: {other:?}"),
                 };
-                Ok(ReviewOutcome::Kept { ticket, turns: 1 })
+                Ok(VerificationOutcome::Kept { ticket, turns: 1 })
             }
         }
 
@@ -1201,7 +1201,7 @@ mod tests {
         let loop_ctl = Arc::new(SimEventLoop::new(
             dir.clone(),
             reg,
-            Some(Arc::new(KeepReviewer)),
+            Some(Arc::new(KeepVerifier)),
             Some(requester.clone()),
         ));
 
@@ -1247,7 +1247,7 @@ mod tests {
     fn deterministic_tool_error_skips_verifier_discovers_before_revert_then_reverts() {
         use droska_agent::error::AgentError;
         use droska_agent::requester::PrerequisiteDiscoveryOutput;
-        use droska_agent::review::ReviewOutcome;
+        use droska_agent::verifier::VerificationOutcome;
         use droska_protocol::{
             MikadoAddPrerequisitesArgs, MikadoCreateGoalArgs, MikadoPrerequisiteSpec,
             MikadoStartExperimentArgs, MikadoStartExperimentOutput, ToolError, ToolErrorCode,
@@ -1255,9 +1255,9 @@ mod tests {
         };
         use droska_tools::mikado;
 
-        struct PanicReviewer;
-        impl SimReviewer for PanicReviewer {
-            fn review_ticket(&self, _: &Path, _: &str) -> Result<ReviewOutcome, AgentError> {
+        struct PanicVerifier;
+        impl SimVerifier for PanicVerifier {
+            fn verify_ticket(&self, _: &Path, _: &str) -> Result<VerificationOutcome, AgentError> {
                 unreachable!("Verifier must not run on deterministic tool error");
             }
         }
@@ -1384,7 +1384,7 @@ mod tests {
         let loop_ctl = SimEventLoop::new(
             dir.clone(),
             Arc::new(reg),
-            Some(Arc::new(PanicReviewer)),
+            Some(Arc::new(PanicVerifier)),
             Some(Arc::new(InspectingRequester)),
         );
 

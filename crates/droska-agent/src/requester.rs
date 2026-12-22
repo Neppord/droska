@@ -14,7 +14,7 @@ use crate::backend::{
     truncate_with_marker,
 };
 use crate::error::AgentError;
-use crate::review::{attach_final_turn_warning, turn_budget_exhausted_result};
+use crate::verifier::{attach_final_turn_warning, turn_budget_exhausted_result};
 use crate::transcript_recorder::TranscriptRecorder;
 
 pub const DEFAULT_REQUESTER_MAX_TURNS: usize = 16;
@@ -27,7 +27,7 @@ You are the `Requester` for a droska Mikado leaf node. \
 Create a single naive SIM experiment ticket that directly attempts to solve the active Mikado node. \
 Do NOT try to break the work into a plan beforehand: inspect what you need using read-only workspace tools (`list_dir`, `read_file`, `grep`, `recursive_grep`, `find_files`, `git_log`, `git_diff`, `search_transcripts`, `get_transcript`, `rust__diagnostics`, `rust__find_references`), then emit strictly ONE `open_sim_ticket` tool call attaching one of the allowed non-`bash` write tools. \
 Keep inspection brief (you have a strict inspection turn budget; typically 2-5 read turns suffice): do not audit droska's internal engine files when the tool schemas in the prompt already define the contract — a SIM ticket is a fast, reversible experiment, so emit `open_sim_ticket` promptly once you have enough context. \
-Write `predicted_outcome` strictly as the desired successful end state for this Mikado node (for example, that the change compiles and `cargo test` passes) — NEVER hedge with 'either succeeds or surfaces compiler errors', because the Reviewer uses `predicted_outcome` to decide whether to `keep` or `revert` the commit. \
+Write `predicted_outcome` strictly as the desired successful end state for this Mikado node (for example, that the change compiles and `cargo test` passes) — NEVER hedge with 'either succeeds or surfaces compiler errors', because the Verifier uses `predicted_outcome` to decide whether to `keep` or `revert` the commit. \
 Raw `bash` is strictly forbidden — pick a named write tool matching the edit, or define a missing tool using `create_single_shot_wizard_tool` (single-command atomic edit; `allowed_tools` must include `bash`) or `create_multi_shot_wizard_tool` (multi-step tool that inspects workspace state and runs multiple allowed tools). \
 Never mix workspace tool calls and `open_sim_ticket` in the same turn.";
 
@@ -74,7 +74,7 @@ fn read_only_requester_tool_schemas(registry: &ToolRegistry) -> Vec<serde_json::
         .collect()
 }
 
-/// Build the Qwen4 tool schemas exposed to the `Requester` (read-only tools + `open_sim_ticket`).
+/// Build the tool schemas exposed to the `Requester` (read-only tools + `open_sim_ticket`).
 pub fn requester_tool_schemas(registry: &ToolRegistry) -> Vec<serde_json::Value> {
     let mut tools = read_only_requester_tool_schemas(registry);
 
@@ -121,7 +121,7 @@ pub fn requester_tool_schemas(registry: &ToolRegistry) -> Vec<serde_json::Value>
     tools
 }
 
-/// Build the Qwen4 tool schemas exposed during Mikado prerequisite discovery (read-only tools + `add_prerequisites`).
+/// Build the tool schemas exposed during Mikado prerequisite discovery (read-only tools + `add_prerequisites`).
 pub fn prerequisite_discovery_tool_schemas(registry: &ToolRegistry) -> Vec<serde_json::Value> {
     let mut tools = read_only_requester_tool_schemas(registry);
     tools.push(serde_json::json!({

@@ -15,7 +15,7 @@ use crate::backend::{
 };
 use crate::error::AgentError;
 use crate::openai::{OpenAiChatBackend, OpenAiClient, OpenAiConfig};
-use crate::review::{attach_final_turn_warning, turn_budget_exhausted_result};
+use crate::verifier::{attach_final_turn_warning, turn_budget_exhausted_result};
 use crate::shared_model::SharedQwen4;
 use crate::transcript_recorder::TranscriptRecorder;
 
@@ -424,7 +424,7 @@ fn fenced_block(lang: &str, content: &str) -> String {
     format!("{fence}{lang}\n{content}{trailing_nl}{fence}")
 }
 
-/// Format raw bash execution output and git diff stat as markdown for the Reviewer.
+/// Format raw bash execution output and git diff stat as markdown for the Verifier.
 pub fn format_execution_summary(command: &str, bash_out: &BashOutput, diff_stat: &str) -> String {
     let flags = match (bash_out.timed_out, bash_out.truncated) {
         (false, false) => "",
@@ -454,7 +454,7 @@ pub fn format_execution_summary(command: &str, bash_out: &BashOutput, diff_stat:
     [command_sec, exit_sec, diff_sec, stdout_sec, stderr_sec].join("\n\n")
 }
 
-/// Format a native Rust SIM tool invocation and git diff stat as markdown for the Reviewer.
+/// Format a native Rust SIM tool invocation and git diff stat as markdown for the Verifier.
 pub fn format_rust_tool_execution_summary(
     tool_name: &str,
     args: &serde_json::Value,
@@ -478,7 +478,7 @@ pub fn format_rust_tool_execution_summary(
     .join("\n\n")
 }
 
-/// Format either a Wizard shell execution or native Rust tool output for the Reviewer.
+/// Format either a Wizard shell execution or native Rust tool output for the Verifier.
 pub fn format_sim_tool_execution_summary(
     tool_name: &str,
     args: &serde_json::Value,

@@ -69,7 +69,7 @@ async fn main() {
         initial_dir,
         home_dir,
         runtime.registry,
-        Some(runtime.reviewer),
+        Some(runtime.verifier),
         Some(runtime.requester),
     );
     let listener = TcpListener::bind(BIND_ADDR)

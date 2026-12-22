@@ -539,7 +539,7 @@ pub struct SimResponse {
 #[serde(rename_all = "snake_case")]
 pub enum SimWorkPhase {
     ExecutingTool,
-    Reviewing,
+    Verifying,
     Reverting,
 }
 
@@ -1597,8 +1597,8 @@ mod tests {
                 label: "delete_lines (wizard)".to_owned(),
             },
             SimExecutionStatus::Completed {
-                phase: SimWorkPhase::Reviewing,
-                label: "Reviewer".to_owned(),
+                phase: SimWorkPhase::Verifying,
+                label: "Verifier".to_owned(),
             },
             SimExecutionStatus::Failed {
                 phase: SimWorkPhase::Reverting,

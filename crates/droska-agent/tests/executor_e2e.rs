@@ -2,7 +2,7 @@ use std::fs;
 use std::io::Write;
 use std::process::Command;
 
-use droska_agent::review::{ReviewConfig, ReviewOutcome, run_review};
+use droska_agent::verifier::{VerifierConfig, VerificationOutcome, run_verifier};
 use droska_agent::executor::{ExecutorConfig, ExecutionOutcome, run_executor};
 use droska_infer::tokenizer::ReasoningEffort;
 use droska_protocol::{
@@ -368,7 +368,7 @@ fn real_qwen4_touch_file_executor_and_review_e2e() {
     eprintln!();
     assert!(matches!(woot_out, ExecutionOutcome::Executed { .. }));
 
-    let review_cfg = ReviewConfig {
+    let review_cfg = VerifierConfig {
         root: dir.clone(),
         ticket_id: Some(opened.id.clone()),
         model_dir: None,
@@ -377,7 +377,7 @@ fn real_qwen4_touch_file_executor_and_review_e2e() {
         max_tokens: 512,
         temperature: 0.0,
     };
-    let review_out = run_review(&review_cfg, &mut |chunk| {
+    let review_out = run_verifier(&review_cfg, &mut |chunk| {
         let mut err = std::io::stderr().lock();
         let _ = err.write_all(chunk.as_bytes());
         let _ = err.flush();
@@ -385,7 +385,7 @@ fn real_qwen4_touch_file_executor_and_review_e2e() {
     .unwrap();
     eprintln!();
     match review_out {
-        ReviewOutcome::Kept { ticket, turns } => {
+        VerificationOutcome::Kept { ticket, turns } => {
             eprintln!("Kept ticket {} after {turns} review turn(s)", ticket.id);
             assert_eq!(ticket.id, opened.id);
             assert_eq!(ticket.status, SimStatus::Kept);

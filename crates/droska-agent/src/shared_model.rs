@@ -7,7 +7,7 @@ use droska_infer::{DEFAULT_MODEL_REPO, resolve_hf_snapshot};
 
 use crate::error::AgentError;
 
-/// Thread-safe lazy loader sharing one Qwen4 tokenizer + model across Wizard and Reviewer agents.
+/// Thread-safe lazy loader sharing one Qwen4 tokenizer + model across Wizard and Verifier agents.
 pub struct SharedQwen4 {
     model_dir: Option<PathBuf>,
     init_lock: Mutex<()>,

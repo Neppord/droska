@@ -1177,8 +1177,8 @@ pub fn SimView(
                                                 SimWorkPhase::ExecutingTool => {
                                                     format!("Executing tool: {label}…")
                                                 }
-                                                SimWorkPhase::Reviewing => {
-                                                    format!("Reviewing: {label}…")
+                                                SimWorkPhase::Verifying => {
+                                                    format!("Verifying: {label}…")
                                                 }
                                                 SimWorkPhase::Reverting => {
                                                     format!("Reverting: {label}…")
@@ -1200,7 +1200,7 @@ pub fn SimView(
                                                 SimWorkPhase::ExecutingTool => {
                                                     format!("Tool execution failed ({label}): {error}")
                                                 }
-                                                SimWorkPhase::Reviewing => {
+                                                SimWorkPhase::Verifying => {
                                                     format!("Review failed ({label}): {error}")
                                                 }
                                                 SimWorkPhase::Reverting => {

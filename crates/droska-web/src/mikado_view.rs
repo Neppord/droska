@@ -117,7 +117,7 @@ fn focus_node_for_state(state: &MikadoLoopState, goal_id: &str) -> String {
 fn work_phase_label(phase: SimWorkPhase) -> &'static str {
     match phase {
         SimWorkPhase::ExecutingTool => "Executing tool",
-        SimWorkPhase::Reviewing => "Reviewing",
+        SimWorkPhase::Verifying => "Verifying",
         SimWorkPhase::Reverting => "Reverting",
     }
 }

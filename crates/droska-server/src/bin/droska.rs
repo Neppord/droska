@@ -1057,7 +1057,7 @@ async fn run_headless(
     let sim_loop = Arc::new(SimEventLoop::new(
         repo_root.clone(),
         runtime.registry,
-        Some(runtime.reviewer),
+        Some(runtime.verifier),
         Some(runtime.requester),
     ));
 

@@ -20,7 +20,7 @@ use crate::requester::{
     PrerequisiteDiscoveryOutput, SimRequester, run_prerequisite_discovery_with_backend,
     run_requester_with_backend,
 };
-use crate::review::{ReviewOutcome, SimReviewer, run_review_for_event_loop_with_backend};
+use crate::verifier::{VerificationOutcome, SimVerifier, run_verifier_for_event_loop_with_backend};
 use crate::shared_model::SharedQwen4;
 use crate::executor::{
     agent_err_to_tool_err, execute_multi_shot_wizard_tool_with_backend,
@@ -37,7 +37,7 @@ pub struct ToolResultMessage {
     pub content: String,
 }
 
-/// Unified single- and multi-turn chat backend for WoOT wizards, Reviewer, and Requester.
+/// Unified single- and multi-turn chat backend for wizard tools, Verifier, and Requester.
 pub trait ChatBackend {
     fn start_turn(
         &mut self,
@@ -196,7 +196,7 @@ impl ChatBackend for Qwen4ChatBackend<'_> {
     }
 }
 
-/// Configured LLM backend provider shared across wizard tools, Reviewer, and Requester.
+/// Configured LLM backend provider shared across wizard tools, Verifier, and Requester.
 #[derive(Clone)]
 pub enum BackendProvider {
     Qwen4 {
@@ -338,22 +338,22 @@ impl WizardExecutor for AgentWizardExecutor {
     }
 }
 
-/// Unified [`SimReviewer`] backed by a [`BackendProvider`] and the shared workspace [`ToolRegistry`].
-pub struct AgentReviewRunner {
+/// Unified [`SimVerifier`] backed by a [`BackendProvider`] and the shared workspace [`ToolRegistry`].
+pub struct AgentVerifierRunner {
     provider: BackendProvider,
     registry: Arc<ToolRegistry>,
 }
 
-impl AgentReviewRunner {
+impl AgentVerifierRunner {
     pub fn new(provider: BackendProvider, registry: Arc<ToolRegistry>) -> Self {
         Self { provider, registry }
     }
 }
 
-impl SimReviewer for AgentReviewRunner {
-    fn review_ticket(&self, root: &Path, ticket_id: &str) -> Result<ReviewOutcome, AgentError> {
+impl SimVerifier for AgentVerifierRunner {
+    fn verify_ticket(&self, root: &Path, ticket_id: &str) -> Result<VerificationOutcome, AgentError> {
         let repo_root = sim::resolve_git_root(root)?;
-        let label = self.provider.log_tag("review");
+        let label = self.provider.log_tag("verifier");
         match self.provider.model_hint() {
             Some(model) => eprintln!(
                 "[{label}] verifying ticket {ticket_id} ({model}) in {}",
@@ -366,7 +366,7 @@ impl SimReviewer for AgentReviewRunner {
         }
 
         let outcome = self.provider.with_backend(|backend, on_chunk| {
-            run_review_for_event_loop_with_backend(
+            run_verifier_for_event_loop_with_backend(
                 &self.registry,
                 &repo_root,
                 Some(ticket_id),
@@ -376,23 +376,23 @@ impl SimReviewer for AgentReviewRunner {
         })?;
 
         match &outcome {
-            ReviewOutcome::Kept { ticket, turns } => {
+            VerificationOutcome::Kept { ticket, turns } => {
                 eprintln!("[{label}] kept {} after {turns} turn(s)", ticket.id)
             }
-            ReviewOutcome::RevertRequested { ticket, turns } => {
+            VerificationOutcome::RevertRequested { ticket, turns } => {
                 eprintln!(
                     "[{label}] requested revert for {} after {turns} turn(s)",
                     ticket.id
                 )
             }
-            ReviewOutcome::InvalidatedAndRevertRequested { ticket, turns, .. } => eprintln!(
+            VerificationOutcome::InvalidatedAndRevertRequested { ticket, turns, .. } => eprintln!(
                 "[{label}] invalidated and requested revert for {} after {turns} turn(s)",
                 ticket.id
             ),
-            ReviewOutcome::Reverted { ticket, turns, .. } => {
+            VerificationOutcome::Reverted { ticket, turns, .. } => {
                 eprintln!("[{label}] reverted {} after {turns} turn(s)", ticket.id)
             }
-            ReviewOutcome::InvalidatedAndReverted { ticket, turns, .. } => eprintln!(
+            VerificationOutcome::InvalidatedAndReverted { ticket, turns, .. } => eprintln!(
                 "[{label}] invalidated and reverted {} after {turns} turn(s)",
                 ticket.id
             ),
