@@ -3,9 +3,11 @@ use std::sync::Arc;
 
 use droska_infer::tokenizer::ReasoningEffort;
 use droska_protocol::{
-    Actor, Role, SimAction, SimGetArgs, SimKeepArgs, SimListArgs, SimOutput,
-    SimRequestRevertArgs, SimStatus, SimTicket, TranscriptOutcome,
+    Actor, MikadoAction, MikadoGetArgs, MikadoListArgs, MikadoLoopState, MikadoOutput, Role,
+    SimAction, SimGetArgs, SimKeepArgs, SimListArgs, SimOutput, SimRequestRevertArgs, SimStatus,
+    SimTicket, TranscriptOutcome,
 };
+use droska_tools::mikado;
 use droska_tools::sim::{self, ActionDiff};
 use droska_tools::{DEFAULT_BASH_TIMEOUT_MS, ToolRegistry};
 
@@ -30,8 +32,19 @@ You are the Verifier for a droska SIM ticket. \
 Inspect the SIM ticket, execution summary, and git action diff, then verify whether the Predicted Outcome actually holds cleanly with no unintended side effects. \
 You have read-only workspace tools (`list_dir`, `read_file`, `grep`, `recursive_grep`, `find_files`, `git_log`, `git_diff`, `search_transcripts`, `get_transcript`, `rust__diagnostics`, `rust__find_references`) as well as `bash` to run tests or the application under development. \
 CRITICAL: Keep the source directory clean — do NOT create, edit, delete, or commit tracked or non-gitignored files. If any source or non-ignored file is left dirty or git HEAD changes when review finishes, the review and ticket are invalidated and reverted automatically. \
+When an **Active Mikado Node Objective** is provided, emitting `keep` marks that Mikado node **Done**. Emit `keep` ONLY if BOTH the SIM ticket's `Predicted Outcome` holds cleanly AND the **Active Mikado Node Objective** itself is completely satisfied — do NOT `keep` a narrowed/partial change that leaves required parts of that node undone (for example, removing a module declaration while leaving a file that the node requires removed on disk). If the Active Mikado Node Objective is only partially satisfied, emit `revert` with a concrete `failure_hypothesis` explaining what remains unsatisfied so the Requester can discover the missing prerequisite. When the active node is a prerequisite child of a larger Goal, judge completion against the **Active Mikado Node Objective**, not the overarching Goal. \
 Keep verification focused (you have a strict tool turn budget) and emit `keep` or `revert` as soon as you have verified the Predicted Outcome. \
 When you finish verifying, emit strictly one verdict tool call: `keep` (if the predicted outcome holds cleanly) or `revert` (if it failed or had side effects).";
+
+/// Active Mikado node context attached to a SIM ticket being verified.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MikadoVerificationContext {
+    pub goal_id: String,
+    pub goal_description: String,
+    pub node_id: String,
+    pub node_description: String,
+    pub parent_description: Option<String>,
+}
 
 /// Configuration for running one Verifier cycle.
 #[derive(Debug, Clone)]
@@ -150,8 +163,128 @@ pub fn verifier_tool_schemas(registry: &ToolRegistry) -> Vec<serde_json::Value> 
     tools
 }
 
+fn node_summary(description: &str) -> &str {
+    description
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or(description)
+}
+
+fn resolve_active_mikado_context(
+    root_str: &str,
+    ticket_id: &str,
+) -> Result<Option<MikadoVerificationContext>, AgentError> {
+    let list = match mikado::dispatch(
+        Role::Verifier,
+        &MikadoAction::List(MikadoListArgs {
+            root: root_str.to_owned(),
+        }),
+    )? {
+        MikadoOutput::List(list) => list,
+        other => unreachable!("unexpected Mikado List output: {other:?}"),
+    };
+
+    let Some((goal_id, node_id)) = list.goals.into_iter().find_map(|goal| {
+        if let MikadoLoopState::Experimenting {
+            goal_id,
+            node_id,
+            sim_ticket_id,
+        } = goal.loop_state
+            && sim_ticket_id == ticket_id
+        {
+            Some((goal_id, node_id))
+        } else {
+            None
+        }
+    }) else {
+        return Ok(None);
+    };
+
+    let graph = match mikado::dispatch(
+        Role::Verifier,
+        &MikadoAction::Get(MikadoGetArgs {
+            root: root_str.to_owned(),
+            goal_id: goal_id.clone(),
+        }),
+    )? {
+        MikadoOutput::Get(g) => g,
+        other => unreachable!("unexpected Mikado Get output: {other:?}"),
+    };
+
+    let goal_node = graph
+        .nodes
+        .iter()
+        .find(|n| n.id == goal_id)
+        .ok_or_else(|| {
+            AgentError::ContractViolation(format!("Mikado goal node {goal_id} not found"))
+        })?;
+    let active_node = graph
+        .nodes
+        .iter()
+        .find(|n| n.id == node_id)
+        .ok_or_else(|| {
+            AgentError::ContractViolation(format!(
+                "Mikado node {node_id} not found in goal {goal_id}"
+            ))
+        })?;
+    let parent_description = active_node.parent_id.as_deref().and_then(|pid| {
+        if pid == goal_id {
+            None
+        } else {
+            graph
+                .nodes
+                .iter()
+                .find(|n| n.id == pid)
+                .map(|n| n.description.clone())
+        }
+    });
+
+    Ok(Some(MikadoVerificationContext {
+        goal_id,
+        goal_description: goal_node.description.clone(),
+        node_id,
+        node_description: active_node.description.clone(),
+        parent_description,
+    }))
+}
+
 /// Build the user prompt delivering the SIM ticket, execution summary, and git action diff.
-pub fn build_verifier_user_prompt(root: &str, ticket: &SimTicket, diff: &ActionDiff) -> String {
+pub fn build_verifier_user_prompt(
+    root: &str,
+    ticket: &SimTicket,
+    diff: &ActionDiff,
+    mikado: Option<&MikadoVerificationContext>,
+) -> String {
+    let mikado_block = match mikado {
+        Some(ctx) if ctx.node_id == ctx.goal_id => {
+            format!(
+                "Mikado Context (root goal — emitting `keep` marks the entire goal Done):\n\
+                 Active Mikado Node Objective ({}):\n\
+                 {}\n\n",
+                ctx.node_id, ctx.node_description
+            )
+        }
+        Some(ctx) => {
+            let parent_line = match &ctx.parent_description {
+                Some(desc) => format!("Parent Node: {}\n", node_summary(desc)),
+                None => String::new(),
+            };
+            format!(
+                "Mikado Context (prerequisite node — emitting `keep` marks this prerequisite Done; judge completion against this node's objective, not the overarching goal):\n\
+                 Overarching Goal ({}): {}\n\
+                 {parent_line}\
+                 Active Mikado Node Objective ({}):\n\
+                 {}\n\n",
+                ctx.goal_id,
+                node_summary(&ctx.goal_description),
+                ctx.node_id,
+                ctx.node_description
+            )
+        }
+        None => String::new(),
+    };
+
     let tool_call_block = match &ticket.tool_call {
         Some(tc) => {
             let args_json =
@@ -184,7 +317,8 @@ pub fn build_verifier_user_prompt(root: &str, ticket: &SimTicket, diff: &ActionD
     };
 
     format!(
-        "Working directory: {root}\n\
+        "Working directory: {root}\n\n\
+         {mikado_block}\
          Ticket ID: {}\n\
          Subject: {}\n\n\
          Rationale:\n{}{tool_call_block}\n\n\
@@ -283,6 +417,7 @@ struct PreparedReview {
     root_str: String,
     ticket: SimTicket,
     diff: ActionDiff,
+    mikado: Option<MikadoVerificationContext>,
 }
 
 fn prepare_review_inputs(root: &Path, ticket_id: Option<&str>) -> Result<PreparedReview, AgentError> {
@@ -296,11 +431,13 @@ fn prepare_review_inputs(root: &Path, ticket_id: Option<&str>) -> Result<Prepare
         )));
     }
     let diff = sim::action_diff(&repo_root, &ticket.id)?;
+    let mikado = resolve_active_mikado_context(&root_str, &ticket.id)?;
     Ok(PreparedReview {
         repo_root,
         root_str,
         ticket,
         diff,
+        mikado,
     })
 }
 
@@ -365,15 +502,19 @@ fn invoke_review_tool(
 
 fn run_verifier_turns(
     registry: &ToolRegistry,
-    root_str: &str,
-    ticket: &SimTicket,
-    diff: &ActionDiff,
+    prepared: &PreparedReview,
     backend: &mut dyn ChatBackend,
     recorder: &mut TranscriptRecorder,
     on_chunk: &mut dyn FnMut(&str),
 ) -> (Result<Verdict, AgentError>, usize) {
+    let root_str = prepared.root_str.as_str();
     let tools = verifier_tool_schemas(registry);
-    let user_prompt = build_verifier_user_prompt(root_str, ticket, diff);
+    let user_prompt = build_verifier_user_prompt(
+        root_str,
+        &prepared.ticket,
+        &prepared.diff,
+        prepared.mikado.as_ref(),
+    );
 
     recorder.push_system(VERIFIER_SYSTEM_PROMPT);
     recorder.push_user(&user_prompt);
@@ -601,15 +742,16 @@ fn drive_review_with_prepared(
     let repo_root = prepared.repo_root.as_path();
     let root_str = prepared.root_str.as_str();
     let ticket = &prepared.ticket;
-    let diff = &prepared.diff;
     let mut recorder = TranscriptRecorder::new(Role::Verifier, "verify")
+        .with_mikado(
+            prepared.mikado.as_ref().map(|m| m.goal_id.clone()),
+            prepared.mikado.as_ref().map(|m| m.node_id.clone()),
+        )
         .with_sim_ticket(Some(ticket.id.clone()));
     let head_before = sim::head_sha(repo_root)?;
     let (verdict_res, turns) = run_verifier_turns(
         registry,
-        root_str,
-        ticket,
-        diff,
+        prepared,
         backend,
         &mut recorder,
         on_chunk,
@@ -1465,5 +1607,276 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn standalone_verifier_prompt_omits_mikado_section() {
+        let (dir, _, _, ticket) = init_executed_repo("standalone-prompt", "printf 'hi\\n' > hi.txt");
+        let reg = ToolRegistry::with_builtin_tools(None);
+        let mut backend = ScriptedReviewBackend::new(vec![resp_call(
+            "keep",
+            serde_json::json!({ "observed_outcome": "hi.txt created" }),
+        )]);
+        let outcome =
+            run_verifier_with_backend(&reg, &dir, Some(&ticket.id), &mut backend, &mut |_| {})
+                .unwrap();
+        assert!(matches!(outcome, VerificationOutcome::Kept { .. }));
+        assert!(!backend.seen_user.contains("Active Mikado Node Objective"));
+        assert!(!backend.seen_user.contains("Mikado Context"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verifier_includes_root_mikado_objective_and_records_transcript_links() {
+        use droska_protocol::{MikadoCreateGoalArgs, MikadoStartExperimentArgs};
+
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "droska-review-mikado-root-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for git_args in [
+            vec!["init", "-q"],
+            vec!["config", "user.name", "Droska Review Test"],
+            vec!["config", "user.email", "review-test@droska.local"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(&dir)
+                    .args(git_args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        fs::write(dir.join("legacy.txt"), "legacy\n").unwrap();
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(["add", "legacy.txt"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(["commit", "-q", "-m", "base"])
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let root = dir.to_string_lossy().into_owned();
+        let goal_desc = "Remove obsolete legacy.txt from the repository.";
+        let goal = match mikado::dispatch(
+            Role::Human,
+            &MikadoAction::CreateGoal(MikadoCreateGoalArgs {
+                root: root.clone(),
+                description: goal_desc.to_owned(),
+            }),
+        )
+        .unwrap()
+        {
+            MikadoOutput::CreateGoal(g) => g,
+            other => panic!("expected CreateGoal, got {other:?}"),
+        };
+
+        let exp = match mikado::dispatch(
+            Role::Requester,
+            &MikadoAction::StartExperiment(MikadoStartExperimentArgs {
+                root: root.clone(),
+                goal_id: goal.goal_id.clone(),
+                node_id: goal.goal_id.clone(),
+                subject: "Write note.txt instead of deleting legacy.txt".to_owned(),
+                rationale: "Narrowed ticket leaving legacy.txt on disk.".to_owned(),
+                tool_call: Some(SimToolCall {
+                    tool: "bash".to_owned(),
+                    args: serde_json::json!({
+                        "command": "printf 'note\\n' > note.txt",
+                        "cwd": root,
+                        "timeout_ms": 5000
+                    }),
+                }),
+                predicted_outcome: "note.txt exists".to_owned(),
+                model: None,
+            }),
+        )
+        .unwrap()
+        {
+            MikadoOutput::StartExperiment(e) => e,
+            other => panic!("expected StartExperiment, got {other:?}"),
+        };
+
+        let mut exec_backend = ScriptedExecutorBackend {
+            command: "printf 'note\\n' > note.txt".to_owned(),
+        };
+        let exec_out =
+            run_executor_with_backend(&dir, Some(&exp.ticket.id), &mut exec_backend, &mut |_| {})
+                .unwrap();
+        assert!(matches!(exec_out, crate::executor::ExecutionOutcome::Executed { .. }));
+
+        let reg = ToolRegistry::with_builtin_tools(None);
+        let mut backend = ScriptedReviewBackend::new(vec![resp_call(
+            "revert",
+            serde_json::json!({
+                "observed_outcome": "note.txt was created, but legacy.txt is still on disk.",
+                "failure_hypothesis": "Ticket did not remove legacy.txt as required by the root goal."
+            }),
+        )]);
+        let outcome =
+            run_verifier_with_backend(&reg, &dir, Some(&exp.ticket.id), &mut backend, &mut |_| {})
+                .unwrap();
+        assert!(matches!(outcome, VerificationOutcome::Reverted { .. }));
+        assert!(backend.seen_system.contains("Active Mikado Node Objective"));
+        assert!(
+            backend
+                .seen_user
+                .contains("root goal — emitting `keep` marks the entire goal Done")
+        );
+        assert!(backend.seen_user.contains(goal_desc));
+        assert!(dir.join("legacy.txt").exists());
+
+        let transcripts = droska_tools::transcript::list_transcripts(&dir).unwrap();
+        let verifier_tr = transcripts
+            .iter()
+            .find(|t| t.role == Role::Verifier && t.phase == "verify")
+            .unwrap();
+        assert_eq!(verifier_tr.mikado_goal_id.as_deref(), Some(goal.goal_id.as_str()));
+        assert_eq!(verifier_tr.mikado_node_id.as_deref(), Some(goal.goal_id.as_str()));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verifier_includes_prerequisite_node_context_and_overarching_goal() {
+        use droska_protocol::{
+            MikadoAddPrerequisitesArgs, MikadoCreateGoalArgs, MikadoPrerequisiteSpec,
+            MikadoStartExperimentArgs,
+        };
+
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "droska-review-mikado-child-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for git_args in [
+            vec!["init", "-q"],
+            vec!["config", "user.name", "Droska Review Test"],
+            vec!["config", "user.email", "review-test@droska.local"],
+            vec!["commit", "-q", "--allow-empty", "-m", "base"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(&dir)
+                    .args(git_args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+
+        let root = dir.to_string_lossy().into_owned();
+        let goal_desc = "Ship feature X cleanly.";
+        let goal = match mikado::dispatch(
+            Role::Human,
+            &MikadoAction::CreateGoal(MikadoCreateGoalArgs {
+                root: root.clone(),
+                description: goal_desc.to_owned(),
+            }),
+        )
+        .unwrap()
+        {
+            MikadoOutput::CreateGoal(g) => g,
+            other => panic!("expected CreateGoal, got {other:?}"),
+        };
+
+        let prereq_desc = "Create prereq.txt with baseline config.";
+        let graph = match mikado::dispatch(
+            Role::Requester,
+            &MikadoAction::AddPrerequisites(MikadoAddPrerequisitesArgs {
+                root: root.clone(),
+                goal_id: goal.goal_id.clone(),
+                parent_node_id: goal.goal_id.clone(),
+                prerequisites: vec![MikadoPrerequisiteSpec {
+                    description: prereq_desc.to_owned(),
+                }],
+            }),
+        )
+        .unwrap()
+        {
+            MikadoOutput::AddPrerequisites(g) => g,
+            other => panic!("expected AddPrerequisites, got {other:?}"),
+        };
+        let child_id = match &graph.loop_state {
+            MikadoLoopState::Planning { node_id, .. } => node_id.clone(),
+            other => panic!("expected Planning, got {other:?}"),
+        };
+
+        let exp = match mikado::dispatch(
+            Role::Requester,
+            &MikadoAction::StartExperiment(MikadoStartExperimentArgs {
+                root: root.clone(),
+                goal_id: goal.goal_id.clone(),
+                node_id: child_id.clone(),
+                subject: "Create prereq.txt".to_owned(),
+                rationale: "Satisfy prerequisite node.".to_owned(),
+                tool_call: Some(SimToolCall {
+                    tool: "bash".to_owned(),
+                    args: serde_json::json!({
+                        "command": "printf 'cfg\\n' > prereq.txt",
+                        "cwd": root,
+                        "timeout_ms": 5000
+                    }),
+                }),
+                predicted_outcome: "prereq.txt exists".to_owned(),
+                model: None,
+            }),
+        )
+        .unwrap()
+        {
+            MikadoOutput::StartExperiment(e) => e,
+            other => panic!("expected StartExperiment, got {other:?}"),
+        };
+
+        let mut exec_backend = ScriptedExecutorBackend {
+            command: "printf 'cfg\\n' > prereq.txt".to_owned(),
+        };
+        let exec_out =
+            run_executor_with_backend(&dir, Some(&exp.ticket.id), &mut exec_backend, &mut |_| {})
+                .unwrap();
+        assert!(matches!(exec_out, crate::executor::ExecutionOutcome::Executed { .. }));
+
+        let reg = ToolRegistry::with_builtin_tools(None);
+        let mut backend = ScriptedReviewBackend::new(vec![resp_call(
+            "keep",
+            serde_json::json!({ "observed_outcome": "prereq.txt created cleanly." }),
+        )]);
+        let outcome =
+            run_verifier_with_backend(&reg, &dir, Some(&exp.ticket.id), &mut backend, &mut |_| {})
+                .unwrap();
+        assert!(matches!(outcome, VerificationOutcome::Kept { .. }));
+        assert!(backend.seen_user.contains("prerequisite node"));
+        assert!(backend.seen_user.contains(&format!("Overarching Goal ({}): {goal_desc}", goal.goal_id)));
+        assert!(backend.seen_user.contains(&format!("Active Mikado Node Objective ({child_id}):")));
+        assert!(backend.seen_user.contains(prereq_desc));
+
+        let transcripts = droska_tools::transcript::list_transcripts(&dir).unwrap();
+        let verifier_tr = transcripts
+            .iter()
+            .find(|t| t.role == Role::Verifier && t.phase == "verify")
+            .unwrap();
+        assert_eq!(verifier_tr.mikado_goal_id.as_deref(), Some(goal.goal_id.as_str()));
+        assert_eq!(verifier_tr.mikado_node_id.as_deref(), Some(child_id.as_str()));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
