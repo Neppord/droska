@@ -552,12 +552,18 @@ fn execute_sim_tool_call_with_stat(
     let repo_root = sim::resolve_git_root(root)?;
     require_clean_before_action(&repo_root)?;
     let pre_action_head = sim::head_sha(&repo_root)?;
-    let mut recorder = TranscriptRecorder::new(Role::ToolExecutor, "execute_sim_tool")
+    let tool_backend = registry.descriptor(&sim_tc.tool).map(|d| d.backend);
+    let tool_registered = tool_backend.is_some();
+    let exec_phase = match tool_backend {
+        Some(ToolBackendKind::SingleShotWizard) => format!("single_shot_wizard:{}", sim_tc.tool),
+        Some(ToolBackendKind::MultiShotWizard) => format!("multi_shot_wizard:{}", sim_tc.tool),
+        Some(ToolBackendKind::Rust) | None => format!("tool:{}", sim_tc.tool),
+    };
+    let mut recorder = TranscriptRecorder::new(Role::ToolExecutor, exec_phase)
         .with_sim_ticket(Some(ticket.id.clone()));
     let args_json = serde_json::to_string_pretty(&sim_tc.args).unwrap_or_else(|_| sim_tc.args.to_string());
     recorder.push_user(format!("Execute SIM tool `{}` with args:\n{args_json}", sim_tc.tool));
     let root_str = repo_root.to_string_lossy().into_owned();
-    let tool_registered = registry.descriptor(&sim_tc.tool).is_some();
     let output = match registry.invoke_json_in(
         Role::ToolExecutor,
         &sim_tc.tool,

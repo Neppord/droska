@@ -548,6 +548,7 @@ struct GraphRenderCtx<'a> {
     goal_id: &'a str,
     node_by_id: &'a std::collections::HashMap<&'a str, &'a droska_protocol::MikadoNode>,
     sim_by_id: &'a std::collections::HashMap<&'a str, &'a droska_protocol::SimTicket>,
+    tool_registry: Option<&'a droska_tools::ToolRegistry>,
     all_transcripts: &'a [droska_protocol::ConversationTranscript],
     seen_sims: &'a mut std::collections::HashSet<String>,
     seen_transcripts: &'a mut std::collections::HashSet<String>,
@@ -588,12 +589,45 @@ fn transcript_icon(
 fn format_transcript_body(
     tr: &droska_protocol::ConversationTranscript,
     linked_sim: Option<&droska_protocol::SimTicket>,
+    tool_registry: Option<&droska_tools::ToolRegistry>,
     show_ids: bool,
 ) -> String {
+    let icon = transcript_icon(tr, linked_sim);
+    let id_seg = id_segment(&tr.id, show_ids);
+    if tr.role == Role::ToolExecutor {
+        if let Some(name) = tr.phase.strip_prefix("tool:") {
+            return format!("{icon}{id_seg} Tool/{name}");
+        }
+        if let Some(name) = tr
+            .phase
+            .strip_prefix("single_shot_wizard:")
+            .or_else(|| tr.phase.strip_prefix("multi_shot_wizard:"))
+        {
+            return format!("{icon}{id_seg} Wizard/{name}");
+        }
+        if tr.phase == "execute_sim_tool" {
+            let tool_name = linked_sim
+                .and_then(|t| t.tool_call.as_ref())
+                .map(|tc| tc.tool.as_str())
+                .or_else(|| tr.messages.iter().rev().find_map(|m| m.tool_name.as_deref()));
+            if let Some(name) = tool_name {
+                let prefix = match tool_registry
+                    .and_then(|r| r.descriptor(name))
+                    .map(|d| d.backend)
+                {
+                    Some(
+                        droska_protocol::ToolBackendKind::SingleShotWizard
+                        | droska_protocol::ToolBackendKind::MultiShotWizard,
+                    ) => "Wizard",
+                    _ => "Tool",
+                };
+                return format!("{icon}{id_seg} {prefix}/{name}");
+            }
+            return format!("{icon}{id_seg} Tool/{}", tr.phase);
+        }
+    }
     format!(
-        "{}{} {:?}/{} ({} msgs)",
-        transcript_icon(tr, linked_sim),
-        id_segment(&tr.id, show_ids),
+        "{icon}{id_seg} {:?}/{} ({} msgs)",
         tr.role,
         tr.phase,
         tr.messages.len()
@@ -767,7 +801,8 @@ fn render_mikado_node_children(ctx: &mut GraphRenderCtx<'_>, node_id: &str, pref
                 let linked_sim = ctx.sim_by_id.get(*sid).copied();
                 for tr in sim_transcripts {
                     ctx.seen_transcripts.insert(tr.id.clone());
-                    let body = format_transcript_body(tr, linked_sim, ctx.show_ids);
+                    let body =
+                        format_transcript_body(tr, linked_sim, ctx.tool_registry, ctx.show_ids);
                     push_wrapped_line(ctx.out, &body_prefix, &tr_cont, &body, ctx.width);
                 }
                 for (child_i, child_id) in discovered.iter().enumerate() {
@@ -783,7 +818,7 @@ fn render_mikado_node_children(ctx: &mut GraphRenderCtx<'_>, node_id: &str, pref
                 ctx.seen_transcripts.insert(tr.id.clone());
                 let tr_prefix =
                     format!("{prefix}{}", if has_later_branch { "│ " } else { "  " });
-                let body = format_transcript_body(tr, None, ctx.show_ids);
+                let body = format_transcript_body(tr, None, ctx.tool_registry, ctx.show_ids);
                 push_wrapped_line(
                     ctx.out,
                     &tr_prefix,
@@ -832,6 +867,7 @@ fn format_graph_log(
     })
     .unwrap_or_default();
     let sim_by_id: HashMap<&str, _> = all_sims.iter().map(|t| (t.id.as_str(), t)).collect();
+    let tool_registry = droska_tools::ToolRegistry::with_builtin_tools_for_repo(root_path, None).ok();
 
     let mut all_transcripts = transcript::list_transcripts(root_path).unwrap_or_default();
     all_transcripts.sort_by(|a, b| {
@@ -884,6 +920,7 @@ fn format_graph_log(
                 goal_id: &graph.goal_id,
                 node_by_id: &node_by_id,
                 sim_by_id: &sim_by_id,
+                tool_registry: tool_registry.as_ref(),
                 all_transcripts: &all_transcripts,
                 seen_sims: &mut seen_sims,
                 seen_transcripts: &mut seen_transcripts,
@@ -933,7 +970,7 @@ fn format_graph_log(
             emitted += 1;
             for tr in sim_trs {
                 seen_transcripts.insert(tr.id.clone());
-                let body = format_transcript_body(tr, Some(&t), show_ids);
+                let body = format_transcript_body(tr, Some(&t), tool_registry.as_ref(), show_ids);
                 push_wrapped_line(&mut out, "  ", "     ", &body, width);
             }
         }
@@ -958,7 +995,7 @@ fn format_graph_log(
                 .sim_ticket_id
                 .as_deref()
                 .and_then(|sid| sim_by_id.get(sid).copied());
-            let body = format_transcript_body(tr, linked_sim, show_ids);
+            let body = format_transcript_body(tr, linked_sim, tool_registry.as_ref(), show_ids);
             push_wrapped_line(&mut out, "", "   ", &body, width);
             emitted += 1;
         }
@@ -1557,16 +1594,46 @@ mod tests {
         );
 
         assert_eq!(
-            format_transcript_body(&ok, None, false),
+            format_transcript_body(&ok, None, None, false),
             "✅ Requester/plan_experiment (0 msgs)"
         );
         assert_eq!(
-            format_transcript_body(&fail, None, false),
-            "❌ ToolExecutor/execute_sim_tool (0 msgs)"
+            format_transcript_body(&fail, None, None, false),
+            "❌ Tool/execute_sim_tool"
         );
         assert_eq!(
-            format_transcript_body(&ok, None, true),
+            format_transcript_body(&ok, None, None, true),
             "✅ tr-ok Requester/plan_experiment (0 msgs)"
+        );
+        let exec_rust = make_tr(
+            "tr-rust",
+            Role::ToolExecutor,
+            "tool:edit_file",
+            droska_protocol::TranscriptOutcome::Succeeded,
+        );
+        let exec_rust_fail = make_tr(
+            "tr-rust-fail",
+            Role::ToolExecutor,
+            "tool:rust__rename_symbol",
+            droska_protocol::TranscriptOutcome::Failed,
+        );
+        let exec_wizard = make_tr(
+            "tr-wiz",
+            Role::ToolExecutor,
+            "single_shot_wizard:remove_file",
+            droska_protocol::TranscriptOutcome::Succeeded,
+        );
+        assert_eq!(
+            format_transcript_body(&exec_rust, None, None, false),
+            "✅ Tool/edit_file"
+        );
+        assert_eq!(
+            format_transcript_body(&exec_rust_fail, None, None, false),
+            "❌ Tool/rust__rename_symbol"
+        );
+        assert_eq!(
+            format_transcript_body(&exec_wizard, None, None, false),
+            "✅ Wizard/remove_file"
         );
 
         let make_verdict_tr = |id: &str, outcome, tool_name: Option<&str>| {
@@ -1630,21 +1697,36 @@ mod tests {
             droska_protocol::TranscriptOutcome::Failed,
             None,
         );
+        let mut sim_edit = make_sim(droska_protocol::SimStatus::Kept);
+        sim_edit.tool_call = Some(droska_protocol::SimToolCall {
+            tool: "edit_file".to_owned(),
+            args: serde_json::json!({}),
+        });
+        let legacy_exec = make_tr(
+            "tr-legacy-exec",
+            Role::ToolExecutor,
+            "execute_sim_tool",
+            droska_protocol::TranscriptOutcome::Succeeded,
+        );
+        assert_eq!(
+            format_transcript_body(&legacy_exec, Some(&sim_edit), None, false),
+            "✅ Tool/edit_file"
+        );
         let sim_rev = make_sim(droska_protocol::SimStatus::Reverted);
         assert_eq!(
-            format_transcript_body(&ver_revert, None, false),
+            format_transcript_body(&ver_revert, None, None, false),
             "↩️ Verifier/verify (1 msgs)"
         );
         assert_eq!(
-            format_transcript_body(&ver_keep, None, false),
+            format_transcript_body(&ver_keep, None, None, false),
             "✅ Verifier/verify (1 msgs)"
         );
         assert_eq!(
-            format_transcript_body(&ver_keep, Some(&sim_rev), false),
+            format_transcript_body(&ver_keep, Some(&sim_rev), None, false),
             "↩️ Verifier/verify (1 msgs)"
         );
         assert_eq!(
-            format_transcript_body(&ver_fail, None, false),
+            format_transcript_body(&ver_fail, None, None, false),
             "❌ Verifier/verify (0 msgs)"
         );
 
