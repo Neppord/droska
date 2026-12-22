@@ -178,7 +178,7 @@ pub fn execute_single_shot_wizard_tool_with_backend(
             .map_err(agent_err_to_tool_err)?;
 
     let bash_out = match droska_tools::invoke(
-        Role::WootWizard,
+        Role::ToolExecutor,
         &ToolCall::Bash(BashArgs {
             command: command.clone(),
             cwd: root_str,
@@ -552,14 +552,14 @@ fn execute_sim_tool_call_with_stat(
     let repo_root = sim::resolve_git_root(root)?;
     require_clean_before_action(&repo_root)?;
     let pre_action_head = sim::head_sha(&repo_root)?;
-    let mut recorder = TranscriptRecorder::new(Role::WootWizard, "execute_sim_tool")
+    let mut recorder = TranscriptRecorder::new(Role::ToolExecutor, "execute_sim_tool")
         .with_sim_ticket(Some(ticket.id.clone()));
     let args_json = serde_json::to_string_pretty(&sim_tc.args).unwrap_or_else(|_| sim_tc.args.to_string());
     recorder.push_user(format!("Execute SIM tool `{}` with args:\n{args_json}", sim_tc.tool));
     let root_str = repo_root.to_string_lossy().into_owned();
     let tool_registered = registry.descriptor(&sim_tc.tool).is_some();
     let output = match registry.invoke_json_in(
-        Role::WootWizard,
+        Role::ToolExecutor,
         &sim_tc.tool,
         sim_tc.args.clone(),
         Some(&repo_root),
@@ -673,7 +673,7 @@ fn execute_sim_tool_call_with_stat(
 fn select_ticket(root: &str, ticket_id: Option<&str>) -> Result<SimTicket, AgentError> {
     if let Some(id) = ticket_id {
         match sim::dispatch(
-            Role::WootWizard,
+            Role::ToolExecutor,
             &SimAction::Get(SimGetArgs {
                 root: root.to_owned(),
                 id: id.to_owned(),
@@ -686,7 +686,7 @@ fn select_ticket(root: &str, ticket_id: Option<&str>) -> Result<SimTicket, Agent
 
     for status in [SimStatus::RevertRequested, SimStatus::Open] {
         match sim::dispatch(
-            Role::WootWizard,
+            Role::ToolExecutor,
             &SimAction::List(SimListArgs {
                 root: root.to_owned(),
                 status: Some(status),
@@ -729,7 +729,7 @@ fn commit_and_mark_executed(
     let action = sim::commit_action_since(repo_root, &ticket.id, pre_action_head)?;
     let execution_summary = summary_builder(&action.diff_stat);
     let updated = match sim::dispatch(
-        Role::WootWizard,
+        Role::ToolExecutor,
         &SimAction::MarkExecuted(SimMarkExecutedArgs {
             root: root_str.to_owned(),
             id: ticket.id.clone(),
@@ -761,7 +761,7 @@ pub fn finalize_revert(
 ) -> Result<(SimTicket, String), AgentError> {
     let revert_summary = compute_revert_summary(repo_root, ticket_id)?;
     let updated = match sim::dispatch(
-        Role::WootWizard,
+        Role::ToolExecutor,
         &SimAction::MarkReverted(SimMarkRevertedArgs {
             root: root_str.to_owned(),
             id: ticket_id.to_owned(),
@@ -795,7 +795,7 @@ fn execute_bash_prompt_and_mark_executed(
     on_chunk: &mut dyn FnMut(&str),
 ) -> Result<WootOutcome, AgentError> {
     require_clean_before_action(repo_root)?;
-    let mut recorder = TranscriptRecorder::new(Role::WootWizard, "execute_wizard")
+    let mut recorder = TranscriptRecorder::new(Role::ToolExecutor, "execute_wizard")
         .with_sim_ticket(Some(ticket.id.clone()));
     recorder.push_system(WOOT_SYSTEM_PROMPT);
     recorder.push_user(user_prompt);
@@ -824,7 +824,7 @@ fn execute_bash_prompt_and_mark_executed(
 
     let pre_action_head = sim::head_sha(repo_root)?;
     let bash_out = match droska_tools::invoke(
-        Role::WootWizard,
+        Role::ToolExecutor,
         &ToolCall::Bash(BashArgs {
             command: command.clone(),
             cwd: root_str.to_owned(),
@@ -902,11 +902,11 @@ fn handle_open(
             message: format!("unknown SIM tool_call tool: {}", sim_tc.tool),
         })
     })?;
-    if !registry.is_allowed(Role::WootWizard, &sim_tc.tool) {
+    if !registry.is_allowed(Role::ToolExecutor, &sim_tc.tool) {
         return Err(AgentError::Tool(ToolError {
             code: ToolErrorCode::PermissionDenied,
             message: format!(
-                "role WootWizard is not permitted to invoke '{}'",
+                "role ToolExecutor is not permitted to invoke '{}'",
                 sim_tc.tool
             ),
         }));
@@ -930,7 +930,7 @@ fn handle_open(
                 descriptor: &desc,
                 instructions: &spec.instructions,
                 args: &sim_tc.args,
-                role: Role::WootWizard,
+                role: Role::ToolExecutor,
                 cwd: Some(repo_root),
                 registry: &registry,
             };
@@ -952,7 +952,7 @@ fn handle_open(
             require_clean_before_action(repo_root)?;
             let pre_action_head = sim::head_sha(repo_root)?;
             let output = match registry.invoke_json_in(
-                Role::WootWizard,
+                Role::ToolExecutor,
                 &sim_tc.tool,
                 sim_tc.args.clone(),
                 Some(repo_root),
@@ -1537,7 +1537,7 @@ mod tests {
         assert!(md.contains("````text\nline1\n```rust\nfn main() {}\n```\n## Observed Outcome\nline2\n````"));
 
         sim::dispatch(
-            Role::WootWizard,
+            Role::ToolExecutor,
             &SimAction::MarkExecuted(SimMarkExecutedArgs {
                 root: root.clone(),
                 id: ticket.id.clone(),
@@ -1624,7 +1624,7 @@ mod tests {
             assert_eq!(err.code, ToolErrorCode::PermissionDenied);
         }
 
-        // 3. Human or WootWizard CAN invoke `touch_file` via WizardExecutor
+        // 3. Human or ToolExecutor CAN invoke `touch_file` via WizardExecutor
         let (dir, _, _) = init_repo("wiz-touch");
         let exec_touch = Arc::new(MockWizardExecutor {
             root: dir.clone(),
@@ -1633,7 +1633,7 @@ mod tests {
         let reg_touch = ToolRegistry::with_builtin_tools(Some(exec_touch));
         let out = reg_touch
             .invoke_json(
-                Role::WootWizard,
+                Role::ToolExecutor,
                 "touch_file",
                 serde_json::json!({"path": "AGENTS.md"}),
             )

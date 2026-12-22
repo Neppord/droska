@@ -284,14 +284,14 @@ mod tests {
         assert!(!builtin_registry().is_allowed(Role::Verifier, "create_multi_shot_wizard_tool"));
         assert!(!builtin_registry().is_allowed(Role::Requester, "create_multi_shot_wizard_tool"));
 
-        // WootWizard is denied ReadFile, ListDir, Grep, RecursiveGrep, and SIM open/keep/request_revert
+        // ToolExecutor is denied ReadFile, ListDir, Grep, RecursiveGrep, and SIM open/keep/request_revert
         let read_call = ToolCall::ReadFile(ReadFileArgs {
             path: file.to_string_lossy().into_owned(),
             start_line: None,
             end_line: None,
         });
         assert_eq!(
-            invoke(Role::WootWizard, &read_call).unwrap_err().code,
+            invoke(Role::ToolExecutor, &read_call).unwrap_err().code,
             ToolErrorCode::PermissionDenied
         );
         let grep_call = ToolCall::Grep(GrepArgs {
@@ -315,11 +315,11 @@ mod tests {
             max_output_bytes: None,
         });
         assert_eq!(
-            invoke(Role::WootWizard, &grep_call).unwrap_err().code,
+            invoke(Role::ToolExecutor, &grep_call).unwrap_err().code,
             ToolErrorCode::PermissionDenied
         );
         assert_eq!(
-            invoke(Role::WootWizard, &grep_rec_call).unwrap_err().code,
+            invoke(Role::ToolExecutor, &grep_rec_call).unwrap_err().code,
             ToolErrorCode::PermissionDenied
         );
         assert!(matches!(
@@ -335,7 +335,7 @@ mod tests {
             show_hidden: false,
         });
         assert_eq!(
-            invoke(Role::WootWizard, &list_call).unwrap_err().code,
+            invoke(Role::ToolExecutor, &list_call).unwrap_err().code,
             ToolErrorCode::PermissionDenied
         );
         assert_eq!(
@@ -356,7 +356,7 @@ mod tests {
             model: None,
         });
         assert_eq!(
-            sim::dispatch(Role::WootWizard, &open_action).unwrap_err().code,
+            sim::dispatch(Role::ToolExecutor, &open_action).unwrap_err().code,
             ToolErrorCode::PermissionDenied
         );
 
@@ -374,10 +374,10 @@ mod tests {
         };
         assert_eq!(ticket.actor, Actor::Agent);
 
-        // WootWizard is denied Keep / RequestRevert
+        // ToolExecutor is denied Keep / RequestRevert
         assert_eq!(
             sim::dispatch(
-                Role::WootWizard,
+                Role::ToolExecutor,
                 &SimAction::Keep(SimKeepArgs {
                     root: root.clone(),
                     id: ticket.id.clone(),
@@ -390,7 +390,7 @@ mod tests {
         );
         assert_eq!(
             sim::dispatch(
-                Role::WootWizard,
+                Role::ToolExecutor,
                 &SimAction::RequestRevert(SimRequestRevertArgs {
                     root: root.clone(),
                     id: ticket.id.clone(),
@@ -403,10 +403,10 @@ mod tests {
             ToolErrorCode::PermissionDenied
         );
 
-        // WootWizard executes bash + mark_executed + reads get / list
+        // ToolExecutor executes bash + mark_executed + reads get / list
         assert!(matches!(
             sim::dispatch(
-                Role::WootWizard,
+                Role::ToolExecutor,
                 &SimAction::Get(SimGetArgs {
                     root: root.clone(),
                     id: ticket.id.clone(),
@@ -417,7 +417,7 @@ mod tests {
         ));
         assert!(matches!(
             sim::dispatch(
-                Role::WootWizard,
+                Role::ToolExecutor,
                 &SimAction::List(SimListArgs {
                     root: root.clone(),
                     status: Some(SimStatus::Open),
@@ -430,7 +430,7 @@ mod tests {
             SimOutput::List(_)
         ));
         let wiz_bash = match invoke(
-            Role::WootWizard,
+            Role::ToolExecutor,
             &ToolCall::Bash(BashArgs {
                 command: "echo after > note.txt".to_owned(),
                 cwd: root.clone(),
@@ -445,7 +445,7 @@ mod tests {
         assert_eq!(wiz_bash.exit_code, 0);
 
         let exec_ticket = match sim::dispatch(
-            Role::WootWizard,
+            Role::ToolExecutor,
             &SimAction::MarkExecuted(SimMarkExecutedArgs {
                 root: root.clone(),
                 id: ticket.id.clone(),
@@ -477,7 +477,7 @@ mod tests {
         };
         assert_eq!(req_rev.status, SimStatus::RevertRequested);
 
-        // Requester cannot mark reverted; WootWizard can
+        // Requester cannot mark reverted; ToolExecutor can
         let mark_rev_action = SimAction::MarkReverted(SimMarkRevertedArgs {
             root: root.clone(),
             id: ticket.id,
@@ -487,7 +487,7 @@ mod tests {
             sim::dispatch(Role::Requester, &mark_rev_action).unwrap_err().code,
             ToolErrorCode::PermissionDenied
         );
-        let reverted = match sim::dispatch(Role::WootWizard, &mark_rev_action).unwrap() {
+        let reverted = match sim::dispatch(Role::ToolExecutor, &mark_rev_action).unwrap() {
             SimOutput::MarkReverted(t) => t,
             other => panic!("expected MarkReverted, got {other:?}"),
         };

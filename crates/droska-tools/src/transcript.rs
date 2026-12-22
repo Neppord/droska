@@ -27,7 +27,7 @@ fn role_slug(role: Role) -> &'static str {
     match role {
         Role::Human => "human",
         Role::Requester => "requester",
-        Role::WootWizard => "wizard",
+        Role::ToolExecutor => "tool_executor",
         Role::Verifier => "verifier",
     }
 }
@@ -352,7 +352,7 @@ mod tests {
     fn sample_transcript(id: &str, ticket_id: Option<&str>) -> ConversationTranscript {
         ConversationTranscript {
             id: id.to_owned(),
-            role: Role::WootWizard,
+            role: Role::ToolExecutor,
             phase: "execute_wizard".to_owned(),
             mikado_goal_id: Some("goal-1".to_owned()),
             mikado_node_id: Some("node-1".to_owned()),
@@ -432,7 +432,7 @@ mod tests {
         // before requesting and applying a revert.
         fs::write(dir.join("hello.txt"), "broken\n").unwrap();
         sim::dispatch(
-            Role::WootWizard,
+            Role::ToolExecutor,
             &SimAction::MarkExecuted(SimMarkExecutedArgs {
                 root: root.clone(),
                 id: opened.id.clone(),
@@ -456,7 +456,7 @@ mod tests {
         .unwrap();
 
         sim::dispatch(
-            Role::WootWizard,
+            Role::ToolExecutor,
             &SimAction::MarkReverted(SimMarkRevertedArgs {
                 root: root.clone(),
                 id: opened.id.clone(),
@@ -551,14 +551,14 @@ mod tests {
         assert_eq!(fetched.transcript.messages.len(), 1);
         assert!(!fetched.truncated);
 
-        // Write & edit tools: denied for Requester, allowed for WootWizard
+        // Write & edit tools: denied for Requester, allowed for ToolExecutor
         let note_path = dir.join("sub/note.txt").to_string_lossy().into_owned();
         let write_call = droska_protocol::ToolCall::WriteFile(droska_protocol::WriteFileArgs {
             path: note_path.clone(),
             content: "alpha beta\n".to_owned(),
         });
         assert!(reg.invoke(Role::Requester, &write_call).is_err());
-        reg.invoke(Role::WootWizard, &write_call).unwrap();
+        reg.invoke(Role::ToolExecutor, &write_call).unwrap();
 
         let edit_call = droska_protocol::ToolCall::EditFile(droska_protocol::EditFileArgs {
             path: note_path.clone(),
@@ -567,7 +567,7 @@ mod tests {
             replace_all: false,
         });
         assert!(reg.invoke(Role::Requester, &edit_call).is_err());
-        reg.invoke(Role::WootWizard, &edit_call).unwrap();
+        reg.invoke(Role::ToolExecutor, &edit_call).unwrap();
         assert_eq!(fs::read_to_string(&note_path).unwrap(), "alpha gamma\n");
 
         // find_files, git_log, git_diff: allowed for Requester

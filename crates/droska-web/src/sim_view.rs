@@ -226,7 +226,7 @@ pub fn SimView(
     });
 
     spawn_local(async move {
-        match api::fetch_tools_for_role(Role::WootWizard).await {
+        match api::fetch_tools_for_role(Role::ToolExecutor).await {
             Ok(catalog) => {
                 let _ = available_tools.try_set(catalog.tools);
             }

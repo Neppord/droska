@@ -91,7 +91,7 @@ fn is_allowed_descriptor(role: Role, desc: &ToolDescriptor) -> bool {
         return true;
     }
     if desc.is_write() {
-        return matches!(role, Role::WootWizard);
+        return matches!(role, Role::ToolExecutor);
     }
     if desc.is_read_only() {
         return matches!(role, Role::Requester | Role::Verifier);
@@ -570,7 +570,7 @@ impl ToolRegistry {
                 });
             }
         }
-        self.invoke_json_with_effective_role(Role::WootWizard, true, subtool_name, args, cwd)
+        self.invoke_json_with_effective_role(Role::ToolExecutor, true, subtool_name, args, cwd)
     }
 
     /// Invoke a strongly-typed [`ToolCall`] through the canonical registry path.
@@ -711,7 +711,7 @@ impl ToolRegistry {
                     "mikado_goal_id": { "type": ["string", "null"], "description": "Filter by Mikado goal ID." },
                     "mikado_node_id": { "type": ["string", "null"], "description": "Filter by Mikado node ID." },
                     "sim_ticket_id": { "type": ["string", "null"], "description": "Filter by SIM ticket ID." },
-                    "role": { "type": ["string", "null"], "enum": ["human", "requester", "woot_wizard", "verifier", null], "description": "Filter by agent role." },
+                    "role": { "type": ["string", "null"], "enum": ["human", "requester", "tool_executor", "verifier", null], "description": "Filter by agent role." },
                     "outcome": { "type": ["string", "null"], "enum": ["succeeded", "failed", null], "description": "Filter by transcript outcome." },
                     "max_results": { "type": ["integer", "null"], "minimum": 1, "description": "Maximum number of hits to return (default 20)." }
                 },
@@ -1184,15 +1184,15 @@ mod tests {
         }
         assert_eq!(wizard.calls.load(Ordering::Relaxed), 3);
 
-        // WootWizard cannot invoke read-only discovery tools
+        // ToolExecutor cannot invoke read-only discovery tools
         assert_eq!(
-            reg.invoke_json(Role::WootWizard, "custom_ro_rust", serde_json::json!({}))
+            reg.invoke_json(Role::ToolExecutor, "custom_ro_rust", serde_json::json!({}))
                 .unwrap_err()
                 .code,
             ToolErrorCode::PermissionDenied
         );
         assert_eq!(
-            reg.invoke_json(Role::WootWizard, "custom_ro_wizard", serde_json::json!({}))
+            reg.invoke_json(Role::ToolExecutor, "custom_ro_wizard", serde_json::json!({}))
                 .unwrap_err()
                 .code,
             ToolErrorCode::PermissionDenied
@@ -1231,9 +1231,9 @@ mod tests {
         // Write tools did not invoke Wizard when denied
         assert_eq!(wizard.calls.load(Ordering::Relaxed), 3);
 
-        // Human & WootWizard can invoke Write tools
+        // Human & ToolExecutor can invoke Write tools
         assert_eq!(
-            reg.invoke_json(Role::WootWizard, "custom_write_rust", serde_json::json!({}))
+            reg.invoke_json(Role::ToolExecutor, "custom_write_rust", serde_json::json!({}))
                 .unwrap()["wrote"],
             true
         );
@@ -1244,7 +1244,7 @@ mod tests {
         );
         assert_eq!(
             reg.invoke_json(
-                Role::WootWizard,
+                Role::ToolExecutor,
                 "touch_file",
                 serde_json::json!({"path": "AGENTS.md"})
             )
@@ -1253,7 +1253,7 @@ mod tests {
         );
         assert_eq!(
             reg.invoke_json_in(
-                Role::WootWizard,
+                Role::ToolExecutor,
                 "delete_lines",
                 serde_json::json!({"path": "AGENTS.md", "start_line": 1, "end_line": 2}),
                 Some(Path::new("/tmp/custom-root"))
@@ -1362,7 +1362,7 @@ mod tests {
 
         let wiz_err = reg
             .invoke(
-                Role::WootWizard,
+                Role::ToolExecutor,
                 &ToolCall::Grep(GrepArgs {
                     pattern: "hello".to_owned(),
                     path: dir_str,
@@ -1483,7 +1483,7 @@ mod tests {
         assert!(desc.requires_sim_ticket);
         assert!(reg.wizard_spec("inspect_then_edit").is_some());
 
-        // Allowed subtool works via invoke_allowed_subtool even though WootWizard cannot directly invoke read_file.
+        // Allowed subtool works via invoke_allowed_subtool even though ToolExecutor cannot directly invoke read_file.
         let read_out = reg
             .invoke_allowed_subtool(
                 "inspect_then_edit",

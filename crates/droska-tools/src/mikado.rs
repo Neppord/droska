@@ -115,7 +115,7 @@ pub fn is_allowed(role: Role, action: &MikadoAction) -> bool {
                 | MikadoAction::List(_)
         ),
         Role::Verifier => matches!(action, MikadoAction::Get(_) | MikadoAction::List(_)),
-        Role::WootWizard => false,
+        Role::ToolExecutor => false,
     }
 }
 
@@ -1330,7 +1330,7 @@ mod tests {
         fs::write(repo.path.join(file), content).unwrap();
         sim_git::commit_action(&repo.path, ticket_id).unwrap();
         sim::dispatch(
-            Role::WootWizard,
+            Role::ToolExecutor,
             &SimAction::MarkExecuted(SimMarkExecutedArgs {
                 root: repo.root(),
                 id: ticket_id.to_owned(),
@@ -1422,7 +1422,7 @@ mod tests {
         fs::write(repo.path.join("app.rs"), "pub fn v() -> i32 { 99 }\n").unwrap();
         sim_git::commit_action(&repo.path, &exp0.ticket.id).unwrap();
         sim::dispatch(
-            Role::WootWizard,
+            Role::ToolExecutor,
             &SimAction::MarkExecuted(SimMarkExecutedArgs {
                 root: repo.root(),
                 id: exp0.ticket.id.clone(),
@@ -1442,7 +1442,7 @@ mod tests {
         .unwrap();
         let diff0 = sim::action_diff(&repo.path, &exp0.ticket.id).unwrap();
         sim::dispatch(
-            Role::WootWizard,
+            Role::ToolExecutor,
             &SimAction::MarkReverted(SimMarkRevertedArgs {
                 root: repo.root(),
                 id: exp0.ticket.id.clone(),
@@ -1624,10 +1624,10 @@ mod tests {
     fn select_node_single_incomplete_goal_role_gating_and_manual_revert_preservation() {
         let repo = TempRepo::new("rules");
 
-        // Role gating: WootWizard denied all; Requester denied CreateGoal; Verifier allowed List/Get only
+        // Role gating: ToolExecutor denied all; Requester denied CreateGoal; Verifier allowed List/Get only
         let list_action = MikadoAction::List(MikadoListArgs { root: repo.root() });
         assert_eq!(
-            dispatch(Role::WootWizard, &list_action).unwrap_err().code,
+            dispatch(Role::ToolExecutor, &list_action).unwrap_err().code,
             ToolErrorCode::PermissionDenied
         );
         let create_action = MikadoAction::CreateGoal(MikadoCreateGoalArgs {
@@ -1797,7 +1797,7 @@ mod tests {
         );
 
         sim::dispatch(
-            Role::WootWizard,
+            Role::ToolExecutor,
             &SimAction::MarkExecuted(SimMarkExecutedArgs {
                 root: repo.root(),
                 id: exp.ticket.id.clone(),
@@ -1816,7 +1816,7 @@ mod tests {
         )
         .unwrap();
         let reverted_ticket = match sim::dispatch(
-            Role::WootWizard,
+            Role::ToolExecutor,
             &SimAction::MarkReverted(SimMarkRevertedArgs {
                 root: repo.root(),
                 id: exp.ticket.id.clone(),
@@ -1975,7 +1975,7 @@ mod tests {
                 other => panic!("expected StartExperiment, got {other:?}"),
             };
             sim::dispatch(
-                Role::WootWizard,
+                Role::ToolExecutor,
                 &SimAction::MarkExecuted(SimMarkExecutedArgs {
                     root: repo.root(),
                     id: exp.ticket.id.clone(),
@@ -2055,7 +2055,7 @@ mod tests {
         fs::write(repo.path.join("broken.txt"), "broken state\n").unwrap();
         sim::commit_action(&repo.path, &exp.ticket.id).unwrap();
         sim::dispatch(
-            Role::WootWizard,
+            Role::ToolExecutor,
             &SimAction::MarkExecuted(SimMarkExecutedArgs {
                 root: repo.root(),
                 id: exp.ticket.id.clone(),
@@ -2133,7 +2133,7 @@ mod tests {
         assert!(conflict.message.contains("awaiting revert"));
 
         sim::dispatch(
-            Role::WootWizard,
+            Role::ToolExecutor,
             &SimAction::MarkReverted(SimMarkRevertedArgs {
                 root: repo.root(),
                 id: exp.ticket.id.clone(),

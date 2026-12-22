@@ -114,7 +114,7 @@ pub fn is_allowed(role: Role, action: &SimAction) -> bool {
             action,
             SimAction::Open(_) | SimAction::Get(_) | SimAction::List(_)
         ),
-        Role::WootWizard => matches!(
+        Role::ToolExecutor => matches!(
             action,
             SimAction::MarkExecuted(_)
                 | SimAction::MarkReverted(_)
@@ -2005,7 +2005,7 @@ _(empty)_"
         });
 
         assert_eq!(
-            dispatch(Role::WootWizard, &open).unwrap_err().code,
+            dispatch(Role::ToolExecutor, &open).unwrap_err().code,
             ToolErrorCode::PermissionDenied
         );
         assert_eq!(
@@ -2032,7 +2032,7 @@ _(empty)_"
             ToolErrorCode::PermissionDenied
         );
         assert!(matches!(
-            dispatch(Role::WootWizard, &mark_exec).unwrap(),
+            dispatch(Role::ToolExecutor, &mark_exec).unwrap(),
             SimOutput::MarkExecuted(_)
         ));
 
@@ -2046,7 +2046,7 @@ _(empty)_"
             ToolErrorCode::PermissionDenied
         );
         assert_eq!(
-            dispatch(Role::WootWizard, &keep).unwrap_err().code,
+            dispatch(Role::ToolExecutor, &keep).unwrap_err().code,
             ToolErrorCode::PermissionDenied
         );
         let kept = match dispatch(Role::Verifier, &keep).unwrap() {
@@ -2062,7 +2062,7 @@ _(empty)_"
             actor: None,
             query: None,
         });
-        for role in [Role::Human, Role::Requester, Role::WootWizard, Role::Verifier] {
+        for role in [Role::Human, Role::Requester, Role::ToolExecutor, Role::Verifier] {
             assert!(is_allowed(role, &list));
             assert!(dispatch(role, &list).is_ok());
         }

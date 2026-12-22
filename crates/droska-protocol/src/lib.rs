@@ -14,7 +14,8 @@ pub enum Actor {
 pub enum Role {
     Human,
     Requester,
-    WootWizard,
+    #[serde(alias = "woot_wizard")]
+    ToolExecutor,
     Verifier,
 }
 
@@ -23,7 +24,7 @@ impl Role {
     pub fn actor(self) -> Actor {
         match self {
             Self::Human => Actor::Human,
-            Self::Requester | Self::WootWizard | Self::Verifier => Actor::Agent,
+            Self::Requester | Self::ToolExecutor | Self::Verifier => Actor::Agent,
         }
     }
 }
@@ -1160,7 +1161,7 @@ mod tests {
     fn role_maps_to_sim_actor() {
         assert_eq!(Role::Human.actor(), Actor::Human);
         assert_eq!(Role::Requester.actor(), Actor::Agent);
-        assert_eq!(Role::WootWizard.actor(), Actor::Agent);
+        assert_eq!(Role::ToolExecutor.actor(), Actor::Agent);
         assert_eq!(Role::Verifier.actor(), Actor::Agent);
     }
 
@@ -1193,7 +1194,7 @@ mod tests {
         assert_eq!(decoded, req);
 
         let bash_req = ToolRequest {
-            role: Role::WootWizard,
+            role: Role::ToolExecutor,
             call: ToolCall::Bash(BashArgs {
                 command: "echo hi".to_owned(),
                 cwd: "/tmp/repo".to_owned(),
@@ -1201,7 +1202,11 @@ mod tests {
             }),
         };
         let bash_val = serde_json::to_value(&bash_req).unwrap();
-        assert_eq!(bash_val["role"], "woot_wizard");
+        assert_eq!(bash_val["role"], "tool_executor");
+        assert_eq!(
+            serde_json::from_value::<Role>(serde_json::json!("woot_wizard")).unwrap(),
+            Role::ToolExecutor
+        );
         assert_eq!(bash_val["call"]["tool"], "bash");
         assert_eq!(
             serde_json::from_value::<ToolRequest>(bash_val).unwrap(),
@@ -1253,7 +1258,7 @@ mod tests {
         assert_eq!(serde_json::from_value::<ToolResponse>(ok_value).unwrap(), ok_resp);
 
         let bash_resp = ToolResponse {
-            role: Role::WootWizard,
+            role: Role::ToolExecutor,
             result: ToolResult::Ok {
                 output: ToolOutput::Bash(BashOutput {
                     exit_code: 0,
@@ -1332,7 +1337,7 @@ mod tests {
         assert_eq!(serde_json::from_value::<SimRequest>(open_json).unwrap(), open_req);
 
         let exec_req = SimRequest {
-            role: Role::WootWizard,
+            role: Role::ToolExecutor,
             action: SimAction::MarkExecuted(SimMarkExecutedArgs {
                 root: "/tmp/repo".to_owned(),
                 id: "20261214T214500Z-a1b2c3".to_owned(),
@@ -1379,7 +1384,7 @@ mod tests {
         );
 
         let mark_reverted = SimRequest {
-            role: Role::WootWizard,
+            role: Role::ToolExecutor,
             action: SimAction::MarkReverted(SimMarkRevertedArgs {
                 root: "/tmp/repo".to_owned(),
                 id: "20261214T214500Z-a1b2c3".to_owned(),
@@ -1634,7 +1639,7 @@ mod tests {
         );
 
         let resp = ToolResponse {
-            role: Role::WootWizard,
+            role: Role::ToolExecutor,
             result: ToolResult::Ok {
                 output: ToolOutput::CreateSingleShotWizardTool(CreateWizardToolOutput {
                     name: "rename_file".to_owned(),
@@ -1694,7 +1699,7 @@ mod tests {
         );
 
         let resp = ToolResponse {
-            role: Role::WootWizard,
+            role: Role::ToolExecutor,
             result: ToolResult::Ok {
                 output: ToolOutput::CreateMultiShotWizardTool(CreateWizardToolOutput {
                     name: "add_cli_option".to_owned(),

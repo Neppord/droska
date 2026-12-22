@@ -34,18 +34,18 @@ fn parse_args() -> Result<McpConfig, String> {
             "--role" => {
                 let val = args
                     .next()
-                    .ok_or("--role requires human|requester|verifier|woot_wizard")?;
+                    .ok_or("--role requires human|requester|verifier|tool_executor")?;
                 role = match val.as_str() {
                     "human" => Role::Human,
                     "requester" => Role::Requester,
                     "verifier" => Role::Verifier,
-                    "woot_wizard" | "wizard" => Role::WootWizard,
+                    "tool_executor" => Role::ToolExecutor,
                     other => return Err(format!("unknown role '{other}'")),
                 };
             }
             "--help" | "-h" => {
                 eprintln!(
-                    "usage: droska-mcp [--root PATH] [--role human|requester|verifier|woot_wizard]"
+                    "usage: droska-mcp [--root PATH] [--role human|requester|verifier|tool_executor]"
                 );
                 process::exit(0);
             }

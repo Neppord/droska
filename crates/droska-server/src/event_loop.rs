@@ -991,7 +991,7 @@ mod tests {
         };
         let sim_id = exp.ticket.id;
         let _ = sim::dispatch(
-            Role::WootWizard,
+            Role::ToolExecutor,
             &SimAction::MarkExecuted(SimMarkExecutedArgs {
                 root: root.clone(),
                 id: sim_id.clone(),
@@ -1010,7 +1010,7 @@ mod tests {
         )
         .unwrap();
         let _ = sim::dispatch(
-            Role::WootWizard,
+            Role::ToolExecutor,
             &SimAction::MarkReverted(SimMarkRevertedArgs {
                 root,
                 id: sim_id,

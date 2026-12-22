@@ -1551,7 +1551,7 @@ mod tests {
         );
         let fail = make_tr(
             "tr-fail",
-            Role::WootWizard,
+            Role::ToolExecutor,
             "execute_sim_tool",
             droska_protocol::TranscriptOutcome::Failed,
         );
@@ -1562,7 +1562,7 @@ mod tests {
         );
         assert_eq!(
             format_transcript_body(&fail, None, false),
-            "❌ WootWizard/execute_sim_tool (0 msgs)"
+            "❌ ToolExecutor/execute_sim_tool (0 msgs)"
         );
         assert_eq!(
             format_transcript_body(&ok, None, true),
@@ -1765,7 +1765,7 @@ mod tests {
             other => panic!("expected StartExperiment, got {other:?}"),
         };
         sim::dispatch(
-            Role::WootWizard,
+            Role::ToolExecutor,
             &SimAction::MarkExecuted(SimMarkExecutedArgs {
                 root: root.clone(),
                 id: sim1.clone(),
@@ -1807,7 +1807,7 @@ mod tests {
             other => panic!("expected AddPrerequisites, got {other:?}"),
         };
         sim::dispatch(
-            Role::WootWizard,
+            Role::ToolExecutor,
             &SimAction::MarkReverted(SimMarkRevertedArgs {
                 root: root.clone(),
                 id: sim1.clone(),
@@ -1868,7 +1868,7 @@ mod tests {
                 other => panic!("expected StartExperiment, got {other:?}"),
             };
             sim::dispatch(
-                Role::WootWizard,
+                Role::ToolExecutor,
                 &SimAction::MarkExecuted(SimMarkExecutedArgs {
                     root: root.clone(),
                     id: sid.clone(),
@@ -1907,7 +1907,7 @@ mod tests {
             other => panic!("expected StartExperiment, got {other:?}"),
         };
         sim::dispatch(
-            Role::WootWizard,
+            Role::ToolExecutor,
             &SimAction::MarkExecuted(SimMarkExecutedArgs {
                 root: root.clone(),
                 id: sim2.clone(),

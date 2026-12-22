@@ -23,7 +23,7 @@ impl fmt::Display for AgentError {
             Self::Http(msg) => write!(f, "HTTP error: {msg}"),
             Self::Infer(err) => write!(f, "inference error: {err}"),
             Self::Tool(err) => write!(f, "tool error ({:?}): {}", err.code, err.message),
-            Self::ContractViolation(msg) => write!(f, "WoOT contract violation: {msg}"),
+            Self::ContractViolation(msg) => write!(f, "agent contract violation: {msg}"),
             Self::InvalidArgs(msg) => write!(f, "invalid argument: {msg}"),
         }
     }

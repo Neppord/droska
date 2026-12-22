@@ -60,7 +60,7 @@ struct TicketProposal {
 /// Return all non-`bash` write tools a `Requester` may attach to a SIM experiment ticket.
 pub fn allowed_sim_write_tools(registry: &ToolRegistry) -> Vec<ToolDescriptor> {
     registry
-        .descriptors_for_role(Role::WootWizard)
+        .descriptors_for_role(Role::ToolExecutor)
         .into_iter()
         .filter(|d| d.name != "bash")
         .collect()
@@ -1491,7 +1491,7 @@ mod tests {
         let sim_id = started.ticket.id;
 
         let _ = sim::dispatch(
-            Role::WootWizard,
+            Role::ToolExecutor,
             &SimAction::MarkExecuted(SimMarkExecutedArgs {
                 root: root.clone(),
                 id: sim_id.clone(),
@@ -1510,7 +1510,7 @@ mod tests {
         )
         .unwrap();
         let _ = sim::dispatch(
-            Role::WootWizard,
+            Role::ToolExecutor,
             &SimAction::MarkReverted(SimMarkRevertedArgs {
                 root,
                 id: sim_id.clone(),
@@ -1825,7 +1825,7 @@ mod tests {
         fs::write(dir.join("broken_draft.txt"), "compile error marker\n").unwrap();
         sim::commit_action(&dir, &sim_id).unwrap();
         sim::dispatch(
-            Role::WootWizard,
+            Role::ToolExecutor,
             &SimAction::MarkExecuted(SimMarkExecutedArgs {
                 root: root.clone(),
                 id: sim_id.clone(),

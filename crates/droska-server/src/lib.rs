@@ -746,15 +746,15 @@ mod tests {
         assert!(!dir.path.join(".sim").exists());
         fs::remove_file(&stray).unwrap();
 
-        // WootWizard cannot open a SIM ticket
+        // ToolExecutor cannot open a SIM ticket
         let denied_open = post_sim(
             &app,
             &SimRequest {
-                role: Role::WootWizard,
+                role: Role::ToolExecutor,
                 action: SimAction::Open(SimOpenArgs {
                     root: root.clone(),
                     subject: "Denied open".to_owned(),
-                    rationale: "WootWizard must not open tickets.".to_owned(),
+                    rationale: "ToolExecutor must not open tickets.".to_owned(),
                     tool_call: None,
                     predicted_outcome: "Denied".to_owned(),
                     parents: None,
@@ -765,7 +765,7 @@ mod tests {
         .await;
         match denied_open.result {
             SimResult::Err { error } => assert_eq!(error.code, ToolErrorCode::PermissionDenied),
-            other => panic!("expected PermissionDenied for WootWizard open: {other:?}"),
+            other => panic!("expected PermissionDenied for ToolExecutor open: {other:?}"),
         }
 
         // Path A: open -> conflict on premature keep -> mark_executed -> keep -> conflict on duplicate keep
@@ -876,7 +876,7 @@ mod tests {
         let exec_parsed = post_sim(
             &app,
             &SimRequest {
-                role: Role::WootWizard,
+                role: Role::ToolExecutor,
                 action: SimAction::MarkExecuted(SimMarkExecutedArgs {
                     root: root.clone(),
                     id: ticket_id.clone(),
@@ -965,7 +965,7 @@ mod tests {
         post_sim(
             &app,
             &SimRequest {
-                role: Role::WootWizard,
+                role: Role::ToolExecutor,
                 action: SimAction::MarkExecuted(SimMarkExecutedArgs {
                     root: root.clone(),
                     id: ticket2_id.clone(),
@@ -1022,7 +1022,7 @@ mod tests {
         let reverted_parsed = post_sim(
             &app,
             &SimRequest {
-                role: Role::WootWizard,
+                role: Role::ToolExecutor,
                 action: SimAction::MarkReverted(SimMarkRevertedArgs {
                     root,
                     id: ticket2_id,
@@ -1276,7 +1276,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/api/tools?role=woot_wizard")
+                    .uri("/api/tools?role=tool_executor")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1296,7 +1296,7 @@ mod tests {
         ] {
             assert!(
                 woot_names.iter().any(|name| name == expected_write),
-                "missing woot_wizard write tool: {expected_write}"
+                "missing tool_executor write tool: {expected_write}"
             );
         }
 
@@ -1381,7 +1381,7 @@ mod tests {
         let denied = post_invoke(
             &app,
             &ToolRequest {
-                role: Role::WootWizard,
+                role: Role::ToolExecutor,
                 call: ToolCall::Grep(GrepArgs {
                     pattern: "needle_".to_owned(),
                     path: dir_str,
@@ -1397,7 +1397,7 @@ mod tests {
         .await;
         match denied.result {
             ToolResult::Err { error } => assert_eq!(error.code, ToolErrorCode::PermissionDenied),
-            other => panic!("expected PermissionDenied for WootWizard grep, got {other:?}"),
+            other => panic!("expected PermissionDenied for ToolExecutor grep, got {other:?}"),
         }
     }
 

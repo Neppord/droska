@@ -60,7 +60,7 @@ pub async fn fetch_tools_for_role(role: Role) -> Result<ToolCatalog, String> {
     let role_param = match role {
         Role::Human => "human",
         Role::Requester => "requester",
-        Role::WootWizard => "woot_wizard",
+        Role::ToolExecutor => "tool_executor",
         Role::Verifier => "verifier",
     };
     fetch_tools_from_url(&format!("/api/tools?role={role_param}")).await

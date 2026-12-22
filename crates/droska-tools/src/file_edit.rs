@@ -120,7 +120,7 @@ mod tests {
                 path: "notes.txt".to_owned(),
                 content: "hello world".to_owned(),
             },
-            Role::WootWizard,
+            Role::ToolExecutor,
             Some(&root),
         )
         .unwrap();
@@ -133,7 +133,7 @@ mod tests {
                 new_text: "droska".to_owned(),
                 replace_all: false,
             },
-            Role::WootWizard,
+            Role::ToolExecutor,
             Some(&root),
         )
         .unwrap();
@@ -157,7 +157,7 @@ mod tests {
                 path: ".sim/ticket.md".to_owned(),
                 content: "bad".to_owned(),
             },
-            Role::WootWizard,
+            Role::ToolExecutor,
             Some(&root),
         )
         .unwrap_err();
@@ -169,7 +169,7 @@ mod tests {
                 path: outside.join("escape.txt").to_string_lossy().into_owned(),
                 content: "bad".to_owned(),
             },
-            Role::WootWizard,
+            Role::ToolExecutor,
             Some(&root),
         )
         .unwrap_err();
