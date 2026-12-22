@@ -182,6 +182,7 @@ pub fn sim_open(actor: Actor, args: &SimOpenArgs) -> Result<SimTicket, ToolError
     let requested_root = resolve_repo_root(&args.root)?;
     let repo_root = sim_git::resolve_git_root(&requested_root)?;
     let _lock = crate::repo_lock::lock_repo(&repo_root)?;
+    let _state_lock = crate::repo_lock::lock_state(&repo_root)?;
     sim_git::require_clean_worktree(&repo_root, "opening a SIM ticket")?;
 
     let sim_dir = repo_root.join(SIM_DIR_NAME);
@@ -402,6 +403,7 @@ pub fn sim_mark_executed(actor: Actor, args: &SimMarkExecutedArgs) -> Result<Sim
     let requested_root = resolve_repo_root(&args.root)?;
     let repo_root = sim_git::resolve_git_root(&requested_root)?;
     let _lock = crate::repo_lock::lock_repo(&repo_root)?;
+    let _state_lock = crate::repo_lock::lock_state(&repo_root)?;
     let mut loaded = load_ticket_for_transition(&args.root, &args.id)?;
     expect_status(&loaded.ticket, SimStatus::Open, "sim_mark_executed")?;
 
@@ -434,6 +436,7 @@ pub fn sim_keep(actor: Actor, args: &SimKeepArgs) -> Result<SimTicket, ToolError
     let requested_root = resolve_repo_root(&args.root)?;
     let repo_root = sim_git::resolve_git_root(&requested_root)?;
     let _lock = crate::repo_lock::lock_repo(&repo_root)?;
+    let _state_lock = crate::repo_lock::lock_state(&repo_root)?;
     let mut loaded = load_ticket_for_transition(&args.root, &args.id)?;
     expect_status(
         &loaded.ticket,
@@ -466,6 +469,7 @@ pub fn sim_request_revert(
     let requested_root = resolve_repo_root(&args.root)?;
     let repo_root = sim_git::resolve_git_root(&requested_root)?;
     let _lock = crate::repo_lock::lock_repo(&repo_root)?;
+    let _state_lock = crate::repo_lock::lock_state(&repo_root)?;
     let mut loaded = load_ticket_for_transition(&args.root, &args.id)?;
     expect_status(
         &loaded.ticket,
@@ -502,6 +506,7 @@ pub fn sim_mark_reverted(actor: Actor, args: &SimMarkRevertedArgs) -> Result<Sim
     let requested_root = resolve_repo_root(&args.root)?;
     let repo_root = sim_git::resolve_git_root(&requested_root)?;
     let _lock = crate::repo_lock::lock_repo(&repo_root)?;
+    let _state_lock = crate::repo_lock::lock_state(&repo_root)?;
     let mut loaded = load_ticket_for_transition(&args.root, &args.id)?;
     expect_status(
         &loaded.ticket,
@@ -534,6 +539,7 @@ pub fn sim_get(args: &SimGetArgs) -> Result<SimTicket, ToolError> {
 
     let requested_root = resolve_repo_root(&args.root)?;
     let repo_root = sim_git::resolve_git_root(&requested_root).unwrap_or(requested_root);
+    let _state_lock = crate::repo_lock::try_lock_state_if_git(&repo_root);
     let sim_dir = repo_root.join(SIM_DIR_NAME);
     let tickets = load_all_tickets(&sim_dir)?;
     let (children_map, _) = build_dag(&tickets);
@@ -551,6 +557,7 @@ pub fn sim_get(args: &SimGetArgs) -> Result<SimTicket, ToolError> {
 pub fn sim_list(args: &SimListArgs) -> Result<SimListOutput, ToolError> {
     let requested_root = resolve_repo_root(&args.root)?;
     let repo_root = sim_git::resolve_git_root(&requested_root).unwrap_or(requested_root);
+    let _state_lock = crate::repo_lock::try_lock_state_if_git(&repo_root);
     let sim_dir = repo_root.join(SIM_DIR_NAME);
     let all_tickets = load_all_tickets(&sim_dir)?;
     let total_tickets = all_tickets.len();

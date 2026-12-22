@@ -7,7 +7,8 @@ use std::thread::{self, ThreadId};
 
 use droska_protocol::{ToolError, ToolErrorCode};
 
-const LOCK_FILE_NAME: &str = "droska.lock";
+const REPO_LOCK_FILE_NAME: &str = "droska.lock";
+const STATE_LOCK_FILE_NAME: &str = "droska.state.lock";
 
 struct LockState {
     owner: Option<ThreadId>,
@@ -93,14 +94,15 @@ impl Drop for RepoLockGuard {
     }
 }
 
-/// Acquire a thread-reentrant, cross-process exclusive lock for the git repository containing `path`.
-pub fn lock_repo(path: &Path) -> Result<RepoLockGuard, ToolError> {
+/// Acquire a thread-reentrant, cross-process exclusive lock for the given lock file under `<git-common-dir>`.
+fn lock_named(path: &Path, lock_file_name: &str) -> Result<RepoLockGuard, ToolError> {
     let common_dir = resolve_git_common_dir(path)?;
+    let lock_path = common_dir.join(lock_file_name);
     let entry = {
         let mut table = lock_table().lock().unwrap_or_else(|e| e.into_inner());
         Arc::clone(
             table
-                .entry(common_dir.clone())
+                .entry(lock_path.clone())
                 .or_insert_with(|| Arc::new(ReentrantRepoLock::new())),
         )
     };
@@ -122,7 +124,6 @@ pub fn lock_repo(path: &Path) -> Result<RepoLockGuard, ToolError> {
     };
 
     if acquire_os_lock {
-        let lock_path = common_dir.join(LOCK_FILE_NAME);
         let os_res = OpenOptions::new()
             .read(true)
             .write(true)
@@ -151,9 +152,30 @@ pub fn lock_repo(path: &Path) -> Result<RepoLockGuard, ToolError> {
     Ok(RepoLockGuard { lock: entry })
 }
 
-/// Acquire the repository lock if `path` is inside a git repository; return `None` otherwise.
+/// Acquire the L1 (outer) thread-reentrant, cross-process exclusive repository lock (`droska.lock`).
+///
+/// Lock ordering invariant: always acquire `lock_repo` (L1) BEFORE `lock_state` (L2).
+/// Never acquire `lock_repo` while holding only `lock_state`.
+pub fn lock_repo(path: &Path) -> Result<RepoLockGuard, ToolError> {
+    lock_named(path, REPO_LOCK_FILE_NAME)
+}
+
+/// Acquire the L1 repository lock if `path` is inside a git repository; return `None` otherwise.
 pub fn try_lock_repo_if_git(path: &Path) -> Option<RepoLockGuard> {
     lock_repo(path).ok()
+}
+
+/// Acquire the L2 (inner) short-lived metadata snapshot lock (`droska.state.lock`) for `.sim/` and `.mikado/`.
+///
+/// Lock ordering invariant: always acquire `lock_repo` (L1) BEFORE `lock_state` (L2).
+/// Pure metadata readers may acquire only `lock_state` without blocking behind long-running `lock_repo` holders.
+pub fn lock_state(path: &Path) -> Result<RepoLockGuard, ToolError> {
+    lock_named(path, STATE_LOCK_FILE_NAME)
+}
+
+/// Acquire the L2 state lock if `path` is inside a git repository; return `None` otherwise.
+pub fn try_lock_state_if_git(path: &Path) -> Option<RepoLockGuard> {
+    lock_state(path).ok()
 }
 
 #[cfg(test)]
@@ -199,6 +221,66 @@ mod tests {
             handles.push(thread::spawn(move || {
                 for _ in 0..5 {
                     let _g = lock_repo(&dir_c).unwrap();
+                    let cur = active_c.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_c.fetch_max(cur, Ordering::SeqCst);
+                    thread::sleep(Duration::from_millis(5));
+                    active_c.fetch_sub(1, Ordering::SeqCst);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(max_active.load(Ordering::SeqCst), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn state_lock_is_reentrant_mutually_exclusive_and_independent_of_repo_lock() {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "droska-state-lock-{}-{id}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        // Same-thread reentrancy for lock_state.
+        let s1 = lock_state(&dir).unwrap();
+        let s2 = lock_state(&dir).unwrap();
+        drop(s2);
+        drop(s1);
+
+        // Holding lock_repo on thread A must NOT block thread B from acquiring lock_state.
+        let repo_guard = lock_repo(&dir).unwrap();
+        let dir_b = dir.clone();
+        let acquired = thread::spawn(move || {
+            let _state_guard = lock_state(&dir_b).unwrap();
+            true
+        })
+        .join()
+        .unwrap();
+        assert!(acquired);
+        drop(repo_guard);
+
+        // Mutual exclusion among concurrent lock_state holders.
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let dir_c = dir.clone();
+            let active_c = Arc::clone(&active);
+            let max_c = Arc::clone(&max_active);
+            handles.push(thread::spawn(move || {
+                for _ in 0..5 {
+                    let _g = lock_state(&dir_c).unwrap();
                     let cur = active_c.fetch_add(1, Ordering::SeqCst) + 1;
                     max_c.fetch_max(cur, Ordering::SeqCst);
                     thread::sleep(Duration::from_millis(5));

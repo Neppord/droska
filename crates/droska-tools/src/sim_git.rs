@@ -74,6 +74,7 @@ pub fn head_sha(repo_root: &Path) -> Result<String, ToolError> {
 
 pub fn reset_to_commit(repo_root: &Path, commit_sha: &str) -> Result<(), ToolError> {
     let _lock = crate::repo_lock::lock_repo(repo_root)?;
+    let _state_lock = crate::repo_lock::lock_state(repo_root)?;
     run_git(repo_root, &["reset", "--hard", commit_sha], false)?;
     run_git(repo_root, &["clean", "-fd"], false)?;
     Ok(())
@@ -117,6 +118,7 @@ pub fn resolve_git_root(root: &Path) -> Result<PathBuf, ToolError> {
 }
 
 pub fn worktree_status(repo_root: &Path) -> Result<String, ToolError> {
+    let _lock = crate::repo_lock::lock_repo(repo_root)?;
     let raw = run_git(
         repo_root,
         &["--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=all"],
@@ -132,6 +134,7 @@ pub fn worktree_status(repo_root: &Path) -> Result<String, ToolError> {
 /// Discard all uncommitted tracked changes and untracked non-ignored files in `repo_root`.
 pub fn reset_worktree(repo_root: &Path) -> Result<(), ToolError> {
     let _lock = crate::repo_lock::lock_repo(repo_root)?;
+    let _state_lock = crate::repo_lock::lock_state(repo_root)?;
     run_git(repo_root, &["reset", "--hard", "HEAD"], false)?;
     run_git(repo_root, &["clean", "-fd"], false)?;
     Ok(())
@@ -443,6 +446,7 @@ pub fn commit_action_since(
 }
 
 pub fn action_diff(repo_root: &Path, ticket_id: &str) -> Result<ActionDiff, ToolError> {
+    let _lock = crate::repo_lock::lock_repo(repo_root)?;
     let open_commit = find_open_commit(repo_root, ticket_id)?;
     let commits = ticket_commits_since(repo_root, &open_commit)?;
     let action_entry = commits

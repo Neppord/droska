@@ -3524,6 +3524,261 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn concurrent_create_goal_and_event_loop_polling_never_observes_dirty_worktree() {
+        use std::sync::atomic::AtomicBool;
+
+        use droska_agent::backend::{ChatBackend, ToolResultMessage};
+        use droska_agent::error::AgentError;
+        use droska_agent::executor::execute_single_shot_wizard_tool_with_backend;
+        use droska_agent::requester::{
+            MikadoRequester, PrerequisiteDiscoveryOutput, run_requester_with_backend,
+        };
+        use droska_agent::verifier::VerificationOutcome;
+        use droska_infer::tokenizer::{ParsedAssistantResponse, ToolCall as InferToolCall};
+        use droska_protocol::{
+            MikadoCreateGoalArgs, MikadoLoopState, MikadoNodeStatus, MikadoStartExperimentOutput,
+        };
+
+        struct OneShotRequesterBackend;
+        impl ChatBackend for OneShotRequesterBackend {
+            fn start_turn(
+                &mut self,
+                _: &str,
+                _: &str,
+                _: &[serde_json::Value],
+                _: &mut dyn FnMut(&str),
+            ) -> Result<ParsedAssistantResponse, AgentError> {
+                Ok(ParsedAssistantResponse {
+                    reasoning_content: None,
+                    content: None,
+                    tool_calls: vec![InferToolCall {
+                        id: None,
+                        name: "open_sim_ticket".to_owned(),
+                        arguments: serde_json::json!({
+                            "subject": "Create target.txt",
+                            "rationale": "Solve goal under concurrent polling.",
+                            "tool": "touch_file",
+                            "args": { "path": "target.txt" },
+                            "predicted_outcome": "target.txt exists cleanly."
+                        }),
+                    }],
+                })
+            }
+
+            fn continue_with_tool_results(
+                &mut self,
+                _: &[ToolResultMessage],
+                _: &mut dyn FnMut(&str),
+            ) -> Result<ParsedAssistantResponse, AgentError> {
+                unreachable!("unexpected follow-up requester turn")
+            }
+
+            fn continue_with_user_message(
+                &mut self,
+                _: &str,
+                _: &mut dyn FnMut(&str),
+            ) -> Result<ParsedAssistantResponse, AgentError> {
+                unreachable!("unexpected follow-up requester turn")
+            }
+        }
+
+        struct ScriptedBash;
+        impl ChatBackend for ScriptedBash {
+            fn start_turn(
+                &mut self,
+                _: &str,
+                _: &str,
+                _: &[serde_json::Value],
+                _: &mut dyn FnMut(&str),
+            ) -> Result<ParsedAssistantResponse, AgentError> {
+                Ok(ParsedAssistantResponse {
+                    reasoning_content: None,
+                    content: None,
+                    tool_calls: vec![InferToolCall {
+                        id: None,
+                        name: "bash".to_owned(),
+                        arguments: serde_json::json!({ "command": "touch -- target.txt" }),
+                    }],
+                })
+            }
+
+            fn continue_with_tool_results(
+                &mut self,
+                _: &[ToolResultMessage],
+                _: &mut dyn FnMut(&str),
+            ) -> Result<ParsedAssistantResponse, AgentError> {
+                unreachable!("ScriptedBash is single-turn only")
+            }
+
+            fn continue_with_user_message(
+                &mut self,
+                _: &str,
+                _: &mut dyn FnMut(&str),
+            ) -> Result<ParsedAssistantResponse, AgentError> {
+                unreachable!("ScriptedBash is single-turn only")
+            }
+        }
+
+        struct TouchWizard;
+        impl WizardExecutor for TouchWizard {
+            fn execute_wizard_tool(
+                &self,
+                req: &WizardToolRequest<'_>,
+            ) -> Result<serde_json::Value, droska_protocol::ToolError> {
+                execute_single_shot_wizard_tool_with_backend(
+                    req.cwd.unwrap(),
+                    req,
+                    &mut ScriptedBash,
+                    &mut |_| {},
+                )
+            }
+        }
+
+        struct DirectRequester {
+            registry: Arc<ToolRegistry>,
+        }
+        impl MikadoRequester for DirectRequester {
+            fn create_experiment_ticket(
+                &self,
+                root: &std::path::Path,
+                goal_id: &str,
+                node_id: &str,
+            ) -> Result<MikadoStartExperimentOutput, AgentError> {
+                run_requester_with_backend(
+                    &self.registry,
+                    root,
+                    goal_id,
+                    node_id,
+                    &mut OneShotRequesterBackend,
+                    &mut |_| {},
+                )
+            }
+
+            fn discover_prerequisites(
+                &self,
+                _: &std::path::Path,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<PrerequisiteDiscoveryOutput, AgentError> {
+                unreachable!("unexpected prerequisite discovery")
+            }
+        }
+
+        struct KeepVerifier;
+        impl SimVerifier for KeepVerifier {
+            fn verify_ticket(
+                &self,
+                root: &std::path::Path,
+                ticket_id: &str,
+            ) -> Result<VerificationOutcome, AgentError> {
+                let ticket = match droska_tools::sim::dispatch(
+                    Role::Verifier,
+                    &SimAction::Keep(SimKeepArgs {
+                        root: root.to_string_lossy().into_owned(),
+                        id: ticket_id.to_owned(),
+                        observed_outcome: "target.txt created cleanly".to_owned(),
+                    }),
+                )? {
+                    SimOutput::Keep(t) => t,
+                    other => unreachable!("unexpected Keep output: {other:?}"),
+                };
+                Ok(VerificationOutcome::Kept { ticket, turns: 1 })
+            }
+        }
+
+        for iter in 0..8 {
+            let dir = TempDir::new_git(&format!("concurrent-create-{iter}"));
+            let root = dir.path.to_string_lossy().into_owned();
+            let reg = Arc::new(ToolRegistry::with_builtin_tools(Some(Arc::new(
+                TouchWizard,
+            ))));
+            let requester = Arc::new(DirectRequester {
+                registry: Arc::clone(&reg),
+            });
+            let (app, loop_handle) = router_with_event_loop(
+                dir.path.join("dist"),
+                dir.path.clone(),
+                None,
+                reg,
+                Some(Arc::new(KeepVerifier)),
+                Some(requester),
+            );
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let mut pollers = Vec::new();
+            for _ in 0..2 {
+                let app_c = app.clone();
+                let root_c = root.clone();
+                let stop_c = Arc::clone(&stop);
+                pollers.push(tokio::spawn(async move {
+                    while !stop_c.load(Ordering::Relaxed) {
+                        let mikado_resp = post_mikado(
+                            &app_c,
+                            &MikadoRequest {
+                                role: Role::Human,
+                                action: MikadoAction::List(droska_protocol::MikadoListArgs {
+                                    root: root_c.clone(),
+                                }),
+                            },
+                        )
+                        .await;
+                        assert!(matches!(mikado_resp.result, MikadoResult::Ok { .. }));
+                        let sim_resp = post_sim(
+                            &app_c,
+                            &SimRequest {
+                                role: Role::Human,
+                                action: SimAction::List(SimListArgs {
+                                    root: root_c.clone(),
+                                    status: None,
+                                    subject: None,
+                                    actor: None,
+                                    query: None,
+                                }),
+                            },
+                        )
+                        .await;
+                        assert!(matches!(sim_resp.result, SimResult::Ok { .. }));
+                        tokio::task::yield_now().await;
+                    }
+                }));
+            }
+
+            let create_resp = post_mikado(
+                &app,
+                &MikadoRequest {
+                    role: Role::Human,
+                    action: MikadoAction::CreateGoal(MikadoCreateGoalArgs {
+                        root: root.clone(),
+                        description: "Create target.txt cleanly.".to_owned(),
+                    }),
+                },
+            )
+            .await;
+            let goal_id = match create_resp.result {
+                MikadoResult::Ok {
+                    output: MikadoOutput::CreateGoal(g),
+                } => g.goal_id,
+                other => panic!("iteration {iter} CreateGoal failed: {other:?}"),
+            };
+
+            let completed = wait_for_mikado_state(&app, &root, &goal_id, |state| {
+                matches!(state, MikadoLoopState::Completed { .. })
+            })
+            .await;
+            stop.store(true, Ordering::Relaxed);
+            for p in pollers {
+                p.await.unwrap();
+            }
+            loop_handle.abort();
+
+            assert_eq!(completed.nodes[0].status, MikadoNodeStatus::Done);
+            assert!(dir.path.join("target.txt").exists());
+            assert_eq!(droska_tools::sim::worktree_status(&dir.path).unwrap(), "");
+        }
+    }
+
+    #[tokio::test]
     async fn localhost_guard_allows_loopback_and_rejects_foreign_headers() {
         type GuardCase = (
             &'static [(&'static str, &'static str)],

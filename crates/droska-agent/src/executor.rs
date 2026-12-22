@@ -550,6 +550,7 @@ fn execute_sim_tool_call_with_stat(
     })?;
 
     let repo_root = sim::resolve_git_root(root)?;
+    let _lock = droska_tools::repo_lock::lock_repo(&repo_root)?;
     require_clean_before_action(&repo_root)?;
     let pre_action_head = sim::head_sha(&repo_root)?;
     let tool_backend = registry.descriptor(&sim_tc.tool).map(|d| d.backend);
@@ -765,6 +766,7 @@ pub fn finalize_revert(
     root_str: &str,
     ticket_id: &str,
 ) -> Result<(SimTicket, String), AgentError> {
+    let _lock = droska_tools::repo_lock::lock_repo(repo_root)?;
     let revert_summary = compute_revert_summary(repo_root, ticket_id)?;
     let updated = match sim::dispatch(
         Role::ToolExecutor,
@@ -800,6 +802,7 @@ fn execute_bash_prompt_and_mark_executed(
     backend: &mut dyn ChatBackend,
     on_chunk: &mut dyn FnMut(&str),
 ) -> Result<ExecutionOutcome, AgentError> {
+    let _lock = droska_tools::repo_lock::lock_repo(repo_root)?;
     require_clean_before_action(repo_root)?;
     let mut recorder = TranscriptRecorder::new(Role::ToolExecutor, "execute_wizard")
         .with_sim_ticket(Some(ticket.id.clone()));

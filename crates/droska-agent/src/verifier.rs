@@ -885,7 +885,9 @@ fn run_verifier_with_backend_opts(
     on_chunk: &mut dyn FnMut(&str),
     auto_finalize_revert: bool,
 ) -> Result<VerificationOutcome, AgentError> {
-    let prepared = prepare_review_inputs(root, ticket_id)?;
+    let repo_root = sim::resolve_git_root(root)?;
+    let _lock = droska_tools::repo_lock::lock_repo(&repo_root)?;
+    let prepared = prepare_review_inputs(&repo_root, ticket_id)?;
     let outcome = drive_review_with_prepared(
         registry,
         &prepared,
@@ -912,7 +914,9 @@ pub fn run_verifier(
     cfg: &VerifierConfig,
     on_chunk: &mut dyn FnMut(&str),
 ) -> Result<VerificationOutcome, AgentError> {
-    let prepared = prepare_review_inputs(&cfg.root, cfg.ticket_id.as_deref())?;
+    let repo_root = sim::resolve_git_root(&cfg.root)?;
+    let _lock = droska_tools::repo_lock::lock_repo(&repo_root)?;
+    let prepared = prepare_review_inputs(&repo_root, cfg.ticket_id.as_deref())?;
     let provider = match &cfg.openai {
         Some(oa_cfg) => BackendProvider::OpenAi {
             client: Arc::new(OpenAiClient::new(oa_cfg.clone())),

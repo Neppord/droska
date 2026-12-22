@@ -668,16 +668,14 @@ fn run_terminal_requester_turns<T>(
     unreachable!("requester turn loop always returns within 1..=DEFAULT_REQUESTER_MAX_TURNS")
 }
 
-fn require_clean_requester_root(root: &Path) -> Result<(std::path::PathBuf, String), AgentError> {
-    let repo_root = sim::resolve_git_root(root)?;
-    let dirty = sim::worktree_status(&repo_root)?;
+fn require_clean_requester_root(repo_root: &Path) -> Result<String, AgentError> {
+    let dirty = sim::worktree_status(repo_root)?;
     if !dirty.is_empty() {
         return Err(AgentError::ContractViolation(format!(
             "working tree is dirty before starting requester:\n{dirty}"
         )));
     }
-    let root_str = repo_root.to_string_lossy().into_owned();
-    Ok((repo_root, root_str))
+    Ok(repo_root.to_string_lossy().into_owned())
 }
 
 fn load_requester_goal_and_node(root_str: &str, goal_id: &str) -> Result<MikadoGoalGraph, AgentError> {
@@ -702,7 +700,9 @@ pub fn run_requester_with_backend(
     backend: &mut dyn ChatBackend,
     on_chunk: &mut dyn FnMut(&str),
 ) -> Result<MikadoStartExperimentOutput, AgentError> {
-    let (repo_root, root_str) = require_clean_requester_root(root)?;
+    let repo_root = sim::resolve_git_root(root)?;
+    let _lock = droska_tools::repo_lock::lock_repo(&repo_root)?;
+    let root_str = require_clean_requester_root(&repo_root)?;
     let graph = load_requester_goal_and_node(&root_str, goal_id)?;
 
     match &graph.loop_state {
@@ -808,7 +808,9 @@ pub fn run_prerequisite_discovery_with_backend(
     backend: &mut dyn ChatBackend,
     on_chunk: &mut dyn FnMut(&str),
 ) -> Result<PrerequisiteDiscoveryOutput, AgentError> {
-    let (repo_root, root_str) = require_clean_requester_root(root)?;
+    let repo_root = sim::resolve_git_root(root)?;
+    let _lock = droska_tools::repo_lock::lock_repo(&repo_root)?;
+    let root_str = require_clean_requester_root(&repo_root)?;
     let graph = load_requester_goal_and_node(&root_str, goal_id)?;
 
     match &graph.loop_state {

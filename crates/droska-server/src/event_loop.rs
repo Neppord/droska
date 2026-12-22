@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -65,6 +66,7 @@ pub struct DroskaEventLoop {
     transient_retries: Mutex<HashMap<String, u8>>,
     mikado_executions: Mutex<HashMap<String, MikadoExecutionStatus>>,
     failed_mikado_keys: Mutex<HashSet<(String, String, MikadoWorkPhase)>>,
+    mutation_gen: AtomicU64,
     step_lock: Mutex<()>,
     notify: Notify,
 }
@@ -86,6 +88,7 @@ impl DroskaEventLoop {
             transient_retries: Mutex::new(HashMap::new()),
             mikado_executions: Mutex::new(HashMap::new()),
             failed_mikado_keys: Mutex::new(HashSet::new()),
+            mutation_gen: AtomicU64::new(0),
             step_lock: Mutex::new(()),
             notify: Notify::new(),
         }
@@ -118,6 +121,7 @@ impl DroskaEventLoop {
 
     /// Update the watched repository root (if inside git), clear any retry gate for `mutated_ticket_id`, and wake the loop.
     pub fn notify_repo(&self, root: &Path, mutated_ticket_id: Option<&str>) {
+        self.mutation_gen.fetch_add(1, Ordering::AcqRel);
         if let Ok(repo_root) = sim::resolve_git_root(root) {
             let switched = {
                 let mut watched = self.watched_root.lock().unwrap_or_else(|e| e.into_inner());
@@ -254,6 +258,7 @@ impl DroskaEventLoop {
         node_id: String,
         phase: MikadoWorkPhase,
         running_status: MikadoExecutionStatus,
+        gen_before: u64,
         action: F,
     ) -> Option<LoopTick>
     where
@@ -299,7 +304,7 @@ impl DroskaEventLoop {
                     true
                 };
                 eprintln!("[mikado-loop] {phase:?} failed for {goal_id}/{node_id}: {error}");
-                if should_latch {
+                if should_latch && self.mutation_gen.load(Ordering::Acquire) == gen_before {
                     self.mikado_executions
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -338,6 +343,7 @@ impl DroskaEventLoop {
             return LoopTick::Idle;
         };
         let root_str = root_candidate_str(&repo_root);
+        let gen_before = self.mutation_gen.load(Ordering::Acquire);
 
         match droska_tools::mikado::sync_active_experiment(&repo_root) {
             Ok(Some(outcome)) => {
@@ -364,36 +370,39 @@ impl DroskaEventLoop {
             }
         }
 
-        let list_out = match sim::dispatch(
-            Role::Human,
-            &SimAction::List(SimListArgs {
-                root: root_str.clone(),
-                status: None,
-                subject: None,
-                actor: None,
-                query: None,
-            }),
-        ) {
-            Ok(SimOutput::List(out)) => out,
-            Ok(other) => {
-                eprintln!("[sim-loop] unexpected SIM list output: {other:?}");
-                return LoopTick::Idle;
-            }
-            Err(err) => {
-                eprintln!("[sim-loop] failed listing SIM tickets: {}", err.message);
-                return LoopTick::Idle;
-            }
-        };
+        // Hold only the L2 state lock for the SIM + Mikado metadata snapshot and drop it before executing any phase (never invert L2 -> L1).
+        let next_work = {
+            let _state_lock = droska_tools::repo_lock::try_lock_state_if_git(&repo_root);
+            let list_out = match sim::dispatch(
+                Role::Human,
+                &SimAction::List(SimListArgs {
+                    root: root_str.clone(),
+                    status: None,
+                    subject: None,
+                    actor: None,
+                    query: None,
+                }),
+            ) {
+                Ok(SimOutput::List(out)) => out,
+                Ok(other) => {
+                    eprintln!("[sim-loop] unexpected SIM list output: {other:?}");
+                    return LoopTick::Idle;
+                }
+                Err(err) => {
+                    eprintln!("[sim-loop] failed listing SIM tickets: {}", err.message);
+                    return LoopTick::Idle;
+                }
+            };
 
-        let failed = self
-            .failed_keys
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let deferred_revert = self.deferred_revert_sim_id(&root_str);
-        if let Some((ticket, phase, label)) =
+            let failed = self
+                .failed_keys
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let deferred_revert = self.deferred_revert_sim_id(&root_str);
             self.select_next_work(&list_out.tickets, &failed, deferred_revert.as_deref())
-        {
+        };
+        if let Some((ticket, phase, label)) = next_work {
             self.executions
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -405,25 +414,27 @@ impl DroskaEventLoop {
                     },
                 );
 
-            let result: Result<(), String> = match phase {
-                SimWorkPhase::Reverting => finalize_revert(&repo_root, &root_str, &ticket.id)
-                    .map(|_| ())
-                    .map_err(|e| e.to_string()),
-                SimWorkPhase::Verifying => {
-                    let verifier = self
-                        .verifier
-                        .as_ref()
-                        .expect("Reviewing phase requires configured SimVerifier");
-                    verifier
-                        .verify_ticket(&repo_root, &ticket.id)
+            let result: Result<(), String> = {
+                let _lock = droska_tools::repo_lock::try_lock_repo_if_git(&repo_root);
+                match phase {
+                    SimWorkPhase::Reverting => finalize_revert(&repo_root, &root_str, &ticket.id)
                         .map(|_| ())
-                        .map_err(|e| e.to_string())
-                }
-                SimWorkPhase::ExecutingTool => {
-                    let _lock = droska_tools::repo_lock::try_lock_repo_if_git(&repo_root);
-                    execute_sim_tool_call(&self.registry, &repo_root, &ticket)
-                        .map(|_| ())
-                        .map_err(|e| e.to_string())
+                        .map_err(|e| e.to_string()),
+                    SimWorkPhase::Verifying => {
+                        let verifier = self
+                            .verifier
+                            .as_ref()
+                            .expect("Reviewing phase requires configured SimVerifier");
+                        verifier
+                            .verify_ticket(&repo_root, &ticket.id)
+                            .map(|_| ())
+                            .map_err(|e| e.to_string())
+                    }
+                    SimWorkPhase::ExecutingTool => {
+                        execute_sim_tool_call(&self.registry, &repo_root, &ticket)
+                            .map(|_| ())
+                            .map_err(|e| e.to_string())
+                    }
                 }
             };
 
@@ -466,7 +477,7 @@ impl DroskaEventLoop {
                         "[sim-loop] {:?} failed for ticket {} ({label}): {error}",
                         phase, ticket.id
                     );
-                    if should_latch {
+                    if should_latch && self.mutation_gen.load(Ordering::Acquire) == gen_before {
                         self.executions.lock().unwrap_or_else(|e| e.into_inner()).insert(
                             ticket.id.clone(),
                             SimExecutionStatus::Failed {
@@ -513,7 +524,9 @@ impl DroskaEventLoop {
                         MikadoExecutionStatus::CreatingTicket {
                             node_id: node_id.clone(),
                         },
+                        gen_before,
                         || {
+                            let _lock = droska_tools::repo_lock::try_lock_repo_if_git(&repo_root);
                             let out = requester
                                 .create_experiment_ticket(&repo_root, &goal_id, &node_id)
                                 .map_err(|e| e.to_string())?;
@@ -547,7 +560,9 @@ impl DroskaEventLoop {
                             node_id: node_id.clone(),
                             failed_sim_ticket_id: failed_sim_ticket_id.clone(),
                         },
+                        gen_before,
                         || {
+                            let _lock = droska_tools::repo_lock::try_lock_repo_if_git(&repo_root);
                             let out = requester
                                 .discover_prerequisites(
                                     &repo_root,
