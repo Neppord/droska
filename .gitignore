@@ -1,5 +1,6 @@
 /target
 /crates/droska-web/dist
 /sandbox
+/benchmarks
 *.swp
 .DS_Store
