@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use droska_agent::requester::SimRequester;
 use droska_agent::review::SimReviewer;
-use droska_agent::woot::{execute_sim_tool_call, finalize_revert};
+use droska_agent::executor::{execute_sim_tool_call, finalize_revert};
 use droska_protocol::{
     MikadoAction, MikadoExecutionStatus, MikadoListArgs, MikadoLoopState, MikadoOutput,
     MikadoWorkPhase, Role, SimAction, SimExecutionStatus, SimListArgs, SimOutput, SimStatus,

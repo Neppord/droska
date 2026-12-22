@@ -6,7 +6,7 @@ use std::process;
 use droska_agent::error::AgentError;
 use droska_agent::openai::{OpenAiCliFlags, OpenAiConfig};
 use droska_agent::review::{ReviewConfig, ReviewOutcome, run_review};
-use droska_agent::woot::{WootConfig, WootOutcome, run_woot};
+use droska_agent::executor::{ExecutorConfig, ExecutionOutcome, run_executor};
 use droska_infer::tokenizer::ReasoningEffort;
 
 const DEFAULT_MAX_TOKENS: usize = 512;
@@ -113,7 +113,7 @@ fn run() -> Result<(), AgentError> {
     let mut args = env::args().skip(1);
     let Some(subcmd) = args.next() else {
         return Err(AgentError::InvalidArgs(
-            "usage: droska-agent <woot|review> [--root PATH] [--ticket ID] [--model-dir PATH] [--api-base URL --model NAME [--api-key KEY]] [--reasoning-effort off|low|high|xhigh] [--max-tokens N] [--temperature F]"
+            "usage: droska-agent <execute|review> [--root PATH] [--ticket ID] [--model-dir PATH] [--api-base URL --model NAME [--api-key KEY]] [--reasoning-effort off|low|high|xhigh] [--max-tokens N] [--temperature F]"
                 .into(),
         ));
     };
@@ -122,8 +122,8 @@ fn run() -> Result<(), AgentError> {
     let mut stderr = io::stderr().lock();
 
     match subcmd.as_str() {
-        "woot" => {
-            let cfg = WootConfig {
+        "execute" => {
+            let cfg = ExecutorConfig {
                 root: parsed.root,
                 ticket_id: parsed.ticket_id,
                 model_dir: parsed.model_dir,
@@ -132,20 +132,20 @@ fn run() -> Result<(), AgentError> {
                 max_tokens: parsed.max_tokens,
                 temperature: parsed.temperature,
             };
-            let outcome = run_woot(&cfg, &mut |chunk| {
+            let outcome = run_executor(&cfg, &mut |chunk| {
                 let _ = stderr.write_all(chunk.as_bytes());
                 let _ = stderr.flush();
             })?;
             eprintln!();
 
             match outcome {
-                WootOutcome::Executed { ticket, .. } => {
+                ExecutionOutcome::Executed { ticket, .. } => {
                     println!("status=awaiting_verification ticket={}", ticket.id);
                     if let Some(summary) = ticket.execution_summary {
                         println!("{summary}");
                     }
                 }
-                WootOutcome::Reverted {
+                ExecutionOutcome::Reverted {
                     ticket,
                     revert_summary,
                 } => {
@@ -216,7 +216,7 @@ fn run() -> Result<(), AgentError> {
         }
         other => {
             return Err(AgentError::InvalidArgs(format!(
-                "unknown subcommand '{other}', expected 'woot' or 'review'"
+                "unknown subcommand '{other}', expected 'execute' or 'review'"
             )));
         }
     }

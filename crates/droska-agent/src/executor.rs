@@ -23,7 +23,7 @@ pub const DEFAULT_MULTI_SHOT_WIZARD_MAX_TURNS: usize = 12;
 pub const MULTI_SHOT_WIZARD_MAX_TOOL_TURNS: usize = 10;
 const MAX_MULTI_SHOT_WIZARD_TOOL_RESULT_BYTES: usize = 24 * 1024;
 
-pub const WOOT_SYSTEM_PROMPT: &str = "\
+pub const SINGLE_SHOT_WIZARD_SYSTEM_PROMPT: &str = "\
 You are executing a single edit action as an atomic tool. \
 You have access to ONLY one tool: `bash`. \
 You may make strictly ONE `bash` call total — do not inspect files first and edit later; \
@@ -36,7 +36,7 @@ Inspect workspace state as needed, perform the requested task according to the t
 
 /// Configuration for running one WoOT SIM ticket cycle.
 #[derive(Debug, Clone)]
-pub struct WootConfig {
+pub struct ExecutorConfig {
     pub root: PathBuf,
     pub ticket_id: Option<String>,
     pub model_dir: Option<PathBuf>,
@@ -48,7 +48,7 @@ pub struct WootConfig {
 
 /// Result produced after handling one `open` or `revert_requested` SIM ticket.
 #[derive(Debug, Clone)]
-pub enum WootOutcome {
+pub enum ExecutionOutcome {
     Executed {
         ticket: SimTicket,
         bash_command: String,
@@ -62,7 +62,7 @@ pub enum WootOutcome {
 }
 
 /// Build the sole `bash` JSON schema exposed to the WoOT model.
-pub fn woot_bash_tool_schema() -> serde_json::Value {
+pub fn single_shot_wizard_bash_tool_schema() -> serde_json::Value {
     serde_json::json!({
         "type": "function",
         "function": {
@@ -83,7 +83,7 @@ pub fn woot_bash_tool_schema() -> serde_json::Value {
 }
 
 /// Build the action-only user prompt, keeping WoOT blind to SIM metadata/history.
-pub fn build_woot_user_prompt(root: &str, planned_edit: &str) -> String {
+pub fn build_raw_ticket_wizard_prompt(root: &str, planned_edit: &str) -> String {
     format!("Working directory: {root}\n\nAction:\n{planned_edit}")
 }
 
@@ -125,7 +125,7 @@ fn generate_single_bash_command(
     backend: &mut dyn ChatBackend,
     on_chunk: &mut dyn FnMut(&str),
 ) -> Result<String, AgentError> {
-    let tools = [woot_bash_tool_schema()];
+    let tools = [single_shot_wizard_bash_tool_schema()];
     let turn0 = backend.start_turn(system_prompt, user_prompt, &tools, on_chunk)?;
 
     if turn0.tool_calls.len() != 1 {
@@ -174,7 +174,7 @@ pub fn execute_single_shot_wizard_tool_with_backend(
     let root_str = root.to_string_lossy().into_owned();
     let user_prompt = build_wizard_tool_user_prompt(&root_str, req);
     let command =
-        generate_single_bash_command(WOOT_SYSTEM_PROMPT, &user_prompt, backend, on_chunk)
+        generate_single_bash_command(SINGLE_SHOT_WIZARD_SYSTEM_PROMPT, &user_prompt, backend, on_chunk)
             .map_err(agent_err_to_tool_err)?;
 
     let bash_out = match droska_tools::invoke(
@@ -570,7 +570,7 @@ fn execute_sim_tool_call_with_stat(
             if !tool_registered || crate::error::is_transient_error_message(&err.message) {
                 if let Err(reset_err) = sim::reset_to_commit(&repo_root, &pre_action_head) {
                     eprintln!(
-                        "[woot] failed to clean worktree after tool error in {}: {}",
+                        "[executor] failed to clean worktree after tool error in {}: {}",
                         repo_root.display(),
                         reset_err.message
                     );
@@ -778,9 +778,9 @@ fn handle_revert(
     repo_root: &Path,
     root_str: &str,
     ticket: &SimTicket,
-) -> Result<WootOutcome, AgentError> {
+) -> Result<ExecutionOutcome, AgentError> {
     let (updated, revert_summary) = finalize_revert(repo_root, root_str, &ticket.id)?;
-    Ok(WootOutcome::Reverted {
+    Ok(ExecutionOutcome::Reverted {
         ticket: updated,
         revert_summary,
     })
@@ -793,13 +793,13 @@ fn execute_bash_prompt_and_mark_executed(
     user_prompt: &str,
     backend: &mut dyn ChatBackend,
     on_chunk: &mut dyn FnMut(&str),
-) -> Result<WootOutcome, AgentError> {
+) -> Result<ExecutionOutcome, AgentError> {
     require_clean_before_action(repo_root)?;
     let mut recorder = TranscriptRecorder::new(Role::ToolExecutor, "execute_wizard")
         .with_sim_ticket(Some(ticket.id.clone()));
-    recorder.push_system(WOOT_SYSTEM_PROMPT);
+    recorder.push_system(SINGLE_SHOT_WIZARD_SYSTEM_PROMPT);
     recorder.push_user(user_prompt);
-    let command = match generate_single_bash_command(WOOT_SYSTEM_PROMPT, user_prompt, backend, on_chunk) {
+    let command = match generate_single_bash_command(SINGLE_SHOT_WIZARD_SYSTEM_PROMPT, user_prompt, backend, on_chunk) {
         Ok(cmd) => {
             recorder.push_assistant_parsed(&ParsedAssistantResponse {
                 reasoning_content: None,
@@ -868,7 +868,7 @@ fn execute_bash_prompt_and_mark_executed(
         };
     recorder.finish_and_record(repo_root, droska_protocol::TranscriptOutcome::Succeeded, None);
 
-    Ok(WootOutcome::Executed {
+    Ok(ExecutionOutcome::Executed {
         ticket: updated,
         bash_command: command,
         bash_exit_code: bash_out.exit_code,
@@ -882,9 +882,9 @@ fn handle_open(
     ticket: &SimTicket,
     backend: &mut dyn ChatBackend,
     on_chunk: &mut dyn FnMut(&str),
-) -> Result<WootOutcome, AgentError> {
+) -> Result<ExecutionOutcome, AgentError> {
     let Some(sim_tc) = &ticket.tool_call else {
-        let user_prompt = build_woot_user_prompt(root_str, &ticket.rationale);
+        let user_prompt = build_raw_ticket_wizard_prompt(root_str, &ticket.rationale);
         return execute_bash_prompt_and_mark_executed(
             repo_root,
             root_str,
@@ -945,7 +945,7 @@ fn handle_open(
             )
         }
         ToolBackendKind::MultiShotWizard => Err(AgentError::ContractViolation(format!(
-            "multi-shot wizard tool '{}' requires multi-turn execution via WizardExecutor / run_woot",
+            "multi-shot wizard tool '{}' requires multi-turn execution via WizardExecutor / run_executor",
             desc.name
         ))),
         ToolBackendKind::Rust => {
@@ -996,7 +996,7 @@ fn handle_open(
                 }
             };
 
-            Ok(WootOutcome::Executed {
+            Ok(ExecutionOutcome::Executed {
                 ticket: updated,
                 bash_command,
                 bash_exit_code: exit_code,
@@ -1007,12 +1007,12 @@ fn handle_open(
 }
 
 /// Drive a single WoOT ticket cycle using an explicit [`ChatBackend`].
-pub fn run_woot_with_backend(
+pub fn run_executor_with_backend(
     root: &Path,
     ticket_id: Option<&str>,
     backend: &mut dyn ChatBackend,
     on_chunk: &mut dyn FnMut(&str),
-) -> Result<WootOutcome, AgentError> {
+) -> Result<ExecutionOutcome, AgentError> {
     let root_str = root.to_string_lossy().into_owned();
     let repo_root = sim::resolve_git_root(root)?;
     let ticket = select_ticket(&root_str, ticket_id)?;
@@ -1021,7 +1021,7 @@ pub fn run_woot_with_backend(
         SimStatus::RevertRequested => handle_revert(&repo_root, &root_str, &ticket),
         SimStatus::Open => handle_open(&repo_root, &root_str, &ticket, backend, on_chunk),
         other => Err(AgentError::ContractViolation(format!(
-            "ticket {} has status {other:?}; WoOT handles only open or revert_requested",
+            "ticket {} has status {other:?}; executor handles only open or revert_requested",
             ticket.id
         ))),
     }
@@ -1058,10 +1058,10 @@ impl ChatBackend for UnusedRustBackend {
 }
 
 /// Drive a single WoOT ticket cycle, lazy-loading local Qwen4 only for LLM-backed `open` tickets.
-pub fn run_woot(
-    cfg: &WootConfig,
+pub fn run_executor(
+    cfg: &ExecutorConfig,
     on_chunk: &mut dyn FnMut(&str),
-) -> Result<WootOutcome, AgentError> {
+) -> Result<ExecutionOutcome, AgentError> {
     let root_str = cfg.root.to_string_lossy().into_owned();
     let repo_root = sim::resolve_git_root(&cfg.root)?;
     let ticket = select_ticket(&root_str, cfg.ticket_id.as_deref())?;
@@ -1097,7 +1097,7 @@ pub fn run_woot(
                     .tool_call
                     .as_ref()
                     .expect("multi-shot wizard tool_call verified");
-                return Ok(WootOutcome::Executed {
+                return Ok(ExecutionOutcome::Executed {
                     ticket: updated,
                     bash_command: format!("multi_shot_wizard:{}", tc.tool),
                     bash_exit_code: 0,
@@ -1139,12 +1139,12 @@ pub fn run_woot(
                     handle_open(&repo_root, &root_str, &ticket, &mut backend, on_chunk)
                 }
                 BackendProvider::Pi(_) => {
-                    unreachable!("WootConfig never constructs BackendProvider::Pi")
+                    unreachable!("ExecutorConfig never constructs BackendProvider::Pi")
                 }
             }
         }
         other => Err(AgentError::ContractViolation(format!(
-            "ticket {} has status {other:?}; WoOT handles only open or revert_requested",
+            "ticket {} has status {other:?}; executor handles only open or revert_requested",
             ticket.id
         ))),
     }
@@ -1299,9 +1299,9 @@ mod tests {
         let cmd = "sed -i 's/world/droska/' hello.txt && touch added.txt && echo 'out-ok' && echo 'err-note' >&2";
         let mut backend = ScriptedBackend::new(bash_call_resp(cmd));
 
-        let outcome = run_woot_with_backend(&dir, None, &mut backend, &mut |_| {}).unwrap();
+        let outcome = run_executor_with_backend(&dir, None, &mut backend, &mut |_| {}).unwrap();
         let summary_in_outcome = match outcome {
-            WootOutcome::Executed {
+            ExecutionOutcome::Executed {
                 ticket: updated,
                 bash_exit_code,
                 ..
@@ -1406,9 +1406,9 @@ mod tests {
         }
 
         let mut never = NeverCalledBackend;
-        let rev_outcome = run_woot_with_backend(&dir, None, &mut never, &mut |_| {}).unwrap();
+        let rev_outcome = run_executor_with_backend(&dir, None, &mut never, &mut |_| {}).unwrap();
         match rev_outcome {
-            WootOutcome::Reverted {
+            ExecutionOutcome::Reverted {
                 ticket: reverted,
                 revert_summary,
             } => {
@@ -1450,7 +1450,7 @@ mod tests {
             tool_calls: Vec::new(),
         });
         assert!(matches!(
-            run_woot_with_backend(&dir, Some(&ticket.id), &mut b_zero, &mut |_| {}),
+            run_executor_with_backend(&dir, Some(&ticket.id), &mut b_zero, &mut |_| {}),
             Err(AgentError::ContractViolation(_))
         ));
         assert_eq!(
@@ -1478,7 +1478,7 @@ mod tests {
             ],
         });
         assert!(matches!(
-            run_woot_with_backend(&dir, Some(&ticket.id), &mut b_two, &mut |_| {}),
+            run_executor_with_backend(&dir, Some(&ticket.id), &mut b_two, &mut |_| {}),
             Err(AgentError::ContractViolation(_))
         ));
         assert!(!dir.join("never1").exists());
@@ -1500,7 +1500,7 @@ mod tests {
             }],
         });
         assert!(matches!(
-            run_woot_with_backend(&dir, Some(&ticket.id), &mut b_wrong, &mut |_| {}),
+            run_executor_with_backend(&dir, Some(&ticket.id), &mut b_wrong, &mut |_| {}),
             Err(AgentError::ContractViolation(_))
         ));
         assert_eq!(
@@ -1673,9 +1673,9 @@ mod tests {
 
         let mut backend = ScriptedBackend::new(bash_call_resp("touch -- AGENTS.md"));
         let outcome =
-            run_woot_with_backend(&dir, Some(&opened.id), &mut backend, &mut |_| {}).unwrap();
+            run_executor_with_backend(&dir, Some(&opened.id), &mut backend, &mut |_| {}).unwrap();
         match outcome {
-            WootOutcome::Executed {
+            ExecutionOutcome::Executed {
                 ticket,
                 bash_exit_code,
                 ..
@@ -1718,7 +1718,7 @@ mod tests {
         )
         .unwrap();
 
-        let cfg = WootConfig {
+        let cfg = ExecutorConfig {
             root: dir.clone(),
             ticket_id: Some(opened.id),
             model_dir: None,
@@ -1727,10 +1727,10 @@ mod tests {
             max_tokens: 128,
             temperature: 0.0,
         };
-        let rev = run_woot(&cfg, &mut |_| {}).unwrap();
+        let rev = run_executor(&cfg, &mut |_| {}).unwrap();
         assert!(matches!(
             rev,
-            WootOutcome::Reverted { ticket, .. } if ticket.status == SimStatus::Reverted
+            ExecutionOutcome::Reverted { ticket, .. } if ticket.status == SimStatus::Reverted
         ));
         assert!(!dir.join("AGENTS.md").exists());
         assert_eq!(sim::worktree_status(&dir).unwrap(), "");
@@ -1775,7 +1775,7 @@ mod tests {
             other => panic!("unexpected Open output: {other:?}"),
         };
 
-        let cfg = WootConfig {
+        let cfg = ExecutorConfig {
             root: dir.clone(),
             ticket_id: Some(opened.id),
             model_dir: Some(PathBuf::from("/nonexistent-never-loaded")),
@@ -1784,9 +1784,9 @@ mod tests {
             max_tokens: 128,
             temperature: 0.0,
         };
-        let outcome = run_woot(&cfg, &mut |_| {}).unwrap();
+        let outcome = run_executor(&cfg, &mut |_| {}).unwrap();
         match outcome {
-            WootOutcome::Executed {
+            ExecutionOutcome::Executed {
                 ticket,
                 bash_exit_code,
                 ..
@@ -1854,10 +1854,10 @@ mod tests {
         let mut backend =
             ScriptedBackend::new(bash_call_resp("test -f notes.txt && sed -i '2,3d' -- notes.txt"));
         let outcome =
-            run_woot_with_backend(&dir, Some(&opened.id), &mut backend, &mut |_| {}).unwrap();
+            run_executor_with_backend(&dir, Some(&opened.id), &mut backend, &mut |_| {}).unwrap();
         assert!(matches!(
             outcome,
-            WootOutcome::Executed {
+            ExecutionOutcome::Executed {
                 bash_exit_code: 0,
                 ..
             }
@@ -1897,7 +1897,7 @@ mod tests {
         )
         .unwrap();
 
-        let cfg = WootConfig {
+        let cfg = ExecutorConfig {
             root: dir.clone(),
             ticket_id: Some(opened.id),
             model_dir: None,
@@ -1906,10 +1906,10 @@ mod tests {
             max_tokens: 128,
             temperature: 0.0,
         };
-        let rev = run_woot(&cfg, &mut |_| {}).unwrap();
+        let rev = run_executor(&cfg, &mut |_| {}).unwrap();
         assert!(matches!(
             rev,
-            WootOutcome::Reverted { ticket, .. } if ticket.status == SimStatus::Reverted
+            ExecutionOutcome::Reverted { ticket, .. } if ticket.status == SimStatus::Reverted
         ));
         assert_eq!(
             fs::read_to_string(&target).unwrap(),

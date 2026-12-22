@@ -3,7 +3,7 @@ use std::io::Write;
 use std::process::Command;
 
 use droska_agent::review::{ReviewConfig, ReviewOutcome, run_review};
-use droska_agent::woot::{WootConfig, WootOutcome, run_woot};
+use droska_agent::executor::{ExecutorConfig, ExecutionOutcome, run_executor};
 use droska_infer::tokenizer::ReasoningEffort;
 use droska_protocol::{
     Role, SimAction, SimOpenArgs, SimOutput, SimRequestRevertArgs, SimStatus, SimToolCall,
@@ -12,8 +12,8 @@ use droska_tools::sim;
 
 #[test]
 #[ignore]
-fn real_qwen4_woot_execute_and_revert_e2e() {
-    let dir = std::env::temp_dir().join(format!("droska-woot-e2e-{}", std::process::id()));
+fn real_qwen4_executor_execute_and_revert_e2e() {
+    let dir = std::env::temp_dir().join(format!("droska-executor-e2e-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
 
@@ -74,7 +74,7 @@ fn real_qwen4_woot_execute_and_revert_e2e() {
         other => panic!("unexpected Open output: {other:?}"),
     };
 
-    let cfg = WootConfig {
+    let cfg = ExecutorConfig {
         root: dir.clone(),
         ticket_id: None,
         model_dir: None,
@@ -84,7 +84,7 @@ fn real_qwen4_woot_execute_and_revert_e2e() {
         temperature: 0.0,
     };
 
-    let outcome = run_woot(&cfg, &mut |chunk| {
+    let outcome = run_executor(&cfg, &mut |chunk| {
         let mut err = std::io::stderr().lock();
         let _ = err.write_all(chunk.as_bytes());
         let _ = err.flush();
@@ -93,7 +93,7 @@ fn real_qwen4_woot_execute_and_revert_e2e() {
     eprintln!();
 
     match &outcome {
-        WootOutcome::Executed {
+        ExecutionOutcome::Executed {
             ticket,
             bash_command,
             bash_exit_code,
@@ -132,9 +132,9 @@ fn real_qwen4_woot_execute_and_revert_e2e() {
     )
     .unwrap();
 
-    let rev = run_woot(&cfg, &mut |_| {}).unwrap();
+    let rev = run_executor(&cfg, &mut |_| {}).unwrap();
     match rev {
-        WootOutcome::Reverted {
+        ExecutionOutcome::Reverted {
             ticket,
             revert_summary,
         } => {
@@ -223,7 +223,7 @@ fn real_qwen4_touch_file_agents_md_e2e() {
         other => panic!("unexpected Open output: {other:?}"),
     };
 
-    let cfg = WootConfig {
+    let cfg = ExecutorConfig {
         root: dir.clone(),
         ticket_id: Some(opened.id.clone()),
         model_dir: None,
@@ -233,7 +233,7 @@ fn real_qwen4_touch_file_agents_md_e2e() {
         temperature: 0.0,
     };
 
-    let outcome = run_woot(&cfg, &mut |chunk| {
+    let outcome = run_executor(&cfg, &mut |chunk| {
         let mut err = std::io::stderr().lock();
         let _ = err.write_all(chunk.as_bytes());
         let _ = err.flush();
@@ -242,7 +242,7 @@ fn real_qwen4_touch_file_agents_md_e2e() {
     eprintln!();
 
     match &outcome {
-        WootOutcome::Executed {
+        ExecutionOutcome::Executed {
             ticket,
             bash_command,
             bash_exit_code,
@@ -273,9 +273,9 @@ fn real_qwen4_touch_file_agents_md_e2e() {
     )
     .unwrap();
 
-    let rev = run_woot(&cfg, &mut |_| {}).unwrap();
+    let rev = run_executor(&cfg, &mut |_| {}).unwrap();
     match rev {
-        WootOutcome::Reverted {
+        ExecutionOutcome::Reverted {
             ticket,
             revert_summary,
         } => {
@@ -292,8 +292,8 @@ fn real_qwen4_touch_file_agents_md_e2e() {
 
 #[test]
 #[ignore]
-fn real_qwen4_touch_file_woot_and_review_e2e() {
-    let dir = std::env::temp_dir().join(format!("droska-woot-review-e2e-{}", std::process::id()));
+fn real_qwen4_touch_file_executor_and_review_e2e() {
+    let dir = std::env::temp_dir().join(format!("droska-executor-review-e2e-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
 
@@ -350,7 +350,7 @@ fn real_qwen4_touch_file_woot_and_review_e2e() {
         other => panic!("unexpected Open output: {other:?}"),
     };
 
-    let woot_cfg = WootConfig {
+    let woot_cfg = ExecutorConfig {
         root: dir.clone(),
         ticket_id: Some(opened.id.clone()),
         model_dir: None,
@@ -359,14 +359,14 @@ fn real_qwen4_touch_file_woot_and_review_e2e() {
         max_tokens: 512,
         temperature: 0.0,
     };
-    let woot_out = run_woot(&woot_cfg, &mut |chunk| {
+    let woot_out = run_executor(&woot_cfg, &mut |chunk| {
         let mut err = std::io::stderr().lock();
         let _ = err.write_all(chunk.as_bytes());
         let _ = err.flush();
     })
     .unwrap();
     eprintln!();
-    assert!(matches!(woot_out, WootOutcome::Executed { .. }));
+    assert!(matches!(woot_out, ExecutionOutcome::Executed { .. }));
 
     let review_cfg = ReviewConfig {
         root: dir.clone(),

@@ -1350,7 +1350,7 @@ mod tests {
             .start_turn(
                 "sys",
                 "usr",
-                &[crate::woot::woot_bash_tool_schema()],
+                &[crate::executor::single_shot_wizard_bash_tool_schema()],
                 &mut |c| woot_chunks.push_str(c),
             )
             .unwrap();

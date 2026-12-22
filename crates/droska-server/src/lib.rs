@@ -1659,7 +1659,7 @@ mod tests {
     #[tokio::test]
     async fn sim_open_with_wizard_tool_auto_executes_via_registry_executor() {
         use droska_agent::backend::{ChatBackend, ToolResultMessage};
-        use droska_agent::woot::execute_single_shot_wizard_tool_with_backend;
+        use droska_agent::executor::execute_single_shot_wizard_tool_with_backend;
         use droska_infer::tokenizer::{ParsedAssistantResponse, ToolCall as InferToolCall};
 
         struct ScriptedBash(String);
@@ -1866,7 +1866,7 @@ mod tests {
     async fn event_loop_runs_full_wizard_and_reviewer_cycle() {
         use droska_agent::review::ReviewOutcome;
         use droska_agent::backend::{ChatBackend, ToolResultMessage};
-        use droska_agent::woot::execute_single_shot_wizard_tool_with_backend;
+        use droska_agent::executor::execute_single_shot_wizard_tool_with_backend;
         use droska_infer::tokenizer::{ParsedAssistantResponse, ToolCall as InferToolCall};
 
         struct ScriptedBash(String);
@@ -2824,7 +2824,7 @@ mod tests {
         };
         use droska_agent::backend::{ChatBackend, ToolResultMessage};
         use droska_agent::review::ReviewOutcome;
-        use droska_agent::woot::execute_single_shot_wizard_tool_with_backend;
+        use droska_agent::executor::execute_single_shot_wizard_tool_with_backend;
         use droska_infer::tokenizer::{ParsedAssistantResponse, ToolCall as InferToolCall};
         use droska_protocol::{
             MikadoCreateGoalArgs, MikadoLoopState, MikadoNodeStatus, MikadoStartExperimentOutput,
@@ -3050,7 +3050,7 @@ mod tests {
         };
         use droska_agent::backend::{ChatBackend, ToolResultMessage};
         use droska_agent::review::ReviewOutcome;
-        use droska_agent::woot::execute_single_shot_wizard_tool_with_backend;
+        use droska_agent::executor::execute_single_shot_wizard_tool_with_backend;
         use droska_infer::tokenizer::{ParsedAssistantResponse, ToolCall as InferToolCall};
         use droska_protocol::{
             MikadoCreateGoalArgs, MikadoGetArgs, MikadoLoopState, MikadoNodeStatus,

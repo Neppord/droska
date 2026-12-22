@@ -17,7 +17,7 @@ use crate::error::AgentError;
 use crate::openai::{OpenAiChatBackend, OpenAiClient, OpenAiConfig};
 use crate::shared_model::SharedQwen4;
 use crate::transcript_recorder::TranscriptRecorder;
-use crate::woot::finalize_revert;
+use crate::executor::finalize_revert;
 
 pub const DEFAULT_REVIEW_MAX_TURNS: usize = 16;
 pub const REVIEW_MAX_TOOL_TURNS: usize = 12;
@@ -833,15 +833,15 @@ mod tests {
     use droska_protocol::{SimOpenArgs, SimToolCall};
 
     use super::*;
-    use crate::woot::run_woot_with_backend;
+    use crate::executor::run_executor_with_backend;
 
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
-    struct ScriptedWootBackend {
+    struct ScriptedExecutorBackend {
         command: String,
     }
 
-    impl ChatBackend for ScriptedWootBackend {
+    impl ChatBackend for ScriptedExecutorBackend {
         fn start_turn(
             &mut self,
             _: &str,
@@ -865,7 +865,7 @@ mod tests {
             _: &[ToolResultMessage],
             _: &mut dyn FnMut(&str),
         ) -> Result<ParsedAssistantResponse, AgentError> {
-            unreachable!("ScriptedWootBackend is single-turn only")
+            unreachable!("ScriptedExecutorBackend is single-turn only")
         }
 
         fn continue_with_user_message(
@@ -873,7 +873,7 @@ mod tests {
             _: &str,
             _: &mut dyn FnMut(&str),
         ) -> Result<ParsedAssistantResponse, AgentError> {
-            unreachable!("ScriptedWootBackend is single-turn only")
+            unreachable!("ScriptedExecutorBackend is single-turn only")
         }
     }
 
@@ -1035,13 +1035,13 @@ mod tests {
             other => panic!("expected Open, got {other:?}"),
         };
 
-        let mut woot_backend = ScriptedWootBackend {
+        let mut woot_backend = ScriptedExecutorBackend {
             command: bash_command.to_owned(),
         };
         let woot_out =
-            run_woot_with_backend(&dir, Some(&opened.id), &mut woot_backend, &mut |_| {}).unwrap();
+            run_executor_with_backend(&dir, Some(&opened.id), &mut woot_backend, &mut |_| {}).unwrap();
         let executed_ticket = match woot_out {
-            crate::woot::WootOutcome::Executed { ticket, .. } => ticket,
+            crate::executor::ExecutionOutcome::Executed { ticket, .. } => ticket,
             other => panic!("expected Executed, got {other:?}"),
         };
 
