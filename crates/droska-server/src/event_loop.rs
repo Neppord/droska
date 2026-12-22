@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use droska_agent::requester::SimRequester;
+use droska_agent::requester::MikadoRequester;
 use droska_agent::verifier::SimVerifier;
 use droska_agent::executor::{execute_sim_tool_call, finalize_revert};
 use droska_protocol::{
@@ -59,7 +59,7 @@ pub struct SimEventLoop {
     watched_root: Mutex<PathBuf>,
     registry: Arc<ToolRegistry>,
     verifier: Option<Arc<dyn SimVerifier>>,
-    requester: Option<Arc<dyn SimRequester>>,
+    requester: Option<Arc<dyn MikadoRequester>>,
     executions: Mutex<HashMap<String, SimExecutionStatus>>,
     failed_keys: Mutex<HashSet<(String, SimStatus)>>,
     transient_retries: Mutex<HashMap<String, u8>>,
@@ -74,7 +74,7 @@ impl SimEventLoop {
         initial_root: PathBuf,
         registry: Arc<ToolRegistry>,
         verifier: Option<Arc<dyn SimVerifier>>,
-        requester: Option<Arc<dyn SimRequester>>,
+        requester: Option<Arc<dyn MikadoRequester>>,
     ) -> Self {
         Self {
             watched_root: Mutex::new(initial_root),
@@ -783,7 +783,7 @@ mod tests {
             calls: AtomicUsize,
         }
 
-        impl SimRequester for FailingRequester {
+        impl MikadoRequester for FailingRequester {
             fn create_experiment_ticket(
                 &self,
                 _: &Path,
@@ -906,7 +906,7 @@ mod tests {
             discovery_calls: AtomicUsize,
         }
 
-        impl SimRequester for FailingDiscoveryRequester {
+        impl MikadoRequester for FailingDiscoveryRequester {
             fn create_experiment_ticket(
                 &self,
                 _: &Path,
@@ -1089,7 +1089,7 @@ mod tests {
             created: AtomicBool,
         }
 
-        impl SimRequester for HeadlessRequester {
+        impl MikadoRequester for HeadlessRequester {
             fn create_experiment_ticket(
                 &self,
                 root: &Path,
@@ -1263,7 +1263,7 @@ mod tests {
         }
 
         struct InspectingRequester;
-        impl SimRequester for InspectingRequester {
+        impl MikadoRequester for InspectingRequester {
             fn create_experiment_ticket(
                 &self,
                 _: &Path,

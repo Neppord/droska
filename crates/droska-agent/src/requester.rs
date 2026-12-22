@@ -920,7 +920,7 @@ pub fn run_prerequisite_discovery_with_backend(
 }
 
 /// Runtime requester interface invoked by the server event loop during Mikado `Planning` and `DiscoveringPrerequisites`.
-pub trait SimRequester: Send + Sync {
+pub trait MikadoRequester: Send + Sync {
     fn create_experiment_ticket(
         &self,
         root: &Path,

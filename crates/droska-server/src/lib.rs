@@ -13,7 +13,7 @@ use droska_agent::backend::{
     AgentRequesterRunner, AgentVerifierRunner, AgentWizardExecutor, BackendProvider,
 };
 use droska_agent::openai::{OpenAiClient, OpenAiConfig};
-use droska_agent::requester::SimRequester;
+use droska_agent::requester::MikadoRequester;
 use droska_agent::verifier::SimVerifier;
 use droska_agent::shared_model::SharedQwen4;
 use droska_infer::tokenizer::ReasoningEffort;
@@ -40,7 +40,7 @@ struct AppState {
 pub struct AgentRuntime {
     pub registry: Arc<ToolRegistry>,
     pub verifier: Arc<dyn SimVerifier>,
-    pub requester: Arc<dyn SimRequester>,
+    pub requester: Arc<dyn MikadoRequester>,
 }
 
 fn load_repo_wizards(registry: &ToolRegistry, root: &std::path::Path) {
@@ -65,7 +65,7 @@ fn build_agent_runtime_with_provider(
     load_repo_wizards(&registry, &initial_dir);
     let verifier: Arc<dyn SimVerifier> =
         Arc::new(AgentVerifierRunner::new(provider.clone(), Arc::clone(&registry)));
-    let requester: Arc<dyn SimRequester> =
+    let requester: Arc<dyn MikadoRequester> =
         Arc::new(AgentRequesterRunner::new(provider, Arc::clone(&registry)));
     AgentRuntime {
         registry,
@@ -141,7 +141,7 @@ pub fn router_with_event_loop(
     home_dir: Option<PathBuf>,
     registry: Arc<ToolRegistry>,
     verifier: Option<Arc<dyn SimVerifier>>,
-    requester: Option<Arc<dyn SimRequester>>,
+    requester: Option<Arc<dyn MikadoRequester>>,
 ) -> (Router, tokio::task::JoinHandle<()>) {
     let sim_loop = Arc::new(SimEventLoop::new(
         initial_dir.clone(),
@@ -2820,7 +2820,7 @@ mod tests {
         use std::sync::atomic::AtomicUsize;
 
         use droska_agent::requester::{
-            PrerequisiteDiscoveryOutput, SimRequester, run_requester_with_backend,
+            PrerequisiteDiscoveryOutput, MikadoRequester, run_requester_with_backend,
         };
         use droska_agent::backend::{ChatBackend, ToolResultMessage};
         use droska_agent::verifier::VerificationOutcome;
@@ -2881,7 +2881,7 @@ mod tests {
             registry: Arc<ToolRegistry>,
         }
 
-        impl SimRequester for TestRequester {
+        impl MikadoRequester for TestRequester {
             fn create_experiment_ticket(
                 &self,
                 root: &std::path::Path,
@@ -3045,7 +3045,7 @@ mod tests {
 
         use droska_agent::error::AgentError;
         use droska_agent::requester::{
-            PrerequisiteDiscoveryOutput, SimRequester, run_prerequisite_discovery_with_backend,
+            PrerequisiteDiscoveryOutput, MikadoRequester, run_prerequisite_discovery_with_backend,
             run_requester_with_backend,
         };
         use droska_agent::backend::{ChatBackend, ToolResultMessage};
@@ -3114,7 +3114,7 @@ mod tests {
             registry: Arc<ToolRegistry>,
         }
 
-        impl SimRequester for AutonomousRequester {
+        impl MikadoRequester for AutonomousRequester {
             fn create_experiment_ticket(
                 &self,
                 root: &std::path::Path,

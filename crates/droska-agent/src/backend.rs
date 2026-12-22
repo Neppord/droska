@@ -17,7 +17,7 @@ use crate::error::AgentError;
 use crate::openai::{OpenAiChatBackend, OpenAiClient};
 use crate::pi_backend::{PiBackend, PiConfig};
 use crate::requester::{
-    PrerequisiteDiscoveryOutput, SimRequester, run_prerequisite_discovery_with_backend,
+    PrerequisiteDiscoveryOutput, MikadoRequester, run_prerequisite_discovery_with_backend,
     run_requester_with_backend,
 };
 use crate::verifier::{VerificationOutcome, SimVerifier, run_verifier_for_event_loop_with_backend};
@@ -401,7 +401,7 @@ impl SimVerifier for AgentVerifierRunner {
     }
 }
 
-/// Unified [`SimRequester`] backed by a [`BackendProvider`] and the shared workspace [`ToolRegistry`].
+/// Unified [`MikadoRequester`] backed by a [`BackendProvider`] and the shared workspace [`ToolRegistry`].
 pub struct AgentRequesterRunner {
     provider: BackendProvider,
     registry: Arc<ToolRegistry>,
@@ -413,7 +413,7 @@ impl AgentRequesterRunner {
     }
 }
 
-impl SimRequester for AgentRequesterRunner {
+impl MikadoRequester for AgentRequesterRunner {
     fn create_experiment_ticket(
         &self,
         root: &Path,
