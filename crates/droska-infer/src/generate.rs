@@ -113,7 +113,7 @@ pub fn should_abort_loop(gen_ids: &[u32]) -> bool {
                 {
                     reps += 1;
                 }
-                if (p == 1 && reps >= 24) || (p > 1 && reps >= 6) {
+                if reps * p >= 24 && (p == 1 || reps >= 6) {
                     return true;
                 }
                 i += reps * p;
@@ -968,6 +968,23 @@ mod tests {
         let mut single_rep: Vec<u32> = (0..120).collect();
         single_rep.extend(std::iter::repeat_n(999, 24));
         assert!(should_abort_loop(&single_rep));
+
+        let mut float_zeros: Vec<u32> = (0..116).collect();
+        float_zeros.extend(std::iter::repeat_n(0, 14));
+        assert_eq!(float_zeros.len(), 130);
+        assert!(!should_abort_loop(&float_zeros));
+
+        let mut pair_rep_22: Vec<u32> = (0..110).collect();
+        for _ in 0..11 {
+            pair_rep_22.extend([800, 801]);
+        }
+        assert!(!should_abort_loop(&pair_rep_22));
+
+        let mut pair_rep_24: Vec<u32> = (0..110).collect();
+        for _ in 0..12 {
+            pair_rep_24.extend([800, 801]);
+        }
+        assert!(should_abort_loop(&pair_rep_24));
 
         let mut period10: Vec<u32> = (0..100).collect();
         for _ in 0..6 {
