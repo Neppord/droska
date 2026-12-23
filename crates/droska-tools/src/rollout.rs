@@ -103,6 +103,7 @@ pub fn export_sft_jsonl(repo_root: &Path, out_path: &Path) -> Result<usize, Tool
             "mikado_node_id": t.mikado_node_id,
             "sim_ticket_id": t.sim_ticket_id,
             "model": t.model,
+            "tools": t.tools,
             "messages": t.messages,
         });
         lines.push(serde_json::to_string(&row).map_err(|err| ToolError {
@@ -259,6 +260,10 @@ mod tests {
                 } else {
                     None
                 },
+                tools: vec![json!({
+                    "type": "function",
+                    "function": { "name": "read_file" }
+                })],
                 messages: vec![TranscriptMessage {
                     role: TranscriptMessageRole::User,
                     content: Some("Solve goal".to_owned()),
@@ -278,6 +283,13 @@ mod tests {
         let grpo_path = repo.join(".droska/grpo.jsonl");
         assert_eq!(export_sft_jsonl(&repo, &sft_path).unwrap(), 1);
         assert_eq!(export_grpo_jsonl(&repo, &grpo_path).unwrap(), 1);
+
+        let sft_raw = fs::read_to_string(&sft_path).unwrap();
+        let sft_row: serde_json::Value = serde_json::from_str(sft_raw.trim()).unwrap();
+        assert_eq!(
+            sft_row["tools"].as_array().unwrap()[0]["function"]["name"],
+            "read_file"
+        );
 
         let grpo_raw = fs::read_to_string(&grpo_path).unwrap();
         let group: serde_json::Value = serde_json::from_str(grpo_raw.trim()).unwrap();

@@ -365,6 +365,7 @@ mod tests {
             finished_at: "2026-12-18T20:00:05Z".to_owned(),
             outcome: TranscriptOutcome::Succeeded,
             error: None,
+            tools: Vec::new(),
             messages: vec![
                 TranscriptMessage {
                     role: TranscriptMessageRole::System,

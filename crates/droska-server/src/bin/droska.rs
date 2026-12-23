@@ -1710,6 +1710,7 @@ mod tests {
                 finished_at: "2026-01-01T00:00:01Z".to_owned(),
                 outcome,
                 error: None,
+                tools: Vec::new(),
                 messages: Vec::new(),
             }
         };
@@ -2047,6 +2048,7 @@ mod tests {
                 finished_at: ts.to_owned(),
                 outcome: droska_protocol::TranscriptOutcome::Succeeded,
                 error: None,
+                tools: Vec::new(),
                 messages: Vec::new(),
             }
         };

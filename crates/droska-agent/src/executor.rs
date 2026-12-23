@@ -805,7 +805,8 @@ fn execute_bash_prompt_and_mark_executed(
     let _lock = droska_tools::repo_lock::lock_repo(repo_root)?;
     require_clean_before_action(repo_root)?;
     let mut recorder = TranscriptRecorder::new(Role::ToolExecutor, "execute_wizard")
-        .with_sim_ticket(Some(ticket.id.clone()));
+        .with_sim_ticket(Some(ticket.id.clone()))
+        .with_tools(vec![single_shot_wizard_bash_tool_schema()]);
     recorder.push_system(SINGLE_SHOT_WIZARD_SYSTEM_PROMPT);
     recorder.push_user(user_prompt);
     let command = match generate_single_bash_command(SINGLE_SHOT_WIZARD_SYSTEM_PROMPT, user_prompt, backend, on_chunk) {

@@ -747,7 +747,8 @@ pub fn run_requester_with_backend(
     let user_prompt =
         build_requester_user_prompt(&root_str, &graph, node, &write_tools, &all_tools);
     let mut recorder = TranscriptRecorder::new(Role::Requester, "plan_experiment")
-        .with_mikado(Some(goal_id.to_owned()), Some(node_id.to_owned()));
+        .with_mikado(Some(goal_id.to_owned()), Some(node_id.to_owned()))
+        .with_tools(schemas.clone());
     let proposal = match run_terminal_requester_turns(
         registry,
         &repo_root,
@@ -881,7 +882,8 @@ pub fn run_prerequisite_discovery_with_backend(
     );
     let mut recorder = TranscriptRecorder::new(Role::Requester, "discover_prerequisites")
         .with_mikado(Some(goal_id.to_owned()), Some(node_id.to_owned()))
-        .with_sim_ticket(Some(failed_sim_ticket_id.to_owned()));
+        .with_sim_ticket(Some(failed_sim_ticket_id.to_owned()))
+        .with_tools(schemas.clone());
     let prerequisites = match run_terminal_requester_turns(
         registry,
         &repo_root,

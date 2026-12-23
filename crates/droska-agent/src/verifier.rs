@@ -517,6 +517,7 @@ fn run_verifier_turns(
 ) -> (Result<Verdict, AgentError>, usize) {
     let root_str = prepared.root_str.as_str();
     let tools = verifier_tool_schemas(registry);
+    recorder.set_tools(tools.clone());
     let allowed_tools = schema_tool_names(&tools);
     let user_prompt = build_verifier_user_prompt(
         root_str,

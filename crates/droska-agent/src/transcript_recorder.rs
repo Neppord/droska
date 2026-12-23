@@ -18,6 +18,7 @@ pub struct TranscriptRecorder {
     temperature: Option<f32>,
     max_tokens: Option<usize>,
     started_at: String,
+    tools: Vec<serde_json::Value>,
     messages: Vec<TranscriptMessage>,
 }
 
@@ -33,6 +34,7 @@ impl TranscriptRecorder {
             temperature: None,
             max_tokens: None,
             started_at: Timestamp::now().to_string(),
+            tools: Vec::new(),
             messages: Vec::new(),
         }
     }
@@ -51,6 +53,15 @@ impl TranscriptRecorder {
     pub fn with_model(mut self, model: Option<String>) -> Self {
         self.model = model;
         self
+    }
+
+    pub fn with_tools(mut self, tools: Vec<serde_json::Value>) -> Self {
+        self.tools = tools;
+        self
+    }
+
+    pub fn set_tools(&mut self, tools: Vec<serde_json::Value>) {
+        self.tools = tools;
     }
 
     pub fn push_system(&mut self, content: impl Into<String>) {
@@ -156,6 +167,7 @@ impl TranscriptRecorder {
             finished_at: Timestamp::now().to_string(),
             outcome,
             error,
+            tools: self.tools,
             messages: self.messages,
         };
         if let Err(err) = droska_tools::transcript::record_transcript(repo_root, &transcript) {

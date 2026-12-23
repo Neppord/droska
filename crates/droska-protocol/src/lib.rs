@@ -884,6 +884,8 @@ pub struct ConversationTranscript {
     pub outcome: TranscriptOutcome,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<serde_json::Value>,
     pub messages: Vec<TranscriptMessage>,
 }
 
