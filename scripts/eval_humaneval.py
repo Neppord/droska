@@ -29,6 +29,15 @@ DEFAULT_GRADE_TIMEOUT_SEC = 10
 DEFAULT_DROSKA_BIN = REPO_ROOT / "target" / "debug" / "droska"
 
 TASK_GITIGNORE = "__pycache__/\n*.pyc\n.pytest_cache/\n"
+TASK_DROSKA_CONFIG = (
+    "tools:\n"
+    "  - list_dir\n"
+    "  - read_file\n"
+    "  - edit_file\n"
+    "  - write_file\n"
+    "  - sim\n"
+    "  - python\n"
+)
 
 
 def build_env() -> dict[str, str]:
@@ -73,11 +82,12 @@ def init_task_repo(task_dir: Path, problem: dict) -> None:
         check=True,
     )
     (task_dir / ".gitignore").write_text(TASK_GITIGNORE, encoding="utf-8")
+    (task_dir / ".droska.yml").write_text(TASK_DROSKA_CONFIG, encoding="utf-8")
     (task_dir / "solution.py").write_text(
         problem["prompt"] + "    pass\n", encoding="utf-8"
     )
     subprocess.run(
-        ["git", "-C", str(task_dir), "add", ".gitignore", "solution.py"],
+        ["git", "-C", str(task_dir), "add", ".gitignore", ".droska.yml", "solution.py"],
         check=True,
     )
     subprocess.run(

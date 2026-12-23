@@ -25,7 +25,7 @@ const MAX_TOOL_OUTPUT_BYTES: usize = 24 * 1024;
 pub const REQUESTER_SYSTEM_PROMPT: &str = "\
 You are the `Requester` for a droska Mikado leaf node. \
 Create a single naive SIM experiment ticket that directly attempts to solve the active Mikado node. \
-Do NOT try to break the work into a plan beforehand: inspect what you need using read-only workspace tools (`list_dir`, `read_file`, `grep`, `recursive_grep`, `find_files`, `git_log`, `git_diff`, `search_transcripts`, `get_transcript`, `rust__diagnostics`, `rust__find_references`), then emit strictly ONE `open_sim_ticket` tool call attaching one of the allowed non-`bash` write tools. \
+Do NOT try to break the work into a plan beforehand: inspect what you need using your available read-only workspace tools, then emit strictly ONE `open_sim_ticket` tool call attaching one of the allowed non-`bash` write tools. \
 Keep inspection brief (you have a strict inspection turn budget; typically 2-5 read turns suffice): do not audit droska's internal engine files when the tool schemas in the prompt already define the contract — a SIM ticket is a fast, reversible experiment, so emit `open_sim_ticket` promptly once you have enough context. \
 Write `predicted_outcome` strictly as the desired successful end state for this Mikado node (for example, that the change compiles and `cargo test` passes) — NEVER hedge with 'either succeeds or surfaces compiler errors', because the Verifier uses `predicted_outcome` to decide whether to `keep` or `revert` the commit. \
 Raw `bash` is strictly forbidden — pick a named write tool matching the edit, or define a missing tool using `create_single_shot_wizard_tool` (single-command atomic edit; `allowed_tools` must include `bash`) or `create_multi_shot_wizard_tool` (multi-step tool that inspects workspace state and runs multiple allowed tools). \
@@ -33,7 +33,7 @@ Never mix workspace tool calls and `open_sim_ticket` in the same turn.";
 
 pub const PREREQUISITE_DISCOVERY_SYSTEM_PROMPT: &str = "\
 You are the `Requester` for a droska Mikado node whose direct SIM experiment failed. \
-Inspect the failed SIM ticket (especially Observed Outcome, Failure Hypothesis, and Action Diff) and investigate the repository using read-only workspace tools (`list_dir`, `read_file`, `grep`, `recursive_grep`, `find_files`, `git_log`, `git_diff`, `search_transcripts`, `get_transcript`, `rust__diagnostics`, `rust__find_references`). \
+Inspect the failed SIM ticket (especially Observed Outcome, Failure Hypothesis, and Action Diff) and investigate the repository using your available read-only workspace tools. \
 When the failed SIM ticket is in revert_requested status, the failed experiment's workspace changes are still on disk so you can inspect them directly before droska reverts them. \
 Follow the Mikado Method strictly: emit ONLY the direct, empirically observed blocker(s) revealed by this failed experiment. \
 Do NOT decompose the work into a speculative upfront step-by-step recipe or sequential multi-step plan (where step 2 depends on step 1, step 3 depends on step 2, etc.) — if a prerequisite itself turns out to have sub-blockers, those will be discovered when droska attempts that prerequisite. \
@@ -216,10 +216,24 @@ pub fn build_requester_user_prompt(
         format!("\n\nCompleted Prerequisites:\n{}", done_prereqs.join("\n"))
     };
 
-    let registered_names: Vec<String> = all_registered_tools
-        .iter()
-        .map(|d| format!("`{}`", d.name))
-        .collect();
+    let has_wizard_creator = write_tools.iter().any(|d| {
+        matches!(
+            d.name.as_str(),
+            "create_single_shot_wizard_tool" | "create_multi_shot_wizard_tool"
+        )
+    });
+    let registered_block = if has_wizard_creator {
+        let registered_names: Vec<String> = all_registered_tools
+            .iter()
+            .map(|d| format!("`{}`", d.name))
+            .collect();
+        format!(
+            "\n\nAll Registered Tools (valid entries for wizard `allowed_tools`): {}",
+            registered_names.join(", ")
+        )
+    } else {
+        String::new()
+    };
 
     let tools_block: Vec<String> = write_tools
         .iter()
@@ -235,12 +249,10 @@ pub fn build_requester_user_prompt(
 
     format!(
         "Working directory: {root}{lineage}\n\
-         Active Node ({}):\n{}{done_block}\n\n\
-         All Registered Tools (valid entries for wizard `allowed_tools`): {}\n\n\
+         Active Node ({}):\n{}{done_block}{registered_block}\n\n\
          Allowed Non-Bash Write Tools for `open_sim_ticket`:\n\n{}",
         node.id,
         node.description,
-        registered_names.join(", "),
         tools_block.join("\n\n")
     )
 }
@@ -483,6 +495,17 @@ fn invoke_requester_read_tool(
     allowed_tools: &[String],
     call: &droska_infer::tokenizer::ToolCall,
 ) -> serde_json::Value {
+    if !allowed_tools.iter().any(|t| t == &call.name) {
+        return serde_json::json!({
+            "tool": call.name,
+            "status": "err",
+            "error": {
+                "code": ToolErrorCode::NotFound,
+                "message": format!("unknown tool: {}", call.name),
+            },
+            "hint": unknown_tool_hint(&call.name, allowed_tools),
+        });
+    }
     match registry.invoke_json_in(
         Role::Requester,
         &call.name,
@@ -742,7 +765,7 @@ pub fn run_requester_with_backend(
         ));
     }
 
-    let all_tools = registry.descriptors();
+    let all_tools = registry.all_descriptors();
     let schemas = requester_tool_schemas(registry);
     let user_prompt =
         build_requester_user_prompt(&root_str, &graph, node, &write_tools, &all_tools);
@@ -1940,6 +1963,88 @@ mod tests {
         assert_eq!(out.ticket.status, SimStatus::Open);
         assert!(backend.seen_tool_outputs[0].contains("open_sim_ticket"));
         assert!(backend.seen_tool_outputs[0].contains("<parameter=KEY>"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn requester_respects_droska_yml_allowlist_and_blocks_hidden_tools() {
+        let dir = temp_git_repo("droska-yml-req");
+        fs::write(
+            dir.join(".droska.yml"),
+            "tools:\n  - list_dir\n  - read_file\n  - edit_file\n  - write_file\n  - sim\n  - python\n",
+        )
+        .unwrap();
+        for git_args in [
+            vec!["add", ".droska.yml"],
+            vec!["commit", "-q", "-m", "Add .droska.yml"],
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&dir)
+                    .args(git_args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let root = dir.to_string_lossy().into_owned();
+        let goal = match mikado::dispatch(
+            Role::Human,
+            &MikadoAction::CreateGoal(MikadoCreateGoalArgs {
+                root,
+                description: "Update solution.py.".to_owned(),
+            }),
+        )
+        .unwrap()
+        {
+            MikadoOutput::CreateGoal(g) => g,
+            other => panic!("expected CreateGoal, got {other:?}"),
+        };
+
+        let reg = ToolRegistry::with_builtin_tools_for_repo(&dir, None).unwrap();
+        let schema_names: Vec<String> = requester_tool_schemas(&reg)
+            .into_iter()
+            .filter_map(|s| s["function"]["name"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(
+            schema_names,
+            vec!["list_dir", "read_file", "open_sim_ticket"]
+        );
+        let write_names: Vec<String> = allowed_sim_write_tools(&reg)
+            .into_iter()
+            .map(|d| d.name)
+            .collect();
+        assert_eq!(write_names, vec!["edit_file", "write_file"]);
+
+        let mut backend = ScriptedRequesterBackend::new(vec![
+            resp_call("rust__diagnostics", serde_json::json!({ "root": dir.to_string_lossy() })),
+            resp_call(
+                "open_sim_ticket",
+                serde_json::json!({
+                    "subject": "Edit solution.py",
+                    "rationale": "Direct edit.",
+                    "tool": "edit_file",
+                    "args": { "path": "README.md", "old_text": "hello", "new_text": "world" },
+                    "predicted_outcome": "README updated."
+                }),
+            ),
+        ]);
+        let out = run_requester_with_backend(
+            &reg,
+            &dir,
+            &goal.goal_id,
+            &goal.goal_id,
+            &mut backend,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(out.ticket.status, SimStatus::Open);
+        assert!(!backend.seen_user_prompts[0].contains("rust__diagnostics"));
+        assert!(!backend.seen_user_prompts[0].contains("All Registered Tools"));
+        assert!(backend.seen_tool_outputs[0].contains("open_sim_ticket"));
+        assert!(backend.seen_tool_outputs[0].contains("not_found") || backend.seen_tool_outputs[0].contains("unknown tool"));
 
         let _ = fs::remove_dir_all(&dir);
     }

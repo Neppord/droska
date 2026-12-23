@@ -52,6 +52,13 @@ fn load_repo_wizards(registry: &ToolRegistry, root: &std::path::Path) {
             err.message
         );
     }
+    if let Err(err) = registry.reload_repo_config(root) {
+        eprintln!(
+            "[droska] failed loading .droska.yml from {}: {}",
+            root.display(),
+            err.message
+        );
+    }
 }
 
 fn build_agent_runtime_with_provider(

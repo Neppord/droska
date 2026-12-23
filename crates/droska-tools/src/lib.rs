@@ -9,6 +9,7 @@ mod list_dir;
 pub mod mikado;
 mod read_file;
 mod registry;
+mod repo_config;
 pub mod repo_lock;
 pub mod rollout;
 pub mod rust_lsp;
@@ -36,6 +37,9 @@ pub use read_file::{DEFAULT_MAX_LINES, MAX_OUTPUT_BYTES};
 pub use registry::{
     RustToolContext, RustToolHandler, ToolImplementation, ToolRegistry, WizardExecutor,
     WizardToolRequest, WizardToolSpec,
+};
+pub use repo_config::{
+    BUILTIN_NAMESPACES, DROSKA_CONFIG_FILE_NAME, DroskaRepoConfig, load_repo_config,
 };
 
 fn builtin_registry() -> &'static ToolRegistry {

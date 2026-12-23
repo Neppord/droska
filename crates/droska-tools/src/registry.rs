@@ -16,7 +16,7 @@ use crate::create_wizard_tool::{
 };
 use crate::{
     bash, create_wizard_tool, file_edit, find_files, git_read, grep, list_dir, read_file,
-    resolve_path_in_cwd, rust_lsp, transcript,
+    repo_config, resolve_path_in_cwd, rust_lsp, transcript,
 };
 
 fn resolve_arg_in_cwd(raw: &str, cwd: Option<&Path>) -> Result<String, ToolError> {
@@ -78,6 +78,23 @@ struct RegisteredTool {
 struct RegistryState {
     tools: BTreeMap<String, RegisteredTool>,
     dynamic_wizards: BTreeSet<String>,
+    visible_tools: Option<BTreeSet<String>>,
+}
+
+impl RegistryState {
+    fn is_visible(&self, name: &str, desc: &ToolDescriptor) -> bool {
+        let Some(allow) = &self.visible_tools else {
+            return true;
+        };
+        if self.dynamic_wizards.contains(name) {
+            return true;
+        }
+        allow.contains(name)
+            || desc
+                .namespace
+                .as_deref()
+                .is_some_and(|ns| allow.contains(ns))
+    }
 }
 
 /// Central catalog and policy-enforcing dispatcher for both Rust and Wizard-backed tools.
@@ -237,6 +254,7 @@ impl ToolRegistry {
             state: RwLock::new(RegistryState {
                 tools: BTreeMap::new(),
                 dynamic_wizards: BTreeSet::new(),
+                visible_tools: None,
             }),
             wizard,
         }
@@ -250,13 +268,14 @@ impl ToolRegistry {
         reg
     }
 
-    /// Create a built-in registry and load repository `.wizards/*.md` tool definitions from `root`.
+    /// Create a built-in registry and load repository `.wizards/*.md` tool definitions and `.droska.yml` from `root`.
     pub fn with_builtin_tools_for_repo(
         root: &Path,
         wizard: Option<Arc<dyn WizardExecutor>>,
     ) -> Result<Self, ToolError> {
         let reg = Self::with_builtin_tools(wizard);
         reg.reload_wizards(root)?;
+        reg.reload_repo_config(root)?;
         Ok(reg)
     }
 
@@ -402,6 +421,37 @@ impl ToolRegistry {
         Ok(loaded_count)
     }
 
+    /// Load and validate `<repo_root>/.droska.yml` tool visibility allowlist.
+    pub fn reload_repo_config(&self, root: &Path) -> Result<(), ToolError> {
+        let cfg = repo_config::load_repo_config(root)?;
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let Some(entries) = cfg.and_then(|c| c.tools) else {
+            guard.visible_tools = None;
+            return Ok(());
+        };
+        let mut allow = BTreeSet::new();
+        for entry in entries {
+            let known_tool = guard.tools.contains_key(&entry);
+            let known_builtin_ns = repo_config::BUILTIN_NAMESPACES.contains(&entry.as_str());
+            let known_tool_ns = guard
+                .tools
+                .values()
+                .any(|t| t.descriptor.namespace.as_deref() == Some(entry.as_str()));
+            if !known_tool && !known_builtin_ns && !known_tool_ns {
+                return Err(ToolError {
+                    code: ToolErrorCode::InvalidInput,
+                    message: format!(
+                        "unknown tool or namespace '{entry}' in {}",
+                        repo_config::DROSKA_CONFIG_FILE_NAME
+                    ),
+                });
+            }
+            allow.insert(entry);
+        }
+        guard.visible_tools = Some(allow);
+        Ok(())
+    }
+
     pub fn wizard_spec(&self, name: &str) -> Option<WizardToolSpec> {
         let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
         guard.tools.get(name).and_then(|t| match &t.implementation {
@@ -416,18 +466,31 @@ impl ToolRegistry {
         guard.tools.get(name).map(|t| t.descriptor.clone())
     }
 
-    pub fn descriptors(&self) -> Vec<ToolDescriptor> {
+    pub fn all_descriptors(&self) -> Vec<ToolDescriptor> {
         let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
         guard.tools.values().map(|t| t.descriptor.clone()).collect()
+    }
+
+    pub fn descriptors(&self) -> Vec<ToolDescriptor> {
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .tools
+            .iter()
+            .filter(|(name, t)| guard.is_visible(name, &t.descriptor))
+            .map(|(_, t)| t.descriptor.clone())
+            .collect()
     }
 
     pub fn descriptors_for_role(&self, role: Role) -> Vec<ToolDescriptor> {
         let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
         guard
             .tools
-            .values()
-            .filter(|t| is_allowed_descriptor(role, &t.descriptor))
-            .map(|t| t.descriptor.clone())
+            .iter()
+            .filter(|(name, t)| {
+                guard.is_visible(name, &t.descriptor)
+                    && is_allowed_descriptor(role, &t.descriptor)
+            })
+            .map(|(_, t)| t.descriptor.clone())
             .collect()
     }
 
@@ -435,9 +498,11 @@ impl ToolRegistry {
         let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
         guard
             .tools
-            .values()
-            .filter(|t| t.descriptor.is_read_only())
-            .map(|t| t.descriptor.clone())
+            .iter()
+            .filter(|(name, t)| {
+                guard.is_visible(name, &t.descriptor) && t.descriptor.is_read_only()
+            })
+            .map(|(_, t)| t.descriptor.clone())
             .collect()
     }
 
@@ -1584,6 +1649,98 @@ mod tests {
         assert!(reg.descriptor("aaa_outer_multi").is_none());
         assert!(reg.descriptor("zzz_inner_ro").is_none());
         assert!(reg.descriptor("touch_file").is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn droska_yml_filters_tools_by_name_and_namespace_and_keeps_wizards_visible() {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "droska-yml-{}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["-C", dir.to_str().unwrap(), "init", "-q"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let wizard = Arc::new(CountingWizard {
+            calls: AtomicUsize::new(0),
+        });
+        let reg = ToolRegistry::with_builtin_tools_for_repo(&dir, Some(wizard)).unwrap();
+        let all_count = reg.all_descriptors().len();
+        assert_eq!(reg.descriptors().len(), all_count);
+
+        // Comments-only .droska.yml keeps all tools visible.
+        std::fs::write(dir.join(".droska.yml"), "# show everything\n").unwrap();
+        reg.reload_repo_config(&dir).unwrap();
+        assert_eq!(reg.descriptors().len(), all_count);
+
+        // Exact tools + reserved sim/python namespaces hide rust__*, grep, bash, and wizard promoters.
+        std::fs::write(
+            dir.join(".droska.yml"),
+            "tools:\n  - list_dir\n  - read_file\n  - edit_file\n  - write_file\n  - sim\n  - python\n",
+        )
+        .unwrap();
+        reg.reload_repo_config(&dir).unwrap();
+        let names: Vec<String> = reg.descriptors().into_iter().map(|d| d.name).collect();
+        assert_eq!(
+            names,
+            vec!["edit_file", "list_dir", "read_file", "write_file"]
+        );
+
+        // Verifier can still execute bash internally when bash is omitted from .droska.yml.
+        let bash_out = reg
+            .invoke_json_in(
+                Role::Verifier,
+                "bash",
+                serde_json::json!({
+                    "command": "echo ok",
+                    "cwd": dir.to_str().unwrap(),
+                    "timeout_ms": 5000
+                }),
+                Some(&dir),
+            )
+            .unwrap();
+        assert_eq!(bash_out["stdout"], "ok\n");
+
+        // Dynamic .wizards/*.md tools remain visible automatically even when unlisted.
+        let wizards_dir = dir.join(".wizards");
+        std::fs::create_dir_all(&wizards_dir).unwrap();
+        std::fs::write(
+            wizards_dir.join("custom_helper.md"),
+            "---\nname: custom_helper\nbackend: single_shot_wizard\ndescription: Helper.\nallowed_tools:\n  - read_file\nparameters:\n  type: object\n---\n\nRun helper.\n",
+        )
+        .unwrap();
+        reg.reload_wizards(&dir).unwrap();
+        let names_with_wiz: Vec<String> = reg.descriptors().into_iter().map(|d| d.name).collect();
+        assert!(names_with_wiz.contains(&"custom_helper".to_owned()));
+        assert!(!names_with_wiz.contains(&"rust__diagnostics".to_owned()));
+
+        // `rust` namespace exposes all rust__* tools.
+        std::fs::write(dir.join(".droska.yml"), "tools:\n  - rust\n").unwrap();
+        reg.reload_repo_config(&dir).unwrap();
+        let rust_names: Vec<String> = reg.descriptors().into_iter().map(|d| d.name).collect();
+        assert!(rust_names.contains(&"rust__diagnostics".to_owned()));
+        assert!(rust_names.contains(&"rust__find_references".to_owned()));
+        assert!(rust_names.contains(&"rust__rename_symbol".to_owned()));
+        assert!(rust_names.contains(&"custom_helper".to_owned()));
+        assert!(!rust_names.contains(&"list_dir".to_owned()));
+
+        // Unknown tool/namespace fails with InvalidInput.
+        std::fs::write(dir.join(".droska.yml"), "tools:\n  - bogus_ns\n").unwrap();
+        let bad_entry = reg.reload_repo_config(&dir).unwrap_err();
+        assert_eq!(bad_entry.code, ToolErrorCode::InvalidInput);
+
+        // Unknown top-level YAML field fails with InvalidData.
+        std::fs::write(dir.join(".droska.yml"), "unknown_key: []\n").unwrap();
+        let bad_key = reg.reload_repo_config(&dir).unwrap_err();
+        assert_eq!(bad_key.code, ToolErrorCode::InvalidData);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

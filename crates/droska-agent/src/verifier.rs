@@ -31,7 +31,7 @@ const MAX_TOOL_OUTPUT_BYTES: usize = 24 * 1024;
 pub const VERIFIER_SYSTEM_PROMPT: &str = "\
 You are the Verifier for a droska SIM ticket. \
 Inspect the SIM ticket, execution summary, and git action diff, then verify whether the Predicted Outcome actually holds cleanly with no unintended side effects. \
-You have read-only workspace tools (`list_dir`, `read_file`, `grep`, `recursive_grep`, `find_files`, `git_log`, `git_diff`, `search_transcripts`, `get_transcript`, `rust__diagnostics`, `rust__find_references`) as well as `bash` to run tests or the application under development. \
+You have read-only workspace tools as well as `bash` to run tests or the application under development. \
 CRITICAL: Keep the source directory clean — do NOT create, edit, delete, or commit tracked or non-gitignored files. If any source or non-ignored file is left dirty or git HEAD changes when review finishes, the review and ticket are invalidated and reverted automatically. \
 When an **Active Mikado Node Objective** is provided, emitting `keep` marks that Mikado node **Done**. Emit `keep` ONLY if BOTH the SIM ticket's `Predicted Outcome` holds cleanly AND the **Active Mikado Node Objective** itself is completely satisfied — do NOT `keep` a narrowed/partial change that leaves required parts of that node undone (for example, removing a module declaration while leaving a file that the node requires removed on disk). If the Active Mikado Node Objective is only partially satisfied, emit `revert` with a concrete `failure_hypothesis` explaining what remains unsatisfied so the Requester can discover the missing prerequisite. When the active node is a prerequisite child of a larger Goal, judge completion against the **Active Mikado Node Objective**, not the overarching Goal. \
 Keep verification focused (you have a strict tool turn budget) and emit `keep` or `revert` as soon as you have verified the Predicted Outcome. \
@@ -488,6 +488,17 @@ fn invoke_review_tool(
         }
     }
 
+    if !allowed_tools.iter().any(|t| t == &call.name) {
+        return serde_json::json!({
+            "tool": call.name,
+            "status": "err",
+            "error": {
+                "code": ToolErrorCode::NotFound,
+                "message": format!("unknown tool: {}", call.name),
+            },
+            "hint": unknown_tool_hint(&call.name, allowed_tools),
+        });
+    }
     match registry.invoke_json_in(Role::Verifier, &call.name, args, Some(Path::new(root_str))) {
         Ok(output) => serde_json::json!({
             "tool": call.name,
@@ -1890,6 +1901,48 @@ mod tests {
             .unwrap();
         assert_eq!(verifier_tr.mikado_goal_id.as_deref(), Some(goal.goal_id.as_str()));
         assert_eq!(verifier_tr.mikado_node_id.as_deref(), Some(child_id.as_str()));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verifier_respects_droska_yml_allowlist_and_blocks_hidden_tools() {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "droska-yml-ver-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        assert!(
+            Command::new("git")
+                .args(["-C", dir.to_str().unwrap(), "init", "-q"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::write(
+            dir.join(".droska.yml"),
+            "tools:\n  - list_dir\n  - read_file\n  - edit_file\n  - write_file\n  - sim\n  - python\n",
+        )
+        .unwrap();
+        let reg = ToolRegistry::with_builtin_tools_for_repo(&dir, None).unwrap();
+        let names: Vec<String> = verifier_tool_schemas(&reg)
+            .into_iter()
+            .filter_map(|s| s["function"]["name"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(names, vec!["list_dir", "read_file", "bash", "keep", "revert"]);
+
+        let allowed = schema_tool_names(&verifier_tool_schemas(&reg));
+        let hidden_call = droska_infer::tokenizer::ToolCall {
+            id: None,
+            name: "rust__diagnostics".to_owned(),
+            arguments: serde_json::json!({ "root": dir.to_string_lossy() }),
+        };
+        let blocked = invoke_review_tool(&reg, &dir.to_string_lossy(), &allowed, &hidden_call);
+        assert_eq!(blocked["status"], "err");
+        assert_eq!(blocked["error"]["code"], "not_found");
+        assert!(blocked["hint"].as_str().unwrap().contains("bash"));
 
         let _ = fs::remove_dir_all(&dir);
     }
