@@ -617,12 +617,121 @@ pub(crate) fn truncate_utf8(text: &str, max_bytes: usize) -> (&str, bool) {
     (&text[..end], true)
 }
 
+pub(crate) const MAX_LOG_TOOL_RESULT_BYTES: usize = 4096;
+
 pub(crate) fn truncate_with_marker(raw: String, max_bytes: usize) -> String {
     if raw.len() <= max_bytes {
         return raw;
     }
     let (head, _) = truncate_utf8(&raw, max_bytes);
     format!("{head}\n...[truncated]")
+}
+
+fn truncate_log_body(raw: String) -> String {
+    if raw.len() <= MAX_LOG_TOOL_RESULT_BYTES {
+        return raw;
+    }
+    let total = raw.len();
+    let (head, _) = truncate_utf8(&raw, MAX_LOG_TOOL_RESULT_BYTES);
+    format!("{head}\n...[truncated, {total} bytes total]")
+}
+
+pub(crate) fn format_tool_result_for_log(tag: &str, tool_name: &str, payload: &Value) -> String {
+    let status = payload
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("ok");
+
+    if status == "err" {
+        let mut header = format!("[{tag}] <- {tool_name} (err)");
+        let mut body_parts = Vec::new();
+        match payload.get("error") {
+            Some(Value::Object(err_obj)) => {
+                if let Some(code) = err_obj.get("code").and_then(Value::as_str) {
+                    header.push_str(&format!(" {code}"));
+                }
+                if let Some(msg) = err_obj.get("message").and_then(Value::as_str)
+                    && !msg.is_empty()
+                {
+                    body_parts.push(msg.trim_end_matches('\n').to_owned());
+                }
+            }
+            Some(Value::String(msg)) if !msg.is_empty() => {
+                body_parts.push(msg.trim_end_matches('\n').to_owned());
+            }
+            Some(other) if !other.is_null() => {
+                body_parts.push(other.to_string());
+            }
+            _ => {}
+        }
+        if let Some(hint) = payload.get("hint").and_then(Value::as_str)
+            && !hint.is_empty()
+        {
+            body_parts.push(format!("hint: {hint}"));
+        }
+        if body_parts.is_empty() {
+            return header;
+        }
+        return format!("{header}\n{}", truncate_log_body(body_parts.join("\n")));
+    }
+
+    if status == "ok"
+        && let Some(Value::Object(map)) = payload.get("output")
+    {
+        let mut inline = Vec::new();
+        let mut blocks = Vec::new();
+        for (k, v) in map {
+            match v {
+                Value::Bool(b) => inline.push(format!("{k}={b}")),
+                Value::Number(n) => inline.push(format!("{k}={n}")),
+                Value::Null => inline.push(format!("{k}=null")),
+                Value::String(s) => {
+                    if s.is_empty() {
+                        continue;
+                    }
+                    if !s.contains('\n') && s.len() <= 120 {
+                        inline.push(format!("{k}={s}"));
+                    } else {
+                        blocks.push(format!("{k}:\n{}", s.trim_end_matches('\n')));
+                    }
+                }
+                Value::Array(_) | Value::Object(_) => {
+                    let pretty = serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string());
+                    blocks.push(format!("{k}:\n{pretty}"));
+                }
+            }
+        }
+        let header = if inline.is_empty() {
+            format!("[{tag}] <- {tool_name} (ok)")
+        } else {
+            format!("[{tag}] <- {tool_name} (ok) {}", inline.join(" "))
+        };
+        if blocks.is_empty() {
+            return header;
+        }
+        return format!("{header}\n{}", truncate_log_body(blocks.join("\n")));
+    }
+
+    let pretty = serde_json::to_string_pretty(payload).unwrap_or_else(|_| payload.to_string());
+    format!(
+        "[{tag}] <- {tool_name} ({status})\n{}",
+        truncate_log_body(pretty)
+    )
+}
+
+pub(crate) fn log_tool_result(tag: &str, tool_name: &str, payload: &Value) {
+    eprintln!("{}", format_tool_result_for_log(tag, tool_name, payload));
+}
+
+pub(crate) fn log_tool_text_result(tag: &str, tool_name: &str, status: &str, text: &str) {
+    if text.is_empty() {
+        eprintln!("[{tag}] <- {tool_name} ({status})");
+    } else {
+        eprintln!(
+            "[{tag}] <- {tool_name} ({status})\n{}",
+            truncate_log_body(text.trim_end_matches('\n').to_owned())
+        );
+    }
 }
 
 pub(crate) fn tool_descriptor_to_schema(desc: &ToolDescriptor) -> Value {
@@ -810,5 +919,72 @@ mod tests {
         assert!(corrections[0].contains("repetition loop"));
         assert!(corrections[0].contains("sim__edit_file"));
         assert_eq!(resp.content.as_deref(), Some("recovered"));
+    }
+
+    #[test]
+    fn format_tool_result_for_log_formats_bash_doctests_errors_and_truncates() {
+        let bash_payload = serde_json::json!({
+            "tool": "bash",
+            "status": "ok",
+            "output": {
+                "exit_code": 0,
+                "stdout": "line1\nline2\n",
+                "stderr": "",
+                "truncated": false,
+                "timed_out": false
+            }
+        });
+        let bash_log = format_tool_result_for_log("review", "bash", &bash_payload);
+        assert!(bash_log.starts_with("[review] <- bash (ok) "));
+        assert!(bash_log.contains("exit_code=0"));
+        assert!(bash_log.contains("stdout:\nline1\nline2"));
+        assert!(!bash_log.contains("stderr"));
+
+        let doctest_payload = serde_json::json!({
+            "tool": "python__run_doctests",
+            "status": "ok",
+            "output": {
+                "path": "solution.py",
+                "success": true,
+                "attempted": 2,
+                "failed": 0,
+                "output": "",
+                "truncated": false,
+                "timed_out": false
+            }
+        });
+        let dt_log = format_tool_result_for_log("review", "python__run_doctests", &doctest_payload);
+        assert!(dt_log.starts_with("[review] <- python__run_doctests (ok) "));
+        assert!(dt_log.contains("success=true"));
+        assert!(dt_log.contains("attempted=2"));
+        assert!(dt_log.contains("failed=0"));
+        assert!(!dt_log.contains('\n'));
+
+        let err_payload = serde_json::json!({
+            "tool": "rust__diagnostics",
+            "status": "err",
+            "error": {
+                "code": "not_found",
+                "message": "unknown tool: rust__diagnostics"
+            },
+            "hint": "Allowed tools: list_dir, read_file"
+        });
+        let err_log = format_tool_result_for_log("requester", "rust__diagnostics", &err_payload);
+        assert_eq!(
+            err_log,
+            "[requester] <- rust__diagnostics (err) not_found\nunknown tool: rust__diagnostics\nhint: Allowed tools: list_dir, read_file"
+        );
+
+        let huge_payload = serde_json::json!({
+            "tool": "read_file",
+            "status": "ok",
+            "output": {
+                "content": "a".repeat(MAX_LOG_TOOL_RESULT_BYTES + 200)
+            }
+        });
+        let huge_log = format_tool_result_for_log("requester", "read_file", &huge_payload);
+        assert!(huge_log.contains("...[truncated, "));
+        assert!(huge_log.contains(" bytes total]"));
+        assert!(huge_log.len() < MAX_LOG_TOOL_RESULT_BYTES + 200);
     }
 }

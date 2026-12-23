@@ -13,8 +13,8 @@ use droska_tools::{DEFAULT_BASH_TIMEOUT_MS, ToolRegistry};
 
 use crate::backend::{
     AgentWizardExecutor, BackendProvider, ChatBackend, Qwen4ChatBackend, ToolResultMessage,
-    require_non_blank_str, schema_tool_names, tool_descriptor_to_schema, truncate_utf8,
-    truncate_with_marker, unknown_tool_hint,
+    log_tool_result, require_non_blank_str, schema_tool_names, tool_descriptor_to_schema,
+    truncate_utf8, truncate_with_marker, unknown_tool_hint,
 };
 use crate::error::AgentError;
 use crate::openai::{OpenAiChatBackend, OpenAiClient, OpenAiConfig};
@@ -584,13 +584,14 @@ fn run_verifier_turns(
                     if turn == DEFAULT_VERIFIER_MAX_TURNS {
                         return (Err(err), turn);
                     }
-                    let content = serde_json::json!({
+                    let err_val = serde_json::json!({
                         "tool": call.name,
                         "status": "err",
                         "error": err.to_string(),
                         "hint": "Fix the verdict tool arguments and emit strictly one valid `keep` or `revert` call."
-                    })
-                    .to_string();
+                    });
+                    log_tool_result("review", &call.name, &err_val);
+                    let content = err_val.to_string();
                     recorder.push_tool_result(&call.name, call.id.clone(), content.clone(), None);
                     verdict_errors.push(ToolResultMessage {
                         call_id: call.id.clone(),
@@ -657,6 +658,7 @@ fn run_verifier_turns(
                         "Verification tool budget exhausted (turn {turn}/{DEFAULT_VERIFIER_MAX_TURNS}). Do NOT call workspace tools again; emit `keep` or `revert` immediately."
                     ),
                 );
+                log_tool_result("review", &call.name, &val);
                 let raw_content = match serde_json::to_string_pretty(&val) {
                     Ok(s) => s,
                     Err(err) => return (Err(err.into()), turn),
@@ -680,6 +682,7 @@ fn run_verifier_turns(
                         ),
                     );
                 }
+                log_tool_result("review", &call.name, &val);
                 let raw_content = match serde_json::to_string_pretty(&val) {
                     Ok(s) => s,
                     Err(err) => return (Err(err.into()), turn),

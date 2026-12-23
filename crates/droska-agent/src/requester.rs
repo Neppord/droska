@@ -10,7 +10,7 @@ use droska_protocol::{
 use droska_tools::{ToolRegistry, mikado, sim};
 
 use crate::backend::{
-    ChatBackend, ToolResultMessage, require_non_blank_str, schema_tool_names,
+    ChatBackend, ToolResultMessage, log_tool_result, require_non_blank_str, schema_tool_names,
     tool_descriptor_to_schema, truncate_with_marker, unknown_tool_hint,
 };
 use crate::error::AgentError;
@@ -670,6 +670,7 @@ fn run_terminal_requester_turns<T>(
                             ),
                         );
                     }
+                    log_tool_result("requester", &terminal_call.name, &err_val);
                     let err_json = serde_json::to_string_pretty(&err_val)?;
                     recorder.push_tool_result(
                         &terminal_call.name,
@@ -710,6 +711,7 @@ fn run_terminal_requester_turns<T>(
                         "Read-only inspection budget exhausted (turn {turn}/{DEFAULT_REQUESTER_MAX_TURNS}). Do NOT call read tools again; emit `{terminal_label}` immediately."
                     ),
                 );
+                log_tool_result("requester", &call.name, &val);
                 let content = truncate_with_marker(
                     serde_json::to_string_pretty(&val)?,
                     MAX_TOOL_OUTPUT_BYTES,
@@ -732,6 +734,7 @@ fn run_terminal_requester_turns<T>(
                         ),
                     );
                 }
+                log_tool_result("requester", &call.name, &val);
                 let content = truncate_with_marker(
                     serde_json::to_string_pretty(&val)?,
                     MAX_TOOL_OUTPUT_BYTES,

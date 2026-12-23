@@ -11,7 +11,7 @@ use droska_tools::{DEFAULT_BASH_TIMEOUT_MS, ToolRegistry, WizardToolRequest, sim
 
 use crate::backend::{
     AgentWizardExecutor, BackendProvider, ChatBackend, Qwen4ChatBackend, ToolResultMessage,
-    tool_descriptor_to_schema, truncate_with_marker,
+    log_tool_result, log_tool_text_result, tool_descriptor_to_schema, truncate_with_marker,
 };
 use crate::error::AgentError;
 use crate::openai::{OpenAiChatBackend, OpenAiClient, OpenAiConfig};
@@ -321,6 +321,7 @@ pub fn execute_multi_shot_wizard_tool_with_backend(
                         "Tool budget exhausted (turn {turn}/{DEFAULT_MULTI_SHOT_WIZARD_MAX_TURNS}). Do NOT call any more tools; reply now with a concise objective summary."
                     ),
                 );
+                log_tool_result("multi-shot-wizard", &call.name, &payload);
                 let content = serde_json::to_string_pretty(&payload).map_err(|err| ToolError {
                     code: ToolErrorCode::IoError,
                     message: format!("failed to serialize multi-shot wizard tool result: {err}"),
@@ -379,6 +380,7 @@ pub fn execute_multi_shot_wizard_tool_with_backend(
                     );
                 }
 
+                log_tool_result("multi-shot-wizard", &call.name, &payload);
                 let raw_json = serde_json::to_string_pretty(&payload).map_err(|err| ToolError {
                     code: ToolErrorCode::IoError,
                     message: format!("failed to serialize multi-shot wizard tool result: {err}"),
@@ -582,6 +584,7 @@ fn execute_sim_tool_call_with_stat(
                         reset_err.message
                     );
                 }
+                log_tool_text_result("executor", &sim_tc.tool, "err", &err_msg);
                 recorder.push_tool_result(&sim_tc.tool, None, err_msg.clone(), None);
                 recorder.finish_and_record(
                     &repo_root,
@@ -641,6 +644,7 @@ fn execute_sim_tool_call_with_stat(
                     return Err(req_err.into());
                 }
             };
+            log_tool_text_result("executor", &sim_tc.tool, "err", &err_msg);
             recorder.push_tool_result(&sim_tc.tool, None, err_msg.clone(), None);
             recorder.finish_and_record(
                 &repo_root,
@@ -668,6 +672,7 @@ fn execute_sim_tool_call_with_stat(
             }
         };
     let summary = format_sim_tool_execution_summary(&sim_tc.tool, &sim_tc.args, &output, &stat);
+    log_tool_text_result("executor", &sim_tc.tool, "ok", &summary);
     recorder.push_tool_result(&sim_tc.tool, None, summary, None);
     recorder.finish_and_record(
         &repo_root,
