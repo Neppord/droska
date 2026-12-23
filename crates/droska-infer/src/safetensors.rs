@@ -175,11 +175,16 @@ impl SafetensorsStore {
                 snapshot_dir.display()
             ))
         })?;
-        let hf_blobs_dir = canon_snapshot
+        let hf_repo_dir = canon_snapshot
             .parent()
             .filter(|p| p.file_name().is_some_and(|n| n == "snapshots"))
-            .and_then(Path::parent)
+            .and_then(Path::parent);
+        let hf_blobs_dir = hf_repo_dir
             .and_then(|repo_dir| fs::canonicalize(repo_dir.join("blobs")).ok());
+        let hf_hub_blobs_dir = hf_repo_dir
+            .and_then(Path::parent)
+            .filter(|p| p.file_name().is_some_and(|n| n == "hub"))
+            .and_then(|hub_dir| fs::canonicalize(hub_dir.join("blobs")).ok());
         let mut tensors = HashMap::with_capacity(expected_keys.len());
 
         for shard_name in shard_files {
@@ -202,6 +207,9 @@ impl SafetensorsStore {
             })?;
             let allowed = canon_shard.starts_with(&canon_snapshot)
                 || hf_blobs_dir
+                    .as_ref()
+                    .is_some_and(|blobs| canon_shard.starts_with(blobs))
+                || hf_hub_blobs_dir
                     .as_ref()
                     .is_some_and(|blobs| canon_shard.starts_with(blobs));
             if !allowed {
@@ -547,11 +555,15 @@ mod tests {
     fn allows_hf_blobs_symlink_and_rejects_external_symlink() {
         use std::os::unix::fs::symlink;
 
-        let root = temp_dir("hf_symlink");
+        let hub_root = temp_dir("hf_symlink");
+        let hub = hub_root.join("hub");
+        let root = hub.join("models--org--model");
         let blobs = root.join("blobs");
+        let hub_blobs = hub.join("blobs").join("8c");
         let snapshot = root.join("snapshots").join("rev1");
         let outside = temp_dir("hf_outside");
         fs::create_dir_all(&blobs).unwrap();
+        fs::create_dir_all(&hub_blobs).unwrap();
         fs::create_dir_all(&snapshot).unwrap();
 
         let blob_path = blobs.join("deadbeef");
@@ -580,6 +592,24 @@ mod tests {
         assert!(store.contains("w"));
         assert_eq!(store.u8_tensor("w", &[4]).unwrap().bytes(), &[1, 2, 3, 4]);
 
+        // Also allow HF Hub shared blobs layout (`hub/models--*/blobs/* -> ../../blobs/*`).
+        let shared_blob = hub_blobs.join("cafebabe");
+        write_safetensors(
+            &shared_blob,
+            serde_json::json!({
+                "w": {
+                    "dtype": "U8",
+                    "shape": [4],
+                    "data_offsets": [0, 4]
+                }
+            }),
+            &[9u8, 8, 7, 6],
+        );
+        fs::remove_file(&blob_path).unwrap();
+        symlink("../../blobs/8c/cafebabe", &blob_path).unwrap();
+        let store_hub = SafetensorsStore::open(&snapshot, |_| true).unwrap();
+        assert_eq!(store_hub.u8_tensor("w", &[4]).unwrap().bytes(), &[9, 8, 7, 6]);
+
         let ext_file = outside.join("ext.safetensors");
         write_safetensors(
             &ext_file,
@@ -599,7 +629,7 @@ mod tests {
             Err(InferError::InvalidWeights(_))
         ));
 
-        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&hub_root);
         let _ = fs::remove_dir_all(&outside);
     }
 }
