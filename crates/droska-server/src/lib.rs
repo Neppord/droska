@@ -1,5 +1,6 @@
 pub mod eval;
 pub mod event_loop;
+pub mod graph;
 
 use std::path::PathBuf;
 use std::sync::Arc;

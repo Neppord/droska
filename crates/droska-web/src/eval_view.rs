@@ -10,6 +10,14 @@ use leptos::task::spawn_local;
 use leptos::web_sys::HtmlPreElement;
 
 use crate::api;
+use crate::mikado_graph::MikadoGraphSvg;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InspectorMode {
+    Split,
+    Graph,
+    Log,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ChallengeFilter {
@@ -77,19 +85,23 @@ fn scroll_log_to_bottom(log_pre_ref: NodeRef<Pre>) {
 }
 
 fn apply_log_update(ctx: PollCtx, log: EvalChallengeLog, force_scroll: bool) {
-    let changed = ctx
+    let (changed, tail_changed) = ctx
         .log_data
-        .try_with_untracked(|cur| cur.as_ref() != Some(&log))
-        == Some(true);
+        .try_with_untracked(|cur| match cur {
+            None => (true, true),
+            Some(prev) => (prev != &log, prev.log_tail != log.log_tail),
+        })
+        .unwrap_or((true, true));
     if !changed && !force_scroll {
         set_if_changed(ctx.log_status, LogStatus::Ready);
         return;
     }
     let should_scroll = force_scroll
-        || ctx
-            .log_pre_ref
-            .get_untracked()
-            .is_some_and(|el| is_scrolled_near_bottom(&el));
+        || (tail_changed
+            && ctx
+                .log_pre_ref
+                .get_untracked()
+                .is_some_and(|el| is_scrolled_near_bottom(&el)));
     if changed {
         let _ = ctx.log_data.try_set(Some(log));
     }
@@ -312,6 +324,7 @@ pub fn EvalView(on_open_raw_file: Callback<String>) -> impl IntoView {
     let log_data = RwSignal::new(None::<EvalChallengeLog>);
     let log_pre_ref = NodeRef::<Pre>::new();
     let filter = RwSignal::new(ChallengeFilter::All);
+    let inspector_mode = RwSignal::new(InspectorMode::Split);
     let search_query = RwSignal::new(String::new());
 
     let ctx = PollCtx {
@@ -376,6 +389,12 @@ pub fn EvalView(on_open_raw_file: Callback<String>) -> impl IntoView {
     });
     let summary_memo =
         Memo::new(move |_| detail_data.with(|d| d.as_ref().map(|x| x.summary.clone())));
+    let log_tail_memo = Memo::new(move |_| {
+        log_data.with(|l| l.as_ref().map(|x| x.log_tail.clone()).unwrap_or_default())
+    });
+    let graph_memo = Memo::new(move |_| log_data.with(|l| l.as_ref().and_then(|x| x.graph.clone())));
+    let live_phase_memo =
+        Memo::new(move |_| log_data.with(|l| l.as_ref().and_then(|x| x.live_phase.clone())));
     let filtered_slugs = Memo::new(move |_| {
         let active_filter = filter.get();
         let q = search_query.get().trim().to_ascii_lowercase();
@@ -887,15 +906,43 @@ pub fn EvalView(on_open_raw_file: Callback<String>) -> impl IntoView {
                                 LogStatus::Ready => view! {
                                     <div class="eval-log-panel">
                                         <div class="eval-log-header">
-                                            <span class="eval-mono">
-                                                {move || {
-                                                    log_data.with(|l| {
-                                                        l.as_ref()
-                                                            .map(|x| format!("{} — tail", x.task_id))
-                                                            .unwrap_or_default()
+                                            <div class="eval-log-header-left">
+                                                <span class="eval-mono">
+                                                    {move || {
+                                                        log_data.with(|l| {
+                                                            l.as_ref()
+                                                                .map(|x| format!("{} — inspector", x.task_id))
+                                                                .unwrap_or_default()
+                                                        })
+                                                    }}
+                                                </span>
+                                                <div class="eval-inspector-tabs">
+                                                    {[
+                                                        (InspectorMode::Split, "Split"),
+                                                        (InspectorMode::Graph, "Graph"),
+                                                        (InspectorMode::Log, "Log"),
+                                                    ]
+                                                    .into_iter()
+                                                    .map(|(mode, label)| {
+                                                        view! {
+                                                            <button
+                                                                type="button"
+                                                                class=move || {
+                                                                    if inspector_mode.get() == mode {
+                                                                        "eval-inspector-btn active"
+                                                                    } else {
+                                                                        "eval-inspector-btn"
+                                                                    }
+                                                                }
+                                                                on:click=move |_| inspector_mode.set(mode)
+                                                            >
+                                                                {label}
+                                                            </button>
+                                                        }
                                                     })
-                                                }}
-                                            </span>
+                                                    .collect_view()}
+                                                </div>
+                                            </div>
                                             <div class="eval-sidebar-actions">
                                                 <button
                                                     type="button"
@@ -923,15 +970,32 @@ pub fn EvalView(on_open_raw_file: Callback<String>) -> impl IntoView {
                                                 </button>
                                             </div>
                                         </div>
-                                        <pre class="eval-log-body" node_ref=log_pre_ref>
-                                            {move || {
-                                                log_data.with(|l| {
-                                                    l.as_ref()
-                                                        .map(|x| x.log_tail.clone())
-                                                        .unwrap_or_default()
-                                                })
-                                            }}
-                                        </pre>
+                                        <div class=move || match inspector_mode.get() {
+                                            InspectorMode::Split => "eval-inspector-body mode-split",
+                                            InspectorMode::Graph => "eval-inspector-body mode-graph",
+                                            InspectorMode::Log => "eval-inspector-body mode-log",
+                                        }>
+                                            <div class=move || {
+                                                if inspector_mode.get() == InspectorMode::Log {
+                                                    "eval-graph-pane eval-pane-hidden"
+                                                } else {
+                                                    "eval-graph-pane"
+                                                }
+                                            }>
+                                                <MikadoGraphSvg graph=graph_memo live_phase=live_phase_memo />
+                                            </div>
+                                            <div class=move || {
+                                                if inspector_mode.get() == InspectorMode::Graph {
+                                                    "eval-log-pane eval-pane-hidden"
+                                                } else {
+                                                    "eval-log-pane"
+                                                }
+                                            }>
+                                                <pre class="eval-log-body" node_ref=log_pre_ref>
+                                                    {move || log_tail_memo.get()}
+                                                </pre>
+                                            </div>
+                                        </div>
                                     </div>
                                 }
                                 .into_any(),

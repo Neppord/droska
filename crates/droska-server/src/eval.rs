@@ -602,7 +602,8 @@ pub fn load_eval_run_detail(
     })
 }
 
-/// Read up to the trailing 24 KiB of `<repo>/benchmarks/<benchmark>/runs/<run_name>/logs/<slug>.droska.log`.
+/// Read up to the trailing 24 KiB of `<repo>/benchmarks/<benchmark>/runs/<run_name>/logs/<slug>.droska.log`
+/// alongside the live structured Mikado/SIM activity graph from `repos/<slug>/`.
 pub fn load_eval_challenge_log(
     initial_dir: &Path,
     benchmark: &str,
@@ -613,12 +614,11 @@ pub fn load_eval_challenge_log(
     validate_segment(run_name, "run_name")?;
     validate_segment(slug, "slug")?;
 
-    let log_file = benchmarks_root(initial_dir)
+    let run_dir = benchmarks_root(initial_dir)
         .join(benchmark)
         .join("runs")
-        .join(run_name)
-        .join("logs")
-        .join(format!("{slug}.droska.log"));
+        .join(run_name);
+    let log_file = run_dir.join("logs").join(format!("{slug}.droska.log"));
     if !log_file.is_file() {
         return Err((
             StatusCode::NOT_FOUND,
@@ -631,10 +631,40 @@ pub fn load_eval_challenge_log(
             format!("failed reading eval log: {err}"),
         )
     })?;
+
+    let repo_dir = run_dir.join("repos").join(slug);
+    let graph = if repo_dir.is_dir() {
+        let built = crate::graph::build_activity_graph(
+            &repo_dir,
+            crate::graph::ActivityGraphFilter::All,
+            None,
+            None,
+        );
+        if !built.goals.is_empty()
+            || !built.orphan_sims.is_empty()
+            || !built.orphan_transcripts.is_empty()
+        {
+            Some(built)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let task_id = slug_to_task_id(slug);
+    let results = load_results(&run_dir);
+    let active = load_active(&run_dir, &results);
+    let live_phase = active
+        .contains_key(&task_id)
+        .then(|| parse_live_phase(&log_file));
+
     Ok(EvalChallengeLog {
-        task_id: slug_to_task_id(slug),
+        task_id,
         log_path: log_file.to_string_lossy().into_owned(),
         log_tail,
+        graph,
+        live_phase,
     })
 }
 
@@ -811,6 +841,188 @@ mod tests {
             load_eval_challenge_log(&repo, "humaneval", "old", "../x").unwrap_err().0,
             StatusCode::BAD_REQUEST
         );
+
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn eval_challenge_log_includes_nested_mikado_activity_graph_and_live_phase() {
+        use std::process::Command;
+        use droska_protocol::{
+            ActivityNodeItem, MikadoAction, MikadoAddPrerequisitesArgs, MikadoCreateGoalArgs,
+            MikadoOutput, MikadoPrerequisiteSpec, MikadoStartExperimentArgs, Role, SimAction,
+            SimMarkExecutedArgs, SimMarkRevertedArgs, SimRequestRevertArgs, SimStatus,
+        };
+        use droska_tools::mikado;
+
+        let repo = temp_dir("graph-log");
+        let run_dir = repo.join("benchmarks").join("humaneval").join("runs").join("live");
+        let task_repo = run_dir.join("repos").join("HumanEval_0");
+        fs::create_dir_all(run_dir.join("logs")).unwrap();
+        fs::create_dir_all(run_dir.join("active")).unwrap();
+        fs::create_dir_all(&task_repo).unwrap();
+        fs::write(task_repo.join("solution.py"), "pass\n").unwrap();
+        for git_args in [
+            vec!["init", "-q"],
+            vec!["config", "user.name", "Eval Test"],
+            vec!["config", "user.email", "eval@droska.local"],
+            vec!["add", "solution.py"],
+            vec!["commit", "-q", "-m", "init"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(&task_repo)
+                    .args(git_args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+
+        let root_str = task_repo.to_string_lossy().into_owned();
+        let goal = match mikado::dispatch(
+            Role::Human,
+            &MikadoAction::CreateGoal(MikadoCreateGoalArgs {
+                root: root_str.clone(),
+                description: "Implement has_close_elements.".to_owned(),
+            }),
+        )
+        .unwrap()
+        {
+            MikadoOutput::CreateGoal(g) => g,
+            other => panic!("expected CreateGoal, got {other:?}"),
+        };
+        let exp1 = match mikado::dispatch(
+            Role::Requester,
+            &MikadoAction::StartExperiment(MikadoStartExperimentArgs {
+                root: root_str.clone(),
+                goal_id: goal.goal_id.clone(),
+                node_id: goal.goal_id.clone(),
+                subject: "Naive edit".to_owned(),
+                rationale: "Try direct edit".to_owned(),
+                predicted_outcome: "Passes".to_owned(),
+                tool_call: Some(droska_protocol::SimToolCall {
+                    tool: "edit_file".to_owned(),
+                    args: serde_json::json!({}),
+                }),
+                model: None,
+            }),
+        )
+        .unwrap()
+        {
+            MikadoOutput::StartExperiment(e) => e,
+            other => panic!("expected StartExperiment, got {other:?}"),
+        };
+        let sim1 = exp1.ticket.id;
+        sim::dispatch(
+            Role::ToolExecutor,
+            &SimAction::MarkExecuted(SimMarkExecutedArgs {
+                root: root_str.clone(),
+                id: sim1.clone(),
+                execution_summary: "ran edit".to_owned(),
+            }),
+        )
+        .unwrap();
+        sim::dispatch(
+            Role::Verifier,
+            &SimAction::RequestRevert(SimRequestRevertArgs {
+                root: root_str.clone(),
+                id: sim1.clone(),
+                observed_outcome: "failed".to_owned(),
+                failure_hypothesis: "missing helper".to_owned(),
+            }),
+        )
+        .unwrap();
+        mikado::sync_active_experiment(&task_repo).unwrap().unwrap();
+        let after_prereq = match mikado::dispatch(
+            Role::Requester,
+            &MikadoAction::AddPrerequisites(MikadoAddPrerequisitesArgs {
+                root: root_str.clone(),
+                goal_id: goal.goal_id.clone(),
+                parent_node_id: goal.goal_id.clone(),
+                prerequisites: vec![MikadoPrerequisiteSpec {
+                    description: "Add helper function".to_owned(),
+                }],
+            }),
+        )
+        .unwrap()
+        {
+            MikadoOutput::AddPrerequisites(g) => g,
+            other => panic!("expected AddPrerequisites, got {other:?}"),
+        };
+        sim::dispatch(
+            Role::ToolExecutor,
+            &SimAction::MarkReverted(SimMarkRevertedArgs {
+                root: root_str.clone(),
+                id: sim1.clone(),
+                revert_summary: "Reverted naive edit.".to_owned(),
+            }),
+        )
+        .unwrap();
+        let child_id = after_prereq
+            .nodes
+            .iter()
+            .find(|n| n.id == goal.goal_id)
+            .unwrap()
+            .children[0]
+            .clone();
+        let exp2 = match mikado::dispatch(
+            Role::Requester,
+            &MikadoAction::StartExperiment(MikadoStartExperimentArgs {
+                root: root_str.clone(),
+                goal_id: goal.goal_id.clone(),
+                node_id: child_id.clone(),
+                subject: "Create helper".to_owned(),
+                rationale: "Need helper".to_owned(),
+                predicted_outcome: "Helper works".to_owned(),
+                tool_call: Some(droska_protocol::SimToolCall {
+                    tool: "edit_file".to_owned(),
+                    args: serde_json::json!({}),
+                }),
+                model: None,
+            }),
+        )
+        .unwrap()
+        {
+            MikadoOutput::StartExperiment(e) => e,
+            other => panic!("expected StartExperiment, got {other:?}"),
+        };
+        assert_eq!(exp2.ticket.status, SimStatus::Open);
+
+        fs::write(
+            run_dir.join("logs").join("HumanEval_0.droska.log"),
+            "[requester] creating SIM ticket\n",
+        )
+        .unwrap();
+        fs::write(
+            run_dir.join("active").join("HumanEval_0.json"),
+            serde_json::json!({
+                "task_id": "HumanEval/0",
+                "entry_point": "has_close_elements",
+                "started_at_unix": now_unix_sec() - 5.0,
+                "pid": std::process::id()
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let resp = load_eval_challenge_log(&repo, "humaneval", "live", "HumanEval_0").unwrap();
+        assert_eq!(resp.live_phase.as_deref(), Some("Requester"));
+        let g = resp.graph.expect("graph should be populated");
+        assert_eq!(g.goals.len(), 1);
+        let ActivityNodeItem::Sim(sim_edge) = &g.goals[0].items[0] else {
+            panic!("expected first item to be Sim edge");
+        };
+        assert_eq!(sim_edge.id, sim1);
+        assert_eq!(sim_edge.tool.as_deref(), Some("edit_file"));
+        assert_eq!(sim_edge.discovered_nodes.len(), 1);
+        assert_eq!(sim_edge.discovered_nodes[0].id, child_id);
+        let ActivityNodeItem::Sim(child_sim) = &sim_edge.discovered_nodes[0].items[0] else {
+            panic!("expected child SIM edge");
+        };
+        assert_eq!(child_sim.id, exp2.ticket.id);
+        assert_eq!(child_sim.status, SimStatus::Open);
 
         let _ = fs::remove_dir_all(&repo);
     }

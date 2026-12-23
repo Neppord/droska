@@ -1223,12 +1223,80 @@ pub struct EvalRunsList {
     pub runs: Vec<EvalRunSummary>,
 }
 
-/// Tail of one challenge's `droska.log` file.
+/// Outcome icon category for one recorded agent/tool transcript step in a graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityStepStatus {
+    Succeeded,
+    Reverted,
+    Failed,
+}
+
+/// One chronological transcript step attached to a SIM edge, Mikado node, or orphan list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivityTranscriptStep {
+    pub id: String,
+    pub status: ActivityStepStatus,
+    pub label: String,
+    pub role: Role,
+    pub phase: String,
+    pub message_count: usize,
+}
+
+/// One SIM ticket edge nested under its Mikado node (with discovered prerequisites attached).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivitySimEdge {
+    pub id: String,
+    pub status: SimStatus,
+    pub subject: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    pub transcripts: Vec<ActivityTranscriptStep>,
+    pub discovered_nodes: Vec<ActivityMikadoNode>,
+}
+
+/// One chronologically ordered child entry inside a [`ActivityMikadoNode`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ActivityNodeItem {
+    Sim(ActivitySimEdge),
+    Transcript(ActivityTranscriptStep),
+    ChildNode(ActivityMikadoNode),
+}
+
+/// One Mikado goal or prerequisite node in a shared CLI/UI activity graph.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivityMikadoNode {
+    pub id: String,
+    pub is_goal: bool,
+    pub status: MikadoNodeStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_state_label: Option<String>,
+    pub completed: bool,
+    pub description: String,
+    pub items: Vec<ActivityNodeItem>,
+}
+
+/// Shared structured Mikado + SIM + transcript activity graph rendered by CLI and Web UI.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MikadoActivityGraph {
+    pub goals: Vec<ActivityMikadoNode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub orphan_sims: Vec<ActivitySimEdge>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub orphan_transcripts: Vec<ActivityTranscriptStep>,
+}
+
+/// Tail of one challenge's `droska.log` file, optionally paired with its live Mikado graph.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EvalChallengeLog {
     pub task_id: String,
     pub log_path: String,
     pub log_tail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graph: Option<MikadoActivityGraph>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_phase: Option<String>,
 }
 
 #[cfg(test)]
