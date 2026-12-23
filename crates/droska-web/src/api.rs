@@ -1,7 +1,8 @@
 use droska_protocol::{
-    AppContext, MikadoAction, MikadoExecutionStatus, MikadoOutput, MikadoRequest, MikadoResponse,
-    MikadoResult, Role, SimAction, SimExecutionStatus, SimOutput, SimRequest, SimResponse,
-    SimResult, ToolCall, ToolCatalog, ToolOutput, ToolRequest, ToolResponse, ToolResult,
+    AppContext, EvalChallengeLog, EvalRunDetail, EvalRunsList, MikadoAction,
+    MikadoExecutionStatus, MikadoOutput, MikadoRequest, MikadoResponse, MikadoResult, Role,
+    SimAction, SimExecutionStatus, SimOutput, SimRequest, SimResponse, SimResult, ToolCall,
+    ToolCatalog, ToolOutput, ToolRequest, ToolResponse, ToolResult,
 };
 use gloo_net::http::Request;
 
@@ -159,4 +160,58 @@ pub async fn fetch_mikado_execution(goal_id: &str) -> Result<MikadoExecutionStat
     resp.json::<MikadoExecutionStatus>()
         .await
         .map_err(|err| format!("invalid Mikado execution status payload: {err}"))
+}
+
+pub async fn fetch_eval_runs() -> Result<EvalRunsList, String> {
+    let resp = Request::get("/api/eval/runs")
+        .send()
+        .await
+        .map_err(|err| format!("failed to fetch eval runs: {err}"))?;
+    if !resp.ok() {
+        return Err(format!("HTTP {} {}", resp.status(), resp.status_text()));
+    }
+    resp.json::<EvalRunsList>()
+        .await
+        .map_err(|err| format!("invalid eval runs payload: {err}"))
+}
+
+pub async fn fetch_eval_run_detail(benchmark: &str, run_name: &str) -> Result<EvalRunDetail, String> {
+    let url = format!(
+        "/api/eval/runs/{}/{}",
+        encode_path_segment(benchmark),
+        encode_path_segment(run_name)
+    );
+    let resp = Request::get(&url)
+        .send()
+        .await
+        .map_err(|err| format!("failed to fetch eval run detail: {err}"))?;
+    if !resp.ok() {
+        return Err(format!("HTTP {} {}", resp.status(), resp.status_text()));
+    }
+    resp.json::<EvalRunDetail>()
+        .await
+        .map_err(|err| format!("invalid eval run detail payload: {err}"))
+}
+
+pub async fn fetch_eval_challenge_log(
+    benchmark: &str,
+    run_name: &str,
+    slug: &str,
+) -> Result<EvalChallengeLog, String> {
+    let url = format!(
+        "/api/eval/runs/{}/{}/logs/{}",
+        encode_path_segment(benchmark),
+        encode_path_segment(run_name),
+        encode_path_segment(slug)
+    );
+    let resp = Request::get(&url)
+        .send()
+        .await
+        .map_err(|err| format!("failed to fetch eval challenge log: {err}"))?;
+    if !resp.ok() {
+        return Err(format!("HTTP {} {}", resp.status(), resp.status_text()));
+    }
+    resp.json::<EvalChallengeLog>()
+        .await
+        .map_err(|err| format!("invalid eval log payload: {err}"))
 }

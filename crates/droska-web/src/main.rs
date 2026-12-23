@@ -1,5 +1,6 @@
 mod api;
 mod app;
+mod eval_view;
 mod format;
 mod mikado_view;
 mod sim_view;

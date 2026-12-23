@@ -6,6 +6,7 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 
 use crate::api;
+use crate::eval_view::EvalView;
 use crate::format::{LINE_PAGE_SIZE, breadcrumbs, format_bytes};
 use crate::mikado_view::MikadoView;
 use crate::sim_view::SimView;
@@ -17,6 +18,7 @@ enum ActiveTab {
     Tools,
     Mikado,
     Sim,
+    Eval,
 }
 
 #[derive(Clone)]
@@ -238,6 +240,20 @@ pub fn App() -> impl IntoView {
                     >
                         "SIM"
                     </button>
+                    <button
+                        type="button"
+                        role="tab"
+                        class=move || {
+                            if active_tab.get() == ActiveTab::Eval {
+                                "mode-tab active"
+                            } else {
+                                "mode-tab"
+                            }
+                        }
+                        on:click=move |_| active_tab.set(ActiveTab::Eval)
+                    >
+                        "Eval"
+                    </button>
                 </div>
 
                 <Show when=move || active_tab.get() == ActiveTab::Files>
@@ -317,6 +333,10 @@ pub fn App() -> impl IntoView {
                         browsed_dir=current_dir
                         on_open_raw_file=on_open_raw_file
                     />
+                }
+                .into_any(),
+                ActiveTab::Eval => view! {
+                    <EvalView on_open_raw_file=on_open_raw_file />
                 }
                 .into_any(),
                 ActiveTab::Files => view! {
@@ -877,5 +897,6 @@ mod tests {
         assert!(text.contains("Tools"), "missing Tools tab: {text}");
         assert!(text.contains("Mikado"), "missing Mikado tab: {text}");
         assert!(text.contains("SIM"), "missing SIM tab: {text}");
+        assert!(text.contains("Eval"), "missing Eval tab: {text}");
     }
 }
