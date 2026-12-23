@@ -848,7 +848,7 @@ fn parse_tool_call_body(raw_inner: &str) -> Result<ToolCall, InferError> {
     let after_nl = after_header
         .strip_prefix("\r\n")
         .or_else(|| after_header.strip_prefix('\n'))
-        .ok_or_else(|| InferError::Tokenizer(format!("malformed tool call body: {raw_inner:?}")))?;
+        .unwrap_or(after_header);
     let body = after_nl
         .strip_suffix("</function>\r\n")
         .or_else(|| after_nl.strip_suffix("</function>\n"))
@@ -865,27 +865,23 @@ fn parse_tool_call_body(raw_inner: &str) -> Result<ToolCall, InferError> {
             InferError::Tokenizer(format!("malformed parameter tag in tool call: {body:?}"))
         })?;
         let key = after_tag[..key_end].to_string();
-        let val_start = after_tag[key_end + 1..]
+        let after_key = &after_tag[key_end + 1..];
+        let val_start = after_key
             .strip_prefix("\r\n")
-            .or_else(|| after_tag[key_end + 1..].strip_prefix('\n'))
-            .ok_or_else(|| InferError::Tokenizer(format!("malformed parameter value: {body:?}")))?;
-        let crlf_pos = val_start.find("\r\n</parameter>");
-        let lf_pos = val_start.find("\n</parameter>");
-        let (close_pat, val_end) = match (crlf_pos, lf_pos) {
-            (Some(c), Some(l)) if c < l => ("\r\n</parameter>", c),
-            (_, Some(l)) => ("\n</parameter>", l),
-            (Some(c), None) => ("\r\n</parameter>", c),
-            (None, None) => {
-                return Err(InferError::Tokenizer(format!(
-                    "unclosed <parameter={key}> in tool call"
-                )));
-            }
-        };
-        let raw_val = &val_start[..val_end];
+            .or_else(|| after_key.strip_prefix('\n'))
+            .unwrap_or(after_key);
+        let close_idx = val_start.find("</parameter>").ok_or_else(|| {
+            InferError::Tokenizer(format!("unclosed <parameter={key}> in tool call"))
+        })?;
+        let raw_slice = &val_start[..close_idx];
+        let raw_val = raw_slice
+            .strip_suffix("\r\n")
+            .or_else(|| raw_slice.strip_suffix('\n'))
+            .unwrap_or(raw_slice);
         let parsed = serde_json::from_str::<serde_json::Value>(raw_val)
             .unwrap_or_else(|_| serde_json::Value::String(raw_val.to_string()));
         args.insert(key, parsed);
-        cursor = &val_start[val_end + close_pat.len()..];
+        cursor = &val_start[close_idx + "</parameter>".len()..];
     }
 
     Ok(ToolCall {
@@ -1315,5 +1311,22 @@ mod tests {
             .map(|i| encoder[&bytes[cuts[i]..cuts[i + 1]]])
             .collect();
         assert_eq!(fast, naive);
+    }
+
+    #[test]
+    fn parse_tool_call_body_accepts_optional_parameter_newlines() {
+        let standard = "<function=read_file>\n<parameter=path>\n/foo\n</parameter>\n</function>\n";
+        let inline_start = "<function=read_file>\n<parameter=path>/foo\n</parameter>\n</function>\n";
+        let fully_inline = "<function=read_file><parameter=path>/foo</parameter></function>";
+        for raw in [standard, inline_start, fully_inline] {
+            let tc = parse_tool_call_body(raw).unwrap();
+            assert_eq!(tc.name, "read_file");
+            assert_eq!(tc.arguments, serde_json::json!({ "path": "/foo" }));
+        }
+
+        let multiline = "<function=edit_file>\n<parameter=new_text>line1\nline2\n</parameter>\n</function>\n";
+        let tc = parse_tool_call_body(multiline).unwrap();
+        assert_eq!(tc.name, "edit_file");
+        assert_eq!(tc.arguments, serde_json::json!({ "new_text": "line1\nline2" }));
     }
 }
