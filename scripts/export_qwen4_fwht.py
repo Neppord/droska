@@ -193,6 +193,34 @@ def dequant_fwht_w4_g64(packed: torch.Tensor) -> torch.Tensor:
     return (torch.cat((lo, hi), dim=-1) * sc).reshape(*orig_shape[:-1], n_g * W4_GROUP)
 
 
+def resolve_kept_ids(
+    ckpt_path: Path,
+    lm_head_vocab: int,
+    full_vocab: int,
+    fallback_kept_ids: torch.Tensor,
+) -> torch.Tensor | None:
+    """Resolve `lm_head.kept_ids` dynamically for arbitrary trimmed vocab sizes (16K/32K/48K/full)."""
+    if lm_head_vocab == full_vocab:
+        return None
+    ck = torch.load(ckpt_path, map_location="cpu", weights_only=False, mmap=True)
+    kept = ck.get("kept_ids")
+    if kept is None:
+        tok_spec = ck.get("tokenizer_spec")
+        if isinstance(tok_spec, dict):
+            kept = tok_spec.get("kept_ids")
+    if kept is None:
+        kept = fallback_kept_ids
+    kept = kept.to(dtype=torch.int64).contiguous()
+    assert kept.ndim == 1 and int(kept.shape[0]) == lm_head_vocab, (
+        f"{ckpt_path}: kept_ids length {int(kept.shape[0])} (ndim={kept.ndim}) "
+        f"does not match lm_head_vocab {lm_head_vocab}"
+    )
+    assert int(kept.min().item()) >= 0 and int(kept.max().item()) < full_vocab, (
+        f"{ckpt_path}: kept_ids out of range for full_vocab={full_vocab}"
+    )
+    return kept
+
+
 def run_self_test() -> None:
     torch.manual_seed(0)
     c_i8 = torch.randint(-127, 128, (128, 4), dtype=torch.int8)
@@ -228,6 +256,38 @@ def run_self_test() -> None:
     d3 = dequant_fwht_reg_d4_g32(p3, cb_fp32)
     wn3, sc3 = _normalize_q4k(_fwht_last_dim(w3), sub_group=32, sub_bits=6)
     assert wn3.shape == d3.shape and sc3.shape[-2] == 8
+
+    # Verify resolve_kept_ids handles legacy fallback, 32K, 48K, full vocab, and length mismatch
+    import tempfile
+
+    fallback_16k = torch.arange(16384, dtype=torch.int64)
+    with tempfile.TemporaryDirectory() as tmp:
+        td = Path(tmp)
+        p_legacy = td / "legacy.pt"
+        torch.save({}, p_legacy)
+        r_legacy = resolve_kept_ids(p_legacy, 16384, 248320, fallback_16k)
+        assert r_legacy is not None and torch.equal(r_legacy, fallback_16k)
+
+        ids_32k = torch.arange(0, 32768 * 2, 2, dtype=torch.int64)
+        p_32k = td / "ckpt_32k.pt"
+        torch.save({"kept_ids": ids_32k}, p_32k)
+        r_32k = resolve_kept_ids(p_32k, 32768, 248320, fallback_16k)
+        assert r_32k is not None and torch.equal(r_32k, ids_32k)
+
+        ids_48k = torch.arange(0, 49152 * 2, 2, dtype=torch.int64)
+        p_48k = td / "ckpt_48k.pt"
+        torch.save({"tokenizer_spec": {"kept_ids": ids_48k}}, p_48k)
+        r_48k = resolve_kept_ids(p_48k, 49152, 248320, fallback_16k)
+        assert r_48k is not None and torch.equal(r_48k, ids_48k)
+
+        assert resolve_kept_ids(p_legacy, 248320, 248320, fallback_16k) is None
+
+        try:
+            resolve_kept_ids(p_legacy, 32768, 248320, fallback_16k)
+            raise AssertionError("expected length mismatch AssertionError")
+        except AssertionError:
+            pass
+
     print(f"[self-test] PASS reg_d4_max_diff={diff_reg:.2e} w4_max_diff={diff_w4:.2e}")
 
 
@@ -275,6 +335,10 @@ def export_model(args: argparse.Namespace) -> None:
     cb_fp32 = c_i8.float() * cb_scale
     cb_n2 = cb_fp32.pow(2).sum(dim=-1)
 
+    base_cfg_raw = json.loads((base_snap / "config.json").read_text(encoding="utf-8"))
+    text_cfg = base_cfg_raw.get("text_config", base_cfg_raw)
+    full_vocab = int(text_cfg["vocab_size"])
+
     gen = load_reap64_cpu_lowmem(Path(args.ckpt))
     model = gen.model
     meta = gen.meta
@@ -301,8 +365,11 @@ def export_model(args: argparse.Namespace) -> None:
     if args.preset != "bf16":
         record("quant.fwht_reg_d4_k256.c_i8", c_i8, "other")
 
+    lm_head_vocab = int(gen.lm_head_dev1.shape[0])
+    kept_ids = resolve_kept_ids(Path(args.ckpt), lm_head_vocab, full_vocab, gen.kept_ids_cpu)
     record("lm_head.weight", gen.lm_head_dev1.to(dtype=torch.bfloat16), "lm_head")
-    record("lm_head.kept_ids", gen.kept_ids_cpu.to(dtype=torch.int64), "lm_head")
+    if kept_ids is not None:
+        record("lm_head.kept_ids", kept_ids, "lm_head")
 
     layer_num_experts: Dict[int, int] = {}
     dense_suffix_set = set(DENSE_QUANT_SUFFIXES)
@@ -360,8 +427,6 @@ def export_model(args: argparse.Namespace) -> None:
     layer_E = [layer_num_experts[i] for i in range(num_layers)]
 
     # Verify PLE i64 metadata arrays exist for every non-dropped PLE layer
-    base_cfg_raw = json.loads((base_snap / "config.json").read_text(encoding="utf-8"))
-    text_cfg = base_cfg_raw.get("text_config", base_cfg_raw)
     for ple_lid in text_cfg.get("ple_layer_ids", []):
         l_idx = int(ple_lid) - 1
         for suf in PLE_I64_SUFFIXES:
@@ -370,7 +435,7 @@ def export_model(args: argparse.Namespace) -> None:
 
     text_cfg["dropped_attn_layers"] = sorted(dropped_set)
     text_cfg["layer_num_experts"] = layer_E
-    text_cfg["lm_head_vocab_size"] = int(gen.lm_head_dev1.shape[0])
+    text_cfg["lm_head_vocab_size"] = lm_head_vocab
     text_cfg["ple_base_snapshot"] = str(base_snap)
     if args.preset != "bf16":
         text_cfg["quantization"] = {

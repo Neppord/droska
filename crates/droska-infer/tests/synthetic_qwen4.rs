@@ -11,7 +11,7 @@ use droska_infer::quant::{
     FWHT_REG_D4_BLOCK_BYTES, FWHT_REG_D4_SUPER_BLOCK, FWHT_W4_BLOCK_BYTES, FWHT_W4_GROUP,
     FwhtRegD4Codebook, fwht_f32, fwht_reg_d4_row_bytes, fwht_w4_row_bytes,
 };
-use droska_infer::tokenizer::Qwen4Tokenizer;
+use droska_infer::tokenizer::{ChatMessage, Qwen4Tokenizer, ReasoningEffort};
 use droska_infer::{DEFAULT_MODEL_REPO, resolve_hf_snapshot};
 
 fn b64_encode(bytes: &[u8]) -> String {
@@ -1531,4 +1531,191 @@ fn compressed_fwht_dropped_attn_variable_experts_asymmetric_vocab_matches_dequan
     let _ = fs::remove_dir_all(&q_dir);
     let _ = fs::remove_dir_all(&ref_dir);
     let _ = fs::remove_dir_all(&ple_dir);
+}
+
+fn log_softmax_f64(logits: &[f32]) -> Vec<f64> {
+    let max_v = logits
+        .iter()
+        .map(|&v| v as f64)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let sum_exp: f64 = logits.iter().map(|&v| ((v as f64) - max_v).exp()).sum();
+    let lse = max_v + sum_exp.ln();
+    logits.iter().map(|&v| (v as f64) - lse).collect()
+}
+
+fn top_k_indices(logits: &[f32], k: usize) -> Vec<usize> {
+    let mut idx: Vec<usize> = (0..logits.len()).collect();
+    idx.sort_unstable_by(|&a, &b| logits[b].total_cmp(&logits[a]).then_with(|| a.cmp(&b)));
+    idx.truncate(k);
+    idx
+}
+
+#[derive(serde::Deserialize)]
+struct OptcParityRef {
+    model_dir: String,
+    system_prompt: String,
+    user_prompt: String,
+    tools: Vec<serde_json::Value>,
+    prompt_ids: Vec<u32>,
+    greedy_ids: Vec<u32>,
+    num_steps: usize,
+    lm_vocab: usize,
+}
+
+#[test]
+#[ignore]
+fn real_optc_forward_matches_pytorch_reference() {
+    let parity_dir = std::env::var("DROSKA_OPTC_PARITY_DIR").unwrap_or_else(|_| {
+        "/home/neppord/.gemini/antigravity-cli/brain/38eb859d-3091-44f6-85bb-d9e6c9f8914d/scratch"
+            .to_owned()
+    });
+    let parity_path = Path::new(&parity_dir);
+    let ref_json = fs::read_to_string(parity_path.join("optc_parity_ref.json")).unwrap();
+    let parity: OptcParityRef = serde_json::from_str(&ref_json).unwrap();
+    let raw_bytes = fs::read(parity_path.join("optc_parity_logits.bin")).unwrap();
+    let expected_floats = parity.num_steps * parity.lm_vocab;
+    assert_eq!(
+        raw_bytes.len(),
+        expected_floats * 4,
+        "logits binary size mismatch"
+    );
+    let ref_logits: Vec<f32> = raw_bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(f32::from_le_bytes)
+        .collect();
+
+    let model_dir = Path::new(&parity.model_dir);
+    let tok = Qwen4Tokenizer::load(model_dir).unwrap();
+    let model = Qwen4Model::load(model_dir).unwrap();
+    assert_eq!(model.config.lm_head_vocab_size, parity.lm_vocab);
+
+    let msgs = [
+        ChatMessage::system(parity.system_prompt.clone()),
+        ChatMessage::user(parity.user_prompt.clone()),
+    ];
+    let rust_prompt_ids = tok
+        .encode_chat(&msgs, &parity.tools, true, ReasoningEffort::High, true)
+        .unwrap();
+    assert_eq!(
+        rust_prompt_ids.len(),
+        parity.prompt_ids.len(),
+        "prompt token length mismatch"
+    );
+    if rust_prompt_ids != parity.prompt_ids {
+        for (i, (r, p)) in rust_prompt_ids
+            .iter()
+            .zip(parity.prompt_ids.iter())
+            .enumerate()
+        {
+            if r != p {
+                panic!(
+                    "prompt_ids diverged at idx {i}: rust={r} ({:?}) vs pt={p} ({:?})",
+                    tok.decode(&[*r]),
+                    tok.decode(&[*p])
+                );
+            }
+        }
+    }
+    eprintln!(
+        "[optc-parity] tokenizer EXACT match ({} tokens)",
+        rust_prompt_ids.len()
+    );
+
+    let mut cache_seq = model.new_cache();
+    let mut h_seq = vec![0.0_f32; model.config.hidden_size];
+    for &id in &rust_prompt_ids {
+        model.forward_hidden_into(&mut cache_seq, id, &mut h_seq);
+    }
+    let logits_seq = model.logits(&h_seq);
+
+    let mut cache_bat = model.new_cache();
+    let mut h_bat = vec![0.0_f32; model.config.hidden_size];
+    model.prefill_tokens_into(&mut cache_bat, &rust_prompt_ids, &mut h_bat);
+    let logits_bat = model.logits(&h_bat);
+    let bat_seq_diff = logits_seq
+        .iter()
+        .zip(logits_bat.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    eprintln!("[optc-parity] batched vs sequential max_abs_diff={bat_seq_diff:.3e}");
+    assert!(
+        bat_seq_diff < 1e-4,
+        "batched vs sequential diff {bat_seq_diff} >= 1e-4"
+    );
+
+    // Run 8 free greedy steps from a separate cache state (using batched prefill)
+    let free_steps = parity.greedy_ids.len();
+    let mut free_cache = model.new_cache();
+    let mut h_free = vec![0.0_f32; model.config.hidden_size];
+    model.prefill_tokens_into(&mut free_cache, &rust_prompt_ids, &mut h_free);
+    let mut free_logits = model.logits(&h_free);
+    let mut free_ids = Vec::with_capacity(free_steps);
+    for step in 0..free_steps {
+        let local_id = top_k_indices(&free_logits, 1)[0] as u32;
+        let global_id = model.map_local_to_global(local_id);
+        free_ids.push(global_id);
+        if step + 1 < free_steps {
+            free_logits = model.forward_logits(&mut free_cache, global_id);
+        }
+    }
+    let greedy_prefix = free_ids
+        .iter()
+        .zip(parity.greedy_ids.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    eprintln!(
+        "[optc-parity] free greedy prefix match={greedy_prefix}/{free_steps} | rust={free_ids:?} | pt={:?}",
+        parity.greedy_ids
+    );
+
+    // Teacher-forced logit parity across step 0 (prefill) + decode steps
+    let mut step_logits = logits_bat;
+    for step in 0..parity.num_steps {
+        let pt_slice = &ref_logits[step * parity.lm_vocab..(step + 1) * parity.lm_vocab];
+        let mut max_diff = 0.0_f32;
+        let mut sum_diff = 0.0_f64;
+        let mut dot = 0.0_f64;
+        let mut na = 0.0_f64;
+        let mut nb = 0.0_f64;
+        for (&r, &p) in step_logits.iter().zip(pt_slice.iter()) {
+            let d = (r - p).abs();
+            if d > max_diff {
+                max_diff = d;
+            }
+            sum_diff += d as f64;
+            let rf = r as f64;
+            let pf = p as f64;
+            dot += rf * pf;
+            na += rf * rf;
+            nb += pf * pf;
+        }
+        let mean_diff = sum_diff / (parity.lm_vocab as f64);
+        let cosine = dot / (na.sqrt() * nb.sqrt()).max(1e-12);
+        let lp_pt = log_softmax_f64(pt_slice);
+        let lp_rust = log_softmax_f64(&step_logits);
+        let kl: f64 = lp_pt
+            .iter()
+            .zip(lp_rust.iter())
+            .map(|(&p, &r)| p.exp() * (p - r))
+            .sum();
+        let top5_pt = top_k_indices(pt_slice, 5);
+        let top5_rust = top_k_indices(&step_logits, 5);
+        let overlap = top5_pt.iter().filter(|id| top5_rust.contains(id)).count();
+        let pt_g = model.map_local_to_global(top5_pt[0] as u32);
+        let rust_g = model.map_local_to_global(top5_rust[0] as u32);
+        eprintln!(
+            "[optc-parity] step {step}: max_diff={max_diff:.5} mean_diff={mean_diff:.5} cos={cosine:.6} KL(pt||rs)={kl:.6} top1_pt=({}:{pt_g}) top1_rs=({}:{rust_g}) top5_overlap={overlap}/5",
+            top5_pt[0], top5_rust[0]
+        );
+        assert!(cosine > 0.999, "step {step} cosine {cosine} <= 0.999");
+        assert!(kl < 0.01, "step {step} KL {kl} >= 0.01");
+
+        if step + 1 < parity.num_steps {
+            let feed_gid = parity.greedy_ids[step];
+            step_logits = model.forward_logits(&mut cache_bat, feed_gid);
+        }
+    }
 }
