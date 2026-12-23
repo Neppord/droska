@@ -394,6 +394,7 @@ fn synthetic_qwen4_generate_and_utf8_streaming() {
         abort_on_loop: false,
         seed: Some(12345),
         compute_logprobs: false,
+        prompt_lookup_draft: 4,
     };
     let mut sc1 = model.new_cache();
     let mut sc2 = model.new_cache();
@@ -1528,6 +1529,124 @@ fn compressed_fwht_dropped_attn_variable_experts_asymmetric_vocab_matches_dequan
         .map(|(a, b)| (a - b).abs())
         .fold(0.0_f32, f32::max);
     assert!(max_next_diff < 1e-4, "post-prefill decode diff={max_next_diff}");
+
+    // Checkpoint restore and forward_logits_batch_into match sequential forward across indexer_budget=8.
+    let mut seq_ref = model_q.new_cache();
+    let vocab_out = model_q.config.lm_head_vocab_size;
+    let mut seq_logits_all = vec![0.0_f32; prompt12.len() * vocab_out];
+    for (t, &tok) in prompt12.iter().enumerate() {
+        model_q.forward_logits_into(
+            &mut seq_ref,
+            tok,
+            &mut seq_logits_all[t * vocab_out..(t + 1) * vocab_out],
+        );
+    }
+    let mut bat_cache = model_q.new_cache();
+    let mut ckpt = droska_infer::model::DecodeCacheCheckpoint::default();
+    let mut bat_logits_prefix = vec![0.0_f32; 6 * vocab_out];
+    model_q.forward_logits_batch_into(&mut bat_cache, &prompt12[..6], &mut bat_logits_prefix);
+    bat_cache.save_checkpoint(&mut ckpt);
+    let mut bat_logits_tail = vec![0.0_f32; 6 * vocab_out];
+    model_q.forward_logits_batch_into(&mut bat_cache, &prompt12[6..], &mut bat_logits_tail);
+    let max_batch_diff = seq_logits_all
+        .iter()
+        .zip(bat_logits_prefix.iter().chain(bat_logits_tail.iter()))
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(max_batch_diff < 1e-4, "batch logits diff={max_batch_diff}");
+
+    // Roll back to token 6 and replay tail differently then restore again.
+    bat_cache.restore_checkpoint(&ckpt);
+    assert_eq!(bat_cache.seq_len(), 6);
+    assert_eq!(bat_cache.fed_tokens(), &prompt12[..6]);
+    let mut bat_logits_replayed = vec![0.0_f32; 6 * vocab_out];
+    model_q.forward_logits_batch_into(&mut bat_cache, &prompt12[6..], &mut bat_logits_replayed);
+    assert_eq!(bat_logits_tail, bat_logits_replayed);
+
+    // Prompt lookup decoding (K=4) must match non-speculative greedy token-for-token and cache state.
+    let mut spec_prompt = vec![1u32, 5, 12, 31, 7, 9, 2, 18];
+    let mut probe_cache = model_q.new_cache();
+    let mut h_probe = vec![0.0_f32; hidden];
+    model_q.prefill_tokens_into(&mut probe_cache, &spec_prompt, &mut h_probe);
+    let mut p_logits = model_q.logits(&h_probe);
+    let mut greedy_tail = Vec::new();
+    for _ in 0..10 {
+        let local = droska_infer::generate::argmax_first(&p_logits);
+        let global = model_q.map_local_to_global(local);
+        greedy_tail.push(global);
+        p_logits = model_q.forward_logits(&mut probe_cache, global);
+    }
+    // Inject the first 6 generated tokens into the prompt so n=4 lookup triggers during generation.
+    spec_prompt.extend_from_slice(&greedy_tail[..6]);
+    let spec_cfg = SamplingConfig {
+        prompt_lookup_draft: 4,
+        ..SamplingConfig::greedy()
+    };
+    let nospec_cfg = SamplingConfig {
+        prompt_lookup_draft: 0,
+        ..SamplingConfig::greedy()
+    };
+    let mut sess_spec = ChatSession::new(&model_q, &tok, Some(1)).unwrap();
+    let mut sess_nospec = ChatSession::new(&model_q, &tok, Some(1)).unwrap();
+    sess_spec.append_tokens(&spec_prompt).unwrap();
+    sess_nospec.append_tokens(&spec_prompt).unwrap();
+    let turn_spec = sess_spec.generate_turn(10, &spec_cfg, |_| {}).unwrap();
+    let turn_nospec = sess_nospec.generate_turn(10, &nospec_cfg, |_| {}).unwrap();
+    assert_eq!(turn_spec.generated_ids, turn_nospec.generated_ids);
+    assert_eq!(turn_spec.stop_token, turn_nospec.stop_token);
+    assert_eq!(sess_spec.total_tokens(), sess_nospec.total_tokens());
+    assert_eq!(sess_spec.cache().fed_tokens(), sess_nospec.cache().fed_tokens());
+    let follow_spec = {
+        sess_spec.append_tokens(&[4, 9]).unwrap();
+        sess_spec.last_logits().unwrap().to_vec()
+    };
+    let follow_nospec = {
+        sess_nospec.append_tokens(&[4, 9]).unwrap();
+        sess_nospec.last_logits().unwrap().to_vec()
+    };
+    let max_follow_diff = follow_spec
+        .iter()
+        .zip(follow_nospec.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        max_follow_diff < 1e-4,
+        "post-speculative follow-up logits diff={max_follow_diff}"
+    );
+
+    // Standalone generate() with K=4 also matches K=0 exactly.
+    let mut gc_spec = model_q.new_cache();
+    let mut gc_nospec = model_q.new_cache();
+    let gs_spec = generate(&model_q, &tok, &mut gc_spec, &spec_prompt, 10, &spec_cfg, |_| {}).unwrap();
+    let gs_nospec = generate(&model_q, &tok, &mut gc_nospec, &spec_prompt, 10, &nospec_cfg, |_| {}).unwrap();
+    assert_eq!(gs_spec.generated_ids, gs_nospec.generated_ids);
+    assert_eq!(gc_spec.fed_tokens(), gc_nospec.fed_tokens());
+
+    // Confirm a literal self-matching repeated sequence exercises draft proposals & acceptances.
+    let rep_prompt = vec![1u32, 7, 15, 22, 3, 4, 8, 12];
+    let mut seed_cache = model_q.new_cache();
+    let mut h_seed = vec![0.0_f32; hidden];
+    model_q.prefill_tokens_into(&mut seed_cache, &rep_prompt, &mut h_seed);
+    let mut r_logits = model_q.logits(&h_seed);
+    let mut forced_tail = Vec::new();
+    for _ in 0..8 {
+        let local = droska_infer::generate::argmax_first(&r_logits);
+        let global = model_q.map_local_to_global(local);
+        if model_q.gen_config.eos_token_ids.contains(&global) {
+            break;
+        }
+        forced_tail.push(global);
+        r_logits = model_q.forward_logits(&mut seed_cache, global);
+    }
+    if forced_tail.len() >= 4 {
+        let mut trigger_prompt = rep_prompt;
+        trigger_prompt.extend_from_slice(&forced_tail);
+        let mut t_spec = model_q.new_cache();
+        let mut t_nospec = model_q.new_cache();
+        let ts = generate(&model_q, &tok, &mut t_spec, &trigger_prompt, 8, &spec_cfg, |_| {}).unwrap();
+        let tn = generate(&model_q, &tok, &mut t_nospec, &trigger_prompt, 8, &nospec_cfg, |_| {}).unwrap();
+        assert_eq!(ts.generated_ids, tn.generated_ids);
+    }
 
     let _ = fs::remove_dir_all(&q_dir);
     let _ = fs::remove_dir_all(&ref_dir);

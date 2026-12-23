@@ -100,6 +100,7 @@ pub struct Qwen4Model {
     final_hc: HyperConnectionWeights,
     lm_head: Bf16Tensor,
     kept_ids: Option<Vec<u32>>,
+    global_to_local: Option<Vec<u32>>,
     rope_inv_freq: Vec<f32>,
 }
 
@@ -215,6 +216,37 @@ struct Scratch {
     moe_exp_out_buf: Vec<f32>,
 }
 
+struct PleCheckpoint {
+    hist: Vec<u32>,
+    hist_len: usize,
+    conv_state: Vec<f32>,
+}
+
+enum AttnCheckpoint {
+    Linear {
+        conv_state: Vec<f32>,
+        recurrent_state: Vec<f32>,
+    },
+    Full {
+        k_len: usize,
+        v_len: usize,
+        compressed_k_len: usize,
+        tail_k: Vec<f32>,
+        tail_len: usize,
+        tail_start_pos: usize,
+    },
+    None,
+}
+
+/// Reusable snapshot of sequence state in [`DecodeCache`] for lossless speculative rollback.
+#[derive(Default)]
+pub struct DecodeCacheCheckpoint {
+    pos: usize,
+    fed_len: usize,
+    ple_states: Vec<Option<PleCheckpoint>>,
+    attn_states: Vec<AttnCheckpoint>,
+}
+
 /// Incremental decode cache and reusable per-step scratch buffers.
 pub struct DecodeCache {
     pos: usize,
@@ -222,6 +254,7 @@ pub struct DecodeCache {
     ple_states: Vec<Option<PleState>>,
     attn_states: Vec<AttnState>,
     scratch: Scratch,
+    spec_scratch: Option<BatchScratch>,
 }
 
 const KV_CACHE_MAGIC: &[u8; 8] = b"DRSKKV01";
@@ -468,6 +501,151 @@ impl DecodeCache {
                     *tail_start_pos = 0;
                 }
                 AttnState::None => {}
+            }
+        }
+    }
+
+    /// Save the current sequence state into `out`, reusing existing vector capacities.
+    pub fn save_checkpoint(&self, out: &mut DecodeCacheCheckpoint) {
+        out.pos = self.pos;
+        out.fed_len = self.fed_tokens.len();
+
+        out.ple_states.resize_with(self.ple_states.len(), || None);
+        for (dst, src) in out.ple_states.iter_mut().zip(self.ple_states.iter()) {
+            match src {
+                None => *dst = None,
+                Some(ple) => {
+                    if let Some(cp) = dst {
+                        cp.hist.clone_from(&ple.hist);
+                        cp.hist_len = ple.hist_len;
+                        cp.conv_state.clone_from(&ple.conv_state);
+                    } else {
+                        *dst = Some(PleCheckpoint {
+                            hist: ple.hist.clone(),
+                            hist_len: ple.hist_len,
+                            conv_state: ple.conv_state.clone(),
+                        });
+                    }
+                }
+            }
+        }
+
+        out.attn_states
+            .resize_with(self.attn_states.len(), || AttnCheckpoint::None);
+        for (dst, src) in out.attn_states.iter_mut().zip(self.attn_states.iter()) {
+            match src {
+                AttnState::Linear {
+                    conv_state,
+                    recurrent_state,
+                } => {
+                    if let AttnCheckpoint::Linear {
+                        conv_state: dst_conv,
+                        recurrent_state: dst_rec,
+                    } = dst
+                    {
+                        dst_conv.clone_from(conv_state);
+                        dst_rec.clone_from(recurrent_state);
+                    } else {
+                        *dst = AttnCheckpoint::Linear {
+                            conv_state: conv_state.clone(),
+                            recurrent_state: recurrent_state.clone(),
+                        };
+                    }
+                }
+                AttnState::Full {
+                    k_cache,
+                    v_cache,
+                    compressed_k,
+                    tail_k,
+                    tail_len,
+                    tail_start_pos,
+                } => {
+                    if let AttnCheckpoint::Full {
+                        k_len,
+                        v_len,
+                        compressed_k_len,
+                        tail_k: dst_tail,
+                        tail_len: dst_tail_len,
+                        tail_start_pos: dst_tail_start,
+                    } = dst
+                    {
+                        *k_len = k_cache.len();
+                        *v_len = v_cache.len();
+                        *compressed_k_len = compressed_k.len();
+                        dst_tail.clone_from(tail_k);
+                        *dst_tail_len = *tail_len;
+                        *dst_tail_start = *tail_start_pos;
+                    } else {
+                        *dst = AttnCheckpoint::Full {
+                            k_len: k_cache.len(),
+                            v_len: v_cache.len(),
+                            compressed_k_len: compressed_k.len(),
+                            tail_k: tail_k.clone(),
+                            tail_len: *tail_len,
+                            tail_start_pos: *tail_start_pos,
+                        };
+                    }
+                }
+                AttnState::None => *dst = AttnCheckpoint::None,
+            }
+        }
+    }
+
+    /// Restore sequence state from a [`DecodeCacheCheckpoint`] previously captured from this cache.
+    pub fn restore_checkpoint(&mut self, ckpt: &DecodeCacheCheckpoint) {
+        self.pos = ckpt.pos;
+        self.fed_tokens.truncate(ckpt.fed_len);
+        assert_eq!(self.ple_states.len(), ckpt.ple_states.len());
+        for (dst, src) in self.ple_states.iter_mut().zip(ckpt.ple_states.iter()) {
+            if let (Some(ple), Some(cp)) = (dst.as_mut(), src.as_ref()) {
+                ple.hist.clone_from(&cp.hist);
+                ple.hist_len = cp.hist_len;
+                ple.conv_state.clone_from(&cp.conv_state);
+            }
+        }
+        assert_eq!(self.attn_states.len(), ckpt.attn_states.len());
+        for (dst, src) in self.attn_states.iter_mut().zip(ckpt.attn_states.iter()) {
+            match (dst, src) {
+                (
+                    AttnState::Linear {
+                        conv_state,
+                        recurrent_state,
+                    },
+                    AttnCheckpoint::Linear {
+                        conv_state: src_conv,
+                        recurrent_state: src_rec,
+                    },
+                ) => {
+                    conv_state.clone_from(src_conv);
+                    recurrent_state.clone_from(src_rec);
+                }
+                (
+                    AttnState::Full {
+                        k_cache,
+                        v_cache,
+                        compressed_k,
+                        tail_k,
+                        tail_len,
+                        tail_start_pos,
+                    },
+                    AttnCheckpoint::Full {
+                        k_len,
+                        v_len,
+                        compressed_k_len,
+                        tail_k: src_tail,
+                        tail_len: src_tail_len,
+                        tail_start_pos: src_tail_start,
+                    },
+                ) => {
+                    k_cache.truncate(*k_len);
+                    v_cache.truncate(*v_len);
+                    compressed_k.truncate(*compressed_k_len);
+                    tail_k.clone_from(src_tail);
+                    *tail_len = *src_tail_len;
+                    *tail_start_pos = *src_tail_start;
+                }
+                (AttnState::None, AttnCheckpoint::None) => {}
+                _ => unreachable!("checkpoint layer type mismatch"),
             }
         }
     }
@@ -859,6 +1037,13 @@ impl Qwen4Model {
         } else {
             None
         };
+        let global_to_local = kept_ids.as_ref().map(|ids| {
+            let mut table = vec![u32::MAX; config.vocab_size];
+            for (local, &global) in ids.iter().enumerate() {
+                table[global as usize] = local as u32;
+            }
+            table
+        });
 
         let final_hc = load_hc_weights(
             &store,
@@ -952,6 +1137,7 @@ impl Qwen4Model {
             final_hc,
             lm_head,
             kept_ids,
+            global_to_local,
             rope_inv_freq,
         })
     }
@@ -962,6 +1148,15 @@ impl Qwen4Model {
         match &self.kept_ids {
             Some(ids) => ids[local_id as usize],
             None => local_id,
+        }
+    }
+
+    /// Map a global tokenizer ID to a local `lm_head` logit index, or `None` if absent from the trimmed head.
+    #[inline]
+    pub fn map_global_to_local(&self, global_id: u32) -> Option<u32> {
+        match &self.global_to_local {
+            Some(tbl) => tbl.get(global_id as usize).copied().filter(|&v| v != u32::MAX),
+            None => ((global_id as usize) < self.config.lm_head_vocab_size).then_some(global_id),
         }
     }
 
@@ -1073,6 +1268,7 @@ impl Qwen4Model {
                 moe_exp_gu_buf: vec![0.0; cfg.num_experts_per_tok * 2 * cfg.moe_intermediate_size],
                 moe_exp_out_buf: vec![0.0; cfg.num_experts_per_tok * cfg.hidden_size],
             },
+            spec_scratch: None,
         }
     }
 
@@ -1537,6 +1733,81 @@ impl Qwen4Model {
         logits
     }
 
+    fn forward_chunk_layers(
+        &self,
+        cache: &mut DecodeCache,
+        chunk: &[u32],
+        b: &mut BatchScratch,
+    ) {
+        let cfg = &self.config;
+        let hidden = cfg.hidden_size;
+        let hc_hidden = cfg.hc_count * hidden;
+        let rope_half = self.rope_inv_freq.len();
+        let t_len = chunk.len();
+        let base_pos = cache.pos;
+        for (t, &tok) in chunk.iter().enumerate() {
+            assert!((tok as usize) < cfg.vocab_size, "token_id {tok} out of vocab");
+            let emb_row = self.embed_tokens.row_bytes(tok as usize, hidden);
+            decode_bf16_slice(emb_row, &mut b.mixed_all[..hidden]);
+            for c in 0..cfg.hc_count {
+                b.h_buf[t * hc_hidden + c * hidden..t * hc_hidden + (c + 1) * hidden]
+                    .copy_from_slice(&b.mixed_all[..hidden]);
+            }
+            compute_rope_cos_sin(
+                base_pos + t,
+                &self.rope_inv_freq,
+                &mut b.cos_all[t * rope_half..(t + 1) * rope_half],
+                &mut b.sin_all[t * rope_half..(t + 1) * rope_half],
+            );
+        }
+
+        for (l_idx, layer) in self.layers.iter().enumerate() {
+            if let Some(ple) = &layer.ple {
+                let ple_state = cache.ple_states[l_idx].as_mut().unwrap();
+                step_ple_batch(cfg, ple, ple_state, chunk, b, &mut cache.scratch);
+            }
+
+            if let Some(attn_hc) = &layer.attn_hc {
+                hc_mix_batch(cfg, attn_hc, t_len, b, true);
+                match (&layer.attn, &mut cache.attn_states[l_idx]) {
+                    (
+                        LayerAttn::Linear(gdn),
+                        AttnState::Linear {
+                            conv_state,
+                            recurrent_state,
+                        },
+                    ) => {
+                        step_gdn_batch(cfg, gdn, conv_state, recurrent_state, t_len, b);
+                    }
+                    (LayerAttn::Full(qsa), state @ AttnState::Full { .. }) => {
+                        step_qsa_batch(
+                            cfg,
+                            &self.rope_inv_freq,
+                            qsa,
+                            base_pos,
+                            t_len,
+                            state,
+                            b,
+                            &mut cache.scratch,
+                        );
+                    }
+                    _ => unreachable!("layer type mismatch between model and cache"),
+                }
+                hc_inject_batch(cfg, t_len, b);
+            } else {
+                debug_assert!(matches!(layer.attn, LayerAttn::None));
+                debug_assert!(matches!(cache.attn_states[l_idx], AttnState::None));
+            }
+
+            hc_mix_batch(cfg, &layer.mlp_hc, t_len, b, true);
+            step_moe_batch(cfg, &layer.mlp, t_len, b);
+            hc_inject_batch(cfg, t_len, b);
+        }
+
+        cache.pos += t_len;
+        cache.fed_tokens.extend_from_slice(chunk);
+    }
+
     /// Prefill `token_ids` in batched chunks and write the final token's hidden state into `out_last_hidden`.
     pub fn prefill_tokens_into(
         &self,
@@ -1562,70 +1833,8 @@ impl Qwen4Model {
         let mut last_t_len = 0usize;
 
         for chunk in token_ids.chunks(PREFILL_CHUNK) {
-            let t_len = chunk.len();
-            last_t_len = t_len;
-            let base_pos = cache.pos;
-            for (t, &tok) in chunk.iter().enumerate() {
-                assert!((tok as usize) < cfg.vocab_size, "token_id {tok} out of vocab");
-                let emb_row = self.embed_tokens.row_bytes(tok as usize, hidden);
-                decode_bf16_slice(emb_row, &mut b.mixed_all[..hidden]);
-                for c in 0..cfg.hc_count {
-                    b.h_buf[t * hc_hidden + c * hidden..t * hc_hidden + (c + 1) * hidden]
-                        .copy_from_slice(&b.mixed_all[..hidden]);
-                }
-                compute_rope_cos_sin(
-                    base_pos + t,
-                    &self.rope_inv_freq,
-                    &mut b.cos_all[t * rope_half..(t + 1) * rope_half],
-                    &mut b.sin_all[t * rope_half..(t + 1) * rope_half],
-                );
-            }
-
-            for (l_idx, layer) in self.layers.iter().enumerate() {
-                if let Some(ple) = &layer.ple {
-                    let ple_state = cache.ple_states[l_idx].as_mut().unwrap();
-                    step_ple_batch(cfg, ple, ple_state, chunk, &mut b, &mut cache.scratch);
-                }
-
-                if let Some(attn_hc) = &layer.attn_hc {
-                    hc_mix_batch(cfg, attn_hc, t_len, &mut b, true);
-                    match (&layer.attn, &mut cache.attn_states[l_idx]) {
-                        (
-                            LayerAttn::Linear(gdn),
-                            AttnState::Linear {
-                                conv_state,
-                                recurrent_state,
-                            },
-                        ) => {
-                            step_gdn_batch(cfg, gdn, conv_state, recurrent_state, t_len, &mut b);
-                        }
-                        (LayerAttn::Full(qsa), state @ AttnState::Full { .. }) => {
-                            step_qsa_batch(
-                                cfg,
-                                &self.rope_inv_freq,
-                                qsa,
-                                base_pos,
-                                t_len,
-                                state,
-                                &mut b,
-                                &mut cache.scratch,
-                            );
-                        }
-                        _ => unreachable!("layer type mismatch between model and cache"),
-                    }
-                    hc_inject_batch(cfg, t_len, &mut b);
-                } else {
-                    debug_assert!(matches!(layer.attn, LayerAttn::None));
-                    debug_assert!(matches!(cache.attn_states[l_idx], AttnState::None));
-                }
-
-                hc_mix_batch(cfg, &layer.mlp_hc, t_len, &mut b, true);
-                step_moe_batch(cfg, &layer.mlp, t_len, &mut b);
-                hc_inject_batch(cfg, t_len, &mut b);
-            }
-
-            cache.pos += t_len;
-            cache.fed_tokens.extend_from_slice(chunk);
+            last_t_len = chunk.len();
+            self.forward_chunk_layers(cache, chunk, &mut b);
         }
 
         let s = &mut cache.scratch;
@@ -1644,9 +1853,70 @@ impl Qwen4Model {
         );
         out_last_hidden.copy_from_slice(&s.mixed_buf);
     }
+
+    /// Run `token_ids` in batched chunks and write per-token logits `[token_ids.len(), lm_head_vocab_size]`.
+    pub fn forward_logits_batch_into(
+        &self,
+        cache: &mut DecodeCache,
+        token_ids: &[u32],
+        out_logits_batch: &mut [f32],
+    ) {
+        const PREFILL_CHUNK: usize = 64;
+        assert!(
+            !token_ids.is_empty(),
+            "forward_logits_batch_into requires at least one token"
+        );
+        let vocab = self.config.lm_head_vocab_size;
+        assert_eq!(out_logits_batch.len(), token_ids.len() * vocab);
+        if token_ids.len() == 1 {
+            self.forward_logits_into(cache, token_ids[0], out_logits_batch);
+            return;
+        }
+        let cfg = &self.config;
+        let hidden = cfg.hidden_size;
+        let hc_hidden = cfg.hc_count * hidden;
+        let rope_half = self.rope_inv_freq.len();
+        let max_t = token_ids.len().clamp(8, PREFILL_CHUNK);
+        let mut b = cache
+            .spec_scratch
+            .take()
+            .filter(|s| s.max_t >= max_t)
+            .unwrap_or_else(|| BatchScratch::new(cfg, max_t, rope_half));
+
+        let mut row_off = 0usize;
+        for chunk in token_ids.chunks(PREFILL_CHUNK) {
+            let t_len = chunk.len();
+            self.forward_chunk_layers(cache, chunk, &mut b);
+            let s = &mut cache.scratch;
+            for t in 0..t_len {
+                let h_t = &b.h_buf[t * hc_hidden..(t + 1) * hc_hidden];
+                hc_mix_only(
+                    cfg,
+                    &self.final_hc,
+                    h_t,
+                    &mut s.hc_norm_buf,
+                    &mut s.hc_norm_rot_buf,
+                    &mut s.hc_down_buf,
+                    &mut s.hc_down_rot_buf,
+                    &mut s.hc_up_buf,
+                    &mut b.mixed_all[t * hidden..(t + 1) * hidden],
+                    None,
+                );
+            }
+            matmat_bf16(
+                &self.lm_head,
+                &b.mixed_all[..t_len * hidden],
+                t_len,
+                &mut out_logits_batch[row_off..row_off + t_len * vocab],
+            );
+            row_off += t_len * vocab;
+        }
+        cache.spec_scratch = Some(b);
+    }
 }
 
 struct BatchScratch {
+    max_t: usize,
     h_buf: Vec<f32>,
     h_next_buf: Vec<f32>,
     hc_norm_all: Vec<f32>,
@@ -1693,6 +1963,7 @@ impl BatchScratch {
         let kv_out = cfg.num_key_value_heads * cfg.head_dim;
         let i_qk_out = (cfg.indexer_n_heads + cfg.indexer_kv_heads) * cfg.indexer_head_dim;
         Self {
+            max_t,
             h_buf: vec![0.0; max_t * hc_hidden],
             h_next_buf: vec![0.0; max_t * hc_hidden],
             hc_norm_all: vec![0.0; max_t * hc_hidden],

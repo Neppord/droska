@@ -620,6 +620,8 @@ mod tests {
             aborted_loop: false,
             text: String::new(),
             decode_ms: 0.0,
+            draft_proposed: 0,
+            draft_accepted: 0,
         }
     }
 
@@ -703,6 +705,8 @@ mod tests {
                     aborted_loop: false,
                     text: String::new(),
                     decode_ms: 0.0,
+                    draft_proposed: 0,
+                    draft_accepted: 0,
                 })
             },
             |_, _| {
@@ -738,6 +742,8 @@ mod tests {
                         aborted_loop: true,
                         text: String::new(),
                         decode_ms: 0.0,
+                        draft_proposed: 0,
+                        draft_accepted: 0,
                     })
                 } else {
                     Ok(ok_turn(vec![1]))

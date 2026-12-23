@@ -1,10 +1,13 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use crate::error::InferError;
 use crate::hebbian::HebbianDownAdapter;
-use crate::model::{DecodeCache, Qwen4Model};
+use crate::model::{DecodeCache, DecodeCacheCheckpoint, Qwen4Model};
 use crate::tokenizer::{Qwen4Tokenizer, ReasoningEffort};
+
+const PLD_NGRAM: usize = 4;
+const DEFAULT_PLD_DRAFT_TOKENS: usize = 4;
 
 /// Sampling parameters controlling token selection.
 #[derive(Debug, Clone, Copy)]
@@ -16,6 +19,7 @@ pub struct SamplingConfig {
     pub abort_on_loop: bool,
     pub seed: Option<u64>,
     pub compute_logprobs: bool,
+    pub prompt_lookup_draft: usize,
 }
 
 impl SamplingConfig {
@@ -28,6 +32,7 @@ impl SamplingConfig {
             abort_on_loop: false,
             seed: None,
             compute_logprobs: false,
+            prompt_lookup_draft: DEFAULT_PLD_DRAFT_TOKENS,
         }
     }
 
@@ -42,6 +47,7 @@ impl SamplingConfig {
                 abort_on_loop: true,
                 seed: None,
                 compute_logprobs: false,
+                prompt_lookup_draft: DEFAULT_PLD_DRAFT_TOKENS,
             },
             ReasoningEffort::Low | ReasoningEffort::High | ReasoningEffort::XHigh => Self {
                 temperature: 1.0,
@@ -51,6 +57,7 @@ impl SamplingConfig {
                 abort_on_loop: true,
                 seed: None,
                 compute_logprobs: false,
+                prompt_lookup_draft: DEFAULT_PLD_DRAFT_TOKENS,
             },
         }
     }
@@ -75,10 +82,97 @@ pub struct GenerateStats {
     pub generated_tokens: usize,
     pub prefill_ms: f64,
     pub decode_ms: f64,
+    pub draft_proposed: usize,
+    pub draft_accepted: usize,
     pub generated_ids: Vec<u32>,
     pub generated_logprobs: Vec<f32>,
     pub aborted_loop: bool,
     pub text: String,
+}
+
+struct PromptLookupIndex {
+    tokens: Vec<u32>,
+    latest_pos: HashMap<[u32; PLD_NGRAM], usize>,
+}
+
+impl PromptLookupIndex {
+    fn from_tokens(initial: &[u32]) -> Self {
+        let mut idx = Self {
+            tokens: Vec::with_capacity(initial.len()),
+            latest_pos: HashMap::new(),
+        };
+        idx.push_slice(initial);
+        idx
+    }
+
+    fn push_slice(&mut self, slice: &[u32]) {
+        for &tok in slice {
+            self.push(tok);
+        }
+    }
+
+    fn push(&mut self, tok: u32) {
+        self.tokens.push(tok);
+        let len = self.tokens.len();
+        if len >= PLD_NGRAM {
+            let key = [
+                self.tokens[len - 4],
+                self.tokens[len - 3],
+                self.tokens[len - 2],
+                self.tokens[len - 1],
+            ];
+            self.latest_pos.insert(key, len);
+        }
+    }
+
+    fn push_and_draft_with(
+        &mut self,
+        tok: u32,
+        max_draft: usize,
+        allow_draft: impl Fn(u32) -> bool,
+        out_draft: &mut Vec<u32>,
+    ) {
+        out_draft.clear();
+        self.tokens.push(tok);
+        let len = self.tokens.len();
+        if len < PLD_NGRAM {
+            return;
+        }
+        let key = [
+            self.tokens[len - 4],
+            self.tokens[len - 3],
+            self.tokens[len - 2],
+            self.tokens[len - 1],
+        ];
+        if max_draft > 0
+            && let Some(cont_start) = self.latest_pos.get(&key).copied()
+            && cont_start < len
+        {
+            let end = (cont_start + max_draft).min(len);
+            for &d in &self.tokens[cont_start..end] {
+                if !allow_draft(d) {
+                    break;
+                }
+                out_draft.push(d);
+            }
+        }
+        self.latest_pos.insert(key, len);
+    }
+
+    fn push_and_draft(
+        &mut self,
+        tok: u32,
+        max_draft: usize,
+        model: &Qwen4Model,
+        out_draft: &mut Vec<u32>,
+    ) {
+        self.push_and_draft_with(
+            tok,
+            max_draft,
+            |d| !model.gen_config.eos_token_ids.contains(&d) && model.map_global_to_local(d).is_some(),
+            out_draft,
+        );
+    }
 }
 
 fn ngram8_repeat_ratio(win: &[u32]) -> f64 {
@@ -208,22 +302,31 @@ pub fn argmax_first(x: &[f32]) -> u32 {
     0
 }
 
-fn sample_next_token_inner(
+#[inline]
+fn uniform_f32(rng_state: &mut u64) -> f32 {
+    (((next_u64(rng_state) >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))) as f32
+}
+
+enum TargetDist {
+    Single(u32),
+    Probs(usize),
+}
+
+fn compute_target_dist(
     logits: &[f32],
     cfg: &SamplingConfig,
     seen_local: &[bool],
-    rng_state: &mut u64,
     cands: &mut Vec<(u32, f32)>,
-) -> u32 {
+) -> TargetDist {
     if logits.is_empty() {
-        return 0;
+        return TargetDist::Single(0);
     }
     let apply_presence = !seen_local.is_empty()
         && cfg.presence_penalty.is_finite()
         && cfg.presence_penalty != 0.0;
     if !cfg.temperature.is_finite() || cfg.temperature <= 0.0 {
         if !apply_presence {
-            return argmax_first(logits);
+            return TargetDist::Single(argmax_first(logits));
         }
         let mut best_idx = 0usize;
         let mut best_val = f32::NEG_INFINITY;
@@ -240,7 +343,7 @@ fn sample_next_token_inner(
                 found = true;
             }
         }
-        return if found { best_idx as u32 } else { 0 };
+        return TargetDist::Single(if found { best_idx as u32 } else { 0 });
     }
 
     cands.clear();
@@ -261,7 +364,7 @@ fn sample_next_token_inner(
             }
         }
         if !max_raw.is_finite() || cands.is_empty() {
-            return 0;
+            return TargetDist::Single(0);
         }
         let inv_temp = cfg.temperature.recip();
         for (_, val) in cands.iter_mut() {
@@ -274,7 +377,7 @@ fn sample_next_token_inner(
             .filter(|v| v.is_finite())
             .fold(f32::NEG_INFINITY, f32::max);
         if !max_raw.is_finite() {
-            return 0;
+            return TargetDist::Single(0);
         }
         for (i, &v) in logits.iter().enumerate() {
             if v.is_finite() {
@@ -282,7 +385,7 @@ fn sample_next_token_inner(
             }
         }
         if cands.is_empty() {
-            return 0;
+            return TargetDist::Single(0);
         }
     }
 
@@ -300,7 +403,7 @@ fn sample_next_token_inner(
         sum += *val;
     }
     if !sum.is_finite() || sum <= 0.0 {
-        return cands[0].0;
+        return TargetDist::Single(cands[0].0);
     }
     let inv_sum = sum.recip();
     for (_, val) in cands.iter_mut() {
@@ -322,19 +425,85 @@ fn sample_next_token_inner(
         cands.len()
     };
 
-    let kept = &cands[..kept_len];
-    let kept_sum: f32 = kept.iter().map(|&(_, p)| p).sum();
-    let unit = ((next_u64(rng_state) >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
-    let target = (unit as f32) * kept_sum;
+    let kept_sum: f32 = cands[..kept_len].iter().map(|&(_, p)| p).sum();
+    if !kept_sum.is_finite() || kept_sum <= 0.0 {
+        return TargetDist::Single(cands[0].0);
+    }
+    let inv_kept_sum = kept_sum.recip();
+    for (_, p) in &mut cands[..kept_len] {
+        *p *= inv_kept_sum;
+    }
+    TargetDist::Probs(kept_len)
+}
 
-    let mut acc = 0.0_f32;
-    for &(tok, p) in kept {
-        acc += p;
-        if acc >= target {
-            return tok;
+fn sample_next_token_inner(
+    logits: &[f32],
+    cfg: &SamplingConfig,
+    seen_local: &[bool],
+    rng_state: &mut u64,
+    cands: &mut Vec<(u32, f32)>,
+) -> u32 {
+    match compute_target_dist(logits, cfg, seen_local, cands) {
+        TargetDist::Single(tok) => tok,
+        TargetDist::Probs(kept_len) => {
+            let kept = &cands[..kept_len];
+            let target = uniform_f32(rng_state);
+            let mut acc = 0.0_f32;
+            for &(tok, p) in kept {
+                acc += p;
+                if acc >= target {
+                    return tok;
+                }
+            }
+            kept[kept.len() - 1].0
         }
     }
-    kept[kept.len() - 1].0
+}
+
+/// Losslessly verify a single speculative draft token against the exact target distribution.
+/// Returns `(chosen_local_id, accepted)`.
+fn verify_draft_token(
+    logits: &[f32],
+    draft_local: u32,
+    cfg: &SamplingConfig,
+    seen_local: &[bool],
+    rng_state: &mut u64,
+    cands: &mut Vec<(u32, f32)>,
+) -> (u32, bool) {
+    match compute_target_dist(logits, cfg, seen_local, cands) {
+        TargetDist::Single(tok) => (tok, tok == draft_local),
+        TargetDist::Probs(kept_len) => {
+            let kept = &cands[..kept_len];
+            let p_d = kept
+                .iter()
+                .find(|&&(t, _)| t == draft_local)
+                .map_or(0.0, |&(_, p)| p);
+            if p_d >= 1.0 - 1e-7 {
+                return (draft_local, true);
+            }
+            let u = uniform_f32(rng_state);
+            if u < p_d {
+                return (draft_local, true);
+            }
+            let rem = u - p_d;
+            let mut acc = 0.0_f32;
+            let mut fallback = None;
+            for &(tok, p) in kept {
+                if tok == draft_local {
+                    continue;
+                }
+                fallback = Some(tok);
+                acc += p;
+                if acc >= rem {
+                    return (tok, false);
+                }
+            }
+            match fallback {
+                Some(tok) => (tok, false),
+                None => (draft_local, true),
+            }
+        }
+    }
 }
 
 /// Select the next token ID from `logits` using greedy argmax or top-k/top-p sampling, reusing `cands`.
@@ -394,6 +563,8 @@ pub struct TurnOutput {
     pub aborted_loop: bool,
     pub text: String,
     pub decode_ms: f64,
+    pub draft_proposed: usize,
+    pub draft_accepted: usize,
 }
 
 /// Persistent multi-turn decode session preserving KV, GDN, and PLE states across turns.
@@ -401,6 +572,7 @@ pub struct ChatSession<'a> {
     model: &'a Qwen4Model,
     tokenizer: &'a Qwen4Tokenizer,
     cache: DecodeCache,
+    lookup: PromptLookupIndex,
     last_logits: Option<Vec<f32>>,
     rng_state: u64,
     total_tokens: usize,
@@ -424,10 +596,12 @@ impl<'a> ChatSession<'a> {
         seed: Option<u64>,
     ) -> Result<Self, InferError> {
         let total_tokens = cache.seq_len();
+        let lookup = PromptLookupIndex::from_tokens(cache.fed_tokens());
         Ok(Self {
             model,
             tokenizer,
             cache,
+            lookup,
             last_logits: None,
             rng_state: init_rng(seed)?,
             total_tokens,
@@ -498,6 +672,7 @@ impl<'a> ChatSession<'a> {
             }
         }
         self.last_logits = Some(logits);
+        self.lookup.push_slice(token_ids);
         self.total_tokens += token_ids.len();
         Ok(start.elapsed().as_secs_f64() * 1000.0)
     }
@@ -539,10 +714,13 @@ impl<'a> ChatSession<'a> {
                 aborted_loop: false,
                 text: String::new(),
                 decode_ms: 0.0,
+                draft_proposed: 0,
+                draft_accepted: 0,
             });
         }
 
         let mut logits = self.last_logits.take().expect("checked last_logits is Some");
+        let vocab = logits.len();
 
         let mut generated_ids = Vec::with_capacity(max_new_tokens);
         let mut generated_logprobs = if sampling.compute_logprobs {
@@ -553,7 +731,7 @@ impl<'a> ChatSession<'a> {
         let use_presence =
             sampling.presence_penalty.is_finite() && sampling.presence_penalty != 0.0;
         let mut seen_local = if use_presence {
-            vec![false; logits.len()]
+            vec![false; vocab]
         } else {
             Vec::new()
         };
@@ -562,10 +740,17 @@ impl<'a> ChatSession<'a> {
         let mut full_text = String::new();
         let mut stop_token = None;
         let mut aborted_loop = false;
+        let mut draft_proposed = 0usize;
+        let mut draft_accepted = 0usize;
 
         let decode_start = Instant::now();
         let mut scratch_hidden = vec![0.0_f32; self.model.config.hidden_size];
-        for step in 0..max_new_tokens {
+        let mut checkpoint = DecodeCacheCheckpoint::default();
+        let mut draft_buf = Vec::new();
+        let mut verify_tokens = Vec::new();
+        let mut batch_logits = Vec::new();
+        let mut commit_tokens = Vec::new();
+        while generated_ids.len() < max_new_tokens {
             let local_id = sample_next_token_inner(
                 &logits,
                 sampling,
@@ -588,6 +773,7 @@ impl<'a> ChatSession<'a> {
                         &mut scratch_hidden,
                     ),
                 }
+                self.lookup.push(next_id);
                 self.total_tokens += 1;
                 stop_token = Some(next_id);
                 break;
@@ -636,23 +822,21 @@ impl<'a> ChatSession<'a> {
                             .forward_hidden_into(&mut self.cache, im_end, &mut scratch_hidden);
                     }
                 }
+                self.lookup.push(next_id);
+                self.lookup.push(im_end);
                 self.total_tokens += 1;
                 aborted_loop = true;
                 break;
             }
-            if step + 1 < max_new_tokens {
-                match hebbian.as_deref_mut() {
-                    Some(h) => self.model.forward_logits_with_hebbian_into(
-                        &mut self.cache,
-                        next_id,
-                        h,
-                        &mut logits,
-                    ),
-                    None => self
-                        .model
-                        .forward_logits_into(&mut self.cache, next_id, &mut logits),
-                }
+            let remaining = max_new_tokens - generated_ids.len();
+            let max_draft = if hebbian.is_none() && remaining >= 2 {
+                sampling.prompt_lookup_draft.min(remaining - 1)
             } else {
+                0
+            };
+            self.lookup
+                .push_and_draft(next_id, max_draft, self.model, &mut draft_buf);
+            if remaining == 0 {
                 match hebbian.as_deref_mut() {
                     Some(h) => self.model.forward_hidden_with_hebbian_into(
                         &mut self.cache,
@@ -666,6 +850,174 @@ impl<'a> ChatSession<'a> {
                         &mut scratch_hidden,
                     ),
                 }
+                break;
+            }
+            if draft_buf.is_empty() {
+                match hebbian.as_deref_mut() {
+                    Some(h) => self.model.forward_logits_with_hebbian_into(
+                        &mut self.cache,
+                        next_id,
+                        h,
+                        &mut logits,
+                    ),
+                    None => self
+                        .model
+                        .forward_logits_into(&mut self.cache, next_id, &mut logits),
+                }
+                continue;
+            }
+
+            draft_proposed += draft_buf.len();
+            self.cache.save_checkpoint(&mut checkpoint);
+            verify_tokens.clear();
+            verify_tokens.push(next_id);
+            verify_tokens.extend_from_slice(&draft_buf);
+            batch_logits.resize(verify_tokens.len() * vocab, 0.0);
+            self.model
+                .forward_logits_batch_into(&mut self.cache, &verify_tokens, &mut batch_logits);
+
+            let mut all_accepted = true;
+            let mut stopped = false;
+            for j in 0..draft_buf.len() {
+                let d_global = draft_buf[j];
+                let d_local = self
+                    .model
+                    .map_global_to_local(d_global)
+                    .expect("draft token filtered to lm_head vocab");
+                let row = &batch_logits[j * vocab..(j + 1) * vocab];
+                let (chosen_local, accepted) = verify_draft_token(
+                    row,
+                    d_local,
+                    sampling,
+                    &seen_local,
+                    &mut self.rng_state,
+                    &mut cands,
+                );
+                let chosen_global = self.model.map_local_to_global(chosen_local);
+                if accepted {
+                    draft_accepted += 1;
+                    if sampling.compute_logprobs {
+                        generated_logprobs
+                            .push(crate::train::log_softmax_at(row, chosen_local as usize));
+                    }
+                    if use_presence {
+                        seen_local[chosen_local as usize] = true;
+                    }
+                    generated_ids.push(chosen_global);
+                    emit_token_utf8(
+                        self.tokenizer,
+                        chosen_global,
+                        &mut pending_bytes,
+                        &mut full_text,
+                        &mut on_chunk,
+                    )?;
+                    self.lookup.push(chosen_global);
+                    self.total_tokens += 1;
+                    if sampling.abort_on_loop
+                        && generated_ids.len() >= 128
+                        && generated_ids.len().is_multiple_of(64)
+                        && should_abort_loop(&generated_ids)
+                    {
+                        let im_end = self.model.gen_config.eos_token_ids[0];
+                        self.cache.restore_checkpoint(&checkpoint);
+                        commit_tokens.clear();
+                        commit_tokens.push(next_id);
+                        commit_tokens.extend_from_slice(&draft_buf[..=j]);
+                        commit_tokens.push(im_end);
+                        self.model.prefill_tokens_into(
+                            &mut self.cache,
+                            &commit_tokens,
+                            &mut scratch_hidden,
+                        );
+                        self.lookup.push(im_end);
+                        self.total_tokens += 1;
+                        aborted_loop = true;
+                        stopped = true;
+                        break;
+                    }
+                    continue;
+                }
+
+                all_accepted = false;
+                if self.model.gen_config.eos_token_ids.contains(&chosen_global) {
+                    self.cache.restore_checkpoint(&checkpoint);
+                    commit_tokens.clear();
+                    commit_tokens.push(next_id);
+                    commit_tokens.extend_from_slice(&draft_buf[..j]);
+                    commit_tokens.push(chosen_global);
+                    self.model.prefill_tokens_into(
+                        &mut self.cache,
+                        &commit_tokens,
+                        &mut scratch_hidden,
+                    );
+                    self.lookup.push(chosen_global);
+                    self.total_tokens += 1;
+                    stop_token = Some(chosen_global);
+                    stopped = true;
+                    break;
+                }
+                if sampling.compute_logprobs {
+                    generated_logprobs
+                        .push(crate::train::log_softmax_at(row, chosen_local as usize));
+                }
+                if use_presence {
+                    seen_local[chosen_local as usize] = true;
+                }
+                generated_ids.push(chosen_global);
+                emit_token_utf8(
+                    self.tokenizer,
+                    chosen_global,
+                    &mut pending_bytes,
+                    &mut full_text,
+                    &mut on_chunk,
+                )?;
+                self.lookup.push(chosen_global);
+                self.total_tokens += 1;
+
+                self.cache.restore_checkpoint(&checkpoint);
+                commit_tokens.clear();
+                commit_tokens.push(next_id);
+                commit_tokens.extend_from_slice(&draft_buf[..j]);
+                commit_tokens.push(chosen_global);
+                if sampling.abort_on_loop
+                    && generated_ids.len() >= 128
+                    && generated_ids.len().is_multiple_of(64)
+                    && should_abort_loop(&generated_ids)
+                {
+                    let im_end = self.model.gen_config.eos_token_ids[0];
+                    commit_tokens.push(im_end);
+                    self.model.prefill_tokens_into(
+                        &mut self.cache,
+                        &commit_tokens,
+                        &mut scratch_hidden,
+                    );
+                    self.lookup.push(im_end);
+                    self.total_tokens += 1;
+                    aborted_loop = true;
+                    stopped = true;
+                } else if generated_ids.len() == max_new_tokens {
+                    self.model.prefill_tokens_into(
+                        &mut self.cache,
+                        &commit_tokens,
+                        &mut scratch_hidden,
+                    );
+                    stopped = true;
+                } else {
+                    self.model.prefill_tokens_into(
+                        &mut self.cache,
+                        &commit_tokens,
+                        &mut scratch_hidden,
+                    );
+                    self.model.logits_into(&scratch_hidden, &mut logits);
+                }
+                break;
+            }
+            if stopped {
+                break;
+            }
+            if all_accepted {
+                let bonus_off = draft_buf.len() * vocab;
+                logits.copy_from_slice(&batch_logits[bonus_off..bonus_off + vocab]);
             }
         }
         flush_utf8_tail(&pending_bytes, &mut full_text, &mut on_chunk);
@@ -678,6 +1030,8 @@ impl<'a> ChatSession<'a> {
             aborted_loop,
             text: full_text,
             decode_ms,
+            draft_proposed,
+            draft_accepted,
         })
     }
 }
@@ -731,6 +1085,8 @@ pub fn generate(
     }
     let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
 
+    let vocab = logits.len();
+    let mut lookup = PromptLookupIndex::from_tokens(cache.fed_tokens());
     let mut generated_ids = Vec::with_capacity(max_new_tokens);
     let mut generated_logprobs = if sampling.compute_logprobs {
         Vec::with_capacity(max_new_tokens)
@@ -739,7 +1095,7 @@ pub fn generate(
     };
     let use_presence = sampling.presence_penalty.is_finite() && sampling.presence_penalty != 0.0;
     let mut seen_local = if use_presence {
-        vec![false; logits.len()]
+        vec![false; vocab]
     } else {
         Vec::new()
     };
@@ -747,9 +1103,16 @@ pub fn generate(
     let mut pending_bytes = Vec::new();
     let mut full_text = String::new();
     let mut aborted_loop = false;
+    let mut draft_proposed = 0usize;
+    let mut draft_accepted = 0usize;
 
     let decode_start = Instant::now();
-    for step in 0..max_new_tokens {
+    let mut checkpoint = DecodeCacheCheckpoint::default();
+    let mut draft_buf = Vec::new();
+    let mut verify_tokens = Vec::new();
+    let mut batch_logits = Vec::new();
+    let mut commit_tokens = Vec::new();
+    while generated_ids.len() < max_new_tokens {
         let local_id =
             sample_next_token_inner(&logits, sampling, &seen_local, &mut rng_state, &mut cands);
         let next_id = model.map_local_to_global(local_id);
@@ -779,8 +1142,125 @@ pub fn generate(
             break;
         }
 
-        if step + 1 < max_new_tokens {
+        let remaining = max_new_tokens - generated_ids.len();
+        if remaining == 0 {
+            break;
+        }
+        let max_draft = if remaining >= 2 {
+            sampling.prompt_lookup_draft.min(remaining - 1)
+        } else {
+            0
+        };
+        lookup.push_and_draft(next_id, max_draft, model, &mut draft_buf);
+        if draft_buf.is_empty() {
             model.forward_logits_into(cache, next_id, &mut logits);
+            continue;
+        }
+
+        draft_proposed += draft_buf.len();
+        cache.save_checkpoint(&mut checkpoint);
+        verify_tokens.clear();
+        verify_tokens.push(next_id);
+        verify_tokens.extend_from_slice(&draft_buf);
+        batch_logits.resize(verify_tokens.len() * vocab, 0.0);
+        model.forward_logits_batch_into(cache, &verify_tokens, &mut batch_logits);
+
+        let mut all_accepted = true;
+        let mut stopped = false;
+        for j in 0..draft_buf.len() {
+            let d_global = draft_buf[j];
+            let d_local = model
+                .map_global_to_local(d_global)
+                .expect("draft token filtered to lm_head vocab");
+            let row = &batch_logits[j * vocab..(j + 1) * vocab];
+            let (chosen_local, accepted) = verify_draft_token(
+                row,
+                d_local,
+                sampling,
+                &seen_local,
+                &mut rng_state,
+                &mut cands,
+            );
+            let chosen_global = model.map_local_to_global(chosen_local);
+            if accepted {
+                draft_accepted += 1;
+                if sampling.compute_logprobs {
+                    generated_logprobs
+                        .push(crate::train::log_softmax_at(row, chosen_local as usize));
+                }
+                if use_presence {
+                    seen_local[chosen_local as usize] = true;
+                }
+                generated_ids.push(chosen_global);
+                emit_token_utf8(
+                    tokenizer,
+                    chosen_global,
+                    &mut pending_bytes,
+                    &mut full_text,
+                    &mut on_chunk,
+                )?;
+                lookup.push(chosen_global);
+                if sampling.abort_on_loop
+                    && generated_ids.len() >= 128
+                    && generated_ids.len().is_multiple_of(64)
+                    && should_abort_loop(&generated_ids)
+                {
+                    aborted_loop = true;
+                    stopped = true;
+                    break;
+                }
+                continue;
+            }
+
+            all_accepted = false;
+            if model.gen_config.eos_token_ids.contains(&chosen_global) {
+                cache.restore_checkpoint(&checkpoint);
+                stopped = true;
+                break;
+            }
+            if sampling.compute_logprobs {
+                generated_logprobs
+                    .push(crate::train::log_softmax_at(row, chosen_local as usize));
+            }
+            if use_presence {
+                seen_local[chosen_local as usize] = true;
+            }
+            generated_ids.push(chosen_global);
+            emit_token_utf8(
+                tokenizer,
+                chosen_global,
+                &mut pending_bytes,
+                &mut full_text,
+                &mut on_chunk,
+            )?;
+            lookup.push(chosen_global);
+
+            cache.restore_checkpoint(&checkpoint);
+            if sampling.abort_on_loop
+                && generated_ids.len() >= 128
+                && generated_ids.len().is_multiple_of(64)
+                && should_abort_loop(&generated_ids)
+            {
+                aborted_loop = true;
+                stopped = true;
+            } else if generated_ids.len() == max_new_tokens {
+                stopped = true;
+            } else {
+                commit_tokens.clear();
+                commit_tokens.push(next_id);
+                commit_tokens.extend_from_slice(&draft_buf[..j]);
+                commit_tokens.push(chosen_global);
+                model.prefill_tokens_into(cache, &commit_tokens, &mut scratch_hidden);
+                model.logits_into(&scratch_hidden, &mut logits);
+            }
+            break;
+        }
+        if stopped {
+            break;
+        }
+        if all_accepted {
+            let bonus_off = draft_buf.len() * vocab;
+            logits.copy_from_slice(&batch_logits[bonus_off..bonus_off + vocab]);
         }
     }
     flush_utf8_tail(&pending_bytes, &mut full_text, &mut on_chunk);
@@ -791,6 +1271,8 @@ pub fn generate(
         generated_tokens: generated_ids.len(),
         prefill_ms,
         decode_ms,
+        draft_proposed,
+        draft_accepted,
         generated_ids,
         generated_logprobs,
         aborted_loop,
@@ -864,6 +1346,7 @@ mod tests {
             abort_on_loop: false,
             seed: Some(7),
             compute_logprobs: false,
+            prompt_lookup_draft: 4,
         };
         let mut rng = init_rng(cfg.seed).unwrap();
         let logits = [f32::NAN, 1.0, 1.0, -5.0, f32::NAN];
@@ -879,6 +1362,7 @@ mod tests {
             abort_on_loop: false,
             seed: Some(7),
             compute_logprobs: false,
+            prompt_lookup_draft: 4,
         };
         let mut rng2 = init_rng(cfg_k1.seed).unwrap();
         assert_eq!(sample_next_token(&logits, &cfg_k1, &mut rng2), 1);
@@ -941,6 +1425,7 @@ mod tests {
             abort_on_loop: false,
             seed: Some(1),
             compute_logprobs: false,
+            prompt_lookup_draft: 4,
         };
         let mut rng1 = init_rng(no_pen.seed).unwrap();
         assert_eq!(
@@ -1014,5 +1499,106 @@ mod tests {
         legit_edit.extend(5200..5256);
         assert_eq!(legit_edit.len(), 768);
         assert!(!should_abort_loop(&legit_edit));
+    }
+
+    #[test]
+    fn prompt_lookup_index_uses_latest_match_no_self_match_and_stops_at_eos() {
+        let mut idx =
+            PromptLookupIndex::from_tokens(&[1, 2, 3, 4, 10, 11, 12, 1, 2, 3, 4, 20, 21, 99, 22]);
+        let mut draft = Vec::new();
+        idx.push_and_draft_with(1, 4, |d| d != 99 && d != 200, &mut draft);
+        assert!(draft.is_empty());
+        idx.push_and_draft_with(2, 4, |d| d != 99 && d != 200, &mut draft);
+        assert!(draft.is_empty());
+        idx.push_and_draft_with(3, 4, |d| d != 99 && d != 200, &mut draft);
+        assert!(draft.is_empty());
+        // Matches the latest occurrence of [1,2,3,4] -> [20, 21, 99, 22], stops before EOS 99.
+        idx.push_and_draft_with(4, 4, |d| d != 99 && d != 200, &mut draft);
+        assert_eq!(draft, vec![20, 21]);
+
+        // Stops before OOV token 200 as well.
+        let mut oov_idx = PromptLookupIndex::from_tokens(&[7, 8, 9, 10, 11, 200, 12, 7, 8, 9]);
+        oov_idx.push_and_draft_with(10, 4, |d| d != 200, &mut draft);
+        assert_eq!(draft, vec![11]);
+
+        // A 4-gram appearing for the first time never self-matches.
+        let mut fresh = PromptLookupIndex::from_tokens(&[50, 51, 52]);
+        fresh.push_and_draft_with(53, 4, |_| true, &mut draft);
+        assert!(draft.is_empty());
+    }
+
+    #[test]
+    fn verify_draft_token_matches_target_distribution_losslessly() {
+        let logits = [0.2_f32, 1.5, -0.3, 0.8];
+        let mut cands = Vec::new();
+        let greedy = SamplingConfig {
+            prompt_lookup_draft: 4,
+            ..SamplingConfig::greedy()
+        };
+        let mut rng = init_rng(Some(42)).unwrap();
+        assert_eq!(
+            verify_draft_token(&logits, 1, &greedy, &[], &mut rng, &mut cands),
+            (1, true)
+        );
+        assert_eq!(
+            verify_draft_token(&logits, 0, &greedy, &[], &mut rng, &mut cands),
+            (1, false)
+        );
+
+        let stoch = SamplingConfig {
+            temperature: 1.0,
+            top_k: 0,
+            top_p: 1.0,
+            presence_penalty: 0.0,
+            abort_on_loop: false,
+            seed: Some(77),
+            compute_logprobs: false,
+            prompt_lookup_draft: 4,
+        };
+        let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let exps: Vec<f64> = logits.iter().map(|&v| ((v - max_l) as f64).exp()).collect();
+        let sum_exp: f64 = exps.iter().sum();
+        let expected: Vec<f64> = exps.iter().map(|&e| e / sum_exp).collect();
+
+        let trials = 80_000usize;
+        for (draft_tok, label) in [(0u32, "low"), (1u32, "high"), (3u32, "mid")] {
+            let mut rng_s = init_rng(Some(1000 + draft_tok as u64)).unwrap();
+            let mut counts = [0usize; 4];
+            let mut accepted = 0usize;
+            for _ in 0..trials {
+                let (tok, acc) =
+                    verify_draft_token(&logits, draft_tok, &stoch, &[], &mut rng_s, &mut cands);
+                counts[tok as usize] += 1;
+                if acc {
+                    accepted += 1;
+                }
+            }
+            for i in 0..4 {
+                let emp = counts[i] as f64 / trials as f64;
+                assert!(
+                    (emp - expected[i]).abs() < 0.01,
+                    "draft={label} tok={i} emp={emp:.4} expected={:.4}",
+                    expected[i]
+                );
+            }
+            let emp_acc = accepted as f64 / trials as f64;
+            assert!(
+                (emp_acc - expected[draft_tok as usize]).abs() < 0.01,
+                "draft={label} emp_acc={emp_acc:.4} expected={:.4}",
+                expected[draft_tok as usize]
+            );
+        }
+
+        // Exact edge cases: p_d = 0 and p_d = 1
+        let zero_logits = [10.0_f32, f32::NEG_INFINITY, f32::NEG_INFINITY];
+        let mut rng_e = init_rng(Some(9)).unwrap();
+        assert_eq!(
+            verify_draft_token(&zero_logits, 1, &stoch, &[], &mut rng_e, &mut cands),
+            (0, false)
+        );
+        assert_eq!(
+            verify_draft_token(&zero_logits, 0, &stoch, &[], &mut rng_e, &mut cands),
+            (0, true)
+        );
     }
 }
