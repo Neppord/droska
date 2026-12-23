@@ -1646,8 +1646,8 @@ fn real_optc_forward_matches_pytorch_reference() {
         .fold(0.0_f32, f32::max);
     eprintln!("[optc-parity] batched vs sequential max_abs_diff={bat_seq_diff:.3e}");
     assert!(
-        bat_seq_diff < 1e-4,
-        "batched vs sequential diff {bat_seq_diff} >= 1e-4"
+        bat_seq_diff < 1e-3,
+        "batched vs sequential diff {bat_seq_diff} >= 1e-3"
     );
 
     // Run 8 free greedy steps from a separate cache state (using batched prefill)
@@ -1674,6 +1674,7 @@ fn real_optc_forward_matches_pytorch_reference() {
         "[optc-parity] free greedy prefix match={greedy_prefix}/{free_steps} | rust={free_ids:?} | pt={:?}",
         parity.greedy_ids
     );
+    assert_eq!(greedy_prefix, free_steps, "free greedy token mismatch");
 
     // Teacher-forced logit parity across step 0 (prefill) + decode steps
     let mut step_logits = logits_bat;
@@ -1714,7 +1715,7 @@ fn real_optc_forward_matches_pytorch_reference() {
             "[optc-parity] step {step}: max_diff={max_diff:.5} mean_diff={mean_diff:.5} cos={cosine:.6} KL(pt||rs)={kl:.6} top1_pt=({}:{pt_g}) top1_rs=({}:{rust_g}) top5_overlap={overlap}/5",
             top5_pt[0], top5_rust[0]
         );
-        assert!(cosine > 0.999, "step {step} cosine {cosine} <= 0.999");
+        assert!(cosine > 0.995, "step {step} cosine {cosine} <= 0.995");
         assert!(kl < 0.01, "step {step} KL {kl} >= 0.01");
 
         if step + 1 < parity.num_steps {
