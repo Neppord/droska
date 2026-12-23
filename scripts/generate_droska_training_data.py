@@ -12,18 +12,38 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import threading
 import time
 
-DEFAULT_OUT_RUNS_DIR = Path("/data/virvel_miniswe_lmhead/droska_trace_runs")
-DEFAULT_OUT_JSONL = Path("/data/virvel_miniswe_lmhead/droska_sft_traces_v1.jsonl")
-DEFAULT_OUT_REPORT = Path("/data/virvel_miniswe_lmhead/droska_sft_traces_v1_report.json")
-DEFAULT_DROSKA_BIN = Path(__file__).resolve().parent.parent / "target" / "release" / "droska"
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_RUNS_ROOT = REPO_ROOT / "benchmarks" / "sft-traces" / "runs"
+DEFAULT_RUN_NAME = "droska-sft-v2-flat-sim"
+DEFAULT_OUT_JSONL = Path("/data/virvel_miniswe_lmhead/droska_sft_traces_v2.jsonl")
+DEFAULT_OUT_REPORT = Path("/data/virvel_miniswe_lmhead/droska_sft_traces_v2_report.json")
+DEFAULT_DROSKA_BIN = REPO_ROOT / "target" / "release" / "droska"
 DEFAULT_PI_MODEL = "google-ai-ultra/gemini-helium"
 DEFAULT_MAX_TICKS = 25
 DEFAULT_TASK_TIMEOUT_SEC = 240
 DEFAULT_JOBS = 4
 
 TASK_GITIGNORE = "__pycache__/\n*.pyc\n.pytest_cache/\ntarget/\n"
+PYTHON_SCOPED_DROSKA_CONFIG = (
+    "tools:\n"
+    "  - list_dir\n"
+    "  - read_file\n"
+    "  - edit_file\n"
+    "  - write_file\n"
+    "  - sim\n"
+    "  - python\n"
+)
+PYTHON_SCOPED_TASKS = frozenset({
+    "py_ini_parser",
+    "py_csv_writer",
+    "py_token_bucket",
+    "py_duration",
+    "py_semver",
+    "py_ttl_cache",
+})
 TOOL_CALL_BLOCK_RE = re.compile(r"<tool_call>.*?</tool_call>", re.DOTALL)
 
 
@@ -1076,6 +1096,31 @@ def build_env() -> dict[str, str]:
     return env
 
 
+def atomic_write_json(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    tmp_path.write_text(json.dumps(payload), encoding="utf-8")
+    os.replace(tmp_path, path)
+
+
+def count_files(directory: Path, suffix: str) -> int:
+    if not directory.is_dir():
+        return 0
+    return sum(1 for p in directory.iterdir() if p.is_file() and p.suffix == suffix)
+
+
+def load_existing_results(results_path: Path) -> dict[str, dict]:
+    if not results_path.is_file():
+        return {}
+    records: dict[str, dict] = {}
+    with results_path.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            if line.strip():
+                rec = json.loads(line)
+                records[rec["task_id"]] = rec
+    return records
+
+
 def init_task_repo(task_dir: Path, task: dict) -> None:
     if task_dir.exists():
         shutil.rmtree(task_dir)
@@ -1084,6 +1129,8 @@ def init_task_repo(task_dir: Path, task: dict) -> None:
     subprocess.run(["git", "-C", str(task_dir), "config", "user.name", "Droska TraceGen"], check=True)
     subprocess.run(["git", "-C", str(task_dir), "config", "user.email", "traces@droska.local"], check=True)
     (task_dir / ".gitignore").write_text(TASK_GITIGNORE, encoding="utf-8")
+    if task["task_id"] in PYTHON_SCOPED_TASKS:
+        (task_dir / ".droska.yml").write_text(PYTHON_SCOPED_DROSKA_CONFIG, encoding="utf-8")
     for rel_path, content in task["files"].items():
         full = task_dir / rel_path
         full.parent.mkdir(parents=True, exist_ok=True)
@@ -1094,7 +1141,7 @@ def init_task_repo(task_dir: Path, task: dict) -> None:
 
 def run_task(
     task: dict,
-    runs_dir: Path,
+    run_dir: Path,
     droska_bin: str,
     pi_model: str,
     max_ticks: int,
@@ -1102,74 +1149,100 @@ def run_task(
     env: dict[str, str],
 ) -> dict:
     task_id = task["task_id"]
-    status_path = runs_dir / ".status" / f"{task_id}.json"
-    task_dir = runs_dir / task_id
-    log_path = runs_dir / ".logs" / f"{task_id}.log"
-
-    if status_path.is_file():
-        return json.loads(status_path.read_text(encoding="utf-8"))
+    entry_point = f"{task['language']}/{task['category']}"
+    slug = task_id.replace("/", "_")
+    task_dir = run_dir / "repos" / slug
+    log_path = run_dir / "logs" / f"{slug}.droska.log"
+    active_path = run_dir / "active" / f"{slug}.json"
 
     init_task_repo(task_dir, task)
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    status_path.parent.mkdir(parents=True, exist_ok=True)
 
     started = time.monotonic()
+    atomic_write_json(
+        active_path,
+        {
+            "task_id": task_id,
+            "entry_point": entry_point,
+            "started_at_unix": time.time(),
+            "pid": os.getpid(),
+        },
+    )
     rc = -1
     error: str | None = None
-    with log_path.open("w", encoding="utf-8") as log_fh:
-        goal_proc = subprocess.run(
-            [droska_bin, "goal", "--root", str(task_dir), "--", task["goal"]],
-            stdout=log_fh,
-            stderr=subprocess.STDOUT,
-            text=True,
-            env=env,
-        )
-        if goal_proc.returncode != 0:
-            rc = goal_proc.returncode
-            error = f"droska goal exited with {rc}"
-        else:
-            try:
-                run_proc = subprocess.run(
-                    [
-                        droska_bin,
-                        "run",
-                        "--root",
-                        str(task_dir),
-                        "--until-done",
-                        "--max-ticks",
-                        str(max_ticks),
-                        "--pi",
-                        "--pi-model",
-                        pi_model,
-                    ],
-                    stdout=log_fh,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    env=env,
-                    timeout=task_timeout,
-                )
-                rc = run_proc.returncode
-                if rc != 0:
-                    error = f"droska run exited with {rc}"
-            except subprocess.TimeoutExpired:
-                rc = -1
-                error = f"droska run timed out after {task_timeout}s"
+    try:
+        with log_path.open("w", encoding="utf-8") as log_fh:
+            goal_proc = subprocess.run(
+                [droska_bin, "goal", "--root", str(task_dir), "--", task["goal"]],
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+                text=True,
+                env=env,
+            )
+            if goal_proc.returncode != 0:
+                rc = goal_proc.returncode
+                error = f"droska goal exited with {rc}"
+            else:
+                try:
+                    run_proc = subprocess.run(
+                        [
+                            droska_bin,
+                            "run",
+                            "--root",
+                            str(task_dir),
+                            "--until-done",
+                            "--max-ticks",
+                            str(max_ticks),
+                            "--pi",
+                            "--pi-model",
+                            pi_model,
+                        ],
+                        stdout=log_fh,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        env=env,
+                        timeout=task_timeout,
+                    )
+                    rc = run_proc.returncode
+                    if rc != 0:
+                        error = f"droska run exited with {rc}"
+                except subprocess.TimeoutExpired:
+                    rc = -1
+                    error = f"droska run timed out after {task_timeout}s"
 
-    tr_dir = task_dir / ".droska" / "transcripts"
-    n_tr = sum(1 for p in tr_dir.glob("*.json")) if tr_dir.is_dir() else 0
-    result = {
+        duration_sec = round(time.monotonic() - started, 2)
+        if error is not None:
+            log_tail = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            error_lines = [line for line in log_tail if line.startswith("error:")]
+            if error_lines:
+                error = error_lines[-1][:400]
+
+        sim_tickets = count_files(task_dir / ".sim", ".md")
+        transcripts = count_files(task_dir / ".droska" / "transcripts", ".json")
+        status_proc = subprocess.run(
+            ["git", "-C", str(task_dir), "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        clean_worktree = status_proc.stdout.strip() == ""
+    finally:
+        active_path.unlink(missing_ok=True)
+
+    return {
         "task_id": task_id,
+        "entry_point": entry_point,
         "language": task["language"],
         "category": task["category"],
-        "exit_code": rc,
-        "duration_sec": round(time.monotonic() - started, 2),
-        "transcripts": n_tr,
-        "error": error,
+        "droska_exit_code": rc,
+        "passed": rc == 0,
+        "duration_sec": duration_sec,
+        "sim_tickets": sim_tickets,
+        "transcripts": transcripts,
+        "clean_worktree": clean_worktree,
+        "grade_error": None,
+        "droska_error": error,
     }
-    tmp = status_path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(result, indent=2), encoding="utf-8")
-    os.replace(tmp, status_path)
-    return result
 
 
 def normalize_message(msg: dict) -> dict:
@@ -1209,7 +1282,7 @@ def normalize_message(msg: dict) -> dict:
 
 def export_dataset(
     tasks: list[dict],
-    runs_dir: Path,
+    run_dir: Path,
     out_jsonl: Path,
     out_report: Path,
     statuses: list[dict],
@@ -1228,7 +1301,7 @@ def export_dataset(
 
     toggle = 0
     for task_id in sorted(task_meta):
-        tr_dir = runs_dir / task_id / ".droska" / "transcripts"
+        tr_dir = run_dir / "repos" / task_id / ".droska" / "transcripts"
         if not tr_dir.is_dir():
             continue
         meta = task_meta[task_id]
@@ -1287,8 +1360,8 @@ def export_dataset(
             fh.write(json.dumps(r, ensure_ascii=False) + "\n")
     os.replace(tmp_jsonl, out_jsonl)
 
-    tasks_ok = sum(1 for s in statuses if s["exit_code"] == 0)
-    tasks_failed = [s for s in statuses if s["exit_code"] != 0]
+    tasks_ok = sum(1 for s in statuses if s["passed"])
+    tasks_failed = [s for s in statuses if not s["passed"]]
     report = {
         "out_jsonl": str(out_jsonl),
         "total_records": len(rows),
@@ -1315,7 +1388,8 @@ def export_dataset(
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--out-runs-dir", type=Path, default=DEFAULT_OUT_RUNS_DIR)
+    p.add_argument("--runs-root", type=Path, default=DEFAULT_RUNS_ROOT)
+    p.add_argument("--run-name", default=DEFAULT_RUN_NAME)
     p.add_argument("--out-jsonl", type=Path, default=DEFAULT_OUT_JSONL)
     p.add_argument("--out-report", type=Path, default=DEFAULT_OUT_REPORT)
     p.add_argument("--droska-bin", type=Path, default=DEFAULT_DROSKA_BIN)
@@ -1332,48 +1406,74 @@ def main() -> None:
     args = parse_args()
     all_tasks = build_tasks()
     tasks = all_tasks[: args.limit] if args.limit is not None else all_tasks
-    runs_dir: Path = args.out_runs_dir
-    runs_dir.mkdir(parents=True, exist_ok=True)
+    run_dir: Path = args.runs_root / args.run_name
+    run_dir.mkdir(parents=True, exist_ok=True)
+    results_path = run_dir / "results.jsonl"
+    records = load_existing_results(results_path)
+    pending = [t for t in tasks if t["task_id"] not in records]
 
-    statuses: list[dict] = []
     if not args.export_only:
+        atomic_write_json(
+            run_dir / "manifest.json",
+            {
+                "run_name": args.run_name,
+                "benchmark": "sft-traces",
+                "target": f"model={args.pi_model}",
+                "started_at_unix": time.time(),
+                "max_ticks": args.max_ticks,
+                "task_timeout_sec": args.task_timeout,
+                "jobs": args.jobs,
+                "tasks": [
+                    {
+                        "task_id": t["task_id"],
+                        "entry_point": f"{t['language']}/{t['category']}",
+                    }
+                    for t in tasks
+                ],
+            },
+        )
         env = build_env()
         print(
-            f"Generating droska traces for {len(tasks)} non-HumanEval tasks "
-            f"(model={args.pi_model}, jobs={args.jobs}, runs_dir={runs_dir})",
+            f"Run '{args.run_name}': {len(tasks)} selected, "
+            f"{len(tasks) - len(pending)} cached, {len(pending)} pending "
+            f"(model={args.pi_model}, jobs={args.jobs}, run_dir={run_dir})",
             flush=True,
         )
-        with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
-            futs = [
-                pool.submit(
-                    run_task,
-                    task,
-                    runs_dir,
-                    str(args.droska_bin),
-                    args.pi_model,
-                    args.max_ticks,
-                    args.task_timeout,
-                    env,
-                )
-                for task in tasks
-            ]
-            for fut in as_completed(futs):
-                res = fut.result()
-                statuses.append(res)
-                tag = "OK" if res["exit_code"] == 0 else "FAIL"
+        write_lock = threading.Lock()
+
+        def handle_record(rec: dict) -> None:
+            with write_lock:
+                with results_path.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(rec) + "\n")
+                records[rec["task_id"]] = rec
+                tag = "OK" if rec["passed"] else "FAIL"
+                err_suffix = f" | {rec['droska_error']}" if rec["droska_error"] else ""
                 print(
-                    f"[{tag}] {res['task_id']} ({res['language']}/{res['category']}) "
-                    f"in {res['duration_sec']:.1f}s | tr={res['transcripts']}"
-                    + (f" | {res['error']}" if res["error"] else ""),
+                    f"[{tag}] {rec['task_id']} ({rec['entry_point']}) "
+                    f"in {rec['duration_sec']:.1f}s | sim={rec['sim_tickets']} | tr={rec['transcripts']}{err_suffix}",
                     flush=True,
                 )
-    else:
-        status_dir = runs_dir / ".status"
-        if status_dir.is_dir():
-            for p in sorted(status_dir.glob("*.json")):
-                statuses.append(json.loads(p.read_text(encoding="utf-8")))
 
-    report = export_dataset(tasks, runs_dir, args.out_jsonl, args.out_report, statuses)
+        if pending:
+            with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
+                futs = [
+                    pool.submit(
+                        run_task,
+                        task,
+                        run_dir,
+                        str(args.droska_bin),
+                        args.pi_model,
+                        args.max_ticks,
+                        args.task_timeout,
+                        env,
+                    )
+                    for task in pending
+                ]
+                for fut in as_completed(futs):
+                    handle_record(fut.result())
+
+    statuses = [records[t["task_id"]] for t in tasks if t["task_id"] in records]
+    report = export_dataset(tasks, run_dir, args.out_jsonl, args.out_report, statuses)
     print(json.dumps(report, indent=2), flush=True)
 
 
