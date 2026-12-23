@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::extract::{Path as AxumPath, Query, Request, State};
-use axum::http::{StatusCode, header};
+use axum::http::{Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -197,7 +197,10 @@ fn is_loopback_host_port(authority: &str) -> bool {
         }
         None => authority,
     };
-    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1"
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 fn is_loopback_origin(origin: &str) -> bool {
@@ -214,6 +217,25 @@ fn is_loopback_origin(origin: &str) -> bool {
         return false;
     }
     is_loopback_host_port(authority)
+}
+
+fn is_safe_top_level_navigation(req: &Request) -> bool {
+    if req.method() != Method::GET && req.method() != Method::HEAD {
+        return false;
+    }
+    let path = req.uri().path();
+    if path == "/api" || path.starts_with("/api/") {
+        return false;
+    }
+    let headers = req.headers();
+    headers
+        .get("sec-fetch-mode")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("navigate"))
+        && headers
+            .get("sec-fetch-dest")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("document"))
 }
 
 async fn localhost_guard(req: Request, next: Next) -> Response {
@@ -236,18 +258,20 @@ async fn localhost_guard(req: Request, next: Next) -> Response {
         )
             .into_response();
     }
-    if let Some(sec_fetch_site) = headers.get("sec-fetch-site")
-        && !sec_fetch_site.to_str().ok().is_some_and(|v| {
+    if let Some(sec_fetch_site) = headers.get("sec-fetch-site") {
+        let allowed_site = sec_fetch_site.to_str().ok().is_some_and(|v| {
             v.eq_ignore_ascii_case("same-origin")
                 || v.eq_ignore_ascii_case("same-site")
                 || v.eq_ignore_ascii_case("none")
-        })
-    {
-        return (
-            StatusCode::FORBIDDEN,
-            "forbidden: only localhost requests are permitted",
-        )
-            .into_response();
+                || (v.eq_ignore_ascii_case("cross-site") && is_safe_top_level_navigation(&req))
+        });
+        if !allowed_site {
+            return (
+                StatusCode::FORBIDDEN,
+                "forbidden: only localhost requests are permitted",
+            )
+                .into_response();
+        }
     }
     next.run(req).await
 }
@@ -3826,12 +3850,16 @@ mod tests {
             &'static str,
         );
         let dir = TempDir::new_git("localhost-guard");
-        let app = router(dir.path.join("dist"), dir.path.clone(), None);
+        let dist_dir = dir.path.join("dist");
+        std::fs::create_dir_all(&dist_dir).unwrap();
+        std::fs::write(dist_dir.join("index.html"), "<!doctype html>").unwrap();
+        let app = router(dist_dir, dir.path.clone(), None);
 
         let allowed_cases: &[GuardCase] = &[
             (&[], "GET", "/api/context"),
             (&[("host", "localhost:3000")], "GET", "/api/context"),
             (&[("host", "127.0.0.1:3000")], "GET", "/api/context"),
+            (&[("host", "127.0.0.2:3000")], "GET", "/api/context"),
             (&[("host", "[::1]:3000")], "GET", "/api/context"),
             (&[("host", "LOCALHOST")], "GET", "/api/context"),
             (
@@ -3852,6 +3880,26 @@ mod tests {
             (&[("sec-fetch-site", "same-origin")], "GET", "/api/context"),
             (&[("sec-fetch-site", "same-site")], "GET", "/api/context"),
             (&[("sec-fetch-site", "none")], "GET", "/api/context"),
+            (
+                &[
+                    ("host", "127.0.0.1:3000"),
+                    ("sec-fetch-site", "cross-site"),
+                    ("sec-fetch-mode", "navigate"),
+                    ("sec-fetch-dest", "document"),
+                ],
+                "GET",
+                "/",
+            ),
+            (
+                &[
+                    ("host", "127.0.0.1:3000"),
+                    ("sec-fetch-site", "cross-site"),
+                    ("sec-fetch-mode", "navigate"),
+                    ("sec-fetch-dest", "document"),
+                ],
+                "HEAD",
+                "/",
+            ),
         ];
 
         for (headers, method, uri) in allowed_cases {
@@ -3889,10 +3937,46 @@ mod tests {
                 "/api/context",
             ),
             (&[("sec-fetch-site", "cross-site")], "GET", "/api/context"),
+            (
+                &[
+                    ("sec-fetch-site", "cross-site"),
+                    ("sec-fetch-mode", "navigate"),
+                    ("sec-fetch-dest", "document"),
+                ],
+                "GET",
+                "/api/context",
+            ),
+            (
+                &[
+                    ("sec-fetch-site", "cross-site"),
+                    ("sec-fetch-mode", "navigate"),
+                    ("sec-fetch-dest", "iframe"),
+                ],
+                "GET",
+                "/",
+            ),
+            (
+                &[
+                    ("sec-fetch-site", "cross-site"),
+                    ("sec-fetch-mode", "cors"),
+                    ("sec-fetch-dest", "empty"),
+                ],
+                "GET",
+                "/",
+            ),
             (&[("host", "evil.com")], "POST", "/api/tools/invoke"),
             (&[("origin", "https://evil.com")], "POST", "/api/tools/invoke"),
             (
                 &[("sec-fetch-site", "cross-site")],
+                "POST",
+                "/api/tools/invoke",
+            ),
+            (
+                &[
+                    ("sec-fetch-site", "cross-site"),
+                    ("sec-fetch-mode", "navigate"),
+                    ("sec-fetch-dest", "document"),
+                ],
                 "POST",
                 "/api/tools/invoke",
             ),
