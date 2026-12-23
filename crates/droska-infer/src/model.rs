@@ -16,7 +16,8 @@ use crate::ops::{
 };
 use crate::quant::{
     ExpertWeight, FWHT_REG_D4_SUPER_BLOCK, FWHT_W4_GROUP, FwhtRegD4Codebook, LinearWeight,
-    fwht_f32, fwht_f32_in_place, fwht_reg_d4_row_bytes, fwht_w4_row_bytes, matmat_bf16,
+    W8_GROUP, fwht_f32, fwht_f32_in_place, fwht_reg_d4_row_bytes, fwht_w4_row_bytes, matmat_bf16,
+    w8_row_bytes,
 };
 use crate::safetensors::{Bf16Tensor, SafetensorsStore};
 
@@ -678,6 +679,16 @@ fn load_linear_weight(
             codebook,
         });
     }
+    let w8_name = format!("{name}.w8_g64");
+    if store.contains(&w8_name) {
+        if !cols.is_multiple_of(W8_GROUP) {
+            return Err(InferError::ShapeMismatch(format!(
+                "tensor {w8_name}: cols={cols} must be a multiple of {W8_GROUP}"
+            )));
+        }
+        let data = store.u8_tensor(&w8_name, &[rows, w8_row_bytes(cols)])?;
+        return Ok(LinearWeight::W8G64 { data, rows, cols });
+    }
     let w4_name = format!("{name}.fwht_w4_g64");
     if store.contains(&w4_name) {
         if !cols.is_power_of_two() || !cols.is_multiple_of(FWHT_W4_GROUP) {
@@ -719,6 +730,21 @@ fn load_expert_weight(
             rows,
             cols,
             codebook,
+        });
+    }
+    let w8_name = format!("{name}.w8_g64");
+    if store.contains(&w8_name) {
+        if !cols.is_multiple_of(W8_GROUP) {
+            return Err(InferError::ShapeMismatch(format!(
+                "tensor {w8_name}: cols={cols} must be a multiple of {W8_GROUP}"
+            )));
+        }
+        let data = store.u8_tensor(&w8_name, &[num_experts, rows, w8_row_bytes(cols)])?;
+        return Ok(ExpertWeight::W8G64 {
+            data,
+            num_experts,
+            rows,
+            cols,
         });
     }
     let w4_name = format!("{name}.fwht_w4_g64");

@@ -41,6 +41,8 @@ SUB_GROUP = 32
 REG_D4_BLOCK_BYTES = 72
 W4_GROUP = 64
 W4_BLOCK_BYTES = 34
+W8_GROUP = 64
+W8_BLOCK_BYTES = 66
 CHUNK_VECS = 262144
 
 PRESETS: Dict[str, Dict[str, str]] = {
@@ -57,6 +59,13 @@ PRESETS: Dict[str, Dict[str, str]] = {
         "fa": "fwht_w4_g64",
         "hc": "fwht_w4_g64",
         "shmlp": "fwht_w4_g64",
+    },
+    "w8": {
+        "exp": "w8_g64",
+        "gdn": "w8_g64",
+        "fa": "w8_g64",
+        "hc": "w8_g64",
+        "shmlp": "w8_g64",
     },
     "bf16": {
         "exp": "bf16",
@@ -193,6 +202,32 @@ def dequant_fwht_w4_g64(packed: torch.Tensor) -> torch.Tensor:
     return (torch.cat((lo, hi), dim=-1) * sc).reshape(*orig_shape[:-1], n_g * W4_GROUP)
 
 
+def pack_w8_g64(w_fp32: torch.Tensor) -> torch.Tensor:
+    """Pack unrotated FP32 weight `[..., K]` into `w8_g64` U8 bytes `[..., (K // 64) * 66]`."""
+    orig_shape = w_fp32.shape
+    k_dim = int(orig_shape[-1])
+    assert k_dim > 0 and k_dim % W8_GROUP == 0
+    n_g = k_dim // W8_GROUP
+    wg = w_fp32.reshape(*orig_shape[:-1], n_g, W8_GROUP)
+    sc_bf16 = (wg.abs().amax(dim=-1, keepdim=True) / 127.0).clamp_min(1e-12).to(torch.bfloat16)
+    q_i8 = torch.round(wg / sc_bf16.float()).clamp(-127.0, 127.0).to(torch.int8)
+    sc_bytes = sc_bf16.contiguous().view(torch.uint8).reshape(*orig_shape[:-1], n_g, 2)
+    q_bytes = q_i8.contiguous().view(torch.uint8)
+    return torch.cat((sc_bytes, q_bytes), dim=-1).reshape(*orig_shape[:-1], n_g * W8_BLOCK_BYTES).contiguous()
+
+
+def dequant_w8_g64(packed: torch.Tensor) -> torch.Tensor:
+    """Decode `w8_g64` U8 bytes back to unrotated FP32 weights."""
+    orig_shape = packed.shape
+    rb = int(orig_shape[-1])
+    assert rb % W8_BLOCK_BYTES == 0
+    n_g = rb // W8_BLOCK_BYTES
+    blk = packed.reshape(*orig_shape[:-1], n_g, W8_BLOCK_BYTES)
+    sc = blk[..., :2].contiguous().view(torch.bfloat16).float()
+    q = blk[..., 2:66].contiguous().view(torch.int8).float()
+    return (q * sc).reshape(*orig_shape[:-1], n_g * W8_GROUP)
+
+
 def resolve_kept_ids(
     ckpt_path: Path,
     lm_head_vocab: int,
@@ -242,6 +277,18 @@ def run_self_test() -> None:
     _, ref_w4_rot = _fwht_w4_g64(w)
     diff_w4 = float((dec_w4 - ref_w4_rot).abs().max().item())
     assert diff_w4 < 1e-6, f"fwht_w4_g64 self-test diff={diff_w4}"
+
+    packed_w8 = pack_w8_g64(w)
+    assert packed_w8.shape == (37, 8 * W8_BLOCK_BYTES)
+    dec_w8 = dequant_w8_g64(packed_w8)
+    wg = w.reshape(37, 8, W8_GROUP)
+    sc_ref = (wg.abs().amax(dim=-1, keepdim=True) / 127.0).clamp_min(1e-12).to(torch.bfloat16).float()
+    q_ref = torch.round(wg / sc_ref).clamp(-127.0, 127.0)
+    ref_w8 = (q_ref * sc_ref).reshape(37, 512)
+    diff_w8_ref = float((dec_w8 - ref_w8).abs().max().item())
+    diff_w8_err = float((dec_w8 - w).abs().max().item())
+    assert diff_w8_ref < 1e-6, f"w8_g64 dequant parity diff={diff_w8_ref}"
+    assert diff_w8_err < 0.05, f"w8_g64 quant error too high={diff_w8_err}"
 
     # Verify zero sub-group stays exact zero
     w_zero = w.clone()
@@ -317,6 +364,8 @@ def pack_tensor(
         return ".fwht_reg_d4_g32", pack_fwht_reg_d4_g32(tensor.float(), cb_fp32, cb_n2)
     if mode == "fwht_w4_g64":
         return ".fwht_w4_g64", pack_fwht_w4_g64(tensor.float())
+    if mode == "w8_g64":
+        return ".w8_g64", pack_w8_g64(tensor.float())
     raise ValueError(f"Unsupported mode: {mode}")
 
 
@@ -328,12 +377,18 @@ def export_model(args: argparse.Namespace) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     t0 = time.perf_counter()
-    cb_bundle = torch.load(args.codebooks, map_location="cpu", weights_only=False)
-    cb_entry = cb_bundle["fwht_reg_d4_k256"]
-    c_i8 = cb_entry["c_i8"].to(dtype=torch.int8).contiguous()
-    cb_scale = float(cb_entry["scale"])
-    cb_fp32 = c_i8.float() * cb_scale
-    cb_n2 = cb_fp32.pow(2).sum(dim=-1)
+    if args.preset not in ("bf16", "w8"):
+        cb_bundle = torch.load(args.codebooks, map_location="cpu", weights_only=False)
+        cb_entry = cb_bundle["fwht_reg_d4_k256"]
+        c_i8 = cb_entry["c_i8"].to(dtype=torch.int8).contiguous()
+        cb_scale = float(cb_entry["scale"])
+        cb_fp32 = c_i8.float() * cb_scale
+        cb_n2 = cb_fp32.pow(2).sum(dim=-1)
+    else:
+        c_i8 = torch.empty((0, 4), dtype=torch.int8)
+        cb_scale = 0.0
+        cb_fp32 = torch.empty((0, 4), dtype=torch.float32)
+        cb_n2 = torch.empty((0,), dtype=torch.float32)
 
     base_cfg_raw = json.loads((base_snap / "config.json").read_text(encoding="utf-8"))
     text_cfg = base_cfg_raw.get("text_config", base_cfg_raw)
@@ -362,7 +417,7 @@ def export_model(args: argparse.Namespace) -> None:
         out_tensors[key] = t
         bytes_by_group[group] += t.numel() * t.element_size()
 
-    if args.preset != "bf16":
+    if args.preset not in ("bf16", "w8"):
         record("quant.fwht_reg_d4_k256.c_i8", c_i8, "other")
 
     lm_head_vocab = int(gen.lm_head_dev1.shape[0])
@@ -437,7 +492,9 @@ def export_model(args: argparse.Namespace) -> None:
     text_cfg["layer_num_experts"] = layer_E
     text_cfg["lm_head_vocab_size"] = lm_head_vocab
     text_cfg["ple_base_snapshot"] = str(base_snap)
-    if args.preset != "bf16":
+    if args.preset == "w8":
+        text_cfg["quantization"] = {"preset": "w8"}
+    elif args.preset != "bf16":
         text_cfg["quantization"] = {
             "preset": args.preset,
             "codebook_scale": cb_scale,

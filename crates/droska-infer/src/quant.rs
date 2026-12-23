@@ -16,6 +16,10 @@ pub const FWHT_REG_D4_BLOCK_BYTES: usize = 72;
 pub const FWHT_W4_GROUP: usize = 64;
 /// Packed byte length of one `fwht_w4_g64` group: 2B BF16 scale + 32B split-32 nibbles.
 pub const FWHT_W4_BLOCK_BYTES: usize = 34;
+/// Weights per `w8_g64` symmetric int8 group (unrotated).
+pub const W8_GROUP: usize = 64;
+/// Packed byte length of one `w8_g64` group: 2B BF16 scale + 64B signed int8 weights.
+pub const W8_BLOCK_BYTES: usize = 66;
 
 const PAR_WORK_THRESHOLD: usize = 65_536;
 
@@ -178,6 +182,15 @@ pub fn fwht_w4_row_bytes(cols: usize) -> usize {
         "fwht_w4_g64 cols must be a multiple of {FWHT_W4_GROUP}, got {cols}"
     );
     (cols / FWHT_W4_GROUP) * FWHT_W4_BLOCK_BYTES
+}
+
+#[inline]
+pub fn w8_row_bytes(cols: usize) -> usize {
+    assert!(
+        cols > 0 && cols.is_multiple_of(W8_GROUP),
+        "w8_g64 cols must be a multiple of {W8_GROUP}, got {cols}"
+    );
+    (cols / W8_GROUP) * W8_BLOCK_BYTES
 }
 
 #[inline(always)]
@@ -734,6 +747,266 @@ pub fn matvec_fwht_w4_g64(
     });
 }
 
+fn dot_w8_g64_row_scalar(row: &[u8], x: &[f32]) -> f32 {
+    let n_groups = x.len() / W8_GROUP;
+    let mut total = 0.0_f32;
+    for g in 0..n_groups {
+        let blk = &row[g * W8_BLOCK_BYTES..(g + 1) * W8_BLOCK_BYTES];
+        let scale = bf16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let q = &blk[2..66];
+        let base = g * W8_GROUP;
+        let mut sum = 0.0_f32;
+        for i in 0..W8_GROUP {
+            sum += (q[i] as i8 as f32) * x[base + i];
+        }
+        total += sum * scale;
+    }
+    total
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_w8_g64_row_avx2(row: &[u8], x: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+
+    let n_groups = x.len() / W8_GROUP;
+    let mut total = _mm256_setzero_ps();
+    let x_ptr = x.as_ptr();
+    for g in 0..n_groups {
+        let blk = &row[g * W8_BLOCK_BYTES..(g + 1) * W8_BLOCK_BYTES];
+        let scale = _mm256_set1_ps(bf16_to_f32(u16::from_le_bytes([blk[0], blk[1]])));
+        let q_ptr = blk[2..66].as_ptr();
+        let gx_ptr = unsafe { x_ptr.add(g * W8_GROUP) };
+        let mut acc = _mm256_setzero_ps();
+        for c in 0..8 {
+            unsafe {
+                let q8 = _mm_loadl_epi64(q_ptr.add(c * 8) as *const __m128i);
+                let qf = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q8));
+                let xv = _mm256_loadu_ps(gx_ptr.add(c * 8));
+                acc = _mm256_fmadd_ps(qf, xv, acc);
+            }
+        }
+        total = _mm256_fmadd_ps(acc, scale, total);
+    }
+    let sum4 = _mm_add_ps(_mm256_castps256_ps128(total), _mm256_extractf128_ps::<1>(total));
+    let s2 = _mm_add_ps(sum4, _mm_movehdup_ps(sum4));
+    _mm_cvtss_f32(_mm_add_ss(s2, _mm_movehl_ps(s2, s2)))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn dot_w8_g64_row_avx512(row: &[u8], x: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+
+    let n_groups = x.len() / W8_GROUP;
+    let mut total = _mm512_setzero_ps();
+    let x_ptr = x.as_ptr();
+    for g in 0..n_groups {
+        let blk = &row[g * W8_BLOCK_BYTES..(g + 1) * W8_BLOCK_BYTES];
+        let scale = _mm512_set1_ps(bf16_to_f32(u16::from_le_bytes([blk[0], blk[1]])));
+        let q_ptr = blk[2..66].as_ptr();
+        let gx_ptr = unsafe { x_ptr.add(g * W8_GROUP) };
+        let mut acc = _mm512_setzero_ps();
+        for c in 0..4 {
+            unsafe {
+                let q16 = _mm_loadu_si128(q_ptr.add(c * 16) as *const __m128i);
+                let qf = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(q16));
+                let xv = _mm512_loadu_ps(gx_ptr.add(c * 16));
+                acc = _mm512_fmadd_ps(qf, xv, acc);
+            }
+        }
+        total = _mm512_fmadd_ps(acc, scale, total);
+    }
+    _mm512_reduce_add_ps(total)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn dot_w8_g64_4rows_avx512(
+    r0: &[u8],
+    r1: &[u8],
+    r2: &[u8],
+    r3: &[u8],
+    x: &[f32],
+) -> [f32; 4] {
+    use std::arch::x86_64::*;
+
+    let n_groups = x.len() / W8_GROUP;
+    let mut t0 = _mm512_setzero_ps();
+    let mut t1 = _mm512_setzero_ps();
+    let mut t2 = _mm512_setzero_ps();
+    let mut t3 = _mm512_setzero_ps();
+    let x_ptr = x.as_ptr();
+    for g in 0..n_groups {
+        let off = g * W8_BLOCK_BYTES;
+        let s0 = _mm512_set1_ps(bf16_to_f32(u16::from_le_bytes([r0[off], r0[off + 1]])));
+        let s1 = _mm512_set1_ps(bf16_to_f32(u16::from_le_bytes([r1[off], r1[off + 1]])));
+        let s2 = _mm512_set1_ps(bf16_to_f32(u16::from_le_bytes([r2[off], r2[off + 1]])));
+        let s3 = _mm512_set1_ps(bf16_to_f32(u16::from_le_bytes([r3[off], r3[off + 1]])));
+        let gx_ptr = unsafe { x_ptr.add(g * W8_GROUP) };
+        let mut a0 = _mm512_setzero_ps();
+        let mut a1 = _mm512_setzero_ps();
+        let mut a2 = _mm512_setzero_ps();
+        let mut a3 = _mm512_setzero_ps();
+        for c in 0..4 {
+            unsafe {
+                let q_off = off + 2 + c * 16;
+                let xv = _mm512_loadu_ps(gx_ptr.add(c * 16));
+                let q0 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(
+                    r0.as_ptr().add(q_off) as *const __m128i,
+                )));
+                let q1 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(
+                    r1.as_ptr().add(q_off) as *const __m128i,
+                )));
+                let q2 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(
+                    r2.as_ptr().add(q_off) as *const __m128i,
+                )));
+                let q3 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(
+                    r3.as_ptr().add(q_off) as *const __m128i,
+                )));
+                a0 = _mm512_fmadd_ps(q0, xv, a0);
+                a1 = _mm512_fmadd_ps(q1, xv, a1);
+                a2 = _mm512_fmadd_ps(q2, xv, a2);
+                a3 = _mm512_fmadd_ps(q3, xv, a3);
+            }
+        }
+        t0 = _mm512_fmadd_ps(a0, s0, t0);
+        t1 = _mm512_fmadd_ps(a1, s1, t1);
+        t2 = _mm512_fmadd_ps(a2, s2, t2);
+        t3 = _mm512_fmadd_ps(a3, s3, t3);
+    }
+    [
+        _mm512_reduce_add_ps(t0),
+        _mm512_reduce_add_ps(t1),
+        _mm512_reduce_add_ps(t2),
+        _mm512_reduce_add_ps(t3),
+    ]
+}
+
+fn matvec_w8_g64_rows(
+    kernel: W4Kernel,
+    data: &[u8],
+    rb: usize,
+    row_start: usize,
+    x: &[f32],
+    out: &mut [f32],
+) {
+    match kernel {
+        #[cfg(target_arch = "x86_64")]
+        W4Kernel::Avx512 => {
+            let mut i = 0usize;
+            while i + 4 <= out.len() {
+                let r = row_start + i;
+                let vals = unsafe {
+                    dot_w8_g64_4rows_avx512(
+                        &data[r * rb..(r + 1) * rb],
+                        &data[(r + 1) * rb..(r + 2) * rb],
+                        &data[(r + 2) * rb..(r + 3) * rb],
+                        &data[(r + 3) * rb..(r + 4) * rb],
+                        x,
+                    )
+                };
+                out[i..i + 4].copy_from_slice(&vals);
+                i += 4;
+            }
+            while i < out.len() {
+                let r = row_start + i;
+                out[i] = unsafe { dot_w8_g64_row_avx512(&data[r * rb..(r + 1) * rb], x) };
+                i += 1;
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        W4Kernel::Avx2 => {
+            for (i, o) in out.iter_mut().enumerate() {
+                let r = row_start + i;
+                *o = unsafe { dot_w8_g64_row_avx2(&data[r * rb..(r + 1) * rb], x) };
+            }
+        }
+        _ => {
+            for (i, o) in out.iter_mut().enumerate() {
+                let r = row_start + i;
+                *o = dot_w8_g64_row_scalar(&data[r * rb..(r + 1) * rb], x);
+            }
+        }
+    }
+}
+
+/// Matrix-vector product `out = W @ x` for unrotated `w8_g64` weights (single-threaded).
+pub fn matvec_w8_g64_seq(data: &[u8], rows: usize, cols: usize, x: &[f32], out: &mut [f32]) {
+    assert_eq!(x.len(), cols);
+    assert_eq!(out.len(), rows);
+    let rb = w8_row_bytes(cols);
+    assert_eq!(data.len(), rows * rb);
+    let kernel = select_w4_kernel();
+    matvec_w8_g64_rows(kernel, data, rb, 0, x, out);
+}
+
+/// Matrix-vector product `out = W @ x` for unrotated `w8_g64` weights (Rayon-parallel for large matrices).
+pub fn matvec_w8_g64(data: &[u8], rows: usize, cols: usize, x: &[f32], out: &mut [f32]) {
+    assert_eq!(x.len(), cols);
+    assert_eq!(out.len(), rows);
+    let rb = w8_row_bytes(cols);
+    assert_eq!(data.len(), rows * rb);
+    if rows * cols < PAR_WORK_THRESHOLD {
+        matvec_w8_g64_seq(data, rows, cols, x, out);
+        return;
+    }
+    let kernel = select_w4_kernel();
+    out.par_chunks_mut(64).enumerate().for_each(|(ci, chunk)| {
+        matvec_w8_g64_rows(kernel, data, rb, ci * 64, x, chunk);
+    });
+}
+
+/// Decode one unrotated `w8_g64` row into `cols` `f32` weights.
+pub fn decode_row_w8_g64(row: &[u8], cols: usize, dst: &mut [f32]) {
+    assert_eq!(dst.len(), cols);
+    assert_eq!(row.len(), w8_row_bytes(cols));
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            // SAFETY: Runtime check above guarantees AVX-512F.
+            unsafe { decode_row_w8_g64_avx512(row, cols, dst) };
+            return;
+        }
+    }
+    decode_row_w8_g64_scalar(row, cols, dst);
+}
+
+fn decode_row_w8_g64_scalar(row: &[u8], cols: usize, dst: &mut [f32]) {
+    let n_groups = cols / W8_GROUP;
+    for g in 0..n_groups {
+        let blk = &row[g * W8_BLOCK_BYTES..(g + 1) * W8_BLOCK_BYTES];
+        let scale = bf16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let q = &blk[2..66];
+        let base = g * W8_GROUP;
+        for i in 0..W8_GROUP {
+            dst[base + i] = (q[i] as i8 as f32) * scale;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn decode_row_w8_g64_avx512(row: &[u8], cols: usize, dst: &mut [f32]) {
+    use std::arch::x86_64::*;
+
+    let dst_ptr = dst.as_mut_ptr();
+    let n_groups = cols / W8_GROUP;
+    for g in 0..n_groups {
+        let blk = &row[g * W8_BLOCK_BYTES..(g + 1) * W8_BLOCK_BYTES];
+        let scale = _mm512_set1_ps(bf16_to_f32(u16::from_le_bytes([blk[0], blk[1]])));
+        let q_ptr = blk[2..66].as_ptr();
+        let d_ptr = unsafe { dst_ptr.add(g * W8_GROUP) };
+        for c in 0..4 {
+            unsafe {
+                let q16 = _mm_loadu_si128(q_ptr.add(c * 16) as *const __m128i);
+                let qf = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(q16));
+                _mm512_storeu_ps(d_ptr.add(c * 16), _mm512_mul_ps(qf, scale));
+            }
+        }
+    }
+}
+
 /// Decode one `fwht_reg_d4_g32` row into `cols` rotated-domain `f32` weights.
 pub fn decode_row_fwht_reg_d4_g32(
     row: &[u8],
@@ -1237,10 +1510,15 @@ pub fn matmat_bf16(w: &Bf16Tensor, x_batch: &[f32], batch: usize, out_batch: &mu
     matmat_bf16_bytes(w.bytes(), rows, cols, x_batch, batch, out_batch);
 }
 
-/// Dense projection weight stored as BF16 or FWHT-rotated quantized bytes.
+/// Dense projection weight stored as BF16, unrotated W8, or FWHT-rotated quantized bytes.
 #[derive(Clone)]
 pub enum LinearWeight {
     Bf16(Bf16Tensor),
+    W8G64 {
+        data: RawBytesTensor,
+        rows: usize,
+        cols: usize,
+    },
     FwhtW4G64 {
         data: RawBytesTensor,
         rows: usize,
@@ -1257,14 +1535,16 @@ pub enum LinearWeight {
 impl LinearWeight {
     #[inline]
     pub fn is_fwht(&self) -> bool {
-        !matches!(self, Self::Bf16(_))
+        matches!(self, Self::FwhtW4G64 { .. } | Self::FwhtRegD4G32 { .. })
     }
 
     #[inline]
     pub fn rows(&self) -> usize {
         match self {
             Self::Bf16(t) => t.shape[0],
-            Self::FwhtW4G64 { rows, .. } | Self::FwhtRegD4G32 { rows, .. } => *rows,
+            Self::W8G64 { rows, .. }
+            | Self::FwhtW4G64 { rows, .. }
+            | Self::FwhtRegD4G32 { rows, .. } => *rows,
         }
     }
 
@@ -1272,7 +1552,9 @@ impl LinearWeight {
     pub fn cols(&self) -> usize {
         match self {
             Self::Bf16(t) => t.shape[1],
-            Self::FwhtW4G64 { cols, .. } | Self::FwhtRegD4G32 { cols, .. } => *cols,
+            Self::W8G64 { cols, .. }
+            | Self::FwhtW4G64 { cols, .. }
+            | Self::FwhtRegD4G32 { cols, .. } => *cols,
         }
     }
 
@@ -1280,6 +1562,9 @@ impl LinearWeight {
     pub fn matvec(&self, x_or_x_rot: &[f32], out: &mut [f32]) {
         match self {
             Self::Bf16(t) => matvec_bf16(t, x_or_x_rot, out),
+            Self::W8G64 { data, rows, cols } => {
+                matvec_w8_g64(data.bytes(), *rows, *cols, x_or_x_rot, out)
+            }
             Self::FwhtW4G64 { data, rows, cols } => {
                 matvec_fwht_w4_g64(data.bytes(), *rows, *cols, x_or_x_rot, out)
             }
@@ -1301,6 +1586,16 @@ impl LinearWeight {
         }
         match self {
             Self::Bf16(t) => matmat_bf16(t, x_batch, batch, out_batch),
+            Self::W8G64 { data, rows, cols } => matmat_rows_par(
+                data.bytes(),
+                *rows,
+                *cols,
+                w8_row_bytes(*cols),
+                x_batch,
+                batch,
+                out_batch,
+                decode_row_w8_g64,
+            ),
             Self::FwhtW4G64 { data, rows, cols } => matmat_rows_par(
                 data.bytes(),
                 *rows,
@@ -1336,17 +1631,23 @@ impl LinearWeight {
     pub fn advise_willneed(&self) {
         match self {
             Self::Bf16(t) => t.advise_willneed(0, t.shape[0] * t.shape[1]),
-            Self::FwhtW4G64 { data, .. } | Self::FwhtRegD4G32 { data, .. } => {
-                data.advise_willneed(0, data.bytes().len())
-            }
+            Self::W8G64 { data, .. }
+            | Self::FwhtW4G64 { data, .. }
+            | Self::FwhtRegD4G32 { data, .. } => data.advise_willneed(0, data.bytes().len()),
         }
     }
 }
 
-/// Fused MoE expert projection weight stored as BF16 or FWHT-rotated quantized bytes.
+/// Fused MoE expert projection weight stored as BF16, unrotated W8, or FWHT-rotated quantized bytes.
 #[derive(Clone)]
 pub enum ExpertWeight {
     Bf16(Bf16Tensor),
+    W8G64 {
+        data: RawBytesTensor,
+        num_experts: usize,
+        rows: usize,
+        cols: usize,
+    },
     FwhtW4G64 {
         data: RawBytesTensor,
         num_experts: usize,
@@ -1365,7 +1666,7 @@ pub enum ExpertWeight {
 impl ExpertWeight {
     #[inline]
     pub fn is_fwht(&self) -> bool {
-        !matches!(self, Self::Bf16(_))
+        matches!(self, Self::FwhtW4G64 { .. } | Self::FwhtRegD4G32 { .. })
     }
 
     #[inline]
@@ -1376,6 +1677,18 @@ impl ExpertWeight {
                 let cols = t.shape[2];
                 let slice = t.slice_bytes(expert * rows * cols, rows * cols);
                 matvec_bf16_slice_seq(slice, rows, cols, x_or_x_rot, out);
+            }
+            Self::W8G64 {
+                data,
+                num_experts,
+                rows,
+                cols,
+            } => {
+                assert!(expert < *num_experts);
+                let rb = w8_row_bytes(*cols);
+                let e_bytes = rows * rb;
+                let slice = data.slice_bytes(expert * e_bytes, e_bytes);
+                matvec_w8_g64_seq(slice, *rows, *cols, x_or_x_rot, out);
             }
             Self::FwhtW4G64 {
                 data,
@@ -1424,6 +1737,27 @@ impl ExpertWeight {
                 let cols = t.shape[2];
                 let slice = t.slice_bytes(expert * rows * cols, rows * cols);
                 matmat_rows_seq(slice, rows, cols, cols * 2, x_batch, batch, out_batch, decode_row_bf16);
+            }
+            Self::W8G64 {
+                data,
+                num_experts,
+                rows,
+                cols,
+            } => {
+                assert!(expert < *num_experts);
+                let rb = w8_row_bytes(*cols);
+                let e_bytes = rows * rb;
+                let slice = data.slice_bytes(expert * e_bytes, e_bytes);
+                matmat_rows_seq(
+                    slice,
+                    *rows,
+                    *cols,
+                    rb,
+                    x_batch,
+                    batch,
+                    out_batch,
+                    decode_row_w8_g64,
+                );
             }
             Self::FwhtW4G64 {
                 data,
@@ -1479,6 +1813,12 @@ impl ExpertWeight {
                 let rows = t.shape[1];
                 let cols = t.shape[2];
                 t.advise_willneed(expert * rows * cols, rows * cols);
+            }
+            Self::W8G64 {
+                data, rows, cols, ..
+            } => {
+                let e_bytes = rows * w8_row_bytes(*cols);
+                data.advise_willneed(expert * e_bytes, e_bytes);
             }
             Self::FwhtW4G64 {
                 data, rows, cols, ..
@@ -1700,6 +2040,86 @@ mod tests {
                 let mut avx512_out = vec![0.0_f32; rows];
                 matvec_fwht_w4_g64_rows(W4Kernel::Avx512, &packed, rb, 0, &x_rot, &mut avx512_out);
                 assert!(max_abs_diff(&scalar_out, &avx512_out) < 1e-5);
+            }
+        }
+    }
+
+    #[test]
+    fn w8_g64_kernel_parity_and_simd_match() {
+        let mut seed = 0x1234_5678_9abc_def0_u64;
+        let rows = 83usize;
+        let cols = 512usize;
+        let rb = w8_row_bytes(cols);
+
+        let mut packed = vec![0u8; rows * rb];
+        let mut w_deq = vec![0.0_f32; rows * cols];
+        for r in 0..rows {
+            for g in 0..(cols / W8_GROUP) {
+                let off = r * rb + g * W8_BLOCK_BYTES;
+                let s_bits = f32_to_bf16((lcg_next(&mut seed).abs() * 0.05 + 0.002).max(1e-4));
+                let scale = bf16_to_f32(s_bits);
+                packed[off..off + 2].copy_from_slice(&s_bits.to_le_bytes());
+                let base = r * cols + g * W8_GROUP;
+                for i in 0..W8_GROUP {
+                    let q = ((lcg_next(&mut seed) * 127.0).round() as i32).clamp(-127, 127) as i8;
+                    packed[off + 2 + i] = q as u8;
+                    w_deq[base + i] = (q as f32) * scale;
+                }
+            }
+        }
+
+        let x: Vec<f32> = (0..cols).map(|_| lcg_next(&mut seed)).collect();
+        let ref_out: Vec<f32> = (0..rows)
+            .map(|r| {
+                w_deq[r * cols..(r + 1) * cols]
+                    .iter()
+                    .zip(x.iter())
+                    .map(|(a, b)| a * b)
+                    .sum()
+            })
+            .collect();
+        let scalar_out: Vec<f32> = (0..rows)
+            .map(|r| dot_w8_g64_row_scalar(&packed[r * rb..(r + 1) * rb], &x))
+            .collect();
+        let mut par_out = vec![0.0_f32; rows];
+        matvec_w8_g64(&packed, rows, cols, &x, &mut par_out);
+
+        assert!(max_abs_diff(&ref_out, &scalar_out) < 1e-4);
+        assert!(max_abs_diff(&scalar_out, &par_out) < 1e-4);
+
+        let batch = 5usize;
+        let x_batch: Vec<f32> = (0..batch * cols).map(|_| lcg_next(&mut seed)).collect();
+        let mut mm_out = vec![0.0_f32; batch * rows];
+        matmat_rows_par(
+            &packed,
+            rows,
+            cols,
+            rb,
+            &x_batch,
+            batch,
+            &mut mm_out,
+            decode_row_w8_g64,
+        );
+        for t in 0..batch {
+            let mut mv = vec![0.0_f32; rows];
+            matvec_w8_g64(&packed, rows, cols, &x_batch[t * cols..(t + 1) * cols], &mut mv);
+            assert!(max_abs_diff(&mv, &mm_out[t * rows..(t + 1) * rows]) < 1e-4);
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                let avx2_out: Vec<f32> = (0..rows)
+                    .map(|r| unsafe { dot_w8_g64_row_avx2(&packed[r * rb..(r + 1) * rb], &x) })
+                    .collect();
+                assert!(max_abs_diff(&scalar_out, &avx2_out) < 1e-4);
+            }
+            if std::arch::is_x86_feature_detected!("avx512f") {
+                let mut avx512_out = vec![0.0_f32; rows];
+                matvec_w8_g64_rows(W4Kernel::Avx512, &packed, rb, 0, &x, &mut avx512_out);
+                assert!(max_abs_diff(&scalar_out, &avx512_out) < 1e-4);
             }
         }
     }
