@@ -683,6 +683,32 @@ pub fn EvalView(on_open_raw_file: Callback<String>) -> impl IntoView {
                                     {move || summary_memo.with(|s| s.as_ref().map(|x| x.total_transcripts).unwrap_or(0))}
                                 </div>
                             </div>
+                            <div class="eval-kpi-card">
+                                <div class="eval-kpi-label">"PP speed"</div>
+                                <div class="eval-kpi-value">
+                                    {move || {
+                                        summary_memo.with(|s| {
+                                            s.as_ref()
+                                                .and_then(|x| x.avg_pp_tok_per_sec)
+                                                .map(|v| format!("{v:.1} t/s"))
+                                                .unwrap_or_else(|| "—".to_owned())
+                                        })
+                                    }}
+                                </div>
+                            </div>
+                            <div class="eval-kpi-card">
+                                <div class="eval-kpi-label">"TG speed"</div>
+                                <div class="eval-kpi-value">
+                                    {move || {
+                                        summary_memo.with(|s| {
+                                            s.as_ref()
+                                                .and_then(|x| x.avg_tg_tok_per_sec)
+                                                .map(|v| format!("{v:.1} t/s"))
+                                                .unwrap_or_else(|| "—".to_owned())
+                                        })
+                                    }}
+                                </div>
+                            </div>
                         </div>
 
                         <div class="eval-toolbar">
@@ -857,6 +883,21 @@ pub fn EvalView(on_open_raw_file: Callback<String>) -> impl IntoView {
                                                     <span class="eval-muted">
                                                         {move || row_data.with(|r| r.as_ref().map(|c| format!("sim:{} tr:{}", c.sim_tickets, c.transcripts)).unwrap_or_default())}
                                                     </span>
+                                                    <Show when=move || row_data.with(|r| r.as_ref().is_some_and(|c| c.pp_tok_per_sec.is_some() || c.tg_tok_per_sec.is_some()))>
+                                                        <span class="eval-muted eval-mono">
+                                                            {move || {
+                                                                row_data.with(|r| {
+                                                                    r.as_ref()
+                                                                        .map(|c| {
+                                                                            let pp = c.pp_tok_per_sec.map(|v| format!("{v:.1}")).unwrap_or_else(|| "—".to_owned());
+                                                                            let tg = c.tg_tok_per_sec.map(|v| format!("{v:.1}")).unwrap_or_else(|| "—".to_owned());
+                                                                            format!("pp {pp} · tg {tg} t/s")
+                                                                        })
+                                                                        .unwrap_or_default()
+                                                                })
+                                                            }}
+                                                        </span>
+                                                    </Show>
                                                 </div>
                                             </div>
                                         }

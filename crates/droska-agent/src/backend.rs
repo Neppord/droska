@@ -179,15 +179,47 @@ impl<'a> Qwen4ChatBackend<'a> {
     fn finish_turn(
         &self,
         session: &mut ChatSession<'a>,
+        pp_tokens: &mut usize,
+        pp_elapsed_ms: &mut f64,
         on_chunk: &mut dyn FnMut(&str),
     ) -> Result<ParsedAssistantResponse, AgentError> {
+        let mut state = (session, pp_tokens, pp_elapsed_ms);
         finish_turn_with_retry(
-            session,
+            &mut state,
             &self.allowed_tool_names,
-            |s| s.generate_turn(self.max_tokens, &self.sampling, &mut *on_chunk),
-            |s, msg| {
+            |(s, pending_toks, pending_ms)| {
+                let turn = s.generate_turn(self.max_tokens, &self.sampling, &mut *on_chunk)?;
+                let pp_toks = **pending_toks;
+                let pp_ms = **pending_ms;
+                **pending_toks = 0;
+                **pending_ms = 0.0;
+                let pp_tps = if pp_ms > 0.0 {
+                    (pp_toks as f64) * 1000.0 / pp_ms
+                } else {
+                    0.0
+                };
+                let tg_toks = turn.generated_ids.len() + usize::from(turn.stop_token.is_some());
+                let tg_tps = if turn.decode_ms > 0.0 {
+                    (tg_toks as f64) * 1000.0 / turn.decode_ms
+                } else {
+                    0.0
+                };
+                let pld_suffix = if turn.draft_proposed > 0 {
+                    format!(" | pld={}/{}", turn.draft_accepted, turn.draft_proposed)
+                } else {
+                    String::new()
+                };
+                eprintln!(
+                    "\n[qwen4] pp={pp_toks} tok ({pp_tps:.1} tok/s, {pp_ms:.0}ms) | tg={tg_toks} tok ({tg_tps:.1} tok/s, {:.0}ms){pld_suffix}",
+                    turn.decode_ms
+                );
+                Ok(turn)
+            },
+            |(s, pending_toks, pending_ms), msg| {
                 let suffix = self.tokenizer.encode_user_turn_suffix(msg, self.effort)?;
-                let _ = s.append_tokens(&suffix)?;
+                let ms = s.append_tokens(&suffix)?;
+                **pending_toks += suffix.len();
+                **pending_ms += ms;
                 Ok(())
             },
             |ids| {
@@ -216,8 +248,9 @@ impl ChatBackend for Qwen4ChatBackend<'_> {
         let prompt_ids = self
             .tokenizer
             .encode_chat(&msgs, tools, true, self.effort, true)?;
-        let _ = session.append_tokens(&prompt_ids)?;
-        let parsed = self.finish_turn(&mut session, on_chunk)?;
+        let mut pp_tokens = prompt_ids.len();
+        let mut pp_ms = session.append_tokens(&prompt_ids)?;
+        let parsed = self.finish_turn(&mut session, &mut pp_tokens, &mut pp_ms, on_chunk)?;
         self.session = Some(session);
         Ok(parsed)
     }
@@ -237,8 +270,13 @@ impl ChatBackend for Qwen4ChatBackend<'_> {
             .tokenizer
             .encode_tool_turns_suffix(&outputs, self.effort)
             .map_err(AgentError::from)
-            .and_then(|suffix_ids| Ok(session.append_tokens(&suffix_ids)?))
-            .and_then(|_| self.finish_turn(&mut session, on_chunk));
+            .and_then(|suffix_ids| {
+                let ms = session.append_tokens(&suffix_ids)?;
+                Ok((suffix_ids.len(), ms))
+            })
+            .and_then(|(mut pp_tokens, mut pp_ms)| {
+                self.finish_turn(&mut session, &mut pp_tokens, &mut pp_ms, on_chunk)
+            });
         self.session = Some(session);
         res
     }
@@ -257,8 +295,13 @@ impl ChatBackend for Qwen4ChatBackend<'_> {
             .tokenizer
             .encode_user_turn_suffix(message, self.effort)
             .map_err(AgentError::from)
-            .and_then(|suffix_ids| Ok(session.append_tokens(&suffix_ids)?))
-            .and_then(|_| self.finish_turn(&mut session, on_chunk));
+            .and_then(|suffix_ids| {
+                let ms = session.append_tokens(&suffix_ids)?;
+                Ok((suffix_ids.len(), ms))
+            })
+            .and_then(|(mut pp_tokens, mut pp_ms)| {
+                self.finish_turn(&mut session, &mut pp_tokens, &mut pp_ms, on_chunk)
+            });
         self.session = Some(session);
         res
     }

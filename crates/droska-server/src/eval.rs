@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -161,6 +161,67 @@ fn is_pid_alive(pid: u32) -> bool {
         let _ = pid;
         true
     }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+struct SpeedAccum {
+    pp_tokens: usize,
+    pp_ms: f64,
+    tg_tokens: usize,
+    tg_ms: f64,
+}
+
+impl SpeedAccum {
+    fn add(&mut self, other: Self) {
+        self.pp_tokens += other.pp_tokens;
+        self.pp_ms += other.pp_ms;
+        self.tg_tokens += other.tg_tokens;
+        self.tg_ms += other.tg_ms;
+    }
+
+    fn pp_tok_per_sec(&self) -> Option<f64> {
+        (self.pp_tokens > 0 && self.pp_ms > 0.0)
+            .then_some((self.pp_tokens as f64) * 1000.0 / self.pp_ms)
+    }
+
+    fn tg_tok_per_sec(&self) -> Option<f64> {
+        (self.tg_tokens > 0 && self.tg_ms > 0.0)
+            .then_some((self.tg_tokens as f64) * 1000.0 / self.tg_ms)
+    }
+}
+
+fn parse_tok_and_ms(segment: &str) -> Option<(usize, f64)> {
+    let (tok_str, rest) = segment.split_once(" tok (")?;
+    let tok: usize = tok_str.trim().parse().ok()?;
+    let (_, after_comma) = rest.split_once(", ")?;
+    let (ms_str, _) = after_comma.split_once("ms)")?;
+    let ms: f64 = ms_str.trim().parse().ok()?;
+    Some((tok, ms))
+}
+
+fn parse_qwen4_speed_stats(log_path: &Path) -> SpeedAccum {
+    let Ok(file) = File::open(log_path) else {
+        return SpeedAccum::default();
+    };
+    let mut acc = SpeedAccum::default();
+    for line in BufReader::new(file).lines().map_while(Result::ok) {
+        let Some(pos) = line.find("[qwen4] pp=") else {
+            continue;
+        };
+        let rest = &line[pos + "[qwen4] pp=".len()..];
+        let Some((pp_part, tg_part)) = rest.split_once(" | tg=") else {
+            continue;
+        };
+        if let (Some((pp_tok, pp_ms)), Some((tg_tok, tg_ms))) =
+            (parse_tok_and_ms(pp_part), parse_tok_and_ms(tg_part))
+        {
+            acc.pp_tokens += pp_tok;
+            acc.pp_ms += pp_ms;
+            acc.tg_tokens += tg_tok;
+            acc.tg_ms += tg_ms;
+        }
+    }
+    acc
 }
 
 fn parse_live_phase(log_path: &Path) -> String {
@@ -433,6 +494,7 @@ pub fn load_eval_run_detail(
     let mut pending_tasks = 0usize;
     let mut total_sim_tickets = 0usize;
     let mut total_transcripts = 0usize;
+    let mut total_speed = SpeedAccum::default();
     let mut sum_running_frac = 0.0_f64;
     let mut sum_running_eta = 0.0_f64;
     let mut challenges = Vec::with_capacity(ordered_ids.len());
@@ -449,6 +511,8 @@ pub fn load_eval_run_detail(
         if let Some(rec) = results.get(&tid) {
             total_sim_tickets += rec.sim_tickets;
             total_transcripts += rec.transcripts;
+            let speed = parse_qwen4_speed_stats(&log_file);
+            total_speed.add(speed);
             let error = rec
                 .grade_error
                 .as_deref()
@@ -474,6 +538,10 @@ pub fn load_eval_run_detail(
                 progress_pct: 100.0,
                 sim_tickets: rec.sim_tickets,
                 transcripts: rec.transcripts,
+                pp_tok_per_sec: speed.pp_tok_per_sec(),
+                tg_tok_per_sec: speed.tg_tok_per_sec(),
+                prompt_tokens: speed.pp_tokens,
+                generated_tokens: speed.tg_tokens,
                 clean_worktree: rec.clean_worktree,
                 droska_exit_code: rec.droska_exit_code,
                 error,
@@ -483,6 +551,8 @@ pub fn load_eval_run_detail(
             running_tasks += 1;
             let elapsed = (now_unix - act.started_at_unix).max(0.0);
             let phase = parse_live_phase(&log_file);
+            let speed = parse_qwen4_speed_stats(&log_file);
+            total_speed.add(speed);
             let repo_dir = run_dir.join("repos").join(&slug);
             let sim_tickets = count_files_with_ext(&repo_dir.join(".sim"), "md");
             let transcripts = count_files_with_ext(&repo_dir.join(".droska").join("transcripts"), "json");
@@ -514,6 +584,10 @@ pub fn load_eval_run_detail(
                 progress_pct,
                 sim_tickets,
                 transcripts,
+                pp_tok_per_sec: speed.pp_tok_per_sec(),
+                tg_tok_per_sec: speed.tg_tok_per_sec(),
+                prompt_tokens: speed.pp_tokens,
+                generated_tokens: speed.tg_tokens,
                 clean_worktree: None,
                 droska_exit_code: None,
                 error: None,
@@ -533,6 +607,10 @@ pub fn load_eval_run_detail(
                 progress_pct: 0.0,
                 sim_tickets: 0,
                 transcripts: 0,
+                pp_tok_per_sec: None,
+                tg_tok_per_sec: None,
+                prompt_tokens: 0,
+                generated_tokens: 0,
                 clean_worktree: None,
                 droska_exit_code: None,
                 error: None,
@@ -592,6 +670,8 @@ pub fn load_eval_run_detail(
         elapsed_sec,
         total_sim_tickets,
         total_transcripts,
+        avg_pp_tok_per_sec: total_speed.pp_tok_per_sec(),
+        avg_tg_tok_per_sec: total_speed.tg_tok_per_sec(),
         jobs,
         updated_at_unix,
     };
@@ -1023,6 +1103,78 @@ mod tests {
         };
         assert_eq!(child_sim.id, exp2.ticket.id);
         assert_eq!(child_sim.status, SimStatus::Open);
+
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn parse_qwen4_speed_stats_aggregates_turns_and_weighted_summary() {
+        let repo = temp_dir("speed-stats");
+        let run_dir = repo.join("benchmarks").join("humaneval").join("runs").join("spd");
+        fs::create_dir_all(run_dir.join("logs")).unwrap();
+        fs::create_dir_all(run_dir.join("active")).unwrap();
+        fs::write(
+            run_dir.join("manifest.json"),
+            serde_json::json!({
+                "run_name": "spd",
+                "benchmark": "humaneval",
+                "target": "model_dir=/x",
+                "jobs": 1,
+                "tasks": [
+                    { "task_id": "HumanEval/0", "entry_point": "a" },
+                    { "task_id": "HumanEval/1", "entry_point": "b" }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            run_dir.join("results.jsonl"),
+            serde_json::json!({
+                "task_id": "HumanEval/0",
+                "entry_point": "a",
+                "passed": true,
+                "duration_sec": 10.0,
+                "sim_tickets": 1,
+                "transcripts": 2
+            })
+            .to_string()
+                + "\n",
+        )
+        .unwrap();
+        fs::write(
+            run_dir.join("logs").join("HumanEval_0.droska.log"),
+            "some text[qwen4] pp=1000 tok (25.0 tok/s, 40000ms) | tg=100 tok (10.0 tok/s, 10000ms) | pld=12/20\n\
+             [qwen4] pp=500 tok (50.0 tok/s, 10000ms) | tg=200 tok (20.0 tok/s, 10000ms)\n",
+        )
+        .unwrap();
+        fs::write(
+            run_dir.join("logs").join("HumanEval_1.droska.log"),
+            "[qwen4] pp=500 tok (10.0 tok/s, 50000ms) | tg=100 tok (5.0 tok/s, 20000ms)\n",
+        )
+        .unwrap();
+        fs::write(
+            run_dir.join("active").join("HumanEval_1.json"),
+            serde_json::json!({
+                "task_id": "HumanEval/1",
+                "entry_point": "b",
+                "started_at_unix": now_unix_sec() - 5.0,
+                "pid": std::process::id()
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let detail = load_eval_run_detail(&repo, "humaneval", "spd").unwrap();
+        assert!((detail.challenges[0].pp_tok_per_sec.unwrap() - 30.0).abs() < 1e-6);
+        assert!((detail.challenges[0].tg_tok_per_sec.unwrap() - 15.0).abs() < 1e-6);
+        assert_eq!(detail.challenges[0].prompt_tokens, 1500);
+        assert_eq!(detail.challenges[0].generated_tokens, 300);
+        assert!((detail.challenges[1].pp_tok_per_sec.unwrap() - 10.0).abs() < 1e-6);
+        assert!((detail.challenges[1].tg_tok_per_sec.unwrap() - 5.0).abs() < 1e-6);
+        // Weighted summary: pp = 2000 / 100s = 20.0 t/s, tg = 400 / 40s = 10.0 t/s
+        assert!((detail.summary.avg_pp_tok_per_sec.unwrap() - 20.0).abs() < 1e-6);
+        assert!((detail.summary.avg_tg_tok_per_sec.unwrap() - 10.0).abs() < 1e-6);
 
         let _ = fs::remove_dir_all(&repo);
     }

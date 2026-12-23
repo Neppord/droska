@@ -1180,6 +1180,14 @@ pub struct EvalChallengeProgress {
     pub progress_pct: f64,
     pub sim_tickets: usize,
     pub transcripts: usize,
+    #[serde(default)]
+    pub pp_tok_per_sec: Option<f64>,
+    #[serde(default)]
+    pub tg_tok_per_sec: Option<f64>,
+    #[serde(default)]
+    pub prompt_tokens: usize,
+    #[serde(default)]
+    pub generated_tokens: usize,
     pub clean_worktree: Option<bool>,
     pub droska_exit_code: Option<i32>,
     pub error: Option<String>,
@@ -1205,6 +1213,10 @@ pub struct EvalRunSummary {
     pub elapsed_sec: Option<f64>,
     pub total_sim_tickets: usize,
     pub total_transcripts: usize,
+    #[serde(default)]
+    pub avg_pp_tok_per_sec: Option<f64>,
+    #[serde(default)]
+    pub avg_tg_tok_per_sec: Option<f64>,
     pub jobs: usize,
     pub updated_at_unix: f64,
 }
