@@ -1153,6 +1153,81 @@ pub struct RustRenameSymbolOutput {
     pub edits_applied: usize,
 }
 
+/// Execution state of a single evaluation challenge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvalTaskStatus {
+    Pending,
+    Running,
+    Passed,
+    Failed,
+}
+
+/// Live progress and timing metrics for one challenge inside an eval run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EvalChallengeProgress {
+    pub task_id: String,
+    pub slug: String,
+    pub entry_point: String,
+    pub status: EvalTaskStatus,
+    pub phase: Option<String>,
+    pub duration_sec: Option<f64>,
+    pub elapsed_sec: Option<f64>,
+    pub eta_sec: Option<f64>,
+    pub progress_pct: f64,
+    pub sim_tickets: usize,
+    pub transcripts: usize,
+    pub clean_worktree: Option<bool>,
+    pub droska_exit_code: Option<i32>,
+    pub error: Option<String>,
+    pub log_path: Option<String>,
+}
+
+/// Aggregate progress and ETA summary for one evaluation run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EvalRunSummary {
+    pub run_name: String,
+    pub benchmark: String,
+    pub target: String,
+    pub total_tasks: usize,
+    pub completed_tasks: usize,
+    pub passed_tasks: usize,
+    pub failed_tasks: usize,
+    pub running_tasks: usize,
+    pub pending_tasks: usize,
+    pub progress_pct: f64,
+    pub pass_rate_pct: Option<f64>,
+    pub avg_duration_sec: Option<f64>,
+    pub eta_sec: Option<f64>,
+    pub elapsed_sec: Option<f64>,
+    pub total_sim_tickets: usize,
+    pub total_transcripts: usize,
+    pub jobs: usize,
+    pub updated_at_unix: f64,
+}
+
+/// Full summary plus per-challenge rows for one evaluation run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EvalRunDetail {
+    pub summary: EvalRunSummary,
+    pub challenges: Vec<EvalChallengeProgress>,
+}
+
+/// List of discovered evaluation runs under `<repo>/benchmarks/`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EvalRunsList {
+    pub runs_dir: String,
+    pub runs: Vec<EvalRunSummary>,
+}
+
+/// Tail of one challenge's `droska.log` file.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EvalChallengeLog {
+    pub task_id: String,
+    pub log_path: String,
+    pub log_tail: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

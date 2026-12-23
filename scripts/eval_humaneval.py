@@ -126,6 +126,13 @@ def count_files(directory: Path, suffix: str) -> int:
     return sum(1 for p in directory.iterdir() if p.is_file() and p.suffix == suffix)
 
 
+def atomic_write_json(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    tmp_path.write_text(json.dumps(payload), encoding="utf-8")
+    os.replace(tmp_path, path)
+
+
 def run_task(
     problem: dict,
     run_dir: Path,
@@ -155,69 +162,80 @@ def run_task(
     )
 
     started = time.monotonic()
+    active_path = run_dir / "active" / f"{slug}.json"
+    atomic_write_json(
+        active_path,
+        {
+            "task_id": task_id,
+            "entry_point": entry_point,
+            "started_at_unix": time.time(),
+            "pid": os.getpid(),
+        },
+    )
     droska_exit_code: int | None = None
     droska_error: str | None = None
 
-    with log_path.open("w", encoding="utf-8") as log_fh:
-        goal_proc = subprocess.run(
-            [droska_bin, "goal", "--root", str(task_dir), "--", goal_prompt],
-            stdout=log_fh,
-            stderr=subprocess.STDOUT,
+    try:
+        with log_path.open("w", encoding="utf-8") as log_fh:
+            goal_proc = subprocess.run(
+                [droska_bin, "goal", "--root", str(task_dir), "--", goal_prompt],
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+                text=True,
+                env=env,
+            )
+            if goal_proc.returncode != 0:
+                droska_exit_code = goal_proc.returncode
+                droska_error = f"droska goal exited with {goal_proc.returncode}"
+            else:
+                try:
+                    cmd = [
+                        droska_bin,
+                        "run",
+                        "--root",
+                        str(task_dir),
+                        "--until-done",
+                        "--max-ticks",
+                        str(max_ticks),
+                    ]
+                    if model_dir is not None:
+                        cmd.extend(["--model-dir", model_dir])
+                    else:
+                        cmd.extend(["--pi", "--pi-model", model])
+                    run_proc = subprocess.run(
+                        cmd,
+                        stdout=log_fh,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        env=env,
+                        timeout=task_timeout,
+                    )
+                    droska_exit_code = run_proc.returncode
+                    if run_proc.returncode != 0:
+                        droska_error = f"droska run exited with {run_proc.returncode}"
+                except subprocess.TimeoutExpired:
+                    droska_exit_code = -1
+                    droska_error = f"droska run timed out after {task_timeout}s"
+
+        duration_sec = round(time.monotonic() - started, 2)
+        if droska_error is not None:
+            log_tail = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            error_lines = [line for line in log_tail if line.startswith("error:")]
+            if error_lines:
+                droska_error = error_lines[-1][:400]
+
+        passed, grade_error = grade_solution(task_dir, problem)
+        sim_tickets = count_files(task_dir / ".sim", ".md")
+        transcripts = count_files(task_dir / ".droska" / "transcripts", ".json")
+        status_proc = subprocess.run(
+            ["git", "-C", str(task_dir), "status", "--porcelain"],
+            capture_output=True,
             text=True,
-            env=env,
+            check=True,
         )
-        if goal_proc.returncode != 0:
-            droska_exit_code = goal_proc.returncode
-            droska_error = f"droska goal exited with {goal_proc.returncode}"
-        else:
-            try:
-                cmd = [
-                    droska_bin,
-                    "run",
-                    "--root",
-                    str(task_dir),
-                    "--until-done",
-                    "--max-ticks",
-                    str(max_ticks),
-                ]
-                if model_dir is not None:
-                    cmd.extend(["--model-dir", model_dir])
-                else:
-                    cmd.extend(["--pi", "--pi-model", model])
-                run_proc = subprocess.run(
-                    cmd,
-                    stdout=log_fh,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    env=env,
-                    timeout=task_timeout,
-                )
-                droska_exit_code = run_proc.returncode
-                if run_proc.returncode != 0:
-                    droska_error = f"droska run exited with {run_proc.returncode}"
-            except subprocess.TimeoutExpired:
-                droska_exit_code = -1
-                droska_error = f"droska run timed out after {task_timeout}s"
-
-    duration_sec = round(time.monotonic() - started, 2)
-    if droska_error is None:
-        pass
-    else:
-        log_tail = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
-        error_lines = [line for line in log_tail if line.startswith("error:")]
-        if error_lines:
-            droska_error = error_lines[-1][:400]
-
-    passed, grade_error = grade_solution(task_dir, problem)
-    sim_tickets = count_files(task_dir / ".sim", ".md")
-    transcripts = count_files(task_dir / ".droska" / "transcripts", ".json")
-    status_proc = subprocess.run(
-        ["git", "-C", str(task_dir), "status", "--porcelain"],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    clean_worktree = status_proc.stdout.strip() == ""
+        clean_worktree = status_proc.stdout.strip() == ""
+    finally:
+        active_path.unlink(missing_ok=True)
 
     return {
         "task_id": task_id,
@@ -307,6 +325,22 @@ def main() -> None:
     pending = [p for p in selected if p["task_id"] not in records]
 
     target_desc = f"model_dir={args.model_dir}" if args.model_dir is not None else f"model={args.model}"
+    atomic_write_json(
+        run_dir / "manifest.json",
+        {
+            "run_name": args.run_name,
+            "benchmark": "humaneval",
+            "target": target_desc,
+            "started_at_unix": time.time(),
+            "max_ticks": args.max_ticks,
+            "task_timeout_sec": args.task_timeout,
+            "jobs": args.jobs,
+            "tasks": [
+                {"task_id": p["task_id"], "entry_point": p["entry_point"]}
+                for p in selected
+            ],
+        },
+    )
     print(
         f"Run '{args.run_name}': {len(selected)} selected, "
         f"{len(selected) - len(pending)} cached, {len(pending)} pending "
