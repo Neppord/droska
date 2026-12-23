@@ -234,7 +234,7 @@ def run_task(
             if error_lines:
                 droska_error = error_lines[-1][:400]
 
-        passed, grade_error = grade_solution(task_dir, problem)
+        grade_passed, grade_error = grade_solution(task_dir, problem)
         sim_tickets = count_files(task_dir / ".sim", ".md")
         transcripts = count_files(task_dir / ".droska" / "transcripts", ".json")
         status_proc = subprocess.run(
@@ -244,6 +244,7 @@ def run_task(
             check=True,
         )
         clean_worktree = status_proc.stdout.strip() == ""
+        passed = grade_passed and droska_exit_code == 0 and clean_worktree
     finally:
         active_path.unlink(missing_ok=True)
 
@@ -301,7 +302,11 @@ def print_summary(selected: list[dict], records: dict[str, dict]) -> None:
     if failures:
         print("Failures:")
         for r in failures:
-            reason = r["grade_error"] or r["droska_error"] or "unknown failure"
+            reason = (
+                r["grade_error"]
+                or r["droska_error"]
+                or ("dirty worktree" if not r.get("clean_worktree", True) else "unknown failure")
+            )
             first_line = reason.splitlines()[-1][:200]
             print(f"  - {r['task_id']} ({r['entry_point']}): {first_line}")
 

@@ -282,6 +282,12 @@ fn load_manifest(run_dir: &Path) -> Option<RunManifest> {
     serde_json::from_str(&raw).ok()
 }
 
+fn is_record_passed(rec: &ResultRecord) -> bool {
+    rec.passed
+        && rec.droska_exit_code.is_none_or(|rc| rc == 0)
+        && rec.clean_worktree.unwrap_or(true)
+}
+
 fn load_results(run_dir: &Path) -> BTreeMap<String, ResultRecord> {
     let mut out = BTreeMap::new();
     let Ok(raw) = fs::read_to_string(run_dir.join("results.jsonl")) else {
@@ -480,7 +486,7 @@ pub fn load_eval_run_detail(
     for tid in &ordered_ids {
         if let Some(rec) = results.get(tid) {
             sum_completed_dur += rec.duration_sec.max(0.0);
-            if rec.passed {
+            if is_record_passed(rec) {
                 passed_tasks += 1;
             } else {
                 failed_tasks += 1;
@@ -513,11 +519,23 @@ pub fn load_eval_run_detail(
             total_transcripts += rec.transcripts;
             let speed = parse_qwen4_speed_stats(&log_file);
             total_speed.add(speed);
-            let error = rec
-                .grade_error
-                .as_deref()
-                .or(rec.droska_error.as_deref())
-                .map(|s| s.lines().last().unwrap_or(s).to_owned());
+            let passed = is_record_passed(rec);
+            let error = if passed {
+                None
+            } else {
+                rec.grade_error
+                    .as_deref()
+                    .or(rec.droska_error.as_deref())
+                    .map(|s| s.lines().last().unwrap_or(s).to_owned())
+                    .or_else(|| {
+                        (rec.clean_worktree == Some(false)).then(|| "dirty worktree".to_owned())
+                    })
+                    .or_else(|| {
+                        rec.droska_exit_code
+                            .filter(|&rc| rc != 0)
+                            .map(|rc| format!("droska exited with {rc}"))
+                    })
+            };
             challenges.push(EvalChallengeProgress {
                 task_id: tid,
                 slug,
@@ -526,7 +544,7 @@ pub fn load_eval_run_detail(
                 } else {
                     entry_point
                 },
-                status: if rec.passed {
+                status: if passed {
                     EvalTaskStatus::Passed
                 } else {
                     EvalTaskStatus::Failed
@@ -921,6 +939,57 @@ mod tests {
             load_eval_challenge_log(&repo, "humaneval", "old", "../x").unwrap_err().0,
             StatusCode::BAD_REQUEST
         );
+
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn marks_passed_record_failed_on_nonzero_exit_or_dirty_worktree() {
+        let repo = temp_dir("strict-pass");
+        let run_dir = repo
+            .join("benchmarks")
+            .join("humaneval")
+            .join("runs")
+            .join("strict");
+        fs::create_dir_all(&run_dir).unwrap();
+        let line1 = serde_json::json!({
+            "task_id": "HumanEval/2",
+            "entry_point": "truncate_number",
+            "droska_exit_code": 1,
+            "passed": true,
+            "duration_sec": 239.8,
+            "sim_tickets": 1,
+            "transcripts": 3,
+            "clean_worktree": true,
+            "grade_error": null,
+            "droska_error": "error: event loop stalled"
+        })
+        .to_string();
+        let line2 = serde_json::json!({
+            "task_id": "HumanEval/3",
+            "entry_point": "below_zero",
+            "droska_exit_code": 0,
+            "passed": true,
+            "duration_sec": 100.0,
+            "sim_tickets": 1,
+            "transcripts": 3,
+            "clean_worktree": false,
+            "grade_error": null,
+            "droska_error": null
+        })
+        .to_string();
+        fs::write(run_dir.join("results.jsonl"), format!("{line1}\n{line2}\n")).unwrap();
+
+        let detail = load_eval_run_detail(&repo, "humaneval", "strict").unwrap();
+        assert_eq!(detail.summary.passed_tasks, 0);
+        assert_eq!(detail.summary.failed_tasks, 2);
+        assert_eq!(detail.challenges[0].status, EvalTaskStatus::Failed);
+        assert_eq!(
+            detail.challenges[0].error.as_deref(),
+            Some("error: event loop stalled")
+        );
+        assert_eq!(detail.challenges[1].status, EvalTaskStatus::Failed);
+        assert_eq!(detail.challenges[1].error.as_deref(), Some("dirty worktree"));
 
         let _ = fs::remove_dir_all(&repo);
     }
