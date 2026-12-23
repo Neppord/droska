@@ -40,7 +40,8 @@ pub use registry::{
     WizardToolRequest, WizardToolSpec,
 };
 pub use repo_config::{
-    BUILTIN_NAMESPACES, DROSKA_CONFIG_FILE_NAME, DroskaRepoConfig, load_repo_config,
+    BUILTIN_NAMESPACES, DEFAULT_MAX_GATE_REVISIONS, DROSKA_CONFIG_FILE_NAME, DroskaRepoConfig,
+    ReviewGateConfig, load_repo_config,
 };
 
 fn builtin_registry() -> &'static ToolRegistry {

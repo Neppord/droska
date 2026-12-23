@@ -37,6 +37,11 @@ TASK_DROSKA_CONFIG = (
     "  - write_file\n"
     "  - sim\n"
     "  - python\n"
+    "review_gate:\n"
+    "  tool: python__run_doctests\n"
+    "  args:\n"
+    "    path: solution.py\n"
+    "  max_revisions: 2\n"
 )
 
 

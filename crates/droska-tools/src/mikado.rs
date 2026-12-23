@@ -179,7 +179,7 @@ pub fn sync_active_experiment(repo_root: &Path) -> Result<Option<MikadoSyncOutco
     })?;
 
     match ticket.status {
-        SimStatus::Open | SimStatus::AwaitingVerification => Ok(None),
+        SimStatus::Open | SimStatus::GateFailed | SimStatus::AwaitingVerification => Ok(None),
         SimStatus::Kept => {
             sim_git::require_clean_worktree(repo_root, "advancing Mikado node after SIM keep")?;
             let now = now_utc();

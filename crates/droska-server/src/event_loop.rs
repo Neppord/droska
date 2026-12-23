@@ -231,6 +231,18 @@ impl DroskaEventLoop {
             return Some((t.clone(), SimWorkPhase::Verifying, "Verifier".to_owned()));
         }
 
+        if self.requester.is_some()
+            && let Some(t) = tickets.iter().rev().find(|t| {
+                t.status == SimStatus::GateFailed && !failed.contains(&(t.id.clone(), t.status))
+            })
+        {
+            return Some((
+                t.clone(),
+                SimWorkPhase::RevisingTicket,
+                "Requester (gate revision)".to_owned(),
+            ));
+        }
+
         if let Some(t) = tickets.iter().rev().find(|t| {
             t.status == SimStatus::Open
                 && t.tool_call.is_some()
@@ -432,6 +444,16 @@ impl DroskaEventLoop {
                     }
                     SimWorkPhase::ExecutingTool => {
                         execute_sim_tool_call(&self.registry, &repo_root, &ticket)
+                            .map(|_| ())
+                            .map_err(|e| e.to_string())
+                    }
+                    SimWorkPhase::RevisingTicket => {
+                        let requester = self
+                            .requester
+                            .as_ref()
+                            .expect("RevisingTicket phase requires configured MikadoRequester");
+                        requester
+                            .revise_gate_failed_ticket(&repo_root, &ticket.id)
                             .map(|_| ())
                             .map_err(|e| e.to_string())
                     }
@@ -1922,6 +1944,244 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("--max-ticks"), "unexpected error: {err}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn event_loop_revises_gate_failed_ticket_without_invoking_verifier() {
+        use std::sync::atomic::AtomicUsize;
+
+        use droska_agent::requester::PrerequisiteDiscoveryOutput;
+        use droska_protocol::{
+            MikadoCreateGoalArgs, MikadoGetArgs, MikadoLoopState, MikadoStartExperimentArgs,
+            MikadoStartExperimentOutput, SimKeepArgs,
+        };
+        use droska_tools::mikado;
+
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "droska-event-loop-gate-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for git_args in [
+            vec!["init", "-q"],
+            vec!["config", "user.name", "Droska Test"],
+            vec!["config", "user.email", "test@droska.local"],
+            vec!["commit", "-q", "--allow-empty", "-m", "init"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(&dir)
+                    .args(git_args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        fs::write(
+            dir.join(".droska.yml"),
+            "review_gate:\n  tool: python__run_doctests\n  args:\n    path: solution.py\n  max_revisions: 2\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("solution.py"),
+            "def inc(x: int) -> int:\n    \"\"\"\n    >>> inc(1)\n    2\n    \"\"\"\n    pass\n",
+        )
+        .unwrap();
+        for git_args in [
+            vec!["add", ".droska.yml", "solution.py"],
+            vec!["commit", "-q", "-m", "Add solution stub and gate"],
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&dir)
+                    .args(git_args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+
+        let reg = Arc::new(ToolRegistry::with_builtin_tools_for_repo(&dir, None).unwrap());
+        let root = dir.to_string_lossy().into_owned();
+        let goal = match mikado::dispatch(
+            Role::Human,
+            &MikadoAction::CreateGoal(MikadoCreateGoalArgs {
+                root: root.clone(),
+                description: "Implement inc.".to_owned(),
+            }),
+        )
+        .unwrap()
+        {
+            MikadoOutput::CreateGoal(g) => g,
+            other => panic!("expected CreateGoal, got {other:?}"),
+        };
+
+        struct GateRevisingRequester;
+        impl MikadoRequester for GateRevisingRequester {
+            fn create_experiment_ticket(
+                &self,
+                root: &Path,
+                goal_id: &str,
+                node_id: &str,
+            ) -> Result<MikadoStartExperimentOutput, droska_agent::error::AgentError> {
+                let out = match mikado::dispatch(
+                    Role::Requester,
+                    &MikadoAction::StartExperiment(MikadoStartExperimentArgs {
+                        root: root.to_string_lossy().into_owned(),
+                        goal_id: goal_id.to_owned(),
+                        node_id: node_id.to_owned(),
+                        subject: "Implement inc (buggy)".to_owned(),
+                        rationale: "Try initial edit.".to_owned(),
+                        tool_call: Some(SimToolCall {
+                            tool: "edit_file".to_owned(),
+                            args: serde_json::json!({
+                                "path": "solution.py",
+                                "old_text": "    pass",
+                                "new_text": "    return x + 2"
+                            }),
+                        }),
+                        predicted_outcome: "Doctest passes.".to_owned(),
+                        model: None,
+                    }),
+                )? {
+                    MikadoOutput::StartExperiment(o) => o,
+                    other => panic!("expected StartExperiment, got {other:?}"),
+                };
+                Ok(out)
+            }
+
+            fn discover_prerequisites(
+                &self,
+                _: &Path,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<PrerequisiteDiscoveryOutput, droska_agent::error::AgentError> {
+                panic!("discover_prerequisites must not be called when review gate fixes typo");
+            }
+
+            fn revise_gate_failed_ticket(
+                &self,
+                root: &Path,
+                ticket_id: &str,
+            ) -> Result<droska_agent::requester::GateRevisionOutcome, droska_agent::error::AgentError> {
+                let revised = match sim::dispatch(
+                    Role::Requester,
+                    &SimAction::Revise(droska_protocol::SimReviseArgs {
+                        root: root.to_string_lossy().into_owned(),
+                        id: ticket_id.to_owned(),
+                        subject: Some("Implement inc (fixed)".to_owned()),
+                        rationale: None,
+                        tool_call: SimToolCall {
+                            tool: "edit_file".to_owned(),
+                            args: serde_json::json!({
+                                "path": "solution.py",
+                                "old_text": "    pass",
+                                "new_text": "    return x + 1"
+                            }),
+                        },
+                        predicted_outcome: None,
+                    }),
+                )? {
+                    SimOutput::Revise(t) => t,
+                    other => panic!("expected Revise, got {other:?}"),
+                };
+                Ok(droska_agent::requester::GateRevisionOutcome::Revised {
+                    ticket: Box::new(revised),
+                })
+            }
+        }
+
+        let verifier_calls = Arc::new(AtomicUsize::new(0));
+        struct CountingVerifier(Arc<AtomicUsize>);
+        impl SimVerifier for CountingVerifier {
+            fn verify_ticket(
+                &self,
+                root: &Path,
+                ticket_id: &str,
+            ) -> Result<droska_agent::verifier::VerificationOutcome, droska_agent::error::AgentError> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                let kept = match sim::dispatch(
+                    Role::Verifier,
+                    &SimAction::Keep(SimKeepArgs {
+                        root: root.to_string_lossy().into_owned(),
+                        id: ticket_id.to_owned(),
+                        observed_outcome: "Verified cleanly.".to_owned(),
+                    }),
+                )? {
+                    SimOutput::Keep(t) => t,
+                    other => panic!("expected Keep, got {other:?}"),
+                };
+                Ok(droska_agent::verifier::VerificationOutcome::Kept {
+                    ticket: kept,
+                    turns: 1,
+                })
+            }
+        }
+
+        let loop_ctl = DroskaEventLoop::new(
+            dir.clone(),
+            reg,
+            Some(Arc::new(CountingVerifier(Arc::clone(&verifier_calls)))),
+            Some(Arc::new(GateRevisingRequester)),
+        );
+
+        assert!(matches!(loop_ctl.step_once(), LoopTick::MikadoTicketCreated { .. }));
+        assert!(matches!(
+            loop_ctl.step_once(),
+            LoopTick::Processed {
+                phase: SimWorkPhase::ExecutingTool,
+                ..
+            }
+        ));
+        assert_eq!(verifier_calls.load(Ordering::Relaxed), 0);
+        assert!(matches!(
+            loop_ctl.step_once(),
+            LoopTick::Processed {
+                phase: SimWorkPhase::RevisingTicket,
+                ..
+            }
+        ));
+        assert!(matches!(
+            loop_ctl.step_once(),
+            LoopTick::Processed {
+                phase: SimWorkPhase::ExecutingTool,
+                ..
+            }
+        ));
+        assert!(matches!(
+            loop_ctl.step_once(),
+            LoopTick::Processed {
+                phase: SimWorkPhase::Verifying,
+                ..
+            }
+        ));
+        assert_eq!(verifier_calls.load(Ordering::Relaxed), 1);
+        assert!(matches!(loop_ctl.step_once(), LoopTick::MikadoSynced { .. }));
+        let graph = match mikado::dispatch(
+            Role::Human,
+            &MikadoAction::Get(MikadoGetArgs {
+                root,
+                goal_id: goal.goal_id,
+            }),
+        )
+        .unwrap()
+        {
+            MikadoOutput::Get(g) => g,
+            other => panic!("expected Get, got {other:?}"),
+        };
+        assert!(
+            matches!(graph.loop_state, MikadoLoopState::Completed { .. }),
+            "expected completed Mikado goal, got {:?}",
+            graph.loop_state
+        );
+        assert!(fs::read_to_string(dir.join("solution.py")).unwrap().contains("return x + 1"));
 
         let _ = fs::remove_dir_all(&dir);
     }

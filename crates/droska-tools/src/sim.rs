@@ -5,9 +5,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use droska_protocol::{
-    Actor, Role, SimAction, SimGetArgs, SimKeepArgs, SimListArgs, SimListOutput,
-    SimMarkExecutedArgs, SimMarkRevertedArgs, SimOpenArgs, SimOutput, SimRequestRevertArgs,
-    SimStatus, SimSubjectSummary, SimTicket, SimToolCall, ToolError, ToolErrorCode,
+    Actor, Role, SimAction, SimEscalateGateFailureArgs, SimGetArgs, SimKeepArgs, SimListArgs,
+    SimListOutput, SimMarkExecutedArgs, SimMarkGateFailedArgs, SimMarkRevertedArgs, SimOpenArgs,
+    SimOutput, SimRequestRevertArgs, SimReviseArgs, SimStatus, SimSubjectSummary, SimTicket,
+    SimToolCall, ToolError, ToolErrorCode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -18,19 +19,25 @@ use crate::{map_io_error, resolve_non_empty_path, sim_git};
 
 pub use crate::sim_git::{
     ActionCommitInfo, ActionDiff, action_diff, commit_action, commit_action_since, head_sha,
-    reset_to_commit, reset_worktree, resolve_git_root, worktree_status,
+    reset_to_commit, reset_worktree, resolve_git_root, uncommitted_diff, worktree_status,
 };
 
 const SIM_DIR_NAME: &str = ".sim";
 const HEADING_RATIONALE: &str = "## Rationale";
 const LEGACY_HEADING_PLANNED: &str = "## Planned Edit & Rationale";
 const HEADING_TOOL_CALL: &str = "## Tool Call";
+const HEADING_REVIEW_GATE: &str = "## Review Gate";
 const HEADING_PREDICTED: &str = "## Predicted Outcome";
+const HEADING_GATE_FAILURE: &str = "## Gate Failure";
 const HEADING_EXECUTION: &str = "## Execution Summary";
 const HEADING_OBSERVED: &str = "## Observed Outcome";
 const HEADING_FAILURE_HYPOTHESIS: &str = "## Failure Hypothesis";
 const HEADING_REVERT: &str = "## Revert Summary";
 const MAX_ID_ATTEMPTS: usize = 8;
+
+fn is_zero(v: &usize) -> bool {
+    *v == 0
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SimFrontmatter {
@@ -56,6 +63,10 @@ struct SimFrontmatter {
     revert_requested_at: Option<String>,
     #[serde(default)]
     closed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    gate_revisions: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    max_gate_revisions: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -64,7 +75,9 @@ struct StoredTicket {
     frontmatter: SimFrontmatter,
     rationale: String,
     tool_call: Option<SimToolCall>,
+    review_gate: Option<SimToolCall>,
     predicted_outcome: String,
+    last_gate_failure: Option<String>,
     execution_summary: Option<String>,
     observed_outcome: Option<String>,
     failure_hypothesis: Option<String>,
@@ -97,6 +110,10 @@ impl StoredTicket {
             closed_at: self.frontmatter.closed_at.clone(),
             rationale: self.rationale.clone(),
             tool_call: self.tool_call.clone(),
+            review_gate: self.review_gate.clone(),
+            gate_revisions: self.frontmatter.gate_revisions,
+            max_gate_revisions: self.frontmatter.max_gate_revisions,
+            last_gate_failure: self.last_gate_failure.clone(),
             predicted_outcome: self.predicted_outcome.clone(),
             execution_summary: self.execution_summary.clone(),
             observed_outcome: self.observed_outcome.clone(),
@@ -112,11 +129,16 @@ pub fn is_allowed(role: Role, action: &SimAction) -> bool {
         Role::Human => true,
         Role::Requester => matches!(
             action,
-            SimAction::Open(_) | SimAction::Get(_) | SimAction::List(_)
+            SimAction::Open(_)
+                | SimAction::Revise(_)
+                | SimAction::EscalateGateFailure(_)
+                | SimAction::Get(_)
+                | SimAction::List(_)
         ),
         Role::ToolExecutor => matches!(
             action,
             SimAction::MarkExecuted(_)
+                | SimAction::MarkGateFailed(_)
                 | SimAction::MarkReverted(_)
                 | SimAction::Get(_)
                 | SimAction::List(_)
@@ -147,6 +169,13 @@ pub fn dispatch(role: Role, action: &SimAction) -> Result<SimOutput, ToolError> 
     let actor = role.actor();
     match action {
         SimAction::Open(args) => sim_open(actor, args).map(SimOutput::Open),
+        SimAction::MarkGateFailed(args) => {
+            sim_mark_gate_failed(actor, args).map(SimOutput::MarkGateFailed)
+        }
+        SimAction::Revise(args) => sim_revise(actor, args).map(SimOutput::Revise),
+        SimAction::EscalateGateFailure(args) => {
+            sim_escalate_gate_failure(actor, args).map(SimOutput::EscalateGateFailure)
+        }
         SimAction::MarkExecuted(args) => sim_mark_executed(actor, args).map(SimOutput::MarkExecuted),
         SimAction::Keep(args) => sim_keep(actor, args).map(SimOutput::Keep),
         SimAction::RequestRevert(args) => {
@@ -188,6 +217,13 @@ pub fn sim_open(actor: Actor, args: &SimOpenArgs) -> Result<SimTicket, ToolError
     let sim_dir = repo_root.join(SIM_DIR_NAME);
     let existing = load_all_tickets(&sim_dir)?;
     let (_, tips) = build_dag(&existing);
+    let (review_gate, max_gate_revisions) = crate::repo_config::load_repo_config(&repo_root)?
+        .and_then(|c| c.review_gate)
+        .map(|g| {
+            let max_rev = g.resolved_max_revisions();
+            (Some(g.to_sim_tool_call()), max_rev)
+        })
+        .unwrap_or((None, 0));
 
     let parents = match &args.parents {
         None => tips,
@@ -245,10 +281,14 @@ pub fn sim_open(actor: Actor, args: &SimOpenArgs) -> Result<SimTicket, ToolError
                 executed_at: None,
                 revert_requested_at: None,
                 closed_at: None,
+                gate_revisions: 0,
+                max_gate_revisions,
             },
             rationale: rationale.clone(),
             tool_call: tool_call.clone(),
+            review_gate: review_gate.clone(),
             predicted_outcome: predicted_outcome.clone(),
+            last_gate_failure: None,
             execution_summary: None,
             observed_outcome: None,
             failure_hypothesis: None,
@@ -290,6 +330,10 @@ pub fn sim_open(actor: Actor, args: &SimOpenArgs) -> Result<SimTicket, ToolError
                     closed_at: None,
                     rationale,
                     tool_call,
+                    review_gate,
+                    gate_revisions: 0,
+                    max_gate_revisions,
+                    last_gate_failure: None,
                     predicted_outcome,
                     execution_summary: None,
                     observed_outcome: None,
@@ -396,6 +440,112 @@ fn write_ticket_atomic(sim_dir: &Path, ticket: &StoredTicket) -> Result<(), Tool
         &ticket.file_path,
         &rendered,
     )
+}
+
+pub fn sim_mark_gate_failed(
+    _actor: Actor,
+    args: &SimMarkGateFailedArgs,
+) -> Result<SimTicket, ToolError> {
+    let gate_failure = require_non_blank("gate_failure", &args.gate_failure)?;
+    let requested_root = resolve_repo_root(&args.root)?;
+    let repo_root = sim_git::resolve_git_root(&requested_root)?;
+    let _lock = crate::repo_lock::lock_repo(&repo_root)?;
+    let _state_lock = crate::repo_lock::lock_state(&repo_root)?;
+    let mut loaded = load_ticket_for_transition(&args.root, &args.id)?;
+    expect_status(&loaded.ticket, SimStatus::Open, "sim_mark_gate_failed")?;
+    sim_git::require_clean_worktree(&loaded.repo_root, "marking SIM ticket gate_failed")?;
+
+    let id = loaded.ticket.frontmatter.id.clone();
+    let open_commit = sim_git::find_open_commit(&loaded.repo_root, &id)?;
+
+    loaded.ticket.frontmatter.status = SimStatus::GateFailed;
+    loaded.ticket.last_gate_failure = Some(gate_failure);
+
+    write_ticket_atomic(&loaded.sim_dir, &loaded.ticket)?;
+    let rel_sim_path = format!(".sim/{id}.md");
+    sim_git::stage_path(&loaded.repo_root, &rel_sim_path)?;
+    sim_git::commit_fixup(&loaded.repo_root, &open_commit, &id, "gate_failed", false, &[])?;
+    Ok(loaded.ticket.to_sim_ticket(&loaded.children_map))
+}
+
+pub fn sim_revise(_actor: Actor, args: &SimReviseArgs) -> Result<SimTicket, ToolError> {
+    let tool = require_non_blank("tool_call.tool", &args.tool_call.tool)?;
+    let requested_root = resolve_repo_root(&args.root)?;
+    let repo_root = sim_git::resolve_git_root(&requested_root)?;
+    let _lock = crate::repo_lock::lock_repo(&repo_root)?;
+    let _state_lock = crate::repo_lock::lock_state(&repo_root)?;
+    let mut loaded = load_ticket_for_transition(&args.root, &args.id)?;
+    expect_status(&loaded.ticket, SimStatus::GateFailed, "sim_revise")?;
+    sim_git::require_clean_worktree(&loaded.repo_root, "revising a SIM ticket")?;
+
+    let id = loaded.ticket.frontmatter.id.clone();
+    let open_commit = sim_git::find_open_commit(&loaded.repo_root, &id)?;
+
+    if let Some(subj) = args.subject.as_deref() {
+        loaded.ticket.frontmatter.subject = require_non_blank("subject", subj)?;
+    }
+    if let Some(rat) = args.rationale.as_deref() {
+        loaded.ticket.rationale = require_non_blank("rationale", rat)?;
+    }
+    if let Some(pred) = args.predicted_outcome.as_deref() {
+        loaded.ticket.predicted_outcome = require_non_blank("predicted_outcome", pred)?;
+    }
+    loaded.ticket.tool_call = Some(SimToolCall {
+        tool,
+        args: args.tool_call.args.clone(),
+    });
+    loaded.ticket.frontmatter.status = SimStatus::Open;
+    loaded.ticket.frontmatter.gate_revisions += 1;
+    loaded.ticket.last_gate_failure = None;
+
+    write_ticket_atomic(&loaded.sim_dir, &loaded.ticket)?;
+    let rel_sim_path = format!(".sim/{id}.md");
+    sim_git::stage_path(&loaded.repo_root, &rel_sim_path)?;
+    sim_git::commit_fixup(&loaded.repo_root, &open_commit, &id, "revised", false, &[])?;
+    Ok(loaded.ticket.to_sim_ticket(&loaded.children_map))
+}
+
+pub fn sim_escalate_gate_failure(
+    actor: Actor,
+    args: &SimEscalateGateFailureArgs,
+) -> Result<SimTicket, ToolError> {
+    let failure_hypothesis = require_non_blank("failure_hypothesis", &args.failure_hypothesis)?;
+    let requested_root = resolve_repo_root(&args.root)?;
+    let repo_root = sim_git::resolve_git_root(&requested_root)?;
+    let _lock = crate::repo_lock::lock_repo(&repo_root)?;
+    let _state_lock = crate::repo_lock::lock_state(&repo_root)?;
+    let mut loaded = load_ticket_for_transition(&args.root, &args.id)?;
+    expect_status(
+        &loaded.ticket,
+        SimStatus::GateFailed,
+        "sim_escalate_gate_failure",
+    )?;
+    sim_git::require_clean_worktree(
+        &loaded.repo_root,
+        "escalating a gate-failed SIM ticket",
+    )?;
+
+    let id = loaded.ticket.frontmatter.id.clone();
+    let open_commit = sim_git::find_open_commit(&loaded.repo_root, &id)?;
+    let gate_failure = loaded
+        .ticket
+        .last_gate_failure
+        .take()
+        .unwrap_or_else(|| "Review gate failed.".to_owned());
+
+    loaded.ticket.frontmatter.status = SimStatus::Reverted;
+    loaded.ticket.frontmatter.reverted_by = Some(actor);
+    loaded.ticket.frontmatter.closed_at = Some(now_utc());
+    loaded.ticket.observed_outcome = Some(gate_failure);
+    loaded.ticket.failure_hypothesis = Some(failure_hypothesis);
+    loaded.ticket.revert_summary =
+        Some("Worktree already clean after review gate failure.".to_owned());
+
+    write_ticket_atomic(&loaded.sim_dir, &loaded.ticket)?;
+    let rel_sim_path = format!(".sim/{id}.md");
+    sim_git::stage_path(&loaded.repo_root, &rel_sim_path)?;
+    sim_git::commit_fixup(&loaded.repo_root, &open_commit, &id, "reverted", false, &[])?;
+    Ok(loaded.ticket.to_sim_ticket(&loaded.children_map))
 }
 
 pub fn sim_mark_executed(actor: Actor, args: &SimMarkExecutedArgs) -> Result<SimTicket, ToolError> {
@@ -621,6 +771,15 @@ pub fn sim_list(args: &SimListArgs) -> Result<SimListOutput, ToolError> {
                     || ticket.frontmatter.subject.to_lowercase().contains(q)
                     || ticket.rationale.to_lowercase().contains(q)
                     || tool_call_match
+                    || ticket.review_gate.as_ref().is_some_and(|g| {
+                        g.tool.to_lowercase().contains(q)
+                            || serde_json::to_string(&g.args)
+                                .is_ok_and(|s| s.to_lowercase().contains(q))
+                    })
+                    || ticket
+                        .last_gate_failure
+                        .as_deref()
+                        .is_some_and(|gf| gf.to_lowercase().contains(q))
                     || ticket.predicted_outcome.to_lowercase().contains(q)
                     || ticket
                         .execution_summary
@@ -769,11 +928,34 @@ fn render_ticket_markdown(ticket: &StoredTicket) -> Result<String, ToolError> {
         out.push_str(&tc_json);
         out.push_str("\n```\n");
     }
+    if let Some(gate) = &ticket.review_gate {
+        let gate_json = serde_json::to_string_pretty(gate).map_err(|err| ToolError {
+            code: ToolErrorCode::IoError,
+            message: format!("failed to serialize SIM review_gate: {err}"),
+        })?;
+        out.push('\n');
+        out.push_str(HEADING_REVIEW_GATE);
+        out.push_str("\n\n```json\n");
+        out.push_str(&gate_json);
+        out.push_str("\n```\n");
+    }
     out.push('\n');
     out.push_str(HEADING_PREDICTED);
     out.push_str("\n\n");
     out.push_str(&sanitize_markdown_section(ticket.predicted_outcome.trim()));
     out.push('\n');
+    if let Some(gate_failure) = ticket
+        .last_gate_failure
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.push('\n');
+        out.push_str(HEADING_GATE_FAILURE);
+        out.push_str("\n\n");
+        out.push_str(&sanitize_markdown_section(gate_failure));
+        out.push('\n');
+    }
     if let Some(execution) = ticket
         .execution_summary
         .as_deref()
@@ -856,7 +1038,9 @@ fn parse_ticket_markdown(
     enum Section {
         Rationale,
         ToolCall,
+        ReviewGate,
         Predicted,
+        GateFailure,
         Execution,
         Observed,
         FailureHypothesis,
@@ -866,14 +1050,18 @@ fn parse_ticket_markdown(
     let mut current: Option<Section> = None;
     let mut saw_rationale = false;
     let mut saw_tool_call = false;
+    let mut saw_review_gate = false;
     let mut saw_predicted = false;
+    let mut saw_gate_failure = false;
     let mut saw_execution = false;
     let mut saw_observed = false;
     let mut saw_failure_hypothesis = false;
     let mut saw_revert = false;
     let mut rationale_lines = Vec::new();
     let mut tool_call_lines = Vec::new();
+    let mut review_gate_lines = Vec::new();
     let mut predicted_lines = Vec::new();
+    let mut gate_failure_lines = Vec::new();
     let mut execution_lines = Vec::new();
     let mut observed_lines = Vec::new();
     let mut hypothesis_lines = Vec::new();
@@ -894,9 +1082,17 @@ fn parse_ticket_markdown(
             current = Some(Section::ToolCall);
             saw_tool_call = true;
             continue;
+        } else if line == HEADING_REVIEW_GATE {
+            current = Some(Section::ReviewGate);
+            saw_review_gate = true;
+            continue;
         } else if line == HEADING_PREDICTED {
             current = Some(Section::Predicted);
             saw_predicted = true;
+            continue;
+        } else if line == HEADING_GATE_FAILURE {
+            current = Some(Section::GateFailure);
+            saw_gate_failure = true;
             continue;
         } else if line == HEADING_EXECUTION {
             current = Some(Section::Execution);
@@ -921,7 +1117,9 @@ fn parse_ticket_markdown(
         match current {
             Some(Section::Rationale) => rationale_lines.push(line),
             Some(Section::ToolCall) => tool_call_lines.push(line),
+            Some(Section::ReviewGate) => review_gate_lines.push(line),
             Some(Section::Predicted) => predicted_lines.push(line),
+            Some(Section::GateFailure) => gate_failure_lines.push(line),
             Some(Section::Execution) => execution_lines.push(line),
             Some(Section::Observed) => observed_lines.push(line),
             Some(Section::FailureHypothesis) => hypothesis_lines.push(line),
@@ -986,6 +1184,38 @@ fn parse_ticket_markdown(
         })
     };
 
+    let review_gate_raw = trim_section_lines(&review_gate_lines);
+    let review_gate = if review_gate_raw.is_empty() {
+        if saw_review_gate {
+            return Err(ToolError {
+                code: ToolErrorCode::InvalidData,
+                message: format!("{}: Review Gate section must not be empty", file_path.display()),
+            });
+        }
+        None
+    } else {
+        let inner = unwrap_json_code_fence(&review_gate_raw);
+        let tc: SimToolCall = serde_json::from_str(inner).map_err(|err| ToolError {
+            code: ToolErrorCode::InvalidData,
+            message: format!("{}: invalid Review Gate JSON: {err}", file_path.display()),
+        })?;
+        let tool = tc.tool.trim();
+        if tool.is_empty() {
+            return Err(ToolError {
+                code: ToolErrorCode::InvalidData,
+                message: format!("{}: review_gate.tool must not be empty", file_path.display()),
+            });
+        }
+        Some(SimToolCall {
+            tool: tool.to_owned(),
+            args: tc.args,
+        })
+    };
+
+    let gate_failure_str = trim_section_lines(&gate_failure_lines);
+    let last_gate_failure = (!gate_failure_str.is_empty()).then_some(gate_failure_str);
+    let has_gate_failure = saw_gate_failure || last_gate_failure.is_some();
+
     let execution_str = trim_section_lines(&execution_lines);
     let execution_summary = (!execution_str.is_empty()).then_some(execution_str);
     let observed_str = trim_section_lines(&observed_lines);
@@ -1001,8 +1231,25 @@ fn parse_ticket_markdown(
 
     let invalid_reason = match frontmatter.status {
         SimStatus::Open => {
-            (has_execution || observed_outcome.is_some() || has_hypothesis || has_revert)
-                .then_some("open SIM ticket cannot contain execution, observation, hypothesis, or revert sections")
+            (has_gate_failure
+                || has_execution
+                || observed_outcome.is_some()
+                || has_hypothesis
+                || has_revert)
+                .then_some("open SIM ticket cannot contain gate failure, execution, observation, hypothesis, or revert sections")
+        }
+        SimStatus::GateFailed => {
+            if last_gate_failure.is_none() {
+                Some("gate_failed SIM ticket must include Gate Failure")
+            } else if has_execution
+                || observed_outcome.is_some()
+                || has_hypothesis
+                || has_revert
+            {
+                Some("gate_failed SIM ticket cannot contain execution, observation, hypothesis, or revert sections")
+            } else {
+                None
+            }
         }
         SimStatus::AwaitingVerification => {
             if execution_summary.is_none() {
@@ -1055,7 +1302,9 @@ fn parse_ticket_markdown(
         frontmatter,
         rationale,
         tool_call,
+        review_gate,
         predicted_outcome,
+        last_gate_failure,
         execution_summary,
         observed_outcome,
         failure_hypothesis,
@@ -1082,7 +1331,9 @@ fn is_sim_heading(trimmed: &str) -> bool {
         trimmed,
         HEADING_RATIONALE
             | HEADING_TOOL_CALL
+            | HEADING_REVIEW_GATE
             | HEADING_PREDICTED
+            | HEADING_GATE_FAILURE
             | HEADING_EXECUTION
             | HEADING_OBSERVED
             | HEADING_FAILURE_HYPOTHESIS
@@ -2473,5 +2724,162 @@ _(empty)_"
         )
         .unwrap();
         assert_eq!(kept.status, SimStatus::Kept);
+    }
+
+    #[test]
+    fn review_gate_stamps_revises_and_escalates_with_role_gating() {
+        let dir = TempDir::new("review-gate");
+        fs::write(
+            dir.path.join(".droska.yml"),
+            "review_gate:\n  tool: python__run_doctests\n  args:\n    path: solution.py\n  max_revisions: 2\n",
+        )
+        .unwrap();
+        dir.commit_all("Add .droska.yml");
+
+        let opened = match dispatch(
+            Role::Requester,
+            &SimAction::Open(SimOpenArgs {
+                root: dir.root(),
+                subject: "Implement solution.py".to_owned(),
+                rationale: "Satisfy doctest.".to_owned(),
+                tool_call: Some(SimToolCall {
+                    tool: "edit_file".to_owned(),
+                    args: serde_json::json!({"path": "solution.py", "old_text": "a", "new_text": "b"}),
+                }),
+                predicted_outcome: "Doctests pass.".to_owned(),
+                parents: None,
+                model: None,
+            }),
+        )
+        .unwrap()
+        {
+            SimOutput::Open(t) => t,
+            other => panic!("expected Open, got {other:?}"),
+        };
+        assert_eq!(
+            opened.review_gate.as_ref().map(|g| g.tool.as_str()),
+            Some("python__run_doctests")
+        );
+        assert_eq!(opened.gate_revisions, 0);
+        assert_eq!(opened.max_gate_revisions, 2);
+
+        // Role gating: Requester cannot MarkGateFailed; ToolExecutor cannot Revise or EscalateGateFailure.
+        assert_eq!(
+            dispatch(
+                Role::Requester,
+                &SimAction::MarkGateFailed(SimMarkGateFailedArgs {
+                    root: dir.root(),
+                    id: opened.id.clone(),
+                    gate_failure: "fail".to_owned(),
+                }),
+            )
+            .unwrap_err()
+            .code,
+            ToolErrorCode::PermissionDenied
+        );
+
+        let gate_failed = match dispatch(
+            Role::ToolExecutor,
+            &SimAction::MarkGateFailed(SimMarkGateFailedArgs {
+                root: dir.root(),
+                id: opened.id.clone(),
+                gate_failure: "doctest failed: got 0 expected 1".to_owned(),
+            }),
+        )
+        .unwrap()
+        {
+            SimOutput::MarkGateFailed(t) => t,
+            other => panic!("expected MarkGateFailed, got {other:?}"),
+        };
+        assert_eq!(gate_failed.status, SimStatus::GateFailed);
+        assert_eq!(
+            gate_failed.last_gate_failure.as_deref(),
+            Some("doctest failed: got 0 expected 1")
+        );
+        assert_eq!(
+            dispatch(
+                Role::ToolExecutor,
+                &SimAction::Revise(SimReviseArgs {
+                    root: dir.root(),
+                    id: opened.id.clone(),
+                    subject: None,
+                    rationale: None,
+                    tool_call: SimToolCall {
+                        tool: "edit_file".to_owned(),
+                        args: serde_json::json!({}),
+                    },
+                    predicted_outcome: None,
+                }),
+            )
+            .unwrap_err()
+            .code,
+            ToolErrorCode::PermissionDenied
+        );
+
+        let revised = match dispatch(
+            Role::Requester,
+            &SimAction::Revise(SimReviseArgs {
+                root: dir.root(),
+                id: opened.id.clone(),
+                subject: Some("Implement solution.py (fixed)".to_owned()),
+                rationale: None,
+                tool_call: SimToolCall {
+                    tool: "edit_file".to_owned(),
+                    args: serde_json::json!({"path": "solution.py", "old_text": "a", "new_text": "c"}),
+                },
+                predicted_outcome: None,
+            }),
+        )
+        .unwrap()
+        {
+            SimOutput::Revise(t) => t,
+            other => panic!("expected Revise, got {other:?}"),
+        };
+        assert_eq!(revised.status, SimStatus::Open);
+        assert_eq!(revised.gate_revisions, 1);
+        assert_eq!(revised.last_gate_failure, None);
+        assert_eq!(revised.subject, "Implement solution.py (fixed)");
+        assert_eq!(revised.tool_call.unwrap().args["new_text"], "c");
+
+        // Second gate failure then escalation to Reverted.
+        dispatch(
+            Role::ToolExecutor,
+            &SimAction::MarkGateFailed(SimMarkGateFailedArgs {
+                root: dir.root(),
+                id: opened.id.clone(),
+                gate_failure: "missing helper module".to_owned(),
+            }),
+        )
+        .unwrap();
+        let escalated = match dispatch(
+            Role::Requester,
+            &SimAction::EscalateGateFailure(SimEscalateGateFailureArgs {
+                root: dir.root(),
+                id: opened.id.clone(),
+                failure_hypothesis: "Need helper module first.".to_owned(),
+            }),
+        )
+        .unwrap()
+        {
+            SimOutput::EscalateGateFailure(t) => t,
+            other => panic!("expected EscalateGateFailure, got {other:?}"),
+        };
+        assert_eq!(escalated.status, SimStatus::Reverted);
+        assert_eq!(
+            escalated.observed_outcome.as_deref(),
+            Some("missing helper module")
+        );
+        assert_eq!(
+            escalated.failure_hypothesis.as_deref(),
+            Some("Need helper module first.")
+        );
+        assert_eq!(escalated.last_gate_failure, None);
+        let reloaded = sim_get(&SimGetArgs {
+            root: dir.root(),
+            id: opened.id,
+        })
+        .unwrap();
+        assert_eq!(reloaded.status, SimStatus::Reverted);
+        assert_eq!(reloaded.gate_revisions, 1);
     }
 }

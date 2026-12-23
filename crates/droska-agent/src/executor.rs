@@ -4,8 +4,8 @@ use std::sync::Arc;
 use droska_infer::tokenizer::{ParsedAssistantResponse, ReasoningEffort};
 use droska_protocol::{
     BashArgs, BashOutput, Role, SimAction, SimGetArgs, SimListArgs, SimMarkExecutedArgs,
-    SimMarkRevertedArgs, SimOutput, SimRequestRevertArgs, SimStatus, SimTicket, ToolBackendKind,
-    ToolCall, ToolError, ToolErrorCode, ToolOutput,
+    SimMarkGateFailedArgs, SimMarkRevertedArgs, SimOutput, SimRequestRevertArgs, SimStatus,
+    SimTicket, ToolBackendKind, ToolCall, ToolError, ToolErrorCode, ToolOutput,
 };
 use droska_tools::{DEFAULT_BASH_TIMEOUT_MS, ToolRegistry, WizardToolRequest, sim};
 
@@ -655,7 +655,155 @@ fn execute_sim_tool_call_with_stat(
         }
     };
 
-    let (updated, stat) =
+    let (updated, stat) = if let Some(gate) = &ticket.review_gate {
+        let gate_desc = registry.descriptor(&gate.tool).ok_or_else(|| {
+            let _ = sim::reset_to_commit(&repo_root, &pre_action_head);
+            ToolError {
+                code: ToolErrorCode::NotFound,
+                message: format!("unknown review_gate tool: {}", gate.tool),
+            }
+        })?;
+        if gate_desc.name == "bash"
+            || gate_desc.backend != ToolBackendKind::Rust
+            || !gate_desc.is_read_only()
+        {
+            let _ = sim::reset_to_commit(&repo_root, &pre_action_head);
+            return Err(ToolError {
+                code: ToolErrorCode::InvalidInput,
+                message: format!(
+                    "review_gate tool '{}' must be a read-only native Rust tool",
+                    gate.tool
+                ),
+            }
+            .into());
+        }
+        let gate_outcome =
+            registry.invoke_json_in(Role::Requester, &gate.tool, gate.args.clone(), Some(&repo_root));
+        let gate_failed_val = match gate_outcome {
+            Ok(val) if val.get("success").and_then(serde_json::Value::as_bool) != Some(false) => {
+                let ok_payload = serde_json::json!({
+                    "tool": gate.tool,
+                    "status": "ok",
+                    "output": val,
+                });
+                log_tool_result("gate", &gate.tool, &ok_payload);
+                None
+            }
+            Ok(val) => Some(serde_json::json!({
+                "tool": gate.tool,
+                "status": "ok",
+                "output": val,
+            })),
+            Err(err) => Some(serde_json::json!({
+                "tool": gate.tool,
+                "status": "err",
+                "error": err,
+            })),
+        };
+        if let Some(gate_payload) = gate_failed_val {
+            log_tool_result("gate", &gate.tool, &gate_payload);
+            let gate_text =
+                crate::backend::format_tool_result_for_log("gate", &gate.tool, &gate_payload);
+            let diff_raw = sim::uncommitted_diff(&repo_root).unwrap_or_default();
+            let diff_section = if diff_raw.trim().is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "\n\nAttempted diff (discarded before revision):\n{}",
+                    truncate_with_marker(diff_raw, 8 * 1024)
+                )
+            };
+            let gate_failure_report = format!("{gate_text}{diff_section}");
+            if ticket.gate_revisions < ticket.max_gate_revisions {
+                sim::reset_to_commit(&repo_root, &pre_action_head)?;
+                let marked = match sim::dispatch(
+                    Role::ToolExecutor,
+                    &SimAction::MarkGateFailed(SimMarkGateFailedArgs {
+                        root: root_str.clone(),
+                        id: ticket.id.clone(),
+                        gate_failure: gate_failure_report.clone(),
+                    }),
+                ) {
+                    Ok(SimOutput::MarkGateFailed(t)) => t,
+                    Ok(other) => unreachable!("unexpected MarkGateFailed output: {other:?}"),
+                    Err(err) => {
+                        recorder.push_tool_result(&gate.tool, None, err.message.clone(), None);
+                        recorder.finish_and_record(
+                            &repo_root,
+                            droska_protocol::TranscriptOutcome::Failed,
+                            Some(err.message.clone()),
+                        );
+                        return Err(err.into());
+                    }
+                };
+                recorder.push_tool_result(&gate.tool, None, gate_failure_report, None);
+                recorder.finish_and_record(
+                    &repo_root,
+                    droska_protocol::TranscriptOutcome::Failed,
+                    Some(format!("review_gate '{}' failed", gate.tool)),
+                );
+                return Ok((marked, String::new()));
+            }
+            let (exec_ticket, stat) = match commit_and_mark_executed(
+                &repo_root,
+                &root_str,
+                ticket,
+                &pre_action_head,
+                |diff_stat| {
+                    let base = format_sim_tool_execution_summary(
+                        &sim_tc.tool,
+                        &sim_tc.args,
+                        &output,
+                        diff_stat,
+                    );
+                    format!("{base}\n\n### Review Gate Failed\n\n{gate_failure_report}")
+                },
+            ) {
+                Ok(res) => res,
+                Err(err) => {
+                    let _ = sim::reset_to_commit(&repo_root, &pre_action_head);
+                    recorder.push_tool_result(&gate.tool, None, err.to_string(), None);
+                    recorder.finish_and_record(
+                        &repo_root,
+                        droska_protocol::TranscriptOutcome::Failed,
+                        Some(err.to_string()),
+                    );
+                    return Err(err);
+                }
+            };
+            let revert_requested = match sim::dispatch(
+                Role::Verifier,
+                &SimAction::RequestRevert(SimRequestRevertArgs {
+                    root: root_str.clone(),
+                    id: exec_ticket.id.clone(),
+                    observed_outcome: gate_failure_report.clone(),
+                    failure_hypothesis: "Deterministic review gate failed after exhausting in-place revision budget; inspect failure and identify blocking prerequisites.".to_owned(),
+                }),
+            ) {
+                Ok(SimOutput::RequestRevert(t)) => t,
+                Ok(other) => unreachable!("unexpected RequestRevert output: {other:?}"),
+                Err(err) => {
+                    let _ = sim::reset_to_commit(&repo_root, &pre_action_head);
+                    recorder.push_tool_result(&gate.tool, None, err.message.clone(), None);
+                    recorder.finish_and_record(
+                        &repo_root,
+                        droska_protocol::TranscriptOutcome::Failed,
+                        Some(err.message.clone()),
+                    );
+                    return Err(err.into());
+                }
+            };
+            recorder.push_tool_result(&gate.tool, None, gate_failure_report, None);
+            recorder.finish_and_record(
+                &repo_root,
+                droska_protocol::TranscriptOutcome::Failed,
+                Some(format!(
+                    "review_gate '{}' failed (revision budget exhausted)",
+                    gate.tool
+                )),
+            );
+            return Ok((revert_requested, stat));
+        }
         match commit_and_mark_executed(&repo_root, &root_str, ticket, &pre_action_head, |diff_stat| {
             format_sim_tool_execution_summary(&sim_tc.tool, &sim_tc.args, &output, diff_stat)
         }) {
@@ -670,7 +818,24 @@ fn execute_sim_tool_call_with_stat(
                 );
                 return Err(err);
             }
-        };
+        }
+    } else {
+        match commit_and_mark_executed(&repo_root, &root_str, ticket, &pre_action_head, |diff_stat| {
+            format_sim_tool_execution_summary(&sim_tc.tool, &sim_tc.args, &output, diff_stat)
+        }) {
+            Ok(res) => res,
+            Err(err) => {
+                let _ = sim::reset_to_commit(&repo_root, &pre_action_head);
+                recorder.push_tool_result(&sim_tc.tool, None, err.to_string(), None);
+                recorder.finish_and_record(
+                    &repo_root,
+                    droska_protocol::TranscriptOutcome::Failed,
+                    Some(err.to_string()),
+                );
+                return Err(err);
+            }
+        }
+    };
     let summary = format_sim_tool_execution_summary(&sim_tc.tool, &sim_tc.args, &output, &stat);
     log_tool_text_result("executor", &sim_tc.tool, "ok", &summary);
     recorder.push_tool_result(&sim_tc.tool, None, summary, None);
@@ -2567,5 +2732,153 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn review_gate_passes_marks_gate_failed_with_clean_reset_and_escalates() {
+        let (dir, root, _) = init_repo("review-gate-exec");
+        fs::write(
+            dir.join(".droska.yml"),
+            "review_gate:\n  tool: python__run_doctests\n  args:\n    path: solution.py\n  max_revisions: 1\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("solution.py"),
+            "def inc(x: int) -> int:\n    \"\"\"\n    >>> inc(1)\n    2\n    \"\"\"\n    pass\n",
+        )
+        .unwrap();
+        for git_args in [
+            vec!["add", ".droska.yml", "solution.py"],
+            vec!["commit", "-q", "-m", "Add solution stub and gate"],
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&dir)
+                    .args(git_args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+
+        let reg = ToolRegistry::with_builtin_tools_for_repo(&dir, None).unwrap();
+        let opened = match sim::dispatch(
+            Role::Requester,
+            &SimAction::Open(SimOpenArgs {
+                root: root.clone(),
+                subject: "Implement inc".to_owned(),
+                rationale: "Make doctest pass.".to_owned(),
+                tool_call: Some(SimToolCall {
+                    tool: "edit_file".to_owned(),
+                    args: serde_json::json!({
+                        "path": "solution.py",
+                        "old_text": "    pass",
+                        "new_text": "    return x + 2"
+                    }),
+                }),
+                predicted_outcome: "Doctest passes.".to_owned(),
+                parents: None,
+                model: None,
+            }),
+        )
+        .unwrap()
+        {
+            SimOutput::Open(t) => t,
+            other => panic!("expected Open, got {other:?}"),
+        };
+
+        // 1) Failing gate with budget remaining resets worktree and marks GateFailed.
+        let gf = execute_sim_tool_call(&reg, &dir, &opened).unwrap();
+        assert_eq!(gf.status, SimStatus::GateFailed);
+        assert!(gf.last_gate_failure.as_deref().unwrap().contains("Failed example"));
+        assert!(fs::read_to_string(dir.join("solution.py")).unwrap().contains("pass"));
+        assert_eq!(sim::worktree_status(&dir).unwrap(), "");
+
+        // 2) Revise with passing edit -> AwaitingVerification.
+        let revised_ok = match sim::dispatch(
+            Role::Requester,
+            &SimAction::Revise(droska_protocol::SimReviseArgs {
+                root: root.clone(),
+                id: opened.id.clone(),
+                subject: None,
+                rationale: None,
+                tool_call: SimToolCall {
+                    tool: "edit_file".to_owned(),
+                    args: serde_json::json!({
+                        "path": "solution.py",
+                        "old_text": "    pass",
+                        "new_text": "    return x + 1"
+                    }),
+                },
+                predicted_outcome: None,
+            }),
+        )
+        .unwrap()
+        {
+            SimOutput::Revise(t) => t,
+            other => panic!("expected Revise, got {other:?}"),
+        };
+        let passed = execute_sim_tool_call(&reg, &dir, &revised_ok).unwrap();
+        assert_eq!(passed.status, SimStatus::AwaitingVerification);
+
+        // 3) Failing gate when gate_revisions == max_gate_revisions escalates to RevertRequested.
+        let _ = sim::reset_to_commit(&dir, &sim::head_sha(&dir).unwrap());
+        let (dir2, root2, _) = init_repo("review-gate-exhausted");
+        fs::write(
+            dir2.join(".droska.yml"),
+            "review_gate:\n  tool: python__run_doctests\n  args:\n    path: solution.py\n  max_revisions: 0\n",
+        )
+        .unwrap();
+        fs::write(
+            dir2.join("solution.py"),
+            "def inc(x: int) -> int:\n    \"\"\"\n    >>> inc(1)\n    2\n    \"\"\"\n    pass\n",
+        )
+        .unwrap();
+        for git_args in [
+            vec!["add", ".droska.yml", "solution.py"],
+            vec!["commit", "-q", "-m", "Add solution stub and 0-rev gate"],
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&dir2)
+                    .args(git_args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let reg2 = ToolRegistry::with_builtin_tools_for_repo(&dir2, None).unwrap();
+        let t2 = match sim::dispatch(
+            Role::Requester,
+            &SimAction::Open(SimOpenArgs {
+                root: root2,
+                subject: "Implement inc wrong".to_owned(),
+                rationale: "Exhaust budget.".to_owned(),
+                tool_call: Some(SimToolCall {
+                    tool: "edit_file".to_owned(),
+                    args: serde_json::json!({
+                        "path": "solution.py",
+                        "old_text": "    pass",
+                        "new_text": "    return x + 99"
+                    }),
+                }),
+                predicted_outcome: "Doctest passes.".to_owned(),
+                parents: None,
+                model: None,
+            }),
+        )
+        .unwrap()
+        {
+            SimOutput::Open(t) => t,
+            other => panic!("expected Open, got {other:?}"),
+        };
+        let rev_req = execute_sim_tool_call(&reg2, &dir2, &t2).unwrap();
+        assert_eq!(rev_req.status, SimStatus::RevertRequested);
+        assert!(rev_req.observed_outcome.as_deref().unwrap().contains("Failed example"));
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir2);
     }
 }

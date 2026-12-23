@@ -629,6 +629,7 @@ fn format_node_status(status: droska_protocol::MikadoNodeStatus) -> String {
 fn format_sim_status(status: droska_protocol::SimStatus) -> String {
     match status {
         droska_protocol::SimStatus::Open => "📝".to_owned(),
+        droska_protocol::SimStatus::GateFailed => "🔧".to_owned(),
         droska_protocol::SimStatus::Kept => "✅".to_owned(),
         droska_protocol::SimStatus::Reverted => "↩️".to_owned(),
         other => format!("({other:?})"),
@@ -1560,6 +1561,10 @@ mod tests {
             closed_at: None,
             rationale: "r".to_owned(),
             tool_call: None,
+            review_gate: None,
+            gate_revisions: 0,
+            max_gate_revisions: 0,
+            last_gate_failure: None,
             predicted_outcome: "p".to_owned(),
             execution_summary: None,
             observed_outcome: None,

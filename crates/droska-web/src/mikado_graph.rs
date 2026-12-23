@@ -28,7 +28,9 @@ impl EdgeStyle {
         match status {
             SimStatus::Kept => Self::Kept,
             SimStatus::RevertRequested | SimStatus::Reverted => Self::Reverted,
-            SimStatus::Open | SimStatus::AwaitingVerification => Self::Active,
+            SimStatus::Open | SimStatus::GateFailed | SimStatus::AwaitingVerification => {
+                Self::Active
+            }
         }
     }
 
@@ -372,6 +374,7 @@ fn wrap_two_lines(text: &str, max_chars: usize) -> (String, Option<String>) {
 fn sim_icon(status: SimStatus) -> &'static str {
     match status {
         SimStatus::Open => "📝",
+        SimStatus::GateFailed => "🔧",
         SimStatus::AwaitingVerification => "⏳",
         SimStatus::Kept => "✅",
         SimStatus::RevertRequested | SimStatus::Reverted => "↩️",
@@ -381,6 +384,7 @@ fn sim_icon(status: SimStatus) -> &'static str {
 fn sim_status_label(status: SimStatus) -> &'static str {
     match status {
         SimStatus::Open => "open",
+        SimStatus::GateFailed => "gate failed",
         SimStatus::AwaitingVerification => "verifying",
         SimStatus::Kept => "kept",
         SimStatus::RevertRequested => "reverting",
@@ -392,7 +396,7 @@ fn sim_css_class(status: SimStatus) -> &'static str {
     match status {
         SimStatus::Kept => "mgraph-node-sim mgraph-sim-kept",
         SimStatus::RevertRequested | SimStatus::Reverted => "mgraph-node-sim mgraph-sim-reverted",
-        SimStatus::Open | SimStatus::AwaitingVerification => {
+        SimStatus::Open | SimStatus::GateFailed | SimStatus::AwaitingVerification => {
             "mgraph-node-sim mgraph-sim-active"
         }
     }

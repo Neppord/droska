@@ -4,8 +4,8 @@ use droska_protocol::{
     Actor, CreateWizardToolArgs, MikadoAction, MikadoAddPrerequisitesArgs, MikadoGetArgs,
     MikadoGoalGraph, MikadoLoopState, MikadoNode, MikadoNodeStatus, MikadoOutput,
     MikadoPrerequisiteSpec, MikadoStartExperimentArgs, MikadoStartExperimentOutput, Role,
-    SimAction, SimGetArgs, SimOutput, SimStatus, SimTicket, SimToolCall, ToolDescriptor,
-    ToolErrorCode, TranscriptOutcome,
+    SimAction, SimEscalateGateFailureArgs, SimGetArgs, SimOutput, SimReviseArgs, SimStatus,
+    SimTicket, SimToolCall, ToolDescriptor, ToolErrorCode, TranscriptOutcome,
 };
 use droska_tools::{ToolRegistry, mikado, sim};
 
@@ -54,6 +54,21 @@ Prefer a single direct blocker when one cause blocked the experiment; emit multi
 Describe each prerequisite as a concise desired end-state outcome (not an implementation recipe). \
 Keep inspection brief (you have a strict inspection turn budget) and emit strictly ONE `add_prerequisites` tool call as soon as you identify the direct blocker(s). \
 Do not repeat already-completed prerequisites, and never mix workspace tool calls and `add_prerequisites` in the same turn.";
+
+pub const GATE_REVISION_SYSTEM_PROMPT: &str = "\
+You are the `Requester` for a droska SIM ticket whose deterministic review gate failed before reaching the Verifier. \
+The failed attempt was already discarded so the working tree is clean at the ticket's base commit. \
+Inspect the gate failure output and attempted diff carefully: \
+- If it is a typo or direct implementation bug, fix it in-place by calling strictly ONE `sim__<tool>` call (with `sim_subject`, `sim_rationale`, `sim_predicted_outcome`, and the tool's top-level parameters). \
+- If the failure reveals a genuine missing prerequisite outside this ticket (when `add_prerequisites` is available), emit strictly ONE `add_prerequisites` call instead. \
+Raw `bash` is strictly forbidden, and never mix read-only workspace tool calls with the terminal call in the same turn.";
+
+/// Outcome produced when revising a gate-failed SIM ticket.
+#[derive(Debug, Clone)]
+pub enum GateRevisionOutcome {
+    Revised { ticket: Box<SimTicket> },
+    Escalated { added_count: usize },
+}
 
 /// Result returned when the Requester discovers and adds Mikado prerequisites.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -155,10 +170,8 @@ pub fn requester_tool_schemas(registry: &ToolRegistry) -> Vec<serde_json::Value>
     tools
 }
 
-/// Build the tool schemas exposed during Mikado prerequisite discovery (read-only tools + `add_prerequisites`).
-pub fn prerequisite_discovery_tool_schemas(registry: &ToolRegistry) -> Vec<serde_json::Value> {
-    let mut tools = read_only_requester_tool_schemas(registry);
-    tools.push(serde_json::json!({
+fn add_prerequisites_schema() -> serde_json::Value {
+    serde_json::json!({
         "type": "function",
         "function": {
             "name": "add_prerequisites",
@@ -185,7 +198,13 @@ pub fn prerequisite_discovery_tool_schemas(registry: &ToolRegistry) -> Vec<serde
                 "required": ["prerequisites"]
             }
         }
-    }));
+    })
+}
+
+/// Build the tool schemas exposed during Mikado prerequisite discovery (read-only tools + `add_prerequisites`).
+pub fn prerequisite_discovery_tool_schemas(registry: &ToolRegistry) -> Vec<serde_json::Value> {
+    let mut tools = read_only_requester_tool_schemas(registry);
+    tools.push(add_prerequisites_schema());
     tools
 }
 
@@ -570,6 +589,7 @@ fn invoke_requester_read_tool(
 enum TerminalToolMatcher {
     Exact(&'static str),
     Prefix(&'static str),
+    PrefixOrExact(&'static str, &'static str),
 }
 
 impl TerminalToolMatcher {
@@ -577,6 +597,7 @@ impl TerminalToolMatcher {
         match self {
             Self::Exact(expected) => name == expected,
             Self::Prefix(prefix) => name.starts_with(prefix),
+            Self::PrefixOrExact(prefix, exact) => name.starts_with(prefix) || name == exact,
         }
     }
 }
@@ -1010,7 +1031,239 @@ pub fn run_prerequisite_discovery_with_backend(
     })
 }
 
-/// Runtime requester interface invoked by the server event loop during Mikado `Planning` and `DiscoveringPrerequisites`.
+enum GateRevisionProposal {
+    Revise(TicketProposal),
+    Escalate(Vec<MikadoPrerequisiteSpec>),
+}
+
+/// Drive one fast in-place revision turn for a `gate_failed` SIM ticket (allowing Mikado escalation when linked).
+pub fn run_gate_revision_with_backend(
+    registry: &ToolRegistry,
+    root: &Path,
+    ticket_id: &str,
+    backend: &mut dyn ChatBackend,
+    on_chunk: &mut dyn FnMut(&str),
+) -> Result<GateRevisionOutcome, AgentError> {
+    let repo_root = sim::resolve_git_root(root)?;
+    let _lock = droska_tools::repo_lock::lock_repo(&repo_root)?;
+    let root_str = require_clean_requester_root(&repo_root)?;
+
+    let ticket = match sim::dispatch(
+        Role::Requester,
+        &SimAction::Get(SimGetArgs {
+            root: root_str.clone(),
+            id: ticket_id.to_owned(),
+        }),
+    )? {
+        SimOutput::Get(t) => t,
+        other => unreachable!("unexpected SIM Get output: {other:?}"),
+    };
+    if ticket.status != SimStatus::GateFailed {
+        return Err(AgentError::ContractViolation(format!(
+            "SIM ticket {ticket_id} is in status {:?}; expected GateFailed",
+            ticket.status
+        )));
+    }
+
+    let mikado_ctx = mikado::dispatch(
+        Role::Requester,
+        &MikadoAction::List(droska_protocol::MikadoListArgs {
+            root: root_str.clone(),
+        }),
+    )
+    .ok()
+    .and_then(|out| match out {
+        MikadoOutput::List(list) => list.goals.into_iter().find_map(|goal| {
+            if let MikadoLoopState::Experimenting {
+                goal_id,
+                node_id,
+                sim_ticket_id,
+            } = goal.loop_state
+                && sim_ticket_id == ticket_id
+            {
+                Some((goal_id, node_id))
+            } else {
+                None
+            }
+        }),
+        _ => None,
+    });
+
+    let write_tools = allowed_sim_write_tools(registry);
+    let mut schemas = requester_tool_schemas(registry);
+    let (matcher, terminal_label, mikado_section) = if let Some((ref gid, ref nid)) = mikado_ctx {
+        schemas.push(add_prerequisites_schema());
+        let graph = load_requester_goal_and_node(&root_str, gid)?;
+        let node_desc = graph
+            .nodes
+            .iter()
+            .find(|n| &n.id == nid)
+            .map(|n| n.description.clone())
+            .unwrap_or_default();
+        (
+            TerminalToolMatcher::PrefixOrExact(SIM_TOOL_PREFIX, "add_prerequisites"),
+            "sim__<tool> or add_prerequisites",
+            format!("\n## Active Mikado Node Objective\n\n{node_desc}\n"),
+        )
+    } else {
+        (
+            TerminalToolMatcher::Prefix(SIM_TOOL_PREFIX),
+            "sim__<tool>",
+            String::new(),
+        )
+    };
+
+    let prev_tc = ticket
+        .tool_call
+        .as_ref()
+        .map(|tc| serde_json::to_string_pretty(tc).unwrap_or_else(|_| tc.tool.clone()))
+        .unwrap_or_else(|| "(none)".to_owned());
+    let gate_failure = ticket
+        .last_gate_failure
+        .as_deref()
+        .unwrap_or("(no gate output recorded)");
+    let user_prompt = format!(
+        "Repository root: {root_str}\n\
+         SIM ticket: {} (subject: {})\n\
+         Review gate revision attempt: {}/{}\n\
+         {mikado_section}\n\
+         ## Previous Tool Call\n\n```json\n{prev_tc}\n```\n\n\
+         ## Predicted Outcome\n\n{}\n\n\
+         ## Review Gate Failure\n\n{gate_failure}\n\n\
+         Fix the tool call in-place via `{terminal_label}`.",
+        ticket.id,
+        ticket.subject,
+        ticket.gate_revisions + 1,
+        ticket.max_gate_revisions,
+        ticket.predicted_outcome,
+    );
+
+    let mut recorder = TranscriptRecorder::new(Role::Requester, "revise_gate_failure")
+        .with_mikado(
+            mikado_ctx.as_ref().map(|(g, _)| g.clone()),
+            mikado_ctx.as_ref().map(|(_, n)| n.clone()),
+        )
+        .with_sim_ticket(Some(ticket.id.clone()))
+        .with_tools(schemas.clone());
+
+    let allow_escalate = mikado_ctx.is_some();
+    let decision = match run_terminal_requester_turns(
+        registry,
+        &repo_root,
+        &RequesterTurnSpec {
+            system_prompt: GATE_REVISION_SYSTEM_PROMPT,
+            user_prompt: &user_prompt,
+            schemas: &schemas,
+            terminal_matcher: matcher,
+            terminal_label,
+        },
+        |call| {
+            if allow_escalate && call.name == "add_prerequisites" {
+                parse_and_validate_prerequisites(&call.arguments)
+                    .map(GateRevisionProposal::Escalate)
+            } else {
+                parse_and_validate_ticket_proposal(call, &write_tools, registry)
+                    .map(GateRevisionProposal::Revise)
+            }
+        },
+        backend,
+        &mut recorder,
+        on_chunk,
+    ) {
+        Ok(d) => d,
+        Err(err) => {
+            recorder.finish_and_record(&repo_root, TranscriptOutcome::Failed, Some(err.to_string()));
+            return Err(err);
+        }
+    };
+
+    match decision {
+        GateRevisionProposal::Revise(proposal) => {
+            let revised = match sim::dispatch(
+                Role::Requester,
+                &SimAction::Revise(SimReviseArgs {
+                    root: root_str,
+                    id: ticket_id.to_owned(),
+                    subject: Some(proposal.subject),
+                    rationale: Some(proposal.rationale),
+                    tool_call: SimToolCall {
+                        tool: proposal.tool,
+                        args: proposal.args,
+                    },
+                    predicted_outcome: Some(proposal.predicted_outcome),
+                }),
+            ) {
+                Ok(SimOutput::Revise(t)) => t,
+                Ok(other) => unreachable!("unexpected Revise output: {other:?}"),
+                Err(err) => {
+                    recorder.finish_and_record(
+                        &repo_root,
+                        TranscriptOutcome::Failed,
+                        Some(err.message.clone()),
+                    );
+                    return Err(err.into());
+                }
+            };
+            recorder.finish_and_record(&repo_root, TranscriptOutcome::Succeeded, None);
+            Ok(GateRevisionOutcome::Revised {
+                ticket: Box::new(revised),
+            })
+        }
+        GateRevisionProposal::Escalate(prerequisites) => {
+            let (goal_id, node_id) =
+                mikado_ctx.expect("Escalate only permitted when Mikado context exists");
+            let failure_hypothesis = prerequisites
+                .iter()
+                .map(|p| p.description.as_str())
+                .collect::<Vec<_>>()
+                .join("; ");
+            if let Err(err) = sim::dispatch(
+                Role::Requester,
+                &SimAction::EscalateGateFailure(SimEscalateGateFailureArgs {
+                    root: root_str.clone(),
+                    id: ticket_id.to_owned(),
+                    failure_hypothesis,
+                }),
+            ) {
+                recorder.finish_and_record(
+                    &repo_root,
+                    TranscriptOutcome::Failed,
+                    Some(err.message.clone()),
+                );
+                return Err(err.into());
+            }
+            if let Err(err) = mikado::sync_active_experiment(&repo_root) {
+                recorder.finish_and_record(
+                    &repo_root,
+                    TranscriptOutcome::Failed,
+                    Some(err.message.clone()),
+                );
+                return Err(err.into());
+            }
+            let added_count = prerequisites.len();
+            if let Err(err) = mikado::dispatch(
+                Role::Requester,
+                &MikadoAction::AddPrerequisites(MikadoAddPrerequisitesArgs {
+                    root: root_str,
+                    goal_id,
+                    parent_node_id: node_id,
+                    prerequisites,
+                }),
+            ) {
+                recorder.finish_and_record(
+                    &repo_root,
+                    TranscriptOutcome::Failed,
+                    Some(err.message.clone()),
+                );
+                return Err(err.into());
+            }
+            recorder.finish_and_record(&repo_root, TranscriptOutcome::Succeeded, None);
+            Ok(GateRevisionOutcome::Escalated { added_count })
+        }
+    }
+}
+
+/// Runtime requester interface invoked by the server event loop during Mikado `Planning`, `DiscoveringPrerequisites`, and SIM gate revisions.
 pub trait MikadoRequester: Send + Sync {
     fn create_experiment_ticket(
         &self,
@@ -1026,6 +1279,16 @@ pub trait MikadoRequester: Send + Sync {
         node_id: &str,
         failed_sim_ticket_id: &str,
     ) -> Result<PrerequisiteDiscoveryOutput, AgentError>;
+
+    fn revise_gate_failed_ticket(
+        &self,
+        _root: &Path,
+        ticket_id: &str,
+    ) -> Result<GateRevisionOutcome, AgentError> {
+        Err(AgentError::ContractViolation(format!(
+            "Requester does not support revising gate-failed SIM ticket {ticket_id}"
+        )))
+    }
 }
 
 #[cfg(test)]
@@ -2272,6 +2535,130 @@ mod tests {
         assert_eq!(out.ticket.status, SimStatus::Open);
         assert!(backend.seen_tool_outputs[0].contains("sim__edit_file"));
         assert!(backend.seen_tool_outputs[0].contains("sim__touch_file"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gate_revision_amends_in_place_and_can_escalate_to_prerequisites() {
+        let dir = temp_git_repo("gate-revise-req");
+        let root = dir.to_string_lossy().into_owned();
+        let goal = match mikado::dispatch(
+            Role::Human,
+            &MikadoAction::CreateGoal(MikadoCreateGoalArgs {
+                root: root.clone(),
+                description: "Implement solution.py.".to_owned(),
+            }),
+        )
+        .unwrap()
+        {
+            MikadoOutput::CreateGoal(g) => g,
+            other => panic!("expected CreateGoal, got {other:?}"),
+        };
+        let exp = match mikado::dispatch(
+            Role::Requester,
+            &MikadoAction::StartExperiment(MikadoStartExperimentArgs {
+                root: root.clone(),
+                goal_id: goal.goal_id.clone(),
+                node_id: goal.goal_id.clone(),
+                subject: "Edit solution.py".to_owned(),
+                rationale: "Initial attempt.".to_owned(),
+                tool_call: Some(SimToolCall {
+                    tool: "edit_file".to_owned(),
+                    args: serde_json::json!({"path": "solution.py", "old_text": "a", "new_text": "b"}),
+                }),
+                predicted_outcome: "Doctests pass.".to_owned(),
+                model: None,
+            }),
+        )
+        .unwrap()
+        {
+            MikadoOutput::StartExperiment(out) => out,
+            other => panic!("expected StartExperiment, got {other:?}"),
+        };
+
+        // Case 1: in-place revision via sim__edit_file.
+        sim::dispatch(
+            Role::ToolExecutor,
+            &SimAction::MarkGateFailed(droska_protocol::SimMarkGateFailedArgs {
+                root: root.clone(),
+                id: exp.ticket.id.clone(),
+                gate_failure: "expected 2 got 3".to_owned(),
+            }),
+        )
+        .unwrap();
+        let reg = ToolRegistry::with_builtin_tools(None);
+        let mut backend = ScriptedRequesterBackend::new(vec![resp_call(
+            "sim__edit_file",
+            serde_json::json!({
+                "sim_subject": "Fix off-by-one",
+                "sim_rationale": "Change +2 to +1.",
+                "sim_predicted_outcome": "Doctests pass.",
+                "path": "solution.py",
+                "old_text": "a",
+                "new_text": "c"
+            }),
+        )]);
+        let out = run_gate_revision_with_backend(
+            &reg,
+            &dir,
+            &exp.ticket.id,
+            &mut backend,
+            &mut |_| {},
+        )
+        .unwrap();
+        match out {
+            GateRevisionOutcome::Revised { ticket } => {
+                assert_eq!(ticket.status, SimStatus::Open);
+                assert_eq!(ticket.gate_revisions, 1);
+                assert_eq!(ticket.tool_call.unwrap().args["new_text"], "c");
+            }
+            other => panic!("expected Revised, got {other:?}"),
+        }
+
+        // Case 2: escalation via add_prerequisites.
+        sim::dispatch(
+            Role::ToolExecutor,
+            &SimAction::MarkGateFailed(droska_protocol::SimMarkGateFailedArgs {
+                root: root.clone(),
+                id: exp.ticket.id.clone(),
+                gate_failure: "missing helper module".to_owned(),
+            }),
+        )
+        .unwrap();
+        let mut esc_backend = ScriptedRequesterBackend::new(vec![resp_call(
+            "add_prerequisites",
+            serde_json::json!({
+                "prerequisites": [{ "description": "Add helper module." }]
+            }),
+        )]);
+        let esc_out = run_gate_revision_with_backend(
+            &reg,
+            &dir,
+            &exp.ticket.id,
+            &mut esc_backend,
+            &mut |_| {},
+        )
+        .unwrap();
+        match esc_out {
+            GateRevisionOutcome::Escalated { added_count } => assert_eq!(added_count, 1),
+            other => panic!("expected Escalated, got {other:?}"),
+        }
+        let reloaded_ticket = match sim::dispatch(
+            Role::Human,
+            &SimAction::Get(SimGetArgs {
+                root: root.clone(),
+                id: exp.ticket.id,
+            }),
+        )
+        .unwrap()
+        {
+            SimOutput::Get(t) => t,
+            other => panic!("expected Get, got {other:?}"),
+        };
+        assert_eq!(reloaded_ticket.status, SimStatus::Reverted);
+        let graph = load_requester_goal_and_node(&root, &goal.goal_id).unwrap();
+        assert_eq!(graph.nodes.len(), 2);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -18,7 +18,8 @@ use crate::error::AgentError;
 use crate::openai::{OpenAiChatBackend, OpenAiClient};
 use crate::pi_backend::{PiBackend, PiConfig};
 use crate::requester::{
-    PrerequisiteDiscoveryOutput, MikadoRequester, run_prerequisite_discovery_with_backend,
+    GateRevisionOutcome, MikadoRequester, PrerequisiteDiscoveryOutput,
+    run_gate_revision_with_backend, run_prerequisite_discovery_with_backend,
     run_requester_with_backend,
 };
 use crate::verifier::{VerificationOutcome, SimVerifier, run_verifier_for_event_loop_with_backend};
@@ -713,6 +714,38 @@ impl MikadoRequester for AgentRequesterRunner {
             "[{label}] added {} prerequisite(s) for Mikado {goal_id}/{node_id}",
             out.added_count
         );
+        Ok(out)
+    }
+
+    fn revise_gate_failed_ticket(
+        &self,
+        root: &Path,
+        ticket_id: &str,
+    ) -> Result<GateRevisionOutcome, AgentError> {
+        let repo_root = sim::resolve_git_root(root)?;
+        let label = self.provider.log_tag("requester");
+        match self.provider.model_hint() {
+            Some(model) => eprintln!(
+                "[{label}] revising gate-failed SIM ticket {ticket_id} ({model}) in {}",
+                repo_root.display()
+            ),
+            None => eprintln!(
+                "[{label}] revising gate-failed SIM ticket {ticket_id} in {}",
+                repo_root.display()
+            ),
+        }
+        let out = self.provider.with_backend(|backend, on_chunk| {
+            run_gate_revision_with_backend(&self.registry, &repo_root, ticket_id, backend, on_chunk)
+        })?;
+        match &out {
+            GateRevisionOutcome::Revised { ticket } => eprintln!(
+                "[{label}] revised SIM ticket {} (attempt {}/{})",
+                ticket.id, ticket.gate_revisions, ticket.max_gate_revisions
+            ),
+            GateRevisionOutcome::Escalated { added_count } => eprintln!(
+                "[{label}] escalated gate-failed SIM ticket {ticket_id} into {added_count} prerequisite(s)"
+            ),
+        }
         Ok(out)
     }
 }

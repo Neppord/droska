@@ -354,6 +354,7 @@ pub struct AppContext {
 #[serde(rename_all = "snake_case")]
 pub enum SimStatus {
     Open,
+    GateFailed,
     AwaitingVerification,
     RevertRequested,
     Kept,
@@ -378,6 +379,36 @@ pub struct SimOpenArgs {
     pub predicted_outcome: String,
     pub parents: Option<Vec<String>>,
     pub model: Option<String>,
+}
+
+/// Arguments for marking an open SIM ticket as failed by its deterministic review gate (`open -> gate_failed`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SimMarkGateFailedArgs {
+    pub root: String,
+    pub id: String,
+    pub gate_failure: String,
+}
+
+/// Arguments for revising a gate-failed SIM ticket in-place (`gate_failed -> open`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SimReviseArgs {
+    pub root: String,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rationale: Option<String>,
+    pub tool_call: SimToolCall,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predicted_outcome: Option<String>,
+}
+
+/// Arguments for escalating a gate-failed SIM ticket to reverted/prerequisites (`gate_failed -> reverted`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SimEscalateGateFailureArgs {
+    pub root: String,
+    pub id: String,
+    pub failure_hypothesis: String,
 }
 
 /// Arguments for marking an open SIM ticket as executed (`open -> awaiting_verification`).
@@ -451,6 +482,14 @@ pub struct SimTicket {
     pub closed_at: Option<String>,
     pub rationale: String,
     pub tool_call: Option<SimToolCall>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_gate: Option<SimToolCall>,
+    #[serde(default)]
+    pub gate_revisions: usize,
+    #[serde(default)]
+    pub max_gate_revisions: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_gate_failure: Option<String>,
     pub predicted_outcome: String,
     pub execution_summary: Option<String>,
     pub observed_outcome: Option<String>,
@@ -481,6 +520,9 @@ pub struct SimListOutput {
 #[serde(tag = "action", content = "args", rename_all = "snake_case")]
 pub enum SimAction {
     Open(SimOpenArgs),
+    MarkGateFailed(SimMarkGateFailedArgs),
+    Revise(SimReviseArgs),
+    EscalateGateFailure(SimEscalateGateFailureArgs),
     MarkExecuted(SimMarkExecutedArgs),
     Keep(SimKeepArgs),
     RequestRevert(SimRequestRevertArgs),
@@ -494,6 +536,9 @@ impl SimAction {
     pub fn name(&self) -> &'static str {
         match self {
             Self::Open(_) => "open",
+            Self::MarkGateFailed(_) => "mark_gate_failed",
+            Self::Revise(_) => "revise",
+            Self::EscalateGateFailure(_) => "escalate_gate_failure",
             Self::MarkExecuted(_) => "mark_executed",
             Self::Keep(_) => "keep",
             Self::RequestRevert(_) => "request_revert",
@@ -516,6 +561,9 @@ pub struct SimRequest {
 #[serde(tag = "action", content = "result", rename_all = "snake_case")]
 pub enum SimOutput {
     Open(SimTicket),
+    MarkGateFailed(SimTicket),
+    Revise(SimTicket),
+    EscalateGateFailure(SimTicket),
     MarkExecuted(SimTicket),
     Keep(SimTicket),
     RequestRevert(SimTicket),
@@ -545,6 +593,7 @@ pub struct SimResponse {
 #[serde(rename_all = "snake_case")]
 pub enum SimWorkPhase {
     ExecutingTool,
+    RevisingTicket,
     Verifying,
     Reverting,
 }
@@ -1640,6 +1689,10 @@ mod tests {
             closed_at: Some("2026-12-14T21:46:00Z".to_owned()),
             rationale: "Ensure end_line includes final requested line.".to_owned(),
             tool_call: None,
+            review_gate: None,
+            gate_revisions: 0,
+            max_gate_revisions: 0,
+            last_gate_failure: None,
             predicted_outcome: "Passes tests".to_owned(),
             execution_summary: Some("Updated slice indices".to_owned()),
             observed_outcome: Some("Passed".to_owned()),

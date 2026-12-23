@@ -422,11 +422,39 @@ impl ToolRegistry {
         Ok(loaded_count)
     }
 
-    /// Load and validate `<repo_root>/.droska.yml` tool visibility allowlist.
+    /// Load and validate `<repo_root>/.droska.yml` tool visibility allowlist and optional `review_gate`.
     pub fn reload_repo_config(&self, root: &Path) -> Result<(), ToolError> {
         let cfg = repo_config::load_repo_config(root)?;
         let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
-        let Some(entries) = cfg.and_then(|c| c.tools) else {
+        let Some(cfg) = cfg else {
+            guard.visible_tools = None;
+            return Ok(());
+        };
+        if let Some(gate) = &cfg.review_gate {
+            let Some(reg_tool) = guard.tools.get(&gate.tool) else {
+                return Err(ToolError {
+                    code: ToolErrorCode::InvalidInput,
+                    message: format!(
+                        "unknown tool '{}' in `review_gate` of {}",
+                        gate.tool,
+                        repo_config::DROSKA_CONFIG_FILE_NAME
+                    ),
+                });
+            };
+            if reg_tool.descriptor.name == "bash"
+                || reg_tool.descriptor.backend != ToolBackendKind::Rust
+                || !reg_tool.descriptor.is_read_only()
+            {
+                return Err(ToolError {
+                    code: ToolErrorCode::InvalidInput,
+                    message: format!(
+                        "`review_gate.tool` '{}' must be a read-only native Rust tool (not bash, write, or wizard)",
+                        gate.tool
+                    ),
+                });
+            }
+        }
+        let Some(entries) = cfg.tools else {
             guard.visible_tools = None;
             return Ok(());
         };
@@ -1766,6 +1794,34 @@ mod tests {
         std::fs::write(dir.join(".droska.yml"), "unknown_key: []\n").unwrap();
         let bad_key = reg.reload_repo_config(&dir).unwrap_err();
         assert_eq!(bad_key.code, ToolErrorCode::InvalidData);
+
+        // Valid review_gate accepts a read-only native Rust tool.
+        std::fs::write(
+            dir.join(".droska.yml"),
+            "review_gate:\n  tool: python__run_doctests\n  args:\n    path: solution.py\n  max_revisions: 3\n",
+        )
+        .unwrap();
+        reg.reload_repo_config(&dir).unwrap();
+        let loaded_cfg = repo_config::load_repo_config(&dir).unwrap().unwrap();
+        let gate = loaded_cfg.review_gate.unwrap();
+        assert_eq!(gate.tool, "python__run_doctests");
+        assert_eq!(gate.args, serde_json::json!({ "path": "solution.py" }));
+        assert_eq!(gate.resolved_max_revisions(), 3);
+
+        // Invalid review_gate rejects bash, write tools, wizard tools, and unknown tools.
+        for bad_tool in ["bash", "edit_file", "custom_helper", "does_not_exist"] {
+            std::fs::write(
+                dir.join(".droska.yml"),
+                format!("review_gate:\n  tool: {bad_tool}\n"),
+            )
+            .unwrap();
+            let err = reg.reload_repo_config(&dir).unwrap_err();
+            assert_eq!(
+                err.code,
+                ToolErrorCode::InvalidInput,
+                "expected InvalidInput for review_gate.tool={bad_tool}"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

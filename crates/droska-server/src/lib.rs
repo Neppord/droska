@@ -430,6 +430,9 @@ async fn get_sim_execution(
 fn sim_action_root(action: &SimAction) -> &str {
     match action {
         SimAction::Open(args) => &args.root,
+        SimAction::MarkGateFailed(args) => &args.root,
+        SimAction::Revise(args) => &args.root,
+        SimAction::EscalateGateFailure(args) => &args.root,
         SimAction::MarkExecuted(args) => &args.root,
         SimAction::Keep(args) => &args.root,
         SimAction::RequestRevert(args) => &args.root,
@@ -449,6 +452,9 @@ async fn handle_sim(State(state): State<AppState>, Json(req): Json<SimRequest>) 
         if let Ok(ref ok_out) = out {
             let mutated_id = match ok_out {
                 SimOutput::Open(t)
+                | SimOutput::MarkGateFailed(t)
+                | SimOutput::Revise(t)
+                | SimOutput::EscalateGateFailure(t)
                 | SimOutput::MarkExecuted(t)
                 | SimOutput::Keep(t)
                 | SimOutput::RequestRevert(t)

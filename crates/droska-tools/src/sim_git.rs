@@ -131,6 +131,34 @@ pub fn worktree_status(repo_root: &Path) -> Result<String, ToolError> {
     }
 }
 
+/// Capture uncommitted `git status --porcelain=v1` and `git diff` output before discarding a failed gate attempt.
+pub fn uncommitted_diff(repo_root: &Path) -> Result<String, ToolError> {
+    let _lock = crate::repo_lock::lock_repo(repo_root)?;
+    let status = run_git(
+        repo_root,
+        &["--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=all"],
+        false,
+    )?;
+    let diff = run_git(
+        repo_root,
+        &["--no-optional-locks", "diff", "--no-ext-diff", "--no-color"],
+        false,
+    )?;
+    let mut out = String::new();
+    if !status.trim().is_empty() {
+        out.push_str("status:\n");
+        out.push_str(status.trim_end());
+    }
+    if !diff.trim().is_empty() {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str("diff:\n");
+        out.push_str(diff.trim_end());
+    }
+    Ok(out)
+}
+
 /// Discard all uncommitted tracked changes and untracked non-ignored files in `repo_root`.
 pub fn reset_worktree(repo_root: &Path) -> Result<(), ToolError> {
     let _lock = crate::repo_lock::lock_repo(repo_root)?;

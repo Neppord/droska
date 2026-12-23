@@ -19,7 +19,7 @@ fn ticket_is_event_loop_active(ticket: &SimTicket) -> bool {
     (ticket.status == SimStatus::Open && ticket.tool_call.is_some())
         || matches!(
             ticket.status,
-            SimStatus::AwaitingVerification | SimStatus::RevertRequested
+            SimStatus::GateFailed | SimStatus::AwaitingVerification | SimStatus::RevertRequested
         )
 }
 
@@ -559,6 +559,7 @@ pub fn SimView(
                         {[
                             (None, "All"),
                             (Some(SimStatus::Open), "Open"),
+                            (Some(SimStatus::GateFailed), "Gate Failed"),
                             (Some(SimStatus::AwaitingVerification), "Verify"),
                             (Some(SimStatus::RevertRequested), "Revert Req"),
                             (Some(SimStatus::Kept), "Kept"),
@@ -987,6 +988,10 @@ pub fn SimView(
                         };
                         let model = ticket.model.clone();
                         let tool_call = ticket.tool_call.clone();
+                        let review_gate = ticket.review_gate.clone();
+                        let gate_revisions = ticket.gate_revisions;
+                        let max_gate_revisions = ticket.max_gate_revisions;
+                        let last_gate_failure = ticket.last_gate_failure.clone();
                         let execution_summary = ticket.execution_summary.clone();
                         let observed = ticket.observed_outcome.clone();
                         let failure_hypothesis = ticket.failure_hypothesis.clone();
@@ -1177,6 +1182,9 @@ pub fn SimView(
                                                 SimWorkPhase::ExecutingTool => {
                                                     format!("Executing tool: {label}…")
                                                 }
+                                                SimWorkPhase::RevisingTicket => {
+                                                    format!("Revising ticket: {label}…")
+                                                }
                                                 SimWorkPhase::Verifying => {
                                                     format!("Verifying: {label}…")
                                                 }
@@ -1199,6 +1207,9 @@ pub fn SimView(
                                             let msg = match phase {
                                                 SimWorkPhase::ExecutingTool => {
                                                     format!("Tool execution failed ({label}): {error}")
+                                                }
+                                                SimWorkPhase::RevisingTicket => {
+                                                    format!("Gate revision failed ({label}): {error}")
                                                 }
                                                 SimWorkPhase::Verifying => {
                                                     format!("Review failed ({label}): {error}")
@@ -1239,10 +1250,30 @@ pub fn SimView(
                                     }
                                 })}
 
+                                {review_gate.map(|gate| {
+                                    let body = serde_json::to_string_pretty(&gate).unwrap_or(gate.tool);
+                                    let heading = format!(
+                                        "Review Gate ({gate_revisions}/{max_gate_revisions} revisions used)"
+                                    );
+                                    view! {
+                                        <section class="sim-section">
+                                            <h3 class="sim-section-title">{heading}</h3>
+                                            <pre class="sim-prose">{body}</pre>
+                                        </section>
+                                    }
+                                })}
+
                                 <section class="sim-section">
                                     <h3 class="sim-section-title">"Predicted Outcome"</h3>
                                     <pre class="sim-prose">{ticket.predicted_outcome}</pre>
                                 </section>
+
+                                {last_gate_failure.map(|gf| view! {
+                                    <section class="sim-section">
+                                        <h3 class="sim-section-title">"Gate Failure"</h3>
+                                        <pre class="sim-prose">{gf}</pre>
+                                    </section>
+                                })}
 
                                 {execution_summary.map(|summary| view! {
                                     <section class="sim-section">
@@ -1426,6 +1457,7 @@ pub fn SimView(
                                         </section>
                                     }
                                     .into_any(),
+                                    SimStatus::GateFailed => ().into_any(),
                                     SimStatus::Kept | SimStatus::Reverted => ().into_any(),
                                 }}
                             </div>
@@ -1450,6 +1482,9 @@ fn woot_handoff_hint(status: SimStatus) -> Option<&'static str> {
         SimStatus::Open => {
             Some("Baton: Tool Wizard — execute the planned edit and record an Execution Summary.")
         }
+        SimStatus::GateFailed => {
+            Some("Baton: Requester — fix the tool call after review gate failure or escalate to prerequisites.")
+        }
         SimStatus::AwaitingVerification => {
             Some("Baton: Verifier — check observed outcome against Predicted Outcome.")
         }
@@ -1463,6 +1498,7 @@ fn woot_handoff_hint(status: SimStatus) -> Option<&'static str> {
 fn status_badge_class(status: SimStatus) -> &'static str {
     match status {
         SimStatus::Open => "status-badge status-open",
+        SimStatus::GateFailed => "status-badge status-revert-req",
         SimStatus::AwaitingVerification => "status-badge status-verify",
         SimStatus::RevertRequested => "status-badge status-revert-req",
         SimStatus::Kept => "status-badge status-kept",
@@ -1473,6 +1509,7 @@ fn status_badge_class(status: SimStatus) -> &'static str {
 fn status_label(status: SimStatus) -> &'static str {
     match status {
         SimStatus::Open => "open",
+        SimStatus::GateFailed => "gate failed",
         SimStatus::AwaitingVerification => "verify",
         SimStatus::RevertRequested => "revert req",
         SimStatus::Kept => "kept",
