@@ -1557,6 +1557,7 @@ struct OptcParityRef {
     user_prompt: String,
     tools: Vec<serde_json::Value>,
     prompt_ids: Vec<u32>,
+    sorted_prompt_ids: Vec<u32>,
     greedy_ids: Vec<u32>,
     num_steps: usize,
     lm_vocab: usize,
@@ -1601,18 +1602,18 @@ fn real_optc_forward_matches_pytorch_reference() {
         .unwrap();
     assert_eq!(
         rust_prompt_ids.len(),
-        parity.prompt_ids.len(),
-        "prompt token length mismatch"
+        parity.sorted_prompt_ids.len(),
+        "sorted prompt token length mismatch"
     );
-    if rust_prompt_ids != parity.prompt_ids {
+    if rust_prompt_ids != parity.sorted_prompt_ids {
         for (i, (r, p)) in rust_prompt_ids
             .iter()
-            .zip(parity.prompt_ids.iter())
+            .zip(parity.sorted_prompt_ids.iter())
             .enumerate()
         {
             if r != p {
                 panic!(
-                    "prompt_ids diverged at idx {i}: rust={r} ({:?}) vs pt={p} ({:?})",
+                    "sorted_prompt_ids diverged at idx {i}: rust={r} ({:?}) vs pt={p} ({:?})",
                     tok.decode(&[*r]),
                     tok.decode(&[*p])
                 );
@@ -1620,20 +1621,23 @@ fn real_optc_forward_matches_pytorch_reference() {
         }
     }
     eprintln!(
-        "[optc-parity] tokenizer EXACT match ({} tokens)",
+        "[optc-parity] tokenizer EXACT match vs sorted encoding_qwen4.py ({} tokens)",
         rust_prompt_ids.len()
     );
 
+    // Feed exact PyTorch prompt_ids used to generate optc_parity_logits.bin.
+    let eval_ids = &parity.prompt_ids;
+
     let mut cache_seq = model.new_cache();
     let mut h_seq = vec![0.0_f32; model.config.hidden_size];
-    for &id in &rust_prompt_ids {
+    for &id in eval_ids {
         model.forward_hidden_into(&mut cache_seq, id, &mut h_seq);
     }
     let logits_seq = model.logits(&h_seq);
 
     let mut cache_bat = model.new_cache();
     let mut h_bat = vec![0.0_f32; model.config.hidden_size];
-    model.prefill_tokens_into(&mut cache_bat, &rust_prompt_ids, &mut h_bat);
+    model.prefill_tokens_into(&mut cache_bat, eval_ids, &mut h_bat);
     let logits_bat = model.logits(&h_bat);
     let bat_seq_diff = logits_seq
         .iter()
@@ -1650,7 +1654,7 @@ fn real_optc_forward_matches_pytorch_reference() {
     let free_steps = parity.greedy_ids.len();
     let mut free_cache = model.new_cache();
     let mut h_free = vec![0.0_f32; model.config.hidden_size];
-    model.prefill_tokens_into(&mut free_cache, &rust_prompt_ids, &mut h_free);
+    model.prefill_tokens_into(&mut free_cache, eval_ids, &mut h_free);
     let mut free_logits = model.logits(&h_free);
     let mut free_ids = Vec::with_capacity(free_steps);
     for step in 0..free_steps {

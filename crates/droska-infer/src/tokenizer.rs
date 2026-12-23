@@ -747,6 +747,43 @@ fn normalize_tools(tools: &[serde_json::Value]) -> Result<Vec<serde_json::Value>
     Ok(out)
 }
 
+fn write_python_json(val: &serde_json::Value, out: &mut String) -> Result<(), InferError> {
+    match val {
+        serde_json::Value::Array(arr) => {
+            out.push('[');
+            for (i, item) in arr.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_python_json(item, out)?;
+            }
+            out.push(']');
+        }
+        serde_json::Value::Object(map) => {
+            out.push('{');
+            for (i, (k, v)) in map.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&serde_json::to_string(k)?);
+                out.push_str(": ");
+                write_python_json(v, out)?;
+            }
+            out.push('}');
+        }
+        scalar => {
+            out.push_str(&serde_json::to_string(scalar)?);
+        }
+    }
+    Ok(())
+}
+
+fn to_python_json_string(val: &serde_json::Value) -> Result<String, InferError> {
+    let mut out = String::new();
+    write_python_json(val, &mut out)?;
+    Ok(out)
+}
+
 fn render_system(
     segs: &mut Vec<Segment<'_>>,
     msg: &ChatMessage,
@@ -772,7 +809,7 @@ fn render_system(
                 .to_string(),
         );
         for t in tools_list {
-            push_dt(segs, serde_json::to_string(t)?);
+            push_dt(segs, to_python_json_string(t)?);
             push_sp(segs, "\n".to_string());
         }
         push_sp(
@@ -815,7 +852,7 @@ fn render_assistant(segs: &mut Vec<Segment<'_>>, msg: &ChatMessage) -> Result<()
             for (k, v) in obj {
                 let val_str = match v.as_str() {
                     Some(s) => s.to_string(),
-                    None => serde_json::to_string(v)?,
+                    None => to_python_json_string(v)?,
                 };
                 body.push_str("<parameter=");
                 body.push_str(k);
@@ -1370,5 +1407,17 @@ mod tests {
         let tc = parse_tool_call_body(valid).unwrap();
         assert_eq!(tc.name, "rust__rename_symbol");
         assert_eq!(tc.arguments, serde_json::json!({ "my-param.v1": 42 }));
+    }
+
+    #[test]
+    fn to_python_json_string_matches_python_json_dumps_spacing() {
+        let val = serde_json::json!({
+            "a": [1, true, null, "hi"],
+            "b": { "nested": "x", "num": 3 }
+        });
+        assert_eq!(
+            to_python_json_string(&val).unwrap(),
+            r#"{"a": [1, true, null, "hi"], "b": {"nested": "x", "num": 3}}"#
+        );
     }
 }
