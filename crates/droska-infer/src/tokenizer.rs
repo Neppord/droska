@@ -908,6 +908,13 @@ fn parse_tool_call_body(raw_inner: &str) -> Result<ToolCall, InferError> {
     let mut args = serde_json::Map::new();
     let mut cursor = body;
     while let Some(param_start) = cursor.find("<parameter=") {
+        let between = &cursor[..param_start];
+        if !between.trim().is_empty() {
+            let snippet: String = between.trim().chars().take(80).collect();
+            return Err(InferError::Tokenizer(format!(
+                "unexpected content outside <parameter=...> in <function={name}>: {snippet:?} (use <parameter=KEY>\\nVALUE\\n</parameter> tags)"
+            )));
+        }
         let after_tag = &cursor[param_start + "<parameter=".len()..];
         let key_end = after_tag.find('>').ok_or_else(|| {
             InferError::Tokenizer(format!("malformed parameter tag in tool call: {body:?}"))
@@ -935,6 +942,12 @@ fn parse_tool_call_body(raw_inner: &str) -> Result<ToolCall, InferError> {
             .unwrap_or_else(|_| serde_json::Value::String(raw_val.to_string()));
         args.insert(key, parsed);
         cursor = &val_start[close_idx + "</parameter>".len()..];
+    }
+    if !cursor.trim().is_empty() {
+        let snippet: String = cursor.trim().chars().take(80).collect();
+        return Err(InferError::Tokenizer(format!(
+            "unexpected content outside <parameter=...> in <function={name}>: {snippet:?} (use <parameter=KEY>\\nVALUE\\n</parameter> tags)"
+        )));
     }
 
     Ok(ToolCall {
@@ -1407,6 +1420,29 @@ mod tests {
         let tc = parse_tool_call_body(valid).unwrap();
         assert_eq!(tc.name, "rust__rename_symbol");
         assert_eq!(tc.arguments, serde_json::json!({ "my-param.v1": 42 }));
+
+        let raw_json_body = "<function=open_sim_ticket>\n{\"subject\": \"x\"}\n</function>";
+        assert!(matches!(
+            parse_tool_call_body(raw_json_body),
+            Err(InferError::Tokenizer(_))
+        ));
+
+        let stray_after = "<function=open_sim_ticket>\n<parameter=args>{}</parameter>\nrationale>\nhi\n</parameter>\n</function>";
+        assert!(matches!(
+            parse_tool_call_body(stray_after),
+            Err(InferError::Tokenizer(_))
+        ));
+
+        let stray_before = "<function=open_sim_ticket>\n<args>{}</args><parameter=a>1</parameter>\n</function>";
+        assert!(matches!(
+            parse_tool_call_body(stray_before),
+            Err(InferError::Tokenizer(_))
+        ));
+
+        let zero_arg = "<function=ping>\n</function>";
+        let tc_zero = parse_tool_call_body(zero_arg).unwrap();
+        assert_eq!(tc_zero.name, "ping");
+        assert_eq!(tc_zero.arguments, serde_json::json!({}));
     }
 
     #[test]

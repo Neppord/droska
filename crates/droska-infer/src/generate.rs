@@ -81,22 +81,25 @@ pub struct GenerateStats {
     pub text: String,
 }
 
-/// Detect degenerate autoregressive repetition matching virvel's `qwen4_cached_gen.py`.
+fn ngram8_repeat_ratio(win: &[u32]) -> f64 {
+    let total_ngrams = win.len() - 7;
+    let unique = (0..total_ngrams)
+        .map(|i| &win[i..i + 8])
+        .collect::<HashSet<_>>()
+        .len();
+    1.0 - (unique as f64) / (total_ngrams as f64)
+}
+
+/// Detect degenerate autoregressive repetition (fast 192-token tail matching virvel + wide 768-token block check).
 pub fn should_abort_loop(gen_ids: &[u32]) -> bool {
     if gen_ids.len() < 128 {
         return false;
     }
     let win = &gen_ids[gen_ids.len().saturating_sub(192)..];
-    let n = win.len();
-    let total_ngrams = n - 7;
-    let unique = (0..total_ngrams)
-        .map(|i| &win[i..i + 8])
-        .collect::<HashSet<_>>()
-        .len();
-    let ratio = 1.0 - (unique as f64) / (total_ngrams as f64);
-    if ratio > 0.65 {
+    if ngram8_repeat_ratio(win) > 0.65 {
         return true;
     }
+    let n = win.len();
     for p in 1..=24 {
         if n < 2 * p {
             continue;
@@ -117,6 +120,12 @@ pub fn should_abort_loop(gen_ids: &[u32]) -> bool {
             } else {
                 i += 1;
             }
+        }
+    }
+    if gen_ids.len() >= 512 {
+        let win_wide = &gen_ids[gen_ids.len().saturating_sub(768)..];
+        if ngram8_repeat_ratio(win_wide) > 0.70 {
+            return true;
         }
     }
     false
@@ -969,5 +978,24 @@ mod tests {
         let phrase: Vec<u32> = (2000..2035).collect();
         let long_ngram: Vec<u32> = phrase.iter().copied().cycle().take(192).collect();
         assert!(should_abort_loop(&long_ngram));
+
+        let mut wide_loop = Vec::new();
+        for rep in 0..5u32 {
+            wide_loop.extend((0..8).map(|j| 9000 + rep * 100 + j));
+            wide_loop.extend(3000..3142);
+        }
+        assert_eq!(wide_loop.len(), 750);
+        assert!(should_abort_loop(&wide_loop));
+
+        let mut legit_edit = Vec::new();
+        let code_block: Vec<u32> = (4000..4200).collect();
+        legit_edit.extend(&code_block);
+        legit_edit.extend(5000..5056);
+        legit_edit.extend(&code_block);
+        legit_edit.extend(5100..5156);
+        legit_edit.extend(&code_block);
+        legit_edit.extend(5200..5256);
+        assert_eq!(legit_edit.len(), 768);
+        assert!(!should_abort_loop(&legit_edit));
     }
 }
