@@ -4,8 +4,10 @@ use droska_protocol::{
     EvalChallengeLog, EvalChallengeProgress, EvalRunDetail, EvalRunSummary, EvalRunsList,
     EvalTaskStatus,
 };
+use leptos::html::Pre;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
+use leptos::web_sys::HtmlPreElement;
 
 use crate::api;
 
@@ -18,26 +20,26 @@ enum ChallengeFilter {
     Pending,
 }
 
-#[derive(Clone)]
-enum RunsState {
+#[derive(Clone, PartialEq, Eq)]
+enum RunsStatus {
     Loading,
-    Loaded(EvalRunsList),
+    Ready,
     Error(String),
 }
 
-#[derive(Clone)]
-enum DetailState {
+#[derive(Clone, PartialEq, Eq)]
+enum DetailStatus {
     Empty,
     Loading,
-    Loaded(Box<EvalRunDetail>),
+    Ready,
     Error(String),
 }
 
-#[derive(Clone)]
-enum LogState {
+#[derive(Clone, PartialEq, Eq)]
+enum LogStatus {
     Closed,
     Loading(String),
-    Loaded(EvalChallengeLog),
+    Ready,
     Error(String),
 }
 
@@ -47,9 +49,54 @@ struct PollCtx {
     auto_poll: RwSignal<bool>,
     selected_run: RwSignal<Option<(String, String)>>,
     selected_slug: RwSignal<Option<String>>,
-    runs_state: RwSignal<RunsState>,
-    detail_state: RwSignal<DetailState>,
-    log_state: RwSignal<LogState>,
+    runs_status: RwSignal<RunsStatus>,
+    runs_data: RwSignal<Option<EvalRunsList>>,
+    detail_status: RwSignal<DetailStatus>,
+    detail_data: RwSignal<Option<EvalRunDetail>>,
+    log_status: RwSignal<LogStatus>,
+    log_data: RwSignal<Option<EvalChallengeLog>>,
+    log_pre_ref: NodeRef<Pre>,
+}
+
+fn set_if_changed<T: PartialEq + Send + Sync + 'static>(sig: RwSignal<T>, next: T) {
+    if sig.try_with_untracked(|cur| cur != &next) == Some(true) {
+        let _ = sig.try_set(next);
+    }
+}
+
+fn is_scrolled_near_bottom(el: &HtmlPreElement) -> bool {
+    el.scroll_height() - el.scroll_top() - el.client_height() <= 32
+}
+
+fn scroll_log_to_bottom(log_pre_ref: NodeRef<Pre>) {
+    request_animation_frame(move || {
+        if let Some(el) = log_pre_ref.get_untracked() {
+            el.set_scroll_top(el.scroll_height());
+        }
+    });
+}
+
+fn apply_log_update(ctx: PollCtx, log: EvalChallengeLog, force_scroll: bool) {
+    let changed = ctx
+        .log_data
+        .try_with_untracked(|cur| cur.as_ref() != Some(&log))
+        == Some(true);
+    if !changed && !force_scroll {
+        set_if_changed(ctx.log_status, LogStatus::Ready);
+        return;
+    }
+    let should_scroll = force_scroll
+        || ctx
+            .log_pre_ref
+            .get_untracked()
+            .is_some_and(|el| is_scrolled_near_bottom(&el));
+    if changed {
+        let _ = ctx.log_data.try_set(Some(log));
+    }
+    set_if_changed(ctx.log_status, LogStatus::Ready);
+    if should_scroll {
+        scroll_log_to_bottom(ctx.log_pre_ref);
+    }
 }
 
 pub fn format_duration_sec(sec: f64) -> String {
@@ -80,9 +127,20 @@ fn run_status_pill(summary: &EvalRunSummary) -> (&'static str, &'static str) {
     }
 }
 
+fn run_overall_eta(summary: &EvalRunSummary) -> String {
+    if summary.running_tasks == 0 && summary.pending_tasks == 0 {
+        "Done".to_owned()
+    } else {
+        match summary.eta_sec {
+            Some(eta) => format!("ETA {}", format_duration_sec(eta)),
+            None => "ETA --".to_owned(),
+        }
+    }
+}
+
 fn refresh_once(ctx: PollCtx, show_loading: bool) {
     if show_loading {
-        let _ = ctx.runs_state.try_set(RunsState::Loading);
+        set_if_changed(ctx.runs_status, RunsStatus::Loading);
     }
     spawn_local(async move {
         if ctx.alive.try_get_untracked() != Some(true) {
@@ -106,11 +164,12 @@ fn refresh_once(ctx: PollCtx, show_loading: bool) {
                     let _ = ctx.selected_run.try_set(Some(key.clone()));
                     cur = Some(key);
                 }
-                let _ = ctx.runs_state.try_set(RunsState::Loaded(list));
+                set_if_changed(ctx.runs_data, Some(list));
+                set_if_changed(ctx.runs_status, RunsStatus::Ready);
 
                 if let Some((bench, name)) = cur {
                     if show_loading {
-                        let _ = ctx.detail_state.try_set(DetailState::Loading);
+                        set_if_changed(ctx.detail_status, DetailStatus::Loading);
                     }
                     match api::fetch_eval_run_detail(&bench, &name).await {
                         Ok(detail) => {
@@ -121,7 +180,8 @@ fn refresh_once(ctx: PollCtx, show_loading: bool) {
                                         && (c.status == EvalTaskStatus::Running || show_loading)
                                 })
                             });
-                            let _ = ctx.detail_state.try_set(DetailState::Loaded(Box::new(detail)));
+                            set_if_changed(ctx.detail_data, Some(detail));
+                            set_if_changed(ctx.detail_status, DetailStatus::Ready);
                             if refresh_log
                                 && let Some(slug) = active_slug
                                 && let Ok(log) =
@@ -129,19 +189,20 @@ fn refresh_once(ctx: PollCtx, show_loading: bool) {
                                 && ctx.selected_slug.try_get_untracked().flatten().as_deref()
                                     == Some(slug.as_str())
                             {
-                                let _ = ctx.log_state.try_set(LogState::Loaded(log));
+                                apply_log_update(ctx, log, false);
                             }
                         }
                         Err(err) => {
-                            let _ = ctx.detail_state.try_set(DetailState::Error(err));
+                            set_if_changed(ctx.detail_status, DetailStatus::Error(err));
                         }
                     }
                 } else {
-                    let _ = ctx.detail_state.try_set(DetailState::Empty);
+                    set_if_changed(ctx.detail_data, None);
+                    set_if_changed(ctx.detail_status, DetailStatus::Empty);
                 }
             }
             Err(err) => {
-                let _ = ctx.runs_state.try_set(RunsState::Error(err));
+                set_if_changed(ctx.runs_status, RunsStatus::Error(err));
             }
         }
     });
@@ -163,8 +224,13 @@ fn schedule_poll(ctx: PollCtx) {
 }
 
 fn load_challenge_log(ctx: PollCtx, benchmark: String, run_name: String, slug: String) {
+    let same_slug_ready = ctx.selected_slug.try_get_untracked().flatten().as_deref()
+        == Some(slug.as_str())
+        && ctx.log_status.try_get_untracked() == Some(LogStatus::Ready);
     let _ = ctx.selected_slug.try_set(Some(slug.clone()));
-    let _ = ctx.log_state.try_set(LogState::Loading(slug.clone()));
+    if !same_slug_ready {
+        set_if_changed(ctx.log_status, LogStatus::Loading(slug.clone()));
+    }
     spawn_local(async move {
         if ctx.alive.try_get_untracked() != Some(true) {
             return;
@@ -174,30 +240,40 @@ fn load_challenge_log(ctx: PollCtx, benchmark: String, run_name: String, slug: S
                 if ctx.selected_slug.try_get_untracked().flatten().as_deref()
                     == Some(slug.as_str())
                 {
-                    let _ = ctx.log_state.try_set(LogState::Loaded(log));
+                    apply_log_update(ctx, log, !same_slug_ready);
                 }
             }
             Err(err) => {
                 if ctx.selected_slug.try_get_untracked().flatten().as_deref()
                     == Some(slug.as_str())
                 {
-                    let _ = ctx.log_state.try_set(LogState::Error(err));
+                    set_if_changed(ctx.log_status, LogStatus::Error(err));
                 }
             }
         }
     });
 }
 
-fn render_stacked_bar(summary: &EvalRunSummary, extra_class: &'static str) -> impl IntoView + use<> {
+fn stacked_bar_widths(summary: &EvalRunSummary) -> (f64, f64, f64) {
     let total = summary.total_tasks.max(1) as f64;
     let passed_pct = (summary.passed_tasks as f64 / total * 100.0).clamp(0.0, 100.0);
     let failed_pct = (summary.failed_tasks as f64 / total * 100.0).clamp(0.0, 100.0);
     let running_pct = (summary.progress_pct - passed_pct - failed_pct).clamp(0.0, 100.0);
+    (passed_pct, failed_pct, running_pct)
+}
+
+fn render_stacked_bar(
+    summary: Memo<Option<EvalRunSummary>>,
+    extra_class: &'static str,
+) -> impl IntoView {
+    let widths = Memo::new(move |_| {
+        summary.with(|s| s.as_ref().map(stacked_bar_widths).unwrap_or((0.0, 0.0, 0.0)))
+    });
     view! {
         <div class=format!("eval-overall-bar {extra_class}")>
-            <div class="eval-bar-seg eval-bar-passed" style=format!("width: {passed_pct:.2}%")></div>
-            <div class="eval-bar-seg eval-bar-failed" style=format!("width: {failed_pct:.2}%")></div>
-            <div class="eval-bar-seg eval-bar-running" style=format!("width: {running_pct:.2}%")></div>
+            <div class="eval-bar-seg eval-bar-passed" style=move || format!("width: {:.2}%", widths.get().0)></div>
+            <div class="eval-bar-seg eval-bar-failed" style=move || format!("width: {:.2}%", widths.get().1)></div>
+            <div class="eval-bar-seg eval-bar-running" style=move || format!("width: {:.2}%", widths.get().2)></div>
         </div>
     }
 }
@@ -228,9 +304,13 @@ pub fn EvalView(on_open_raw_file: Callback<String>) -> impl IntoView {
     let auto_poll = RwSignal::new(true);
     let selected_run = RwSignal::new(None::<(String, String)>);
     let selected_slug = RwSignal::new(None::<String>);
-    let runs_state = RwSignal::new(RunsState::Loading);
-    let detail_state = RwSignal::new(DetailState::Empty);
-    let log_state = RwSignal::new(LogState::Closed);
+    let runs_status = RwSignal::new(RunsStatus::Loading);
+    let runs_data = RwSignal::new(None::<EvalRunsList>);
+    let detail_status = RwSignal::new(DetailStatus::Empty);
+    let detail_data = RwSignal::new(None::<EvalRunDetail>);
+    let log_status = RwSignal::new(LogStatus::Closed);
+    let log_data = RwSignal::new(None::<EvalChallengeLog>);
+    let log_pre_ref = NodeRef::<Pre>::new();
     let filter = RwSignal::new(ChallengeFilter::All);
     let search_query = RwSignal::new(String::new());
 
@@ -239,9 +319,13 @@ pub fn EvalView(on_open_raw_file: Callback<String>) -> impl IntoView {
         auto_poll,
         selected_run,
         selected_slug,
-        runs_state,
-        detail_state,
-        log_state,
+        runs_status,
+        runs_data,
+        detail_status,
+        detail_data,
+        log_status,
+        log_data,
+        log_pre_ref,
     };
 
     on_cleanup(move || {
@@ -254,21 +338,71 @@ pub fn EvalView(on_open_raw_file: Callback<String>) -> impl IntoView {
     let on_select_run = move |bench: String, name: String| {
         selected_run.set(Some((bench.clone(), name.clone())));
         selected_slug.set(None);
-        log_state.set(LogState::Closed);
-        detail_state.set(DetailState::Loading);
+        log_status.set(LogStatus::Closed);
+        log_data.set(None);
+        detail_data.set(None);
+        detail_status.set(DetailStatus::Loading);
         spawn_local(async move {
             match api::fetch_eval_run_detail(&bench, &name).await {
                 Ok(detail) => {
                     if selected_run.try_get_untracked().flatten() == Some((bench, name)) {
-                        let _ = detail_state.try_set(DetailState::Loaded(Box::new(detail)));
+                        let _ = detail_data.try_set(Some(detail));
+                        set_if_changed(detail_status, DetailStatus::Ready);
                     }
                 }
                 Err(err) => {
-                    let _ = detail_state.try_set(DetailState::Error(err));
+                    if selected_run.try_get_untracked().flatten() == Some((bench, name)) {
+                        set_if_changed(detail_status, DetailStatus::Error(err));
+                    }
                 }
             }
         });
     };
+
+    let runs_dir = Memo::new(move |_| {
+        runs_data.with(|d| d.as_ref().map(|l| l.runs_dir.clone()).unwrap_or_default())
+    });
+    let run_keys = Memo::new(move |_| {
+        runs_data.with(|d| {
+            d.as_ref()
+                .map(|l| {
+                    l.runs
+                        .iter()
+                        .map(|r| (r.benchmark.clone(), r.run_name.clone()))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        })
+    });
+    let summary_memo =
+        Memo::new(move |_| detail_data.with(|d| d.as_ref().map(|x| x.summary.clone())));
+    let filtered_slugs = Memo::new(move |_| {
+        let active_filter = filter.get();
+        let q = search_query.get().trim().to_ascii_lowercase();
+        detail_data.with(|d| {
+            d.as_ref()
+                .map(|detail| {
+                    detail
+                        .challenges
+                        .iter()
+                        .filter(|c| match active_filter {
+                            ChallengeFilter::All => true,
+                            ChallengeFilter::Running => c.status == EvalTaskStatus::Running,
+                            ChallengeFilter::Passed => c.status == EvalTaskStatus::Passed,
+                            ChallengeFilter::Failed => c.status == EvalTaskStatus::Failed,
+                            ChallengeFilter::Pending => c.status == EvalTaskStatus::Pending,
+                        })
+                        .filter(|c| {
+                            q.is_empty()
+                                || c.task_id.to_ascii_lowercase().contains(&q)
+                                || c.entry_point.to_ascii_lowercase().contains(&q)
+                        })
+                        .map(|c| c.slug.clone())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        })
+    });
 
     view! {
         <div class="eval-layout">
@@ -300,304 +434,417 @@ pub fn EvalView(on_open_raw_file: Callback<String>) -> impl IntoView {
                     </div>
                 </div>
                 <div class="eval-run-list">
-                    {move || match runs_state.get() {
-                        RunsState::Loading => {
+                    {move || match runs_status.get() {
+                        RunsStatus::Loading => {
                             view! { <div class="eval-empty">"Loading eval runs…"</div> }.into_any()
                         }
-                        RunsState::Error(err) => {
+                        RunsStatus::Error(err) => {
                             view! { <div class="eval-error">{err}</div> }.into_any()
                         }
-                        RunsState::Loaded(list) if list.runs.is_empty() => view! {
-                            <div class="eval-empty">
-                                {format!("No runs found under {}", list.runs_dir)}
-                            </div>
+                        RunsStatus::Ready => view! {
+                            <Show when=move || run_keys.with(|v| v.is_empty())>
+                                <div class="eval-empty">
+                                    {move || format!("No runs found under {}", runs_dir.get())}
+                                </div>
+                            </Show>
+                            <For
+                                each=move || run_keys.get()
+                                key=|k| k.clone()
+                                children=move |(bench, name)| {
+                                    let is_sel_bench = bench.clone();
+                                    let is_sel_name = name.clone();
+                                    let click_bench = bench.clone();
+                                    let click_name = name.clone();
+                                    let card_bench = bench.clone();
+                                    let card_name = name.clone();
+                                    let run_memo = Memo::new(move |_| {
+                                        runs_data.with(|d| {
+                                            d.as_ref().and_then(|list| {
+                                                list.runs
+                                                    .iter()
+                                                    .find(|r| {
+                                                        r.benchmark == card_bench
+                                                            && r.run_name == card_name
+                                                    })
+                                                    .cloned()
+                                            })
+                                        })
+                                    });
+                                    view! {
+                                        <button
+                                            type="button"
+                                            class=move || {
+                                                if selected_run.get().as_ref()
+                                                    == Some(&(is_sel_bench.clone(), is_sel_name.clone()))
+                                                {
+                                                    "eval-run-card active"
+                                                } else {
+                                                    "eval-run-card"
+                                                }
+                                            }
+                                            on:click=move |_| {
+                                                on_select_run(click_bench.clone(), click_name.clone())
+                                            }
+                                        >
+                                            <div class="eval-run-card-top">
+                                                <span class="eval-run-name">{name.clone()}</span>
+                                                <span class="eval-bench-tag">{bench.clone()}</span>
+                                            </div>
+                                            <div class="eval-run-card-mid">
+                                                <span class="eval-mono">
+                                                    {move || {
+                                                        run_memo.with(|r| {
+                                                            r.as_ref()
+                                                                .map(|x| format!("{}/{}", x.passed_tasks, x.total_tasks))
+                                                                .unwrap_or_default()
+                                                        })
+                                                    }}
+                                                </span>
+                                                <span class="eval-muted">
+                                                    {move || {
+                                                        run_memo.with(|r| {
+                                                            r.as_ref()
+                                                                .map(|x| {
+                                                                    if x.running_tasks > 0 {
+                                                                        match x.eta_sec {
+                                                                            Some(eta) => format!("ETA {}", format_duration_sec(eta)),
+                                                                            None => "Running".to_owned(),
+                                                                        }
+                                                                    } else if x.pending_tasks == 0 && x.total_tasks > 0 {
+                                                                        "Done".to_owned()
+                                                                    } else {
+                                                                        format!("{} pending", x.pending_tasks)
+                                                                    }
+                                                                })
+                                                                .unwrap_or_default()
+                                                        })
+                                                    }}
+                                                </span>
+                                            </div>
+                                            {render_stacked_bar(run_memo, "eval-mini-bar")}
+                                        </button>
+                                    }
+                                }
+                            />
                         }
                         .into_any(),
-                        RunsState::Loaded(list) => list
-                            .runs
-                            .into_iter()
-                            .map(|run| {
-                                let bench = run.benchmark.clone();
-                                let name = run.run_name.clone();
-                                let is_sel_bench = bench.clone();
-                                let is_sel_name = name.clone();
-                                let pass_label =
-                                    format!("{}/{}", run.passed_tasks, run.total_tasks);
-                                let eta_label = if run.running_tasks > 0 {
-                                    match run.eta_sec {
-                                        Some(eta) => format!("ETA {}", format_duration_sec(eta)),
-                                        None => "Running".to_owned(),
-                                    }
-                                } else if run.pending_tasks == 0 && run.total_tasks > 0 {
-                                    "Done".to_owned()
-                                } else {
-                                    format!("{} pending", run.pending_tasks)
-                                };
-                                view! {
-                                    <button
-                                        type="button"
-                                        class=move || {
-                                            if selected_run.get().as_ref()
-                                                == Some(&(is_sel_bench.clone(), is_sel_name.clone()))
-                                            {
-                                                "eval-run-card active"
-                                            } else {
-                                                "eval-run-card"
-                                            }
-                                        }
-                                        on:click=move |_| on_select_run(bench.clone(), name.clone())
-                                    >
-                                        <div class="eval-run-card-top">
-                                            <span class="eval-run-name">{run.run_name.clone()}</span>
-                                            <span class="eval-bench-tag">{run.benchmark.clone()}</span>
-                                        </div>
-                                        <div class="eval-run-card-mid">
-                                            <span class="eval-mono">{pass_label}</span>
-                                            <span class="eval-muted">{eta_label}</span>
-                                        </div>
-                                        {render_stacked_bar(&run, "eval-mini-bar")}
-                                    </button>
-                                }
-                            })
-                            .collect_view()
-                            .into_any(),
                     }}
                 </div>
             </aside>
 
             <main class="eval-main">
-                {move || match detail_state.get() {
-                    DetailState::Empty => {
+                {move || match detail_status.get() {
+                    DetailStatus::Empty => {
                         view! { <div class="eval-empty">"Select an evaluation run."</div> }
                             .into_any()
                     }
-                    DetailState::Loading => {
+                    DetailStatus::Loading => {
                         view! { <div class="eval-empty">"Loading run details…"</div> }.into_any()
                     }
-                    DetailState::Error(err) => {
+                    DetailStatus::Error(err) => {
                         view! { <div class="eval-error">{err}</div> }.into_any()
                     }
-                    DetailState::Loaded(detail) => {
-                        let detail = *detail;
-                        let summary = detail.summary;
-                        let (pill_text, pill_class) = run_status_pill(&summary);
-                        let overall_eta = if summary.running_tasks == 0 && summary.pending_tasks == 0
-                        {
-                            "Done".to_owned()
-                        } else {
-                            match summary.eta_sec {
-                                Some(eta) => format!("ETA {}", format_duration_sec(eta)),
-                                None => "ETA --".to_owned(),
-                            }
-                        };
-                        let pass_rate = summary
-                            .pass_rate_pct
-                            .map(|p| format!("{p:.1}%"))
-                            .unwrap_or_else(|| "—".to_owned());
-                        let avg_dur = summary
-                            .avg_duration_sec
-                            .map(format_duration_sec)
-                            .unwrap_or_else(|| "—".to_owned());
-                        let elapsed = summary
-                            .elapsed_sec
-                            .map(format_duration_sec)
-                            .unwrap_or_else(|| "—".to_owned());
-                        let run_bench = summary.benchmark.clone();
-                        let run_name = summary.run_name.clone();
-                        let challenges = detail.challenges;
-
-                        view! {
-                            <div class="eval-header">
-                                <div class="eval-header-left">
-                                    <div class="eval-title-row">
-                                        <h2 class="eval-run-title">{summary.run_name.clone()}</h2>
-                                        <span class="eval-bench-tag">{summary.benchmark.clone()}</span>
-                                        <span class=pill_class>{pill_text}</span>
-                                    </div>
-                                    <div class="eval-target eval-mono">{summary.target.clone()}</div>
-                                </div>
-                                <div class="eval-header-right">
-                                    <span class="eval-overall-pct eval-mono">
-                                        {format!("{:.1}%", summary.progress_pct)}
+                    DetailStatus::Ready => view! {
+                        <div class="eval-header">
+                            <div class="eval-header-left">
+                                <div class="eval-title-row">
+                                    <h2 class="eval-run-title">
+                                        {move || summary_memo.with(|s| s.as_ref().map(|x| x.run_name.clone()).unwrap_or_default())}
+                                    </h2>
+                                    <span class="eval-bench-tag">
+                                        {move || summary_memo.with(|s| s.as_ref().map(|x| x.benchmark.clone()).unwrap_or_default())}
                                     </span>
-                                    <span class="eval-muted">
-                                        {format!("{}/{} done · {overall_eta}", summary.completed_tasks, summary.total_tasks)}
+                                    <span class=move || {
+                                        summary_memo.with(|s| {
+                                            s.as_ref().map(|x| run_status_pill(x).1).unwrap_or("eval-pill")
+                                        })
+                                    }>
+                                        {move || {
+                                            summary_memo.with(|s| {
+                                                s.as_ref().map(|x| run_status_pill(x).0).unwrap_or_default()
+                                            })
+                                        }}
                                     </span>
                                 </div>
-                            </div>
-
-                            {render_stacked_bar(&summary, "eval-header-bar")}
-
-                            <div class="eval-kpi-grid">
-                                <div class="eval-kpi-card">
-                                    <div class="eval-kpi-label">"Pass@1"</div>
-                                    <div class="eval-kpi-value">{pass_rate}</div>
-                                </div>
-                                <div class="eval-kpi-card">
-                                    <div class="eval-kpi-label">"Avg / challenge"</div>
-                                    <div class="eval-kpi-value">{avg_dur}</div>
-                                </div>
-                                <div class="eval-kpi-card">
-                                    <div class="eval-kpi-label">"Elapsed"</div>
-                                    <div class="eval-kpi-value">{elapsed}</div>
-                                </div>
-                                <div class="eval-kpi-card">
-                                    <div class="eval-kpi-label">"Remaining ETA"</div>
-                                    <div class="eval-kpi-value">{overall_eta}</div>
-                                </div>
-                                <div class="eval-kpi-card">
-                                    <div class="eval-kpi-label">"SIM tickets"</div>
-                                    <div class="eval-kpi-value">{summary.total_sim_tickets}</div>
-                                </div>
-                                <div class="eval-kpi-card">
-                                    <div class="eval-kpi-label">"Transcripts"</div>
-                                    <div class="eval-kpi-value">{summary.total_transcripts}</div>
+                                <div class="eval-target eval-mono">
+                                    {move || summary_memo.with(|s| s.as_ref().map(|x| x.target.clone()).unwrap_or_default())}
                                 </div>
                             </div>
+                            <div class="eval-header-right">
+                                <span class="eval-overall-pct eval-mono">
+                                    {move || {
+                                        summary_memo.with(|s| {
+                                            s.as_ref().map(|x| format!("{:.1}%", x.progress_pct)).unwrap_or_default()
+                                        })
+                                    }}
+                                </span>
+                                <span class="eval-muted">
+                                    {move || {
+                                        summary_memo.with(|s| {
+                                            s.as_ref()
+                                                .map(|x| {
+                                                    format!(
+                                                        "{}/{} done · {}",
+                                                        x.completed_tasks,
+                                                        x.total_tasks,
+                                                        run_overall_eta(x)
+                                                    )
+                                                })
+                                                .unwrap_or_default()
+                                        })
+                                    }}
+                                </span>
+                            </div>
+                        </div>
 
-                            <div class="eval-toolbar">
-                                <div class="eval-filter-tabs">
-                                    {[
-                                        (ChallengeFilter::All, "All", summary.total_tasks),
-                                        (ChallengeFilter::Running, "Running", summary.running_tasks),
-                                        (ChallengeFilter::Passed, "Passed", summary.passed_tasks),
-                                        (ChallengeFilter::Failed, "Failed", summary.failed_tasks),
-                                        (ChallengeFilter::Pending, "Pending", summary.pending_tasks),
-                                    ]
-                                    .into_iter()
-                                    .map(|(tab, label, count)| {
+                        {render_stacked_bar(summary_memo, "eval-header-bar")}
+
+                        <div class="eval-kpi-grid">
+                            <div class="eval-kpi-card">
+                                <div class="eval-kpi-label">"Pass@1"</div>
+                                <div class="eval-kpi-value">
+                                    {move || {
+                                        summary_memo.with(|s| {
+                                            s.as_ref()
+                                                .and_then(|x| x.pass_rate_pct)
+                                                .map(|p| format!("{p:.1}%"))
+                                                .unwrap_or_else(|| "—".to_owned())
+                                        })
+                                    }}
+                                </div>
+                            </div>
+                            <div class="eval-kpi-card">
+                                <div class="eval-kpi-label">"Avg / challenge"</div>
+                                <div class="eval-kpi-value">
+                                    {move || {
+                                        summary_memo.with(|s| {
+                                            s.as_ref()
+                                                .and_then(|x| x.avg_duration_sec)
+                                                .map(format_duration_sec)
+                                                .unwrap_or_else(|| "—".to_owned())
+                                        })
+                                    }}
+                                </div>
+                            </div>
+                            <div class="eval-kpi-card">
+                                <div class="eval-kpi-label">"Elapsed"</div>
+                                <div class="eval-kpi-value">
+                                    {move || {
+                                        summary_memo.with(|s| {
+                                            s.as_ref()
+                                                .and_then(|x| x.elapsed_sec)
+                                                .map(format_duration_sec)
+                                                .unwrap_or_else(|| "—".to_owned())
+                                        })
+                                    }}
+                                </div>
+                            </div>
+                            <div class="eval-kpi-card">
+                                <div class="eval-kpi-label">"Remaining ETA"</div>
+                                <div class="eval-kpi-value">
+                                    {move || {
+                                        summary_memo.with(|s| {
+                                            s.as_ref().map(run_overall_eta).unwrap_or_else(|| "ETA --".to_owned())
+                                        })
+                                    }}
+                                </div>
+                            </div>
+                            <div class="eval-kpi-card">
+                                <div class="eval-kpi-label">"SIM tickets"</div>
+                                <div class="eval-kpi-value">
+                                    {move || summary_memo.with(|s| s.as_ref().map(|x| x.total_sim_tickets).unwrap_or(0))}
+                                </div>
+                            </div>
+                            <div class="eval-kpi-card">
+                                <div class="eval-kpi-label">"Transcripts"</div>
+                                <div class="eval-kpi-value">
+                                    {move || summary_memo.with(|s| s.as_ref().map(|x| x.total_transcripts).unwrap_or(0))}
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="eval-toolbar">
+                            <div class="eval-filter-tabs">
+                                {[
+                                    (ChallengeFilter::All, "All"),
+                                    (ChallengeFilter::Running, "Running"),
+                                    (ChallengeFilter::Passed, "Passed"),
+                                    (ChallengeFilter::Failed, "Failed"),
+                                    (ChallengeFilter::Pending, "Pending"),
+                                ]
+                                .into_iter()
+                                .map(|(tab, label)| {
+                                    view! {
+                                        <button
+                                            type="button"
+                                            class=move || {
+                                                if filter.get() == tab {
+                                                    "eval-filter-btn active"
+                                                } else {
+                                                    "eval-filter-btn"
+                                                }
+                                            }
+                                            on:click=move |_| filter.set(tab)
+                                        >
+                                            {move || {
+                                                let count = summary_memo.with(|s| {
+                                                    s.as_ref().map(|x| match tab {
+                                                        ChallengeFilter::All => x.total_tasks,
+                                                        ChallengeFilter::Running => x.running_tasks,
+                                                        ChallengeFilter::Passed => x.passed_tasks,
+                                                        ChallengeFilter::Failed => x.failed_tasks,
+                                                        ChallengeFilter::Pending => x.pending_tasks,
+                                                    }).unwrap_or(0)
+                                                });
+                                                format!("{label} ({count})")
+                                            }}
+                                        </button>
+                                    }
+                                })
+                                .collect_view()}
+                            </div>
+                            <input
+                                type="text"
+                                class="eval-search"
+                                placeholder="Filter task_id or entry_point…"
+                                prop:value=move || search_query.get()
+                                on:input=move |ev| search_query.set(event_target_value(&ev))
+                            />
+                        </div>
+
+                        <div class="eval-content">
+                            <div class=move || {
+                                if log_status.get() == LogStatus::Closed {
+                                    "eval-challenge-list"
+                                } else {
+                                    "eval-challenge-list eval-challenge-list-compact"
+                                }
+                            }>
+                                <Show when=move || filtered_slugs.with(|v| v.is_empty())>
+                                    <div class="eval-empty">"No challenges match filter."</div>
+                                </Show>
+                                <For
+                                    each=move || filtered_slugs.get()
+                                    key=|slug| slug.clone()
+                                    children=move |slug| {
+                                        let slug_data = slug.clone();
+                                        let slug_sel = slug.clone();
+                                        let slug_click = slug.clone();
+                                        let row_data = Memo::new(move |_| {
+                                            detail_data.with(|d| {
+                                                d.as_ref().and_then(|detail| {
+                                                    detail
+                                                        .challenges
+                                                        .iter()
+                                                        .find(|c| c.slug == slug_data)
+                                                        .cloned()
+                                                })
+                                            })
+                                        });
                                         view! {
-                                            <button
-                                                type="button"
+                                            <div
                                                 class=move || {
-                                                    if filter.get() == tab {
-                                                        "eval-filter-btn active"
+                                                    if selected_slug.get().as_deref() == Some(slug_sel.as_str()) {
+                                                        "eval-challenge-row active"
                                                     } else {
-                                                        "eval-filter-btn"
+                                                        "eval-challenge-row"
                                                     }
                                                 }
-                                                on:click=move |_| filter.set(tab)
+                                                on:click=move |_| {
+                                                    let can_open = row_data.with_untracked(|r| {
+                                                        r.as_ref().is_some_and(|c| c.log_path.is_some())
+                                                    });
+                                                    if can_open
+                                                        && let Some((bench, name)) =
+                                                            summary_memo.with_untracked(|s| {
+                                                                s.as_ref().map(|x| {
+                                                                    (x.benchmark.clone(), x.run_name.clone())
+                                                                })
+                                                            })
+                                                    {
+                                                        load_challenge_log(
+                                                            ctx,
+                                                            bench,
+                                                            name,
+                                                            slug_click.clone(),
+                                                        );
+                                                    }
+                                                }
                                             >
-                                                {format!("{label} ({count})")}
-                                            </button>
+                                                <div class="eval-challenge-id">
+                                                    <span class=move || {
+                                                        row_data.with(|r| match r.as_ref().map(|c| c.status) {
+                                                            Some(EvalTaskStatus::Passed) => "eval-badge eval-badge-passed",
+                                                            Some(EvalTaskStatus::Failed) => "eval-badge eval-badge-failed",
+                                                            Some(EvalTaskStatus::Running) => "eval-badge eval-badge-running",
+                                                            _ => "eval-badge eval-badge-pending",
+                                                        })
+                                                    }>
+                                                        {move || {
+                                                            row_data.with(|r| match r.as_ref().map(|c| c.status) {
+                                                                Some(EvalTaskStatus::Passed) => "PASS",
+                                                                Some(EvalTaskStatus::Failed) => "FAIL",
+                                                                Some(EvalTaskStatus::Running) => "RUN",
+                                                                _ => "WAIT",
+                                                            })
+                                                        }}
+                                                    </span>
+                                                    <div class="eval-challenge-names">
+                                                        <span class="eval-mono eval-task-id">
+                                                            {move || row_data.with(|r| r.as_ref().map(|c| c.task_id.clone()).unwrap_or_default())}
+                                                        </span>
+                                                        <span class="eval-entry-point">
+                                                            {move || row_data.with(|r| r.as_ref().map(|c| c.entry_point.clone()).unwrap_or_default())}
+                                                        </span>
+                                                    </div>
+                                                    <Show when=move || row_data.with(|r| r.as_ref().and_then(|c| c.phase.as_ref()).is_some())>
+                                                        <span class="eval-phase-pill">
+                                                            {move || row_data.with(|r| r.as_ref().and_then(|c| c.phase.clone()).unwrap_or_default())}
+                                                        </span>
+                                                    </Show>
+                                                </div>
+                                                <div class="eval-challenge-bar-wrap">
+                                                    <div class="eval-challenge-bar">
+                                                        <div
+                                                            class=move || {
+                                                                row_data.with(|r| match r.as_ref().map(|c| c.status) {
+                                                                    Some(EvalTaskStatus::Passed) => "eval-bar-seg eval-bar-passed",
+                                                                    Some(EvalTaskStatus::Failed) => "eval-bar-seg eval-bar-failed",
+                                                                    Some(EvalTaskStatus::Running) => "eval-bar-seg eval-bar-running",
+                                                                    _ => "eval-bar-seg eval-bar-pending",
+                                                                })
+                                                            }
+                                                            style=move || {
+                                                                let pct = row_data.with(|r| {
+                                                                    r.as_ref().map(|c| c.progress_pct.clamp(0.0, 100.0)).unwrap_or(0.0)
+                                                                });
+                                                                format!("width: {pct:.1}%")
+                                                            }
+                                                        ></div>
+                                                    </div>
+                                                    <Show when=move || row_data.with(|r| r.as_ref().and_then(|c| c.error.as_ref()).is_some())>
+                                                        <div class="eval-challenge-error eval-mono">
+                                                            {move || row_data.with(|r| r.as_ref().and_then(|c| c.error.clone()).unwrap_or_default())}
+                                                        </div>
+                                                    </Show>
+                                                </div>
+                                                <div class="eval-challenge-meta">
+                                                    <span class="eval-mono eval-timing">
+                                                        {move || row_data.with(|r| r.as_ref().map(challenge_timing_text).unwrap_or_default())}
+                                                    </span>
+                                                    <span class="eval-muted">
+                                                        {move || row_data.with(|r| r.as_ref().map(|c| format!("sim:{} tr:{}", c.sim_tickets, c.transcripts)).unwrap_or_default())}
+                                                    </span>
+                                                </div>
+                                            </div>
                                         }
-                                    })
-                                    .collect_view()}
-                                </div>
-                                <input
-                                    type="text"
-                                    class="eval-search"
-                                    placeholder="Filter task_id or entry_point…"
-                                    prop:value=move || search_query.get()
-                                    on:input=move |ev| search_query.set(event_target_value(&ev))
+                                    }
                                 />
                             </div>
 
-                            <div class="eval-challenge-list">
-                                {move || {
-                                    let active_filter = filter.get();
-                                    let q = search_query.get().trim().to_ascii_lowercase();
-                                    let rows: Vec<_> = challenges
-                                        .iter()
-                                        .filter(|c| match active_filter {
-                                            ChallengeFilter::All => true,
-                                            ChallengeFilter::Running => c.status == EvalTaskStatus::Running,
-                                            ChallengeFilter::Passed => c.status == EvalTaskStatus::Passed,
-                                            ChallengeFilter::Failed => c.status == EvalTaskStatus::Failed,
-                                            ChallengeFilter::Pending => c.status == EvalTaskStatus::Pending,
-                                        })
-                                        .filter(|c| {
-                                            q.is_empty()
-                                                || c.task_id.to_ascii_lowercase().contains(&q)
-                                                || c.entry_point.to_ascii_lowercase().contains(&q)
-                                        })
-                                        .cloned()
-                                        .collect();
-
-                                    if rows.is_empty() {
-                                        return view! {
-                                            <div class="eval-empty">"No challenges match filter."</div>
-                                        }
-                                        .into_any();
-                                    }
-                                    rows.into_iter()
-                                        .map(|c| {
-                                            let (badge_text, badge_cls, bar_cls) = match c.status {
-                                                EvalTaskStatus::Passed => {
-                                                    ("PASS", "eval-badge eval-badge-passed", "eval-bar-seg eval-bar-passed")
-                                                }
-                                                EvalTaskStatus::Failed => {
-                                                    ("FAIL", "eval-badge eval-badge-failed", "eval-bar-seg eval-bar-failed")
-                                                }
-                                                EvalTaskStatus::Running => {
-                                                    ("RUN", "eval-badge eval-badge-running", "eval-bar-seg eval-bar-running")
-                                                }
-                                                EvalTaskStatus::Pending => {
-                                                    ("WAIT", "eval-badge eval-badge-pending", "eval-bar-seg eval-bar-pending")
-                                                }
-                                            };
-                                            let timing = challenge_timing_text(&c);
-                                            let pct = c.progress_pct.clamp(0.0, 100.0);
-                                            let slug_click = c.slug.clone();
-                                            let slug_sel = c.slug.clone();
-                                            let b_click = run_bench.clone();
-                                            let n_click = run_name.clone();
-                                            let has_log = c.log_path.is_some();
-                                            view! {
-                                                <div
-                                                    class=move || {
-                                                        if selected_slug.get().as_deref() == Some(slug_sel.as_str()) {
-                                                            "eval-challenge-row active"
-                                                        } else {
-                                                            "eval-challenge-row"
-                                                        }
-                                                    }
-                                                    on:click=move |_| {
-                                                        if has_log {
-                                                            load_challenge_log(
-                                                                ctx,
-                                                                b_click.clone(),
-                                                                n_click.clone(),
-                                                                slug_click.clone(),
-                                                            );
-                                                        }
-                                                    }
-                                                >
-                                                    <div class="eval-challenge-id">
-                                                        <span class=badge_cls>{badge_text}</span>
-                                                        <div class="eval-challenge-names">
-                                                            <span class="eval-mono eval-task-id">{c.task_id.clone()}</span>
-                                                            <span class="eval-entry-point">{c.entry_point.clone()}</span>
-                                                        </div>
-                                                        {c.phase.clone().map(|p| view! {
-                                                            <span class="eval-phase-pill">{p}</span>
-                                                        })}
-                                                    </div>
-                                                    <div class="eval-challenge-bar-wrap">
-                                                        <div class="eval-challenge-bar">
-                                                            <div class=bar_cls style=format!("width: {pct:.1}%")></div>
-                                                        </div>
-                                                        {c.error.clone().map(|err| view! {
-                                                            <div class="eval-challenge-error eval-mono">{err}</div>
-                                                        })}
-                                                    </div>
-                                                    <div class="eval-challenge-meta">
-                                                        <span class="eval-mono eval-timing">{timing}</span>
-                                                        <span class="eval-muted">
-                                                            {format!("sim:{} tr:{}", c.sim_tickets, c.transcripts)}
-                                                        </span>
-                                                    </div>
-                                                </div>
-                                            }
-                                        })
-                                        .collect_view()
-                                        .into_any()
-                                }}
-                            </div>
-
-                            {move || match log_state.get() {
-                                LogState::Closed => ().into_any(),
-                                LogState::Loading(slug) => view! {
+                            {move || match log_status.get() {
+                                LogStatus::Closed => ().into_any(),
+                                LogStatus::Loading(slug) => view! {
                                     <div class="eval-log-panel">
                                         <div class="eval-log-header">
                                             <span class="eval-mono">{format!("Log: {slug}")}</span>
@@ -606,7 +853,8 @@ pub fn EvalView(on_open_raw_file: Callback<String>) -> impl IntoView {
                                                 class="nav-btn"
                                                 on:click=move |_| {
                                                     selected_slug.set(None);
-                                                    log_state.set(LogState::Closed);
+                                                    log_status.set(LogStatus::Closed);
+                                                    log_data.set(None);
                                                 }
                                             >
                                                 "Close"
@@ -616,7 +864,7 @@ pub fn EvalView(on_open_raw_file: Callback<String>) -> impl IntoView {
                                     </div>
                                 }
                                 .into_any(),
-                                LogState::Error(err) => view! {
+                                LogStatus::Error(err) => view! {
                                     <div class="eval-log-panel">
                                         <div class="eval-log-header">
                                             <span>"Log error"</span>
@@ -625,7 +873,8 @@ pub fn EvalView(on_open_raw_file: Callback<String>) -> impl IntoView {
                                                 class="nav-btn"
                                                 on:click=move |_| {
                                                     selected_slug.set(None);
-                                                    log_state.set(LogState::Closed);
+                                                    log_status.set(LogStatus::Closed);
+                                                    log_data.set(None);
                                                 }
                                             >
                                                 "Close"
@@ -635,41 +884,61 @@ pub fn EvalView(on_open_raw_file: Callback<String>) -> impl IntoView {
                                     </div>
                                 }
                                 .into_any(),
-                                LogState::Loaded(log) => {
-                                    let full_path = log.log_path.clone();
-                                    view! {
-                                        <div class="eval-log-panel">
-                                            <div class="eval-log-header">
-                                                <span class="eval-mono">{format!("{} — tail", log.task_id)}</span>
-                                                <div class="eval-sidebar-actions">
-                                                    <button
-                                                        type="button"
-                                                        class="nav-btn"
-                                                        on:click=move |_| on_open_raw_file.run(full_path.clone())
-                                                    >
-                                                        "Open full log in Files"
-                                                    </button>
-                                                    <button
-                                                        type="button"
-                                                        class="nav-btn"
-                                                        on:click=move |_| {
-                                                            selected_slug.set(None);
-                                                            log_state.set(LogState::Closed);
+                                LogStatus::Ready => view! {
+                                    <div class="eval-log-panel">
+                                        <div class="eval-log-header">
+                                            <span class="eval-mono">
+                                                {move || {
+                                                    log_data.with(|l| {
+                                                        l.as_ref()
+                                                            .map(|x| format!("{} — tail", x.task_id))
+                                                            .unwrap_or_default()
+                                                    })
+                                                }}
+                                            </span>
+                                            <div class="eval-sidebar-actions">
+                                                <button
+                                                    type="button"
+                                                    class="nav-btn"
+                                                    on:click=move |_| {
+                                                        if let Some(full_path) = log_data
+                                                            .with_untracked(|l| l.as_ref().map(|x| x.log_path.clone()))
+                                                        {
+                                                            on_open_raw_file.run(full_path);
                                                         }
-                                                    >
-                                                        "Close"
-                                                    </button>
-                                                </div>
+                                                    }
+                                                >
+                                                    "Open full log in Files"
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    class="nav-btn"
+                                                    on:click=move |_| {
+                                                        selected_slug.set(None);
+                                                        log_status.set(LogStatus::Closed);
+                                                        log_data.set(None);
+                                                    }
+                                                >
+                                                    "Close"
+                                                </button>
                                             </div>
-                                            <pre class="eval-log-body">{log.log_tail}</pre>
                                         </div>
-                                    }
-                                    .into_any()
+                                        <pre class="eval-log-body" node_ref=log_pre_ref>
+                                            {move || {
+                                                log_data.with(|l| {
+                                                    l.as_ref()
+                                                        .map(|x| x.log_tail.clone())
+                                                        .unwrap_or_default()
+                                                })
+                                            }}
+                                        </pre>
+                                    </div>
                                 }
+                                .into_any(),
                             }}
-                        }
-                        .into_any()
+                        </div>
                     }
+                    .into_any(),
                 }}
             </main>
         </div>
