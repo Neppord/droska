@@ -10,6 +10,7 @@ const USAGE: &str = "\
 usage: droska-server [options]
 
 Options:
+  --no-loop        Serve UI and API only without starting the background event loop
   --api-base URL   OpenAI-compatible API base URL (or OPENAI_BASE_URL)
   --model NAME     Model name for the OpenAI endpoint (or OPENAI_MODEL)
   --api-key KEY    Optional Bearer API key (or OPENAI_API_KEY)
@@ -18,14 +19,22 @@ Options:
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ServerCommand {
     Help,
-    Serve { openai: Option<OpenAiConfig> },
+    Serve {
+        openai: Option<OpenAiConfig>,
+        no_loop: bool,
+    },
 }
 
 fn parse_server_args(mut args: impl Iterator<Item = String>) -> Result<ServerCommand, String> {
     let mut openai_flags = OpenAiCliFlags::default();
+    let mut no_loop = false;
     while let Some(arg) = args.next() {
         if arg == "-h" || arg == "--help" {
             return Ok(ServerCommand::Help);
+        }
+        if arg == "--no-loop" {
+            no_loop = true;
+            continue;
         }
         if openai_flags.try_consume(&arg, &mut args)? {
             continue;
@@ -34,7 +43,7 @@ fn parse_server_args(mut args: impl Iterator<Item = String>) -> Result<ServerCom
     }
 
     let openai = openai_flags.resolve().map_err(|err| err.to_string())?;
-    Ok(ServerCommand::Serve { openai })
+    Ok(ServerCommand::Serve { openai, no_loop })
 }
 
 #[tokio::main]
@@ -47,31 +56,40 @@ async fn main() {
         }
     };
 
-    let openai = match cmd {
+    let (openai, no_loop) = match cmd {
         ServerCommand::Help => {
             println!("{USAGE}");
             return;
         }
-        ServerCommand::Serve { openai } => openai,
+        ServerCommand::Serve { openai, no_loop } => (openai, no_loop),
     };
 
     let dist_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../droska-web/dist");
     let initial_dir = env::current_dir().expect("failed to get current directory");
     let home_dir = env::var("HOME").ok().map(PathBuf::from);
 
-    let backend_desc = match &openai {
-        Some(cfg) => format!("OpenAI endpoint {} (model: {})", cfg.api_base, cfg.model),
-        None => "local Qwen4".to_owned(),
+    let (app, loop_handle, backend_desc) = if no_loop {
+        (
+            droska_server::router(dist_dir, initial_dir, home_dir),
+            None,
+            "dashboard-only; event loop disabled".to_owned(),
+        )
+    } else {
+        let desc = match &openai {
+            Some(cfg) => format!("OpenAI endpoint {} (model: {})", cfg.api_base, cfg.model),
+            None => "local Qwen4".to_owned(),
+        };
+        let runtime = droska_server::build_agent_runtime(initial_dir.clone(), openai);
+        let (router, handle) = droska_server::router_with_event_loop(
+            dist_dir,
+            initial_dir,
+            home_dir,
+            runtime.registry,
+            Some(runtime.verifier),
+            Some(runtime.requester),
+        );
+        (router, Some(handle), desc)
     };
-    let runtime = droska_server::build_agent_runtime(initial_dir.clone(), openai);
-    let (app, loop_handle) = droska_server::router_with_event_loop(
-        dist_dir,
-        initial_dir,
-        home_dir,
-        runtime.registry,
-        Some(runtime.verifier),
-        Some(runtime.requester),
-    );
     let listener = TcpListener::bind(BIND_ADDR)
         .await
         .expect("failed to bind TCP listener");
@@ -82,7 +100,9 @@ async fn main() {
         .with_graceful_shutdown(shutdown_signal())
         .await
         .expect("HTTP server error");
-    loop_handle.abort();
+    if let Some(handle) = loop_handle {
+        handle.abort();
+    }
 }
 
 async fn shutdown_signal() {
@@ -98,6 +118,13 @@ mod tests {
         assert_eq!(
             parse_server_args(["--help".to_owned()].into_iter()).unwrap(),
             ServerCommand::Help
+        );
+        assert_eq!(
+            parse_server_args(["--no-loop".to_owned()].into_iter()).unwrap(),
+            ServerCommand::Serve {
+                openai: None,
+                no_loop: true,
+            }
         );
         assert_eq!(
             parse_server_args(
@@ -119,6 +146,7 @@ mod tests {
                     model: "qwen3".to_owned(),
                     api_key: Some("tok".to_owned()),
                 }),
+                no_loop: false,
             }
         );
         assert!(parse_server_args(["--bogus".to_owned()].into_iter()).is_err());
