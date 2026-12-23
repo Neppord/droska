@@ -16,7 +16,7 @@ usage: droska <command> [options]
 
 Commands:
   goal [--root PATH] [--] <DESCRIPTION...>                               Add a Mikado goal
-  run  [--root PATH] [--until-done] [--max-ticks N] [--pi [--pi-model MODEL]] [--api-base URL --model NAME [--api-key KEY]]
+  run  [--root PATH] [--until-done] [--max-ticks N] [--model-dir PATH | --pi [--pi-model MODEL] | --api-base URL --model NAME [--api-key KEY]]
                                                                          Run the headless loop (until Ctrl-C, or until done)
   log  [--root PATH] [--graph] [--oneline] [-n N] [-w|--width COLS] [--ids] [--only mikado|sim|transcript] [--goal ID]
                                                                          Show unified Mikado, SIM, and trajectory log
@@ -53,6 +53,7 @@ enum DroskaCommand {
     },
     Run {
         root: Option<PathBuf>,
+        model_dir: Option<PathBuf>,
         openai_flags: OpenAiCliFlags,
         use_pi: bool,
         pi_model: Option<String>,
@@ -118,6 +119,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<DroskaCommand, S
         }
         "run" => {
             let mut root = None;
+            let mut model_dir = None;
             let mut openai_flags = OpenAiCliFlags::default();
             let mut use_pi = false;
             let mut pi_model = None;
@@ -146,6 +148,16 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<DroskaCommand, S
                     until_done = true;
                     continue;
                 }
+                if arg == "--model-dir" {
+                    let val = args
+                        .next()
+                        .ok_or_else(|| format!("--model-dir requires a path\n\n{USAGE}"))?;
+                    if model_dir.is_some() {
+                        return Err(format!("duplicate --model-dir flag\n\n{USAGE}"));
+                    }
+                    model_dir = Some(PathBuf::from(val));
+                    continue;
+                }
                 if arg == "--pi" {
                     use_pi = true;
                     continue;
@@ -169,17 +181,22 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<DroskaCommand, S
                     ));
                 }
             }
-            if (use_pi || pi_model.is_some())
-                && (openai_flags.api_base.is_some()
-                    || openai_flags.model.is_some()
-                    || openai_flags.api_key.is_some())
-            {
+            let has_openai = openai_flags.api_base.is_some()
+                || openai_flags.model.is_some()
+                || openai_flags.api_key.is_some();
+            if (use_pi || pi_model.is_some()) && has_openai {
                 return Err(format!(
                     "--pi/--pi-model cannot be combined with --api-base/--model/--api-key\n\n{USAGE}"
                 ));
             }
+            if model_dir.is_some() && (use_pi || pi_model.is_some() || has_openai) {
+                return Err(format!(
+                    "--model-dir cannot be combined with --pi/--pi-model or --api-base/--model/--api-key\n\n{USAGE}"
+                ));
+            }
             Ok(DroskaCommand::Run {
                 root,
+                model_dir,
                 openai_flags,
                 use_pi,
                 pi_model,
@@ -1089,6 +1106,7 @@ fn run_goal(root: Option<PathBuf>, description: String) -> Result<MikadoGoalGrap
 
 async fn run_headless(
     root: Option<PathBuf>,
+    model_dir: Option<PathBuf>,
     openai: Option<OpenAiConfig>,
     pi_cfg: Option<droska_agent::pi_backend::PiConfig>,
     until_done: bool,
@@ -1105,17 +1123,23 @@ async fn run_headless(
             desc,
             droska_server::build_pi_agent_runtime(repo_root.clone(), pi),
         )
+    } else if let Some(cfg) = openai {
+        let desc = format!(
+            "using OpenAI endpoint {} (model: {})",
+            cfg.api_base, cfg.model
+        );
+        (
+            desc,
+            droska_server::build_agent_runtime(repo_root.clone(), Some(cfg)),
+        )
     } else {
-        let desc = match &openai {
-            Some(cfg) => format!(
-                "using OpenAI endpoint {} (model: {})",
-                cfg.api_base, cfg.model
-            ),
+        let desc = match &model_dir {
+            Some(dir) => format!("using local Qwen4 ({})", dir.display()),
             None => "using local Qwen4".to_owned(),
         };
         (
             desc,
-            droska_server::build_agent_runtime(repo_root.clone(), openai),
+            droska_server::build_local_qwen4_runtime(repo_root.clone(), model_dir),
         )
     };
     let event_loop = Arc::new(DroskaEventLoop::new(
@@ -1164,6 +1188,7 @@ async fn main() {
         DroskaCommand::Goal { root, description } => run_goal(root, description).map(|_| ()),
         DroskaCommand::Run {
             root,
+            model_dir,
             openai_flags,
             use_pi,
             pi_model,
@@ -1176,10 +1201,12 @@ async fn main() {
                     model: pi_model,
                     provider: None,
                 };
-                run_headless(root, None, Some(pi_cfg), until_done, max_ticks).await
+                run_headless(root, None, None, Some(pi_cfg), until_done, max_ticks).await
             } else {
                 match openai_flags.resolve() {
-                    Ok(openai) => run_headless(root, openai, None, until_done, max_ticks).await,
+                    Ok(openai) => {
+                        run_headless(root, model_dir, openai, None, until_done, max_ticks).await
+                    }
                     Err(err) => Err(err.to_string()),
                 }
             }
@@ -1312,6 +1339,7 @@ mod tests {
             parse_vec(&["run"]).unwrap(),
             DroskaCommand::Run {
                 root: None,
+                model_dir: None,
                 openai_flags: OpenAiCliFlags::default(),
                 use_pi: false,
                 pi_model: None,
@@ -1323,6 +1351,7 @@ mod tests {
             parse_vec(&["run", "--root", "/repo"]).unwrap(),
             DroskaCommand::Run {
                 root: Some(PathBuf::from("/repo")),
+                model_dir: None,
                 openai_flags: OpenAiCliFlags::default(),
                 use_pi: false,
                 pi_model: None,
@@ -1345,6 +1374,7 @@ mod tests {
             .unwrap(),
             DroskaCommand::Run {
                 root: Some(PathBuf::from("/repo")),
+                model_dir: None,
                 openai_flags: OpenAiCliFlags {
                     api_base: Some("http://localhost:8080/v1".to_owned()),
                     model: Some("qwen3".to_owned()),
@@ -1360,6 +1390,7 @@ mod tests {
             parse_vec(&["run", "--until-done"]).unwrap(),
             DroskaCommand::Run {
                 root: None,
+                model_dir: None,
                 openai_flags: OpenAiCliFlags::default(),
                 use_pi: false,
                 pi_model: None,
@@ -1371,6 +1402,7 @@ mod tests {
             parse_vec(&["run", "--max-ticks", "25"]).unwrap(),
             DroskaCommand::Run {
                 root: None,
+                model_dir: None,
                 openai_flags: OpenAiCliFlags::default(),
                 use_pi: false,
                 pi_model: None,
@@ -1389,6 +1421,7 @@ mod tests {
             .unwrap(),
             DroskaCommand::Run {
                 root: None,
+                model_dir: None,
                 openai_flags: OpenAiCliFlags::default(),
                 use_pi: true,
                 pi_model: Some("google-ai-ultra/gemini-helium".to_owned()),
@@ -1396,6 +1429,22 @@ mod tests {
                 max_ticks: None,
             }
         );
+        assert_eq!(
+            parse_vec(&["run", "--model-dir", "/models/qwen4", "--until-done"]).unwrap(),
+            DroskaCommand::Run {
+                root: None,
+                model_dir: Some(PathBuf::from("/models/qwen4")),
+                openai_flags: OpenAiCliFlags::default(),
+                use_pi: false,
+                pi_model: None,
+                until_done: true,
+                max_ticks: None,
+            }
+        );
+        assert!(parse_vec(&["run", "--model-dir"]).is_err());
+        assert!(parse_vec(&["run", "--model-dir", "/a", "--model-dir", "/b"]).is_err());
+        assert!(parse_vec(&["run", "--model-dir", "/a", "--pi"]).is_err());
+        assert!(parse_vec(&["run", "--model-dir", "/a", "--api-base", "http://x"]).is_err());
         assert!(parse_vec(&["run", "--max-ticks", "0"]).is_err());
         assert!(parse_vec(&["run", "--max-ticks"]).is_err());
         assert!(parse_vec(&["run", "--root"]).is_err());

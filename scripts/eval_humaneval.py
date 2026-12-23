@@ -131,7 +131,9 @@ def run_task(
     run_dir: Path,
     droska_bin: str,
     model: str,
+    model_dir: str | None,
     max_ticks: int,
+    task_timeout: int,
     env: dict[str, str],
 ) -> dict:
     task_id = problem["task_id"]
@@ -169,31 +171,33 @@ def run_task(
             droska_error = f"droska goal exited with {goal_proc.returncode}"
         else:
             try:
+                cmd = [
+                    droska_bin,
+                    "run",
+                    "--root",
+                    str(task_dir),
+                    "--until-done",
+                    "--max-ticks",
+                    str(max_ticks),
+                ]
+                if model_dir is not None:
+                    cmd.extend(["--model-dir", model_dir])
+                else:
+                    cmd.extend(["--pi", "--pi-model", model])
                 run_proc = subprocess.run(
-                    [
-                        droska_bin,
-                        "run",
-                        "--root",
-                        str(task_dir),
-                        "--until-done",
-                        "--max-ticks",
-                        str(max_ticks),
-                        "--pi",
-                        "--pi-model",
-                        model,
-                    ],
+                    cmd,
                     stdout=log_fh,
                     stderr=subprocess.STDOUT,
                     text=True,
                     env=env,
-                    timeout=DEFAULT_TASK_TIMEOUT_SEC,
+                    timeout=task_timeout,
                 )
                 droska_exit_code = run_proc.returncode
                 if run_proc.returncode != 0:
                     droska_error = f"droska run exited with {run_proc.returncode}"
             except subprocess.TimeoutExpired:
                 droska_exit_code = -1
-                droska_error = f"droska run timed out after {DEFAULT_TASK_TIMEOUT_SEC}s"
+                droska_error = f"droska run timed out after {task_timeout}s"
 
     duration_sec = round(time.monotonic() - started, 2)
     if droska_error is None:
@@ -280,7 +284,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--start", type=int, default=0)
     parser.add_argument("--model", default=DEFAULT_MODEL)
+    parser.add_argument("--model-dir", default=None)
     parser.add_argument("--max-ticks", type=int, default=DEFAULT_MAX_TICKS)
+    parser.add_argument("--task-timeout", type=int, default=DEFAULT_TASK_TIMEOUT_SEC)
     parser.add_argument("--jobs", type=int, default=1)
     parser.add_argument("--droska-bin", default=str(DEFAULT_DROSKA_BIN))
     return parser.parse_args()
@@ -300,10 +306,11 @@ def main() -> None:
     records = load_existing_results(results_path)
     pending = [p for p in selected if p["task_id"] not in records]
 
+    target_desc = f"model_dir={args.model_dir}" if args.model_dir is not None else f"model={args.model}"
     print(
         f"Run '{args.run_name}': {len(selected)} selected, "
         f"{len(selected) - len(pending)} cached, {len(pending)} pending "
-        f"(model={args.model}, max_ticks={args.max_ticks}, jobs={args.jobs})",
+        f"({target_desc}, max_ticks={args.max_ticks}, jobs={args.jobs})",
         flush=True,
     )
 
@@ -326,7 +333,9 @@ def main() -> None:
                     run_dir,
                     args.droska_bin,
                     args.model,
+                    args.model_dir,
                     args.max_ticks,
+                    args.task_timeout,
                     env,
                 )
                 for problem in pending

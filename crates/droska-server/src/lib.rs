@@ -82,27 +82,38 @@ pub fn build_pi_agent_runtime(
     build_agent_runtime_with_provider(initial_dir, BackendProvider::Pi(pi_cfg))
 }
 
+/// Build an [`AgentRuntime`] backed by a local Qwen4 model directory (or the default HF snapshot).
+pub fn build_local_qwen4_runtime(
+    initial_dir: PathBuf,
+    model_dir: Option<PathBuf>,
+) -> AgentRuntime {
+    const DEFAULT_REASONING_EFFORT: ReasoningEffort = ReasoningEffort::Low;
+    const DEFAULT_MAX_TOKENS: usize = 4096;
+    const DEFAULT_TEMPERATURE: f32 = 0.0;
+    build_agent_runtime_with_provider(
+        initial_dir,
+        BackendProvider::Qwen4 {
+            model: Arc::new(SharedQwen4::new(model_dir)),
+            reasoning_effort: DEFAULT_REASONING_EFFORT,
+            max_tokens: DEFAULT_MAX_TOKENS,
+            temperature: DEFAULT_TEMPERATURE,
+        },
+    )
+}
+
 /// Build the shared runtime using an OpenAI endpoint when configured, or local Qwen4 otherwise.
 pub fn build_agent_runtime(initial_dir: PathBuf, openai: Option<OpenAiConfig>) -> AgentRuntime {
-    let provider = match openai {
-        Some(cfg) => BackendProvider::OpenAi {
-            client: Arc::new(OpenAiClient::new(cfg)),
-            max_tokens: None,
-            temperature: None,
-        },
-        None => {
-            const DEFAULT_REASONING_EFFORT: ReasoningEffort = ReasoningEffort::Low;
-            const DEFAULT_MAX_TOKENS: usize = 512;
-            const DEFAULT_TEMPERATURE: f32 = 0.0;
-            BackendProvider::Qwen4 {
-                model: Arc::new(SharedQwen4::new(None)),
-                reasoning_effort: DEFAULT_REASONING_EFFORT,
-                max_tokens: DEFAULT_MAX_TOKENS,
-                temperature: DEFAULT_TEMPERATURE,
-            }
-        }
-    };
-    build_agent_runtime_with_provider(initial_dir, provider)
+    match openai {
+        Some(cfg) => build_agent_runtime_with_provider(
+            initial_dir,
+            BackendProvider::OpenAi {
+                client: Arc::new(OpenAiClient::new(cfg)),
+                max_tokens: None,
+                temperature: None,
+            },
+        ),
+        None => build_local_qwen4_runtime(initial_dir, None),
+    }
 }
 
 /// Builds the Axum router with built-in Rust tools serving the API and compiled WASM frontend.
