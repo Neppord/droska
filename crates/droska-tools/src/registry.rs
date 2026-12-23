@@ -614,9 +614,9 @@ impl ToolRegistry {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "Directory path to list." },
-                    "show_hidden": { "type": "boolean", "description": "Include dotfiles." }
+                    "show_hidden": { "type": "boolean", "default": false, "description": "Include dotfiles." }
                 },
-                "required": ["path", "show_hidden"]
+                "required": ["path"]
             }),
             vec![ToolTag::Read],
             typed_ctx_handler(|ctx, mut args: ListDirArgs| {

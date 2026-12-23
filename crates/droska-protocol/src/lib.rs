@@ -220,6 +220,7 @@ pub struct BashOutput {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListDirArgs {
     pub path: String,
+    #[serde(default)]
     pub show_hidden: bool,
 }
 
@@ -2021,5 +2022,12 @@ mod tests {
                 status
             );
         }
+    }
+
+    #[test]
+    fn list_dir_args_defaults_show_hidden_to_false() {
+        let parsed: ListDirArgs = serde_json::from_str(r#"{"path":"/tmp"}"#).unwrap();
+        assert_eq!(parsed.path, "/tmp");
+        assert!(!parsed.show_hidden);
     }
 }

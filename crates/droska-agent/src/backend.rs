@@ -2,7 +2,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use droska_infer::generate::{ChatSession, SamplingConfig};
+use droska_infer::error::InferError;
+use droska_infer::generate::{ChatSession, SamplingConfig, TurnOutput};
 use droska_infer::model::Qwen4Model;
 use droska_infer::tokenizer::{
     ChatMessage, ParsedAssistantResponse, Qwen4Tokenizer, ReasoningEffort,
@@ -26,6 +27,46 @@ use crate::executor::{
     agent_err_to_tool_err, execute_multi_shot_wizard_tool_with_backend,
     execute_single_shot_wizard_tool_with_backend,
 };
+
+const MAX_PARSE_RETRIES: usize = 2;
+
+fn finish_turn_with_retry<S, G, A, P>(
+    state: &mut S,
+    mut generate: G,
+    mut append_correction: A,
+    mut parse: P,
+) -> Result<ParsedAssistantResponse, AgentError>
+where
+    G: FnMut(&mut S) -> Result<TurnOutput, InferError>,
+    A: FnMut(&mut S, &str) -> Result<(), InferError>,
+    P: FnMut(&[u32]) -> Result<ParsedAssistantResponse, InferError>,
+{
+    for attempt in 0..=MAX_PARSE_RETRIES {
+        let turn = generate(state)?;
+        if turn.stop_token.is_none() {
+            return Err(AgentError::ContractViolation(
+                "local Qwen4 response hit max_tokens before stop token".to_owned(),
+            ));
+        }
+        match parse(&turn.generated_ids) {
+            Ok(parsed) => return Ok(parsed),
+            Err(InferError::Tokenizer(err)) if attempt < MAX_PARSE_RETRIES => {
+                eprintln!(
+                    "\n[qwen4] malformed response ({err}); requesting retry {}/{MAX_PARSE_RETRIES}",
+                    attempt + 1
+                );
+                let msg = format!(
+                    "Your previous response had a formatting error ({err}). \
+                     Re-emit your response using valid tool-call XML:\n\
+                     <tool_call>\n<function=TOOL_NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n</function>\n</tool_call>"
+                );
+                append_correction(state, &msg)?;
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    unreachable!("loop returns on final attempt")
+}
 
 /// One serialized tool execution result paired back to its optional model call ID.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,13 +135,16 @@ impl<'a> Qwen4ChatBackend<'a> {
         sampling: &SamplingConfig,
         on_chunk: &mut dyn FnMut(&str),
     ) -> Result<ParsedAssistantResponse, AgentError> {
-        let turn = session.generate_turn(max_tokens, sampling, on_chunk)?;
-        if turn.stop_token.is_none() {
-            return Err(AgentError::ContractViolation(
-                "local Qwen4 response hit max_tokens before stop token".to_owned(),
-            ));
-        }
-        Ok(tokenizer.parse_generated_turn(&turn.generated_ids, effort)?)
+        finish_turn_with_retry(
+            session,
+            |s| s.generate_turn(max_tokens, sampling, &mut *on_chunk),
+            |s, msg| {
+                let suffix = tokenizer.encode_user_turn_suffix(msg, effort)?;
+                let _ = s.append_tokens(&suffix)?;
+                Ok(())
+            },
+            |ids| tokenizer.parse_generated_turn(ids, effort),
+        )
     }
 }
 
@@ -525,4 +569,107 @@ pub(crate) fn require_non_blank_str(
         .ok_or_else(|| {
             AgentError::ContractViolation(format!("{context} missing non-empty '{field}'"))
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ok_turn(ids: Vec<u32>) -> TurnOutput {
+        TurnOutput {
+            generated_ids: ids,
+            generated_logprobs: Vec::new(),
+            stop_token: Some(248046),
+            text: String::new(),
+            decode_ms: 0.0,
+        }
+    }
+
+    #[test]
+    fn finish_turn_retries_malformed_xml_and_succeeds() {
+        let mut calls = 0usize;
+        let mut corrections = Vec::new();
+        let mut state = 0usize;
+        let resp = finish_turn_with_retry(
+            &mut state,
+            |s| {
+                let id = *s as u32;
+                *s += 1;
+                calls += 1;
+                Ok(ok_turn(vec![id]))
+            },
+            |_, msg| {
+                corrections.push(msg.to_owned());
+                Ok(())
+            },
+            |ids| {
+                if ids == [0] {
+                    Err(InferError::Tokenizer("bad xml".to_owned()))
+                } else {
+                    Ok(ParsedAssistantResponse {
+                        reasoning_content: None,
+                        content: Some("ok".to_owned()),
+                        tool_calls: Vec::new(),
+                    })
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(corrections.len(), 1);
+        assert!(corrections[0].contains("bad xml"));
+        assert_eq!(resp.content.as_deref(), Some("ok"));
+    }
+
+    #[test]
+    fn finish_turn_fails_after_exhausting_parse_retries() {
+        let mut calls = 0usize;
+        let mut corrections = Vec::new();
+        let mut state = ();
+        let err = finish_turn_with_retry(
+            &mut state,
+            |_| {
+                calls += 1;
+                Ok(ok_turn(vec![calls as u32]))
+            },
+            |_, msg| {
+                corrections.push(msg.to_owned());
+                Ok(())
+            },
+            |_| Err(InferError::Tokenizer("still bad".to_owned())),
+        )
+        .unwrap_err();
+        assert_eq!(calls, MAX_PARSE_RETRIES + 1);
+        assert_eq!(corrections.len(), MAX_PARSE_RETRIES);
+        assert!(matches!(err, AgentError::Infer(InferError::Tokenizer(_))));
+    }
+
+    #[test]
+    fn finish_turn_does_not_retry_max_tokens_cutoff() {
+        let mut calls = 0usize;
+        let mut corrections = 0usize;
+        let mut state = ();
+        let err = finish_turn_with_retry(
+            &mut state,
+            |_| {
+                calls += 1;
+                Ok(TurnOutput {
+                    generated_ids: vec![1],
+                    generated_logprobs: Vec::new(),
+                    stop_token: None,
+                    text: String::new(),
+                    decode_ms: 0.0,
+                })
+            },
+            |_, _| {
+                corrections += 1;
+                Ok(())
+            },
+            |_| unreachable!("parser must not run when stop_token is None"),
+        )
+        .unwrap_err();
+        assert_eq!(calls, 1);
+        assert_eq!(corrections, 0);
+        assert!(matches!(err, AgentError::ContractViolation(_)));
+    }
 }
