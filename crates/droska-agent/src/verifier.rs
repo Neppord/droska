@@ -31,7 +31,7 @@ const MAX_TOOL_OUTPUT_BYTES: usize = 24 * 1024;
 pub const VERIFIER_SYSTEM_PROMPT: &str = "\
 You are the Verifier for a droska SIM ticket. \
 Inspect the SIM ticket, execution summary, and git action diff, then verify whether the Predicted Outcome actually holds cleanly with no unintended side effects. \
-You have read-only workspace tools as well as `bash` to run tests or the application under development. \
+You have read-only workspace tools as well as `bash` to run tests or the application under development. Prefer dedicated read-only test/diagnostic tools in your tool list when available instead of spelling out long `bash` commands. \
 CRITICAL: Keep the source directory clean — do NOT create, edit, delete, or commit tracked or non-gitignored files. If any source or non-ignored file is left dirty or git HEAD changes when review finishes, the review and ticket are invalidated and reverted automatically. \
 When an **Active Mikado Node Objective** is provided, emitting `keep` marks that Mikado node **Done**. Emit `keep` ONLY if BOTH the SIM ticket's `Predicted Outcome` holds cleanly AND the **Active Mikado Node Objective** itself is completely satisfied — do NOT `keep` a narrowed/partial change that leaves required parts of that node undone (for example, removing a module declaration while leaving a file that the node requires removed on disk). If the Active Mikado Node Objective is only partially satisfied, emit `revert` with a concrete `failure_hypothesis` explaining what remains unsatisfied so the Requester can discover the missing prerequisite. When the active node is a prerequisite child of a larger Goal, judge completion against the **Active Mikado Node Objective**, not the overarching Goal. \
 Keep verification focused (you have a strict tool turn budget) and emit `keep` or `revert` as soon as you have verified the Predicted Outcome. \
@@ -1931,7 +1931,17 @@ mod tests {
             .into_iter()
             .filter_map(|s| s["function"]["name"].as_str().map(str::to_owned))
             .collect();
-        assert_eq!(names, vec!["list_dir", "read_file", "bash", "keep", "revert"]);
+        assert_eq!(
+            names,
+            vec![
+                "list_dir",
+                "python__run_doctests",
+                "read_file",
+                "bash",
+                "keep",
+                "revert"
+            ]
+        );
 
         let allowed = schema_tool_names(&verifier_tool_schemas(&reg));
         let hidden_call = droska_infer::tokenizer::ToolCall {

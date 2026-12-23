@@ -2060,7 +2060,13 @@ mod tests {
             .collect();
         assert_eq!(
             schema_names,
-            vec!["list_dir", "read_file", "sim__edit_file", "sim__write_file"]
+            vec![
+                "list_dir",
+                "python__run_doctests",
+                "read_file",
+                "sim__edit_file",
+                "sim__write_file"
+            ]
         );
         let write_names: Vec<String> = allowed_sim_write_tools(&reg)
             .into_iter()

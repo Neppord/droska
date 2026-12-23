@@ -7,6 +7,7 @@ mod git_read;
 mod grep;
 mod list_dir;
 pub mod mikado;
+mod python_doctest;
 mod read_file;
 mod registry;
 mod repo_config;

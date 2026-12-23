@@ -59,6 +59,81 @@ fn snapshot_stream(state: &StreamBuffer) -> (String, bool) {
     )
 }
 
+pub(crate) struct CommandRun {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub truncated: bool,
+    pub timed_out: bool,
+}
+
+pub(crate) fn run_command_with_timeout(
+    cmd: &mut Command,
+    timeout_ms: u64,
+    spawn_label: &str,
+) -> Result<CommandRun, ToolError> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn().map_err(|err| ToolError {
+        code: ToolErrorCode::IoError,
+        message: format!("failed to spawn {spawn_label}: {err}"),
+    })?;
+
+    let (stdout_buf, stdout_handle) = spawn_pipe_reader(child.stdout.take().expect("piped stdout"));
+    let (stderr_buf, stderr_handle) = spawn_pipe_reader(child.stderr.take().expect("piped stderr"));
+
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                let (stdout, out_trunc) = snapshot_stream(&stdout_buf);
+                let (stderr, err_trunc) = snapshot_stream(&stderr_buf);
+                return Ok(CommandRun {
+                    exit_code: status.code().unwrap_or(-1),
+                    stdout,
+                    stderr,
+                    truncated: out_trunc || err_trunc,
+                    timed_out: false,
+                });
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    kill_child_tree(&mut child);
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
+                    let (stdout, out_trunc) = snapshot_stream(&stdout_buf);
+                    let (stderr, err_trunc) = snapshot_stream(&stderr_buf);
+                    return Ok(CommandRun {
+                        exit_code: -1,
+                        stdout,
+                        stderr,
+                        truncated: out_trunc || err_trunc,
+                        timed_out: true,
+                    });
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => {
+                kill_child_tree(&mut child);
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                return Err(ToolError {
+                    code: ToolErrorCode::IoError,
+                    message: format!("failed waiting on {spawn_label} child: {err}"),
+                });
+            }
+        }
+    }
+}
+
 /// Executes a single `bash -c` invocation inside `args.cwd` with bounded output and timeout.
 pub(crate) fn run_bash(args: &BashArgs) -> Result<BashOutput, ToolError> {
     if args.command.trim().is_empty() {
@@ -84,69 +159,15 @@ pub(crate) fn run_bash(args: &BashArgs) -> Result<BashOutput, ToolError> {
     }
 
     let mut cmd = Command::new("bash");
-    cmd.arg("-c")
-        .arg(&args.command)
-        .current_dir(&cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-    let mut child = cmd.spawn().map_err(|err| ToolError {
-        code: ToolErrorCode::IoError,
-        message: format!("failed to spawn bash: {err}"),
-    })?;
-
-    let (stdout_buf, stdout_handle) = spawn_pipe_reader(child.stdout.take().expect("piped stdout"));
-    let (stderr_buf, stderr_handle) = spawn_pipe_reader(child.stderr.take().expect("piped stderr"));
-
-    let deadline = Instant::now() + Duration::from_millis(args.timeout_ms);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let _ = stdout_handle.join();
-                let _ = stderr_handle.join();
-                let (stdout, out_trunc) = snapshot_stream(&stdout_buf);
-                let (stderr, err_trunc) = snapshot_stream(&stderr_buf);
-                return Ok(BashOutput {
-                    exit_code: status.code().unwrap_or(-1),
-                    stdout,
-                    stderr,
-                    truncated: out_trunc || err_trunc,
-                    timed_out: false,
-                });
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    kill_child_tree(&mut child);
-                    let _ = stdout_handle.join();
-                    let _ = stderr_handle.join();
-                    let (stdout, out_trunc) = snapshot_stream(&stdout_buf);
-                    let (stderr, err_trunc) = snapshot_stream(&stderr_buf);
-                    return Ok(BashOutput {
-                        exit_code: -1,
-                        stdout,
-                        stderr,
-                        truncated: out_trunc || err_trunc,
-                        timed_out: true,
-                    });
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-            Err(err) => {
-                kill_child_tree(&mut child);
-                let _ = stdout_handle.join();
-                let _ = stderr_handle.join();
-                return Err(ToolError {
-                    code: ToolErrorCode::IoError,
-                    message: format!("failed waiting on bash child: {err}"),
-                });
-            }
-        }
-    }
+    cmd.arg("-c").arg(&args.command).current_dir(&cwd);
+    let run = run_command_with_timeout(&mut cmd, args.timeout_ms, "bash")?;
+    Ok(BashOutput {
+        exit_code: run.exit_code,
+        stdout: run.stdout,
+        stderr: run.stderr,
+        truncated: run.truncated,
+        timed_out: run.timed_out,
+    })
 }
 
 #[cfg(test)]

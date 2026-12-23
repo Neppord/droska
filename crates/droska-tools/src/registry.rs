@@ -4,9 +4,10 @@ use std::sync::{Arc, RwLock};
 
 use droska_protocol::{
     BashArgs, CreateWizardToolArgs, EditFileArgs, FindFilesArgs, GetTranscriptArgs, GitDiffArgs,
-    GitLogArgs, GrepArgs, ListDirArgs, ReadFileArgs, Role, RustDiagnosticsArgs,
-    RustFindReferencesArgs, RustRenameSymbolArgs, SearchTranscriptsArgs, ToolBackendKind, ToolCall,
-    ToolDescriptor, ToolError, ToolErrorCode, ToolOutput, ToolTag, WriteFileArgs,
+    GitLogArgs, GrepArgs, ListDirArgs, PythonRunDoctestsArgs, ReadFileArgs, Role,
+    RustDiagnosticsArgs, RustFindReferencesArgs, RustRenameSymbolArgs, SearchTranscriptsArgs,
+    ToolBackendKind, ToolCall, ToolDescriptor, ToolError, ToolErrorCode, ToolOutput, ToolTag,
+    WriteFileArgs,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -15,8 +16,8 @@ use crate::create_wizard_tool::{
     LoadedWizardTool, WIZARDS_DIR_NAME, load_wizard_tools_from_dir, resolve_wizards_root,
 };
 use crate::{
-    bash, create_wizard_tool, file_edit, find_files, git_read, grep, list_dir, read_file,
-    repo_config, resolve_path_in_cwd, rust_lsp, transcript,
+    bash, create_wizard_tool, file_edit, find_files, git_read, grep, list_dir, python_doctest,
+    read_file, repo_config, resolve_path_in_cwd, rust_lsp, transcript,
 };
 
 fn resolve_arg_in_cwd(raw: &str, cwd: Option<&Path>) -> Result<String, ToolError> {
@@ -902,6 +903,24 @@ impl ToolRegistry {
         )?;
 
         self.register_rust(
+            "python__run_doctests",
+            "Run Python doctests in a .py file (read-only, no __pycache__ created). Pass a repo-relative path like 'solution.py'.",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Path to the Python file (e.g. 'solution.py')." },
+                    "verbose": { "type": "boolean", "default": false, "description": "Include per-example verbose doctest output." }
+                },
+                "required": ["path"]
+            }),
+            vec![ToolTag::Read],
+            typed_ctx_handler(|ctx, mut args: PythonRunDoctestsArgs| {
+                args.path = resolve_arg_in_cwd(&args.path, ctx.cwd)?;
+                python_doctest::run_doctests(&args)
+            }),
+        )?;
+
+        self.register_rust(
             "rust__find_references",
             "Find all semantic references to the Rust symbol at (file, line, col) using rust-analyzer LSP (read-only).",
             serde_json::json!({
@@ -1691,7 +1710,13 @@ mod tests {
         let names: Vec<String> = reg.descriptors().into_iter().map(|d| d.name).collect();
         assert_eq!(
             names,
-            vec!["edit_file", "list_dir", "read_file", "write_file"]
+            vec![
+                "edit_file",
+                "list_dir",
+                "python__run_doctests",
+                "read_file",
+                "write_file"
+            ]
         );
 
         // Verifier can still execute bash internally when bash is omitted from .droska.yml.

@@ -99,6 +99,8 @@ pub enum ToolCall {
     RustFindReferences(RustFindReferencesArgs),
     #[serde(rename = "rust__rename_symbol")]
     RustRenameSymbol(RustRenameSymbolArgs),
+    #[serde(rename = "python__run_doctests")]
+    PythonRunDoctests(PythonRunDoctestsArgs),
     CreateSingleShotWizardTool(CreateWizardToolArgs),
     CreateMultiShotWizardTool(CreateWizardToolArgs),
 }
@@ -122,6 +124,7 @@ impl ToolCall {
             Self::RustDiagnostics(_) => "rust__diagnostics",
             Self::RustFindReferences(_) => "rust__find_references",
             Self::RustRenameSymbol(_) => "rust__rename_symbol",
+            Self::PythonRunDoctests(_) => "python__run_doctests",
             Self::CreateSingleShotWizardTool(_) => "create_single_shot_wizard_tool",
             Self::CreateMultiShotWizardTool(_) => "create_multi_shot_wizard_tool",
         }
@@ -157,6 +160,8 @@ pub enum ToolOutput {
     RustFindReferences(RustFindReferencesOutput),
     #[serde(rename = "rust__rename_symbol")]
     RustRenameSymbol(RustRenameSymbolOutput),
+    #[serde(rename = "python__run_doctests")]
+    PythonRunDoctests(PythonRunDoctestsOutput),
     CreateSingleShotWizardTool(CreateWizardToolOutput),
     CreateMultiShotWizardTool(CreateWizardToolOutput),
 }
@@ -1103,6 +1108,26 @@ pub struct RustDiagnosticsOutput {
     pub total_diagnostics: usize,
     pub truncated: bool,
     pub diagnostics: Vec<RustDiagnostic>,
+}
+
+/// Arguments for the `python__run_doctests` read-only tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PythonRunDoctestsArgs {
+    pub path: String,
+    #[serde(default)]
+    pub verbose: bool,
+}
+
+/// Output produced by the `python__run_doctests` tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PythonRunDoctestsOutput {
+    pub path: String,
+    pub success: bool,
+    pub attempted: usize,
+    pub failed: usize,
+    pub output: String,
+    pub truncated: bool,
+    pub timed_out: bool,
 }
 
 /// Arguments for the `rust__find_references` read-only tool (via `rust-analyzer`).
