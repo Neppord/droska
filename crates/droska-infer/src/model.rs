@@ -1733,10 +1733,29 @@ impl Qwen4Model {
         logits
     }
 
+    fn last_stateful_layer(&self) -> Option<usize> {
+        self.layers
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, layer)| !matches!(layer.attn, LayerAttn::None) || layer.ple.is_some())
+            .map(|(idx, _)| idx)
+    }
+
     fn forward_chunk_layers(
         &self,
         cache: &mut DecodeCache,
         chunk: &[u32],
+        b: &mut BatchScratch,
+    ) {
+        self.forward_chunk_prefix(cache, chunk, None, b);
+    }
+
+    fn forward_chunk_prefix(
+        &self,
+        cache: &mut DecodeCache,
+        chunk: &[u32],
+        last_stateful: Option<usize>,
         b: &mut BatchScratch,
     ) {
         let cfg = &self.config;
@@ -1761,7 +1780,8 @@ impl Qwen4Model {
             );
         }
 
-        for (l_idx, layer) in self.layers.iter().enumerate() {
+        let limit = last_stateful.map_or(self.layers.len(), |idx| idx + 1);
+        for (l_idx, layer) in self.layers[..limit].iter().enumerate() {
             if let Some(ple) = &layer.ple {
                 let ple_state = cache.ple_states[l_idx].as_mut().unwrap();
                 step_ple_batch(cfg, ple, ple_state, chunk, b, &mut cache.scratch);
@@ -1799,9 +1819,11 @@ impl Qwen4Model {
                 debug_assert!(matches!(cache.attn_states[l_idx], AttnState::None));
             }
 
-            hc_mix_batch(cfg, &layer.mlp_hc, t_len, b, true);
-            step_moe_batch(cfg, &layer.mlp, t_len, b);
-            hc_inject_batch(cfg, t_len, b);
+            if last_stateful.is_none_or(|idx| l_idx < idx) {
+                hc_mix_batch(cfg, &layer.mlp_hc, t_len, b, true);
+                step_moe_batch(cfg, &layer.mlp, t_len, b);
+                hc_inject_batch(cfg, t_len, b);
+            }
         }
 
         cache.pos += t_len;
@@ -1815,6 +1837,18 @@ impl Qwen4Model {
         token_ids: &[u32],
         out_last_hidden: &mut [f32],
     ) {
+        self.prefill_tokens_with_progress_into(cache, token_ids, out_last_hidden, |_| {});
+    }
+
+    /// Prefill `token_ids` in batched chunks, skipping the post-attention MLP tail for non-final tokens,
+    /// and report cumulative processed prompt tokens after each chunk.
+    pub fn prefill_tokens_with_progress_into(
+        &self,
+        cache: &mut DecodeCache,
+        token_ids: &[u32],
+        out_last_hidden: &mut [f32],
+        mut on_chunk_done: impl FnMut(usize),
+    ) {
         const PREFILL_CHUNK: usize = 64;
         assert!(
             !token_ids.is_empty(),
@@ -1822,8 +1856,18 @@ impl Qwen4Model {
         );
         if token_ids.len() == 1 {
             self.forward_hidden_into(cache, token_ids[0], out_last_hidden);
+            on_chunk_done(1);
             return;
         }
+        let Some(last_stateful) = self.last_stateful_layer() else {
+            let prefix_len = token_ids.len() - 1;
+            cache.pos += prefix_len;
+            cache.fed_tokens.extend_from_slice(&token_ids[..prefix_len]);
+            self.forward_hidden_into(cache, token_ids[prefix_len], out_last_hidden);
+            on_chunk_done(token_ids.len());
+            return;
+        };
+
         let cfg = &self.config;
         let hidden = cfg.hidden_size;
         let hc_hidden = cfg.hc_count * hidden;
@@ -1831,18 +1875,45 @@ impl Qwen4Model {
         let max_t = token_ids.len().min(PREFILL_CHUNK);
         let mut b = BatchScratch::new(cfg, max_t, rope_half);
         let mut last_t_len = 0usize;
+        let mut processed = 0usize;
 
         for chunk in token_ids.chunks(PREFILL_CHUNK) {
             last_t_len = chunk.len();
-            self.forward_chunk_layers(cache, chunk, &mut b);
+            self.forward_chunk_prefix(cache, chunk, Some(last_stateful), &mut b);
+            processed += last_t_len;
+            on_chunk_done(processed);
         }
 
         let s = &mut cache.scratch;
-        let last_h = &b.h_buf[(last_t_len - 1) * hc_hidden..last_t_len * hc_hidden];
+        s.h_buf
+            .copy_from_slice(&b.h_buf[(last_t_len - 1) * hc_hidden..last_t_len * hc_hidden]);
+        for (l_idx, layer) in self.layers.iter().enumerate().skip(last_stateful) {
+            if l_idx > last_stateful {
+                debug_assert!(layer.ple.is_none());
+                debug_assert!(layer.attn_hc.is_none());
+                debug_assert!(matches!(layer.attn, LayerAttn::None));
+            }
+            hc_mix_only(
+                cfg,
+                &layer.mlp_hc,
+                &s.h_buf,
+                &mut s.hc_norm_buf,
+                &mut s.hc_norm_rot_buf,
+                &mut s.hc_down_buf,
+                &mut s.hc_down_rot_buf,
+                &mut s.hc_up_buf,
+                &mut s.mixed_buf,
+                Some(&mut s.hc_inject_buf),
+            );
+            step_moe(cfg, l_idx, &layer.mlp, s, None);
+            hc_inject(&s.h_buf, &s.sub_out_buf, &s.hc_inject_buf, &mut s.h_next_buf, cfg);
+            std::mem::swap(&mut s.h_buf, &mut s.h_next_buf);
+        }
+
         hc_mix_only(
             cfg,
             &self.final_hc,
-            last_h,
+            &s.h_buf,
             &mut s.hc_norm_buf,
             &mut s.hc_norm_rot_buf,
             &mut s.hc_down_buf,

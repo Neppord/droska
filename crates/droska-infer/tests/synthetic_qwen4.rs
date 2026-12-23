@@ -1844,3 +1844,210 @@ fn real_optc_forward_matches_pytorch_reference() {
         }
     }
 }
+
+#[test]
+fn synthetic_qwen4_prefill_tail_skip_matches_single_token() {
+    let dir = make_temp_dir("prefill_tail_skip");
+    let vocab = 32usize;
+    let hidden = 8usize;
+    let hc_count = 2usize;
+    let hc_hidden = hc_count * hidden;
+    let hc_lowrank = 4usize;
+    let n_layers = 6usize;
+    let dropped_attn = [4usize, 5usize];
+
+    let l_conv_k = 4usize;
+    let l_nk = 2usize;
+    let l_nv = 4usize;
+    let l_dk = 4usize;
+    let l_dv = 4usize;
+    let conv_dim = l_nk * l_dk * 2 + l_nv * l_dv;
+    let val_dim = l_nv * l_dv;
+
+    let n_q = 4usize;
+    let n_kv = 2usize;
+    let hd = 8usize;
+    let i_nq = 2usize;
+    let i_kv = 1usize;
+    let i_hd = 4usize;
+    let i_budget = 8usize;
+    let i_comp = 4usize;
+
+    let n_exp = 4usize;
+    let k_exp = 2usize;
+    let i_moe = 6usize;
+    let i_sh = 6usize;
+
+    let cfg = serde_json::json!({
+        "architectures": ["Qwen4MoeForConditionalGeneration"],
+        "text_config": {
+            "vocab_size": vocab,
+            "hidden_size": hidden,
+            "num_hidden_layers": n_layers,
+            "layer_types": [
+                "linear_attention",
+                "linear_attention",
+                "linear_attention",
+                "full_attention",
+                "linear_attention",
+                "full_attention"
+            ],
+            "dropped_attn_layers": dropped_attn,
+            "rms_norm_eps": 1e-6,
+            "hc_count": hc_count,
+            "hc_lowrank": hc_lowrank,
+            "ple_layer_ids": [2],
+            "ple_embed_dim": 8,
+            "ple_conv_kernel_size": 4,
+            "ngram_size": 3,
+            "heads_per_ngram": 2,
+            "split_ngram_parts": 2,
+            "eos_token_id": 31,
+            "linear_conv_kernel_dim": l_conv_k,
+            "linear_key_head_dim": l_dk,
+            "linear_value_head_dim": l_dv,
+            "linear_num_key_heads": l_nk,
+            "linear_num_value_heads": l_nv,
+            "output_gate_type": "sigmoid",
+            "num_attention_heads": n_q,
+            "num_key_value_heads": n_kv,
+            "head_dim": hd,
+            "partial_rotary_factor": 0.5,
+            "rope_parameters": { "rope_theta": 10000.0, "partial_rotary_factor": 0.5 },
+            "indexer_n_heads": i_nq,
+            "indexer_kv_heads": i_kv,
+            "indexer_head_dim": i_hd,
+            "indexer_budget": i_budget,
+            "indexer_compress_ratio": i_comp,
+            "num_experts": n_exp,
+            "num_experts_per_tok": k_exp,
+            "moe_intermediate_size": i_moe,
+            "shared_expert_intermediate_size": i_sh,
+        }
+    });
+    fs::write(dir.join("config.json"), cfg.to_string()).unwrap();
+    fs::write(
+        dir.join("generation_config.json"),
+        serde_json::json!({ "eos_token_id": [30, 31] }).to_string(),
+    )
+    .unwrap();
+
+    let mut tb = TensorBuilder::new();
+    let mut seed = 99u64;
+    let mut next_seed = || {
+        seed += 1;
+        seed
+    };
+
+    tb.add_bf16("model.language_model.embed_tokens.weight", vec![vocab, hidden], next_seed());
+    tb.add_bf16("lm_head.weight", vec![vocab, hidden], next_seed());
+    tb.add_bf16("model.language_model.hyper_connection_mixer.hc_norm.weight", vec![hc_hidden], next_seed());
+    tb.add_bf16("model.language_model.hyper_connection_mixer.input_mix_weight_down.weight", vec![hc_lowrank, hc_hidden], next_seed());
+    tb.add_bf16("model.language_model.hyper_connection_mixer.input_mix_weight_up.weight", vec![hc_hidden, hc_lowrank], next_seed());
+
+    for l in 0..n_layers {
+        let lp = format!("model.language_model.layers.{l}");
+        let is_dropped = dropped_attn.contains(&l);
+        if !is_dropped {
+            tb.add_bf16(format!("{lp}.attn_hyper_connection.hc_norm.weight"), vec![hc_hidden], next_seed());
+            tb.add_bf16(format!("{lp}.attn_hyper_connection.input_mix_weight_down.weight"), vec![hc_lowrank, hc_hidden], next_seed());
+            tb.add_bf16(format!("{lp}.attn_hyper_connection.input_mix_weight_up.weight"), vec![hc_hidden, hc_lowrank], next_seed());
+            tb.add_bf16(format!("{lp}.attn_hyper_connection.block_inject_weight.weight"), vec![hc_count, hc_hidden], next_seed());
+        }
+        tb.add_bf16(format!("{lp}.mlp_hyper_connection.hc_norm.weight"), vec![hc_hidden], next_seed());
+        tb.add_bf16(format!("{lp}.mlp_hyper_connection.input_mix_weight_down.weight"), vec![hc_lowrank, hc_hidden], next_seed());
+        tb.add_bf16(format!("{lp}.mlp_hyper_connection.input_mix_weight_up.weight"), vec![hc_hidden, hc_lowrank], next_seed());
+        tb.add_bf16(format!("{lp}.mlp_hyper_connection.block_inject_weight.weight"), vec![hc_count, hc_hidden], next_seed());
+
+        if l == 1 {
+            tb.add_bf16(format!("{lp}.ple.key_proj.weight"), vec![hc_hidden, 8], next_seed());
+            tb.add_bf16(format!("{lp}.ple.value_proj.weight"), vec![hidden, 8], next_seed());
+            tb.add_bf16(format!("{lp}.ple.norm_key.weight"), vec![hc_hidden], next_seed());
+            tb.add_bf16(format!("{lp}.ple.norm_query.weight"), vec![hc_hidden], next_seed());
+            tb.add_bf16(format!("{lp}.ple.norm_conv.weight"), vec![hc_hidden], next_seed());
+            tb.add_bf16(format!("{lp}.ple.conv1d.weight"), vec![hc_hidden, 1, 4], next_seed());
+            tb.add_i64(format!("{lp}.ple.ple_embedding.layer_multipliers"), &[101, 203, 307]);
+            tb.add_i64(format!("{lp}.ple.ple_embedding.ngram_heads_vocab_sizes"), &[7, 11, 13, 17]);
+            tb.add_i64(format!("{lp}.ple.ple_embedding.ngram_heads_offsets"), &[0, 7, 18, 31]);
+            tb.add_bf16(format!("{lp}.ple.ple_embedding.ngram_embedding.shard_0.weight"), vec![24, 2], next_seed());
+            tb.add_bf16(format!("{lp}.ple.ple_embedding.ngram_embedding.shard_1.weight"), vec![24, 2], next_seed());
+        }
+
+        if !is_dropped {
+            if l < 3 {
+                tb.add_bf16(format!("{lp}.linear_attn.in_proj_qkv.weight"), vec![conv_dim, hidden], next_seed());
+                tb.add_bf16(format!("{lp}.linear_attn.in_proj_z.weight"), vec![val_dim, hidden], next_seed());
+                tb.add_bf16(format!("{lp}.linear_attn.in_proj_b.weight"), vec![l_nv, hidden], next_seed());
+                tb.add_bf16(format!("{lp}.linear_attn.in_proj_a.weight"), vec![l_nv, hidden], next_seed());
+                tb.add_bf16(format!("{lp}.linear_attn.conv1d.weight"), vec![conv_dim, 1, l_conv_k], next_seed());
+                tb.add_bf16(format!("{lp}.linear_attn.A_log"), vec![l_nv], next_seed());
+                tb.add_bf16(format!("{lp}.linear_attn.dt_bias"), vec![l_nv], next_seed());
+                tb.add_bf16(format!("{lp}.linear_attn.norm.weight"), vec![l_dv], next_seed());
+                tb.add_bf16(format!("{lp}.linear_attn.out_proj.weight"), vec![hidden, val_dim], next_seed());
+            } else {
+                tb.add_bf16(format!("{lp}.self_attn.q_proj.weight"), vec![n_q * hd * 2, hidden], next_seed());
+                tb.add_bf16(format!("{lp}.self_attn.k_proj.weight"), vec![n_kv * hd, hidden], next_seed());
+                tb.add_bf16(format!("{lp}.self_attn.v_proj.weight"), vec![n_kv * hd, hidden], next_seed());
+                tb.add_bf16(format!("{lp}.self_attn.o_proj.weight"), vec![hidden, n_q * hd], next_seed());
+                tb.add_bf16(format!("{lp}.self_attn.q_norm.weight"), vec![hd], next_seed());
+                tb.add_bf16(format!("{lp}.self_attn.k_norm.weight"), vec![hd], next_seed());
+                tb.add_bf16(format!("{lp}.self_attn.indexer.index_qk_proj.weight"), vec![(i_nq + i_kv) * i_hd, hidden], next_seed());
+                tb.add_bf16(format!("{lp}.self_attn.indexer.q_layernorm.weight"), vec![i_hd], next_seed());
+                tb.add_bf16(format!("{lp}.self_attn.indexer.k_layernorm.weight"), vec![i_hd], next_seed());
+            }
+        }
+
+        tb.add_bf16(format!("{lp}.mlp.gate.weight"), vec![n_exp, hidden], next_seed());
+        tb.add_bf16(format!("{lp}.mlp.experts.gate_up_proj"), vec![n_exp, 2 * i_moe, hidden], next_seed());
+        tb.add_bf16(format!("{lp}.mlp.experts.down_proj"), vec![n_exp, hidden, i_moe], next_seed());
+        tb.add_bf16(format!("{lp}.mlp.shared_expert.gate_proj.weight"), vec![i_sh, hidden], next_seed());
+        tb.add_bf16(format!("{lp}.mlp.shared_expert.up_proj.weight"), vec![i_sh, hidden], next_seed());
+        tb.add_bf16(format!("{lp}.mlp.shared_expert.down_proj.weight"), vec![hidden, i_sh], next_seed());
+        tb.add_bf16(format!("{lp}.mlp.shared_expert_gate.weight"), vec![1, hidden], next_seed());
+    }
+
+    tb.write(&dir.join("model.safetensors"));
+
+    let model = Qwen4Model::load(&dir).unwrap();
+    let prompt: Vec<u32> = (0..75).map(|i| (i * 7 + 3) % (vocab as u32)).collect();
+
+    let mut seq_cache = model.new_cache();
+    let mut seq_hidden = vec![0.0_f32; hidden];
+    for &tok in &prompt {
+        model.forward_hidden_into(&mut seq_cache, tok, &mut seq_hidden);
+    }
+
+    let mut bat_cache = model.new_cache();
+    let mut bat_hidden = vec![0.0_f32; hidden];
+    let mut progress_steps = Vec::new();
+    model.prefill_tokens_with_progress_into(&mut bat_cache, &prompt, &mut bat_hidden, |done| {
+        progress_steps.push(done);
+    });
+    assert_eq!(progress_steps, vec![64, 75]);
+
+    let hidden_diff = seq_hidden
+        .iter()
+        .zip(bat_hidden.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        hidden_diff < 1e-4,
+        "prefill tail-skip hidden diff {hidden_diff} >= 1e-4"
+    );
+
+    let mut seq_logits = vec![0.0_f32; vocab];
+    let mut bat_logits = vec![0.0_f32; vocab];
+    model.forward_logits_into(&mut seq_cache, 17, &mut seq_logits);
+    model.forward_logits_into(&mut bat_cache, 17, &mut bat_logits);
+    let logits_diff = seq_logits
+        .iter()
+        .zip(bat_logits.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        logits_diff < 1e-4,
+        "prefill tail-skip next-token logits diff {logits_diff} >= 1e-4"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
