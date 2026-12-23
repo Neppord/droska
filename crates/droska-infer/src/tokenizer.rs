@@ -835,6 +835,12 @@ fn render_assistant(segs: &mut Vec<Segment<'_>>, msg: &ChatMessage) -> Result<()
     Ok(())
 }
 
+fn is_valid_xml_tool_ident(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+}
+
 fn parse_tool_call_body(raw_inner: &str) -> Result<ToolCall, InferError> {
     let trimmed = raw_inner.strip_prefix('\n').or_else(|| raw_inner.strip_prefix("\r\n")).unwrap_or(raw_inner);
     let rest = trimmed.strip_prefix("<function=").ok_or_else(|| {
@@ -844,6 +850,11 @@ fn parse_tool_call_body(raw_inner: &str) -> Result<ToolCall, InferError> {
         InferError::Tokenizer(format!("malformed tool call function tag: {raw_inner:?}"))
     })?;
     let name = rest[..name_end].to_string();
+    if !is_valid_xml_tool_ident(&name) {
+        return Err(InferError::Tokenizer(format!(
+            "invalid tool name in <function=...>: {name:?} (put arguments in <parameter=KEY>...</parameter> tags)"
+        )));
+    }
     let after_header = &rest[name_end + 1..];
     let after_nl = after_header
         .strip_prefix("\r\n")
@@ -865,6 +876,11 @@ fn parse_tool_call_body(raw_inner: &str) -> Result<ToolCall, InferError> {
             InferError::Tokenizer(format!("malformed parameter tag in tool call: {body:?}"))
         })?;
         let key = after_tag[..key_end].to_string();
+        if !is_valid_xml_tool_ident(&key) {
+            return Err(InferError::Tokenizer(format!(
+                "invalid parameter name in <parameter=...>: {key:?}"
+            )));
+        }
         let after_key = &after_tag[key_end + 1..];
         let val_start = after_key
             .strip_prefix("\r\n")
@@ -1328,5 +1344,31 @@ mod tests {
         let tc = parse_tool_call_body(multiline).unwrap();
         assert_eq!(tc.name, "edit_file");
         assert_eq!(tc.arguments, serde_json::json!({ "new_text": "line1\nline2" }));
+    }
+
+    #[test]
+    fn parse_tool_call_body_rejects_invalid_function_and_parameter_names() {
+        let html_attrs = "<function=open_sim_ticket subject=\"foo\" tool=\"edit_file\">\n</function>";
+        assert!(matches!(
+            parse_tool_call_body(html_attrs),
+            Err(InferError::Tokenizer(_))
+        ));
+
+        let json_in_fn = "<function=list_dir({\"path\": \"/tmp\"})>\n</function>";
+        assert!(matches!(
+            parse_tool_call_body(json_in_fn),
+            Err(InferError::Tokenizer(_))
+        ));
+
+        let bad_param = "<function=list_dir>\n<parameter=show_hidden-false</parameter>>\n</function>";
+        assert!(matches!(
+            parse_tool_call_body(bad_param),
+            Err(InferError::Tokenizer(_))
+        ));
+
+        let valid = "<function=rust__rename_symbol>\n<parameter=my-param.v1>\n42\n</parameter>\n</function>";
+        let tc = parse_tool_call_body(valid).unwrap();
+        assert_eq!(tc.name, "rust__rename_symbol");
+        assert_eq!(tc.arguments, serde_json::json!({ "my-param.v1": 42 }));
     }
 }
