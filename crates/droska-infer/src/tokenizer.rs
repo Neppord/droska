@@ -471,6 +471,16 @@ impl Qwen4Tokenizer {
         generated_ids: &[u32],
         reasoning_effort: ReasoningEffort,
     ) -> Result<ParsedAssistantResponse, InferError> {
+        self.parse_generated_turn_with_tools(generated_ids, reasoning_effort, &[])
+    }
+
+    /// Parse generated assistant tokens using tool schemas to preserve string-typed XML parameters verbatim.
+    pub fn parse_generated_turn_with_tools(
+        &self,
+        generated_ids: &[u32],
+        reasoning_effort: ReasoningEffort,
+        tools: &[serde_json::Value],
+    ) -> Result<ParsedAssistantResponse, InferError> {
         let think_o = self.special_token_id(THINK_O).ok_or_else(|| {
             InferError::Tokenizer(format!("missing protocol control token {THINK_O}"))
         })?;
@@ -483,13 +493,22 @@ impl Qwen4Tokenizer {
             full.push(think_c);
         }
         full.extend_from_slice(generated_ids);
-        self.parse_assistant_response_ids(&full)
+        self.parse_assistant_response_ids_with_tools(&full, tools)
     }
 
     /// Parse generated assistant token IDs into reasoning text, content, and XML tool calls.
     pub fn parse_assistant_response_ids(
         &self,
         token_ids: &[u32],
+    ) -> Result<ParsedAssistantResponse, InferError> {
+        self.parse_assistant_response_ids_with_tools(token_ids, &[])
+    }
+
+    /// Parse generated assistant token IDs using tool schemas to preserve string-typed XML parameters verbatim.
+    pub fn parse_assistant_response_ids_with_tools(
+        &self,
+        token_ids: &[u32],
+        tools: &[serde_json::Value],
     ) -> Result<ParsedAssistantResponse, InferError> {
         let req_id = |tok: &str| {
             self.special_token_id(tok).ok_or_else(|| {
@@ -543,7 +562,7 @@ impl Qwen4Tokenizer {
                 })?;
             let close = pos + 1 + rel_close;
             let body = self.decode(&ids[pos + 1..close])?;
-            tool_calls.push(parse_tool_call_body(&body)?);
+            tool_calls.push(parse_tool_call_body_with_tools(&body, tools)?);
             pos = close + 1;
             while pos < ids.len() {
                 if ids[pos] == tc_o {
@@ -878,7 +897,59 @@ fn is_valid_xml_tool_ident(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ParamTypeKind {
+    StringOnly,
+    NullableString,
+    Other,
+}
+
+fn param_type_kind(
+    tools: &[serde_json::Value],
+    fn_name: &str,
+    param_key: &str,
+) -> ParamTypeKind {
+    let Some(func) = tools.iter().find_map(|t| {
+        let candidate = t.get("function").unwrap_or(t);
+        (candidate.get("name").and_then(|v| v.as_str()) == Some(fn_name)).then_some(candidate)
+    }) else {
+        return ParamTypeKind::Other;
+    };
+    let Some(ty) = func
+        .get("parameters")
+        .and_then(|p| p.get("properties"))
+        .and_then(|p| p.get(param_key))
+        .and_then(|p| p.get("type"))
+    else {
+        return ParamTypeKind::Other;
+    };
+    match ty {
+        serde_json::Value::String(s) if s == "string" => ParamTypeKind::StringOnly,
+        serde_json::Value::Array(arr) => {
+            if arr.len() == 1 && arr[0].as_str() == Some("string") {
+                ParamTypeKind::StringOnly
+            } else if arr.len() == 2
+                && arr.iter().any(|v| v.as_str() == Some("string"))
+                && arr.iter().any(|v| v.as_str() == Some("null"))
+            {
+                ParamTypeKind::NullableString
+            } else {
+                ParamTypeKind::Other
+            }
+        }
+        _ => ParamTypeKind::Other,
+    }
+}
+
+#[cfg(test)]
 fn parse_tool_call_body(raw_inner: &str) -> Result<ToolCall, InferError> {
+    parse_tool_call_body_with_tools(raw_inner, &[])
+}
+
+fn parse_tool_call_body_with_tools(
+    raw_inner: &str,
+    tools: &[serde_json::Value],
+) -> Result<ToolCall, InferError> {
     let trimmed = raw_inner.strip_prefix('\n').or_else(|| raw_inner.strip_prefix("\r\n")).unwrap_or(raw_inner);
     let rest = trimmed.strip_prefix("<function=").ok_or_else(|| {
         InferError::Tokenizer(format!("malformed tool call (missing <function=): {raw_inner:?}"))
@@ -938,8 +1009,18 @@ fn parse_tool_call_body(raw_inner: &str) -> Result<ToolCall, InferError> {
             .strip_suffix("\r\n")
             .or_else(|| raw_slice.strip_suffix('\n'))
             .unwrap_or(raw_slice);
-        let parsed = serde_json::from_str::<serde_json::Value>(raw_val)
-            .unwrap_or_else(|_| serde_json::Value::String(raw_val.to_string()));
+        let parsed = match param_type_kind(tools, &name, &key) {
+            ParamTypeKind::StringOnly => serde_json::Value::String(raw_val.to_string()),
+            ParamTypeKind::NullableString => {
+                if raw_val == "null" {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::Value::String(raw_val.to_string())
+                }
+            }
+            ParamTypeKind::Other => serde_json::from_str::<serde_json::Value>(raw_val)
+                .unwrap_or_else(|_| serde_json::Value::String(raw_val.to_string())),
+        };
         args.insert(key, parsed);
         cursor = &val_start[close_idx + "</parameter>".len()..];
     }
@@ -1398,7 +1479,7 @@ mod tests {
 
     #[test]
     fn parse_tool_call_body_rejects_invalid_function_and_parameter_names() {
-        let html_attrs = "<function=open_sim_ticket subject=\"foo\" tool=\"edit_file\">\n</function>";
+        let html_attrs = "<function=sim__edit_file sim_subject=\"foo\" path=\"a.py\">\n</function>";
         assert!(matches!(
             parse_tool_call_body(html_attrs),
             Err(InferError::Tokenizer(_))
@@ -1421,19 +1502,19 @@ mod tests {
         assert_eq!(tc.name, "rust__rename_symbol");
         assert_eq!(tc.arguments, serde_json::json!({ "my-param.v1": 42 }));
 
-        let raw_json_body = "<function=open_sim_ticket>\n{\"subject\": \"x\"}\n</function>";
+        let raw_json_body = "<function=sim__edit_file>\n{\"sim_subject\": \"x\"}\n</function>";
         assert!(matches!(
             parse_tool_call_body(raw_json_body),
             Err(InferError::Tokenizer(_))
         ));
 
-        let stray_after = "<function=open_sim_ticket>\n<parameter=args>{}</parameter>\nrationale>\nhi\n</parameter>\n</function>";
+        let stray_after = "<function=sim__edit_file>\n<parameter=path>a.py</parameter>\nrationale>\nhi\n</parameter>\n</function>";
         assert!(matches!(
             parse_tool_call_body(stray_after),
             Err(InferError::Tokenizer(_))
         ));
 
-        let stray_before = "<function=open_sim_ticket>\n<args>{}</args><parameter=a>1</parameter>\n</function>";
+        let stray_before = "<function=sim__edit_file>\n<path>a.py</path><parameter=a>1</parameter>\n</function>";
         assert!(matches!(
             parse_tool_call_body(stray_before),
             Err(InferError::Tokenizer(_))
@@ -1443,6 +1524,59 @@ mod tests {
         let tc_zero = parse_tool_call_body(zero_arg).unwrap();
         assert_eq!(tc_zero.name, "ping");
         assert_eq!(tc_zero.arguments, serde_json::json!({}));
+    }
+
+    #[test]
+    fn parse_tool_call_body_with_tools_preserves_raw_string_parameters() {
+        let tools = vec![serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "sim__edit_file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "sim_subject": { "type": "string" },
+                        "old_text": { "type": "string" },
+                        "new_text": { "type": "string" },
+                        "replace_all": { "type": "boolean" },
+                        "count": { "type": "integer" },
+                        "note": { "type": ["string", "null"] }
+                    }
+                }
+            }
+        })];
+
+        let multiline = "<function=sim__edit_file>\n\
+            <parameter=sim_subject>\nImplement has_close_elements\n</parameter>\n\
+            <parameter=old_text>\n    \"\"\"Docstring\"\"\"\n    pass\n</parameter>\n\
+            <parameter=new_text>\n    \"\"\"Docstring\"\"\"\n    return False\n</parameter>\n\
+            <parameter=replace_all>\nfalse\n</parameter>\n\
+            <parameter=count>\n3\n</parameter>\n\
+            <parameter=note>\nnull\n</parameter>\n\
+            </function>\n";
+        let tc = parse_tool_call_body_with_tools(multiline, &tools).unwrap();
+        assert_eq!(tc.name, "sim__edit_file");
+        assert_eq!(tc.arguments["sim_subject"], serde_json::json!("Implement has_close_elements"));
+        assert_eq!(
+            tc.arguments["old_text"],
+            serde_json::json!("    \"\"\"Docstring\"\"\"\n    pass")
+        );
+        assert_eq!(
+            tc.arguments["new_text"],
+            serde_json::json!("    \"\"\"Docstring\"\"\"\n    return False")
+        );
+        assert_eq!(tc.arguments["replace_all"], serde_json::json!(false));
+        assert_eq!(tc.arguments["count"], serde_json::json!(3));
+        assert_eq!(tc.arguments["note"], serde_json::Value::Null);
+
+        for raw_json_like in ["\"hello\"", "{}", "[]", "true", "42"] {
+            let xml = format!(
+                "<function=sim__edit_file>\n<parameter=old_text>\n{raw_json_like}\n</parameter>\n<parameter=note>\n{raw_json_like}\n</parameter>\n</function>"
+            );
+            let parsed = parse_tool_call_body_with_tools(&xml, &tools).unwrap();
+            assert_eq!(parsed.arguments["old_text"], serde_json::Value::String(raw_json_like.to_owned()));
+            assert_eq!(parsed.arguments["note"], serde_json::Value::String(raw_json_like.to_owned()));
+        }
     }
 
     #[test]

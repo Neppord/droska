@@ -22,14 +22,27 @@ pub const REQUESTER_MAX_INSPECTION_TURNS: usize = 10;
 const MAX_NO_TOOL_NUDGES: usize = 2;
 const MAX_TOOL_OUTPUT_BYTES: usize = 24 * 1024;
 
+const SIM_TOOL_PREFIX: &str = "sim__";
+const SIM_FIELD_SUBJECT: &str = "sim_subject";
+const SIM_FIELD_RATIONALE: &str = "sim_rationale";
+const SIM_FIELD_PREDICTED_OUTCOME: &str = "sim_predicted_outcome";
+
+fn sim_tool_name(tool: &str) -> String {
+    format!("{SIM_TOOL_PREFIX}{tool}")
+}
+
+fn strip_sim_tool_prefix(name: &str) -> Option<&str> {
+    name.strip_prefix(SIM_TOOL_PREFIX)
+}
+
 pub const REQUESTER_SYSTEM_PROMPT: &str = "\
 You are the `Requester` for a droska Mikado leaf node. \
 Create a single naive SIM experiment ticket that directly attempts to solve the active Mikado node. \
-Do NOT try to break the work into a plan beforehand: inspect what you need using your available read-only workspace tools, then emit strictly ONE `open_sim_ticket` tool call attaching one of the allowed non-`bash` write tools. \
-Keep inspection brief (you have a strict inspection turn budget; typically 2-5 read turns suffice): do not audit droska's internal engine files when the tool schemas in the prompt already define the contract — a SIM ticket is a fast, reversible experiment, so emit `open_sim_ticket` promptly once you have enough context. \
-Write `predicted_outcome` strictly as the desired successful end state for this Mikado node (for example, that the change compiles and `cargo test` passes) — NEVER hedge with 'either succeeds or surfaces compiler errors', because the Verifier uses `predicted_outcome` to decide whether to `keep` or `revert` the commit. \
-Raw `bash` is strictly forbidden — pick a named write tool matching the edit, or define a missing tool using `create_single_shot_wizard_tool` (single-command atomic edit; `allowed_tools` must include `bash`) or `create_multi_shot_wizard_tool` (multi-step tool that inspects workspace state and runs multiple allowed tools). \
-Never mix workspace tool calls and `open_sim_ticket` in the same turn.";
+Do NOT try to break the work into a plan beforehand: inspect what you need using your available read-only workspace tools, then emit strictly ONE `sim__<tool>` terminal tool call (for example `sim__edit_file` or `sim__write_file`), passing `sim_subject`, `sim_rationale`, `sim_predicted_outcome`, and the tool's own parameters directly as top-level arguments. \
+Keep inspection brief (you have a strict inspection turn budget; typically 2-5 read turns suffice): do not audit droska's internal engine files when the tool schemas already define the contract — a SIM ticket is a fast, reversible experiment, so emit a `sim__<tool>` call promptly once you have enough context. \
+Write `sim_predicted_outcome` strictly as the desired successful end state for this Mikado node (for example, that the change compiles and `cargo test` passes) — NEVER hedge with 'either succeeds or surfaces compiler errors', because the Verifier uses `predicted_outcome` to decide whether to `keep` or `revert` the commit. \
+Raw `bash` is strictly forbidden — pick a named `sim__<tool>` matching the edit, or define a missing tool using `sim__create_single_shot_wizard_tool` (single-command atomic edit; `allowed_tools` must include `bash`) or `sim__create_multi_shot_wizard_tool` (multi-step tool that inspects workspace state and runs multiple allowed tools) when available. \
+Never mix read-only workspace tool calls and a `sim__<tool>` call in the same turn.";
 
 pub const PREREQUISITE_DISCOVERY_SYSTEM_PROMPT: &str = "\
 You are the `Requester` for a droska Mikado node whose direct SIM experiment failed. \
@@ -74,50 +87,71 @@ fn read_only_requester_tool_schemas(registry: &ToolRegistry) -> Vec<serde_json::
         .collect()
 }
 
-/// Build the tool schemas exposed to the `Requester` (read-only tools + `open_sim_ticket`).
-pub fn requester_tool_schemas(registry: &ToolRegistry) -> Vec<serde_json::Value> {
-    let mut tools = read_only_requester_tool_schemas(registry);
+fn build_sim_tool_schema(desc: &ToolDescriptor) -> serde_json::Value {
+    let mut props = desc
+        .parameters
+        .get("properties")
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
+    props.insert(
+        SIM_FIELD_SUBJECT.to_owned(),
+        serde_json::json!({
+            "type": "string",
+            "description": "Concise imperative summary of the SIM ticket."
+        }),
+    );
+    props.insert(
+        SIM_FIELD_RATIONALE.to_owned(),
+        serde_json::json!({
+            "type": "string",
+            "description": "Why this single edit should solve the active Mikado node."
+        }),
+    );
+    props.insert(
+        SIM_FIELD_PREDICTED_OUTCOME.to_owned(),
+        serde_json::json!({
+            "type": "string",
+            "description": "Concrete verifiable desired successful end state expected after the edit succeeds."
+        }),
+    );
 
-    let allowed_names: Vec<String> = allowed_sim_write_tools(registry)
-        .into_iter()
-        .map(|d| d.name)
-        .collect();
-
-    tools.push(serde_json::json!({
-        "type": "function",
-        "function": {
-            "name": "open_sim_ticket",
-            "description": "Terminal action: open a single SIM experiment ticket attaching one allowed non-bash write tool.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "subject": {
-                        "type": "string",
-                        "description": "Concise imperative summary of the SIM ticket."
-                    },
-                    "rationale": {
-                        "type": "string",
-                        "description": "Why this single edit should solve the active Mikado node."
-                    },
-                    "tool": {
-                        "type": "string",
-                        "enum": allowed_names,
-                        "description": "Name of the allowed non-bash write tool to execute."
-                    },
-                    "args": {
-                        "type": "object",
-                        "description": "JSON arguments object matching the chosen tool's parameter schema."
-                    },
-                    "predicted_outcome": {
-                        "type": "string",
-                        "description": "Concrete verifiable outcome expected after the edit succeeds."
-                    }
-                },
-                "required": ["subject", "rationale", "tool", "args", "predicted_outcome"]
+    let mut required = vec![
+        SIM_FIELD_SUBJECT.to_owned(),
+        SIM_FIELD_RATIONALE.to_owned(),
+        SIM_FIELD_PREDICTED_OUTCOME.to_owned(),
+    ];
+    if let Some(req_arr) = desc.parameters.get("required").and_then(|v| v.as_array()) {
+        for req_name in req_arr.iter().filter_map(|v| v.as_str()) {
+            if !required.iter().any(|existing| existing == req_name) {
+                required.push(req_name.to_owned());
             }
         }
-    }));
+    }
 
+    serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": sim_tool_name(&desc.name),
+            "description": format!(
+                "Terminal SIM experiment action: execute `{}` — {}",
+                desc.name, desc.description
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": props,
+                "required": required,
+            }
+        }
+    })
+}
+
+/// Build the tool schemas exposed to the `Requester` (read-only tools + flat `sim__<tool>` write tools).
+pub fn requester_tool_schemas(registry: &ToolRegistry) -> Vec<serde_json::Value> {
+    let mut tools = read_only_requester_tool_schemas(registry);
+    for desc in allowed_sim_write_tools(registry) {
+        tools.push(build_sim_tool_schema(&desc));
+    }
     tools
 }
 
@@ -235,25 +269,18 @@ pub fn build_requester_user_prompt(
         String::new()
     };
 
-    let tools_block: Vec<String> = write_tools
+    let sim_tool_names: Vec<String> = write_tools
         .iter()
-        .map(|desc| {
-            let schema = serde_json::to_string_pretty(&desc.parameters)
-                .unwrap_or_else(|_| desc.parameters.to_string());
-            format!(
-                "### `{}`\n{}\nParameters:\n```json\n{schema}\n```",
-                desc.name, desc.description
-            )
-        })
+        .map(|desc| format!("`{}`", sim_tool_name(&desc.name)))
         .collect();
 
     format!(
         "Working directory: {root}{lineage}\n\
          Active Node ({}):\n{}{done_block}{registered_block}\n\n\
-         Allowed Non-Bash Write Tools for `open_sim_ticket`:\n\n{}",
+         Available SIM Experiment Tools: {}",
         node.id,
         node.description,
-        tools_block.join("\n\n")
+        sim_tool_names.join(", ")
     )
 }
 
@@ -409,24 +436,24 @@ fn schema_allows_null(prop: Option<&serde_json::Value>) -> bool {
 }
 
 fn parse_and_validate_ticket_proposal(
-    raw_args: &serde_json::Value,
+    call: &droska_infer::tokenizer::ToolCall,
     write_tools: &[ToolDescriptor],
     registry: &ToolRegistry,
 ) -> Result<TicketProposal, String> {
-    let obj = raw_args
-        .as_object()
-        .ok_or_else(|| "open_sim_ticket arguments must be a JSON object".to_owned())?;
-
-    let subject = require_field(obj, "open_sim_ticket", "subject")?;
-    let rationale = require_field(obj, "open_sim_ticket", "rationale")?;
-    let predicted_outcome = require_field(obj, "open_sim_ticket", "predicted_outcome")?;
-    let tool = require_field(obj, "open_sim_ticket", "tool")?;
-
-    let allowed_list: Vec<&str> = write_tools.iter().map(|d| d.name.as_str()).collect();
+    let allowed_sim_list: Vec<String> = write_tools
+        .iter()
+        .map(|d| sim_tool_name(&d.name))
+        .collect();
+    let tool = strip_sim_tool_prefix(&call.name).ok_or_else(|| {
+        format!(
+            "expected a `{SIM_TOOL_PREFIX}<tool>` call; choose one of: {}",
+            allowed_sim_list.join(", ")
+        )
+    })?;
     if tool == "bash" {
         return Err(format!(
             "tool 'bash' is not permitted for SIM tickets; choose one of: {}",
-            allowed_list.join(", ")
+            allowed_sim_list.join(", ")
         ));
     }
 
@@ -436,21 +463,28 @@ fn parse_and_validate_ticket_proposal(
         .ok_or_else(|| {
             format!(
                 "unknown or disallowed tool '{tool}'; choose one of: {}",
-                allowed_list.join(", ")
+                allowed_sim_list.join(", ")
             )
         })?;
 
-    let args_val = obj
-        .get("args")
-        .ok_or_else(|| "open_sim_ticket missing required object 'args'".to_owned())?;
-    let args_obj = args_val
+    let obj = call
+        .arguments
         .as_object()
-        .ok_or_else(|| "open_sim_ticket 'args' must be a JSON object".to_owned())?;
+        .ok_or_else(|| format!("{} arguments must be a JSON object", call.name))?;
+
+    let subject = require_field(obj, &call.name, SIM_FIELD_SUBJECT)?;
+    let rationale = require_field(obj, &call.name, SIM_FIELD_RATIONALE)?;
+    let predicted_outcome = require_field(obj, &call.name, SIM_FIELD_PREDICTED_OUTCOME)?;
+
+    let mut inner_args = obj.clone();
+    inner_args.remove(SIM_FIELD_SUBJECT);
+    inner_args.remove(SIM_FIELD_RATIONALE);
+    inner_args.remove(SIM_FIELD_PREDICTED_OUTCOME);
 
     if let Some(required) = desc.parameters.get("required").and_then(|v| v.as_array()) {
         let props = desc.parameters.get("properties").and_then(|v| v.as_object());
         for req_name in required.iter().filter_map(|v| v.as_str()) {
-            let Some(val) = args_obj.get(req_name) else {
+            let Some(val) = inner_args.get(req_name) else {
                 return Err(format!(
                     "args for tool '{tool}' missing required field '{req_name}'"
                 ));
@@ -463,8 +497,9 @@ fn parse_and_validate_ticket_proposal(
         }
     }
 
+    let args_val = serde_json::Value::Object(inner_args);
     if matches!(
-        tool.as_str(),
+        tool,
         "create_single_shot_wizard_tool" | "create_multi_shot_wizard_tool"
     ) {
         let create_args: CreateWizardToolArgs = serde_json::from_value(args_val.clone())
@@ -483,8 +518,8 @@ fn parse_and_validate_ticket_proposal(
     Ok(TicketProposal {
         subject,
         rationale,
-        tool,
-        args: args_val.clone(),
+        tool: tool.to_owned(),
+        args: args_val,
         predicted_outcome,
     })
 }
@@ -531,23 +566,39 @@ fn invoke_requester_read_tool(
     }
 }
 
+#[derive(Clone, Copy)]
+enum TerminalToolMatcher {
+    Exact(&'static str),
+    Prefix(&'static str),
+}
+
+impl TerminalToolMatcher {
+    fn matches(self, name: &str) -> bool {
+        match self {
+            Self::Exact(expected) => name == expected,
+            Self::Prefix(prefix) => name.starts_with(prefix),
+        }
+    }
+}
+
 struct RequesterTurnSpec<'a> {
     system_prompt: &'a str,
     user_prompt: &'a str,
     schemas: &'a [serde_json::Value],
-    terminal_tool_name: &'a str,
+    terminal_matcher: TerminalToolMatcher,
+    terminal_label: &'a str,
 }
 
 fn run_terminal_requester_turns<T>(
     registry: &ToolRegistry,
     repo_root: &Path,
     spec: &RequesterTurnSpec<'_>,
-    validate: impl Fn(&serde_json::Value) -> Result<T, String>,
+    validate: impl Fn(&droska_infer::tokenizer::ToolCall) -> Result<T, String>,
     backend: &mut dyn ChatBackend,
     recorder: &mut TranscriptRecorder,
     on_chunk: &mut dyn FnMut(&str),
 ) -> Result<T, AgentError> {
-    let terminal_tool_name = spec.terminal_tool_name;
+    let terminal_label = spec.terminal_label;
     let allowed_tools = schema_tool_names(spec.schemas);
     recorder.push_system(spec.system_prompt);
     recorder.push_user(spec.user_prompt);
@@ -561,7 +612,7 @@ fn run_terminal_requester_turns<T>(
             if turn < DEFAULT_REQUESTER_MAX_TURNS && no_tool_nudges < MAX_NO_TOOL_NUDGES {
                 no_tool_nudges += 1;
                 let nudge = format!(
-                    "You did not emit any tool call. Either invoke a read-only workspace tool or finish by calling strictly one `{terminal_tool_name}` tool call."
+                    "You did not emit any tool call. Either invoke a read-only workspace tool or finish by calling strictly one `{terminal_label}` tool call."
                 );
                 recorder.push_user(&nudge);
                 parsed = backend.continue_with_user_message(&nudge, on_chunk)?;
@@ -569,7 +620,7 @@ fn run_terminal_requester_turns<T>(
                 continue;
             }
             return Err(AgentError::ContractViolation(format!(
-                "Requester stopped without emitting a tool call or {terminal_tool_name}"
+                "Requester stopped without emitting a tool call or {terminal_label}"
             )));
         }
         no_tool_nudges = 0;
@@ -577,7 +628,7 @@ fn run_terminal_requester_turns<T>(
         let mut terminal_calls = Vec::new();
         let mut read_calls = Vec::new();
         for call in &parsed.tool_calls {
-            if call.name == terminal_tool_name {
+            if spec.terminal_matcher.matches(&call.name) {
                 terminal_calls.push(call);
             } else {
                 read_calls.push(call);
@@ -586,7 +637,7 @@ fn run_terminal_requester_turns<T>(
 
         if terminal_calls.len() > 1 {
             return Err(AgentError::ContractViolation(format!(
-                "Requester emitted {} {terminal_tool_name} calls in one turn; expected strictly 1",
+                "Requester emitted {} {terminal_label} calls in one turn; expected strictly 1",
                 terminal_calls.len()
             )));
         }
@@ -594,17 +645,17 @@ fn run_terminal_requester_turns<T>(
         if let Some(terminal_call) = terminal_calls.pop() {
             if !read_calls.is_empty() {
                 return Err(AgentError::ContractViolation(format!(
-                    "Requester cannot mix read-only tool calls with {terminal_tool_name} in one turn"
+                    "Requester cannot mix read-only tool calls with {terminal_label} in one turn"
                 )));
             }
-            match validate(&terminal_call.arguments) {
+            match validate(terminal_call) {
                 Ok(validated) => return Ok(validated),
                 Err(msg) => {
                     if turn == DEFAULT_REQUESTER_MAX_TURNS {
                         return Err(AgentError::ContractViolation(msg));
                     }
                     let mut err_val = serde_json::json!({
-                        "tool": terminal_tool_name,
+                        "tool": terminal_call.name,
                         "status": "err",
                         "error": {
                             "code": "invalid_input",
@@ -615,13 +666,13 @@ fn run_terminal_requester_turns<T>(
                         attach_final_turn_warning(
                             &mut err_val,
                             format!(
-                                "Final turn next ({DEFAULT_REQUESTER_MAX_TURNS}/{DEFAULT_REQUESTER_MAX_TURNS}): fix the error and call `{terminal_tool_name}` now without calling any other tools."
+                                "Final turn next ({DEFAULT_REQUESTER_MAX_TURNS}/{DEFAULT_REQUESTER_MAX_TURNS}): fix the error and call `{terminal_label}` now without calling any other tools."
                             ),
                         );
                     }
                     let err_json = serde_json::to_string_pretty(&err_val)?;
                     recorder.push_tool_result(
-                        terminal_tool_name,
+                        &terminal_call.name,
                         terminal_call.id.clone(),
                         err_json.clone(),
                         None,
@@ -641,7 +692,7 @@ fn run_terminal_requester_turns<T>(
 
         if turn == DEFAULT_REQUESTER_MAX_TURNS {
             return Err(AgentError::ContractViolation(format!(
-                "Requester exceeded {DEFAULT_REQUESTER_MAX_TURNS} turns without calling {terminal_tool_name}"
+                "Requester exceeded {DEFAULT_REQUESTER_MAX_TURNS} turns without calling {terminal_label}"
             )));
         }
 
@@ -656,7 +707,7 @@ fn run_terminal_requester_turns<T>(
                 let val = turn_budget_exhausted_result(
                     &call.name,
                     format!(
-                        "Read-only inspection budget exhausted (turn {turn}/{DEFAULT_REQUESTER_MAX_TURNS}). Do NOT call read tools again; emit `{terminal_tool_name}` immediately."
+                        "Read-only inspection budget exhausted (turn {turn}/{DEFAULT_REQUESTER_MAX_TURNS}). Do NOT call read tools again; emit `{terminal_label}` immediately."
                     ),
                 );
                 let content = truncate_with_marker(
@@ -677,7 +728,7 @@ fn run_terminal_requester_turns<T>(
                     attach_final_turn_warning(
                         &mut val,
                         format!(
-                            "Inspection budget reached ({REQUESTER_MAX_INSPECTION_TURNS}/{REQUESTER_MAX_INSPECTION_TURNS}): do NOT call read tools again. Emit `{terminal_tool_name}` on the next turn."
+                            "Inspection budget reached ({REQUESTER_MAX_INSPECTION_TURNS}/{REQUESTER_MAX_INSPECTION_TURNS}): do NOT call read tools again. Emit `{terminal_label}` on the next turn."
                         ),
                     );
                 }
@@ -779,9 +830,10 @@ pub fn run_requester_with_backend(
             system_prompt: REQUESTER_SYSTEM_PROMPT,
             user_prompt: &user_prompt,
             schemas: &schemas,
-            terminal_tool_name: "open_sim_ticket",
+            terminal_matcher: TerminalToolMatcher::Prefix(SIM_TOOL_PREFIX),
+            terminal_label: "sim__<tool>",
         },
-        |raw| parse_and_validate_ticket_proposal(raw, &write_tools, registry),
+        |call| parse_and_validate_ticket_proposal(call, &write_tools, registry),
         backend,
         &mut recorder,
         on_chunk,
@@ -914,9 +966,10 @@ pub fn run_prerequisite_discovery_with_backend(
             system_prompt: PREREQUISITE_DISCOVERY_SYSTEM_PROMPT,
             user_prompt: &user_prompt,
             schemas: &schemas,
-            terminal_tool_name: "add_prerequisites",
+            terminal_matcher: TerminalToolMatcher::Exact("add_prerequisites"),
+            terminal_label: "add_prerequisites",
         },
-        parse_and_validate_prerequisites,
+        |call| parse_and_validate_prerequisites(&call.arguments),
         backend,
         &mut recorder,
         on_chunk,
@@ -1110,25 +1163,30 @@ mod tests {
         for ro in ["grep", "list_dir", "read_file", "recursive_grep"] {
             assert!(names.contains(&ro), "missing read-only tool {ro}");
         }
-        assert!(names.contains(&"open_sim_ticket"));
+        assert!(names.contains(&"sim__create_single_shot_wizard_tool"));
+        assert!(names.contains(&"sim__create_multi_shot_wizard_tool"));
+        assert!(names.contains(&"sim__delete_lines"));
+        assert!(names.contains(&"sim__touch_file"));
+        assert!(names.contains(&"sim__edit_file"));
         assert!(!names.contains(&"bash"));
+        assert!(!names.contains(&"sim__bash"));
+        assert!(!names.contains(&"edit_file"));
 
-        let open_schema = schemas
+        let touch_schema = schemas
             .iter()
-            .find(|s| s["function"]["name"] == "open_sim_ticket")
+            .find(|s| s["function"]["name"] == "sim__touch_file")
             .unwrap();
-        let enum_vals: Vec<&str> = open_schema["function"]["parameters"]["properties"]["tool"]
-            ["enum"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|v| v.as_str())
-            .collect();
-        assert!(enum_vals.contains(&"create_single_shot_wizard_tool"));
-        assert!(enum_vals.contains(&"create_multi_shot_wizard_tool"));
-        assert!(enum_vals.contains(&"delete_lines"));
-        assert!(enum_vals.contains(&"touch_file"));
-        assert!(!enum_vals.contains(&"bash"));
+        let props = touch_schema["function"]["parameters"]["properties"]
+            .as_object()
+            .unwrap();
+        assert!(props.contains_key("sim_subject"));
+        assert!(props.contains_key("sim_rationale"));
+        assert!(props.contains_key("sim_predicted_outcome"));
+        assert!(props.contains_key("path"));
+        assert_eq!(
+            touch_schema["function"]["parameters"]["required"],
+            serde_json::json!(["sim_subject", "sim_rationale", "sim_predicted_outcome", "path"])
+        );
     }
 
     #[test]
@@ -1157,13 +1215,12 @@ mod tests {
                 }),
             ),
             resp_call(
-                "open_sim_ticket",
+                "sim__touch_file",
                 serde_json::json!({
-                    "subject": "Create empty AGENTS.md",
-                    "rationale": "Attempt solving Mikado goal directly via touch_file.",
-                    "tool": "touch_file",
-                    "args": { "path": "AGENTS.md" },
-                    "predicted_outcome": "AGENTS.md exists as an empty file."
+                    "sim_subject": "Create empty AGENTS.md",
+                    "sim_rationale": "Attempt solving Mikado goal directly via touch_file.",
+                    "sim_predicted_outcome": "AGENTS.md exists as an empty file.",
+                    "path": "AGENTS.md"
                 }),
             ),
         ]);
@@ -1230,13 +1287,12 @@ mod tests {
             })
             .collect();
         turns.push(resp_call(
-            "open_sim_ticket",
+            "sim__touch_file",
             serde_json::json!({
-                "subject": "Create empty AGENTS.md",
-                "rationale": "Finish cleanly after inspection budget refusal.",
-                "tool": "touch_file",
-                "args": { "path": "AGENTS.md" },
-                "predicted_outcome": "AGENTS.md exists as an empty file."
+                "sim_subject": "Create empty AGENTS.md",
+                "sim_rationale": "Finish cleanly after inspection budget refusal.",
+                "sim_predicted_outcome": "AGENTS.md exists as an empty file.",
+                "path": "AGENTS.md"
             }),
         ));
 
@@ -1294,43 +1350,37 @@ mod tests {
         let reg = ToolRegistry::with_builtin_tools(None);
         let mut backend = ScriptedRequesterBackend::new(vec![
             resp_call(
-                "open_sim_ticket",
+                "sim__create_multi_shot_wizard_tool",
                 serde_json::json!({
-                    "subject": "Create CLI option wizard with bad allowed_tools",
-                    "rationale": "Test validation before opening ticket.",
-                    "tool": "create_multi_shot_wizard_tool",
-                    "args": {
-                        "name": "add_cli_flag",
-                        "description": "Add a flag to droska CLI.",
-                        "parameters": {
-                            "type": "object",
-                            "properties": { "flag": { "type": "string" } },
-                            "required": ["flag"]
-                        },
-                        "allowed_tools": ["nonexistent_tool"],
-                        "instructions": "Inspect CLI and add the flag."
+                    "sim_subject": "Create CLI option wizard with bad allowed_tools",
+                    "sim_rationale": "Test validation before opening ticket.",
+                    "sim_predicted_outcome": "Wizard module created.",
+                    "name": "add_cli_flag",
+                    "description": "Add a flag to droska CLI.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": { "flag": { "type": "string" } },
+                        "required": ["flag"]
                     },
-                    "predicted_outcome": "Wizard module created."
+                    "allowed_tools": ["nonexistent_tool"],
+                    "instructions": "Inspect CLI and add the flag."
                 }),
             ),
             resp_call(
-                "open_sim_ticket",
+                "sim__create_multi_shot_wizard_tool",
                 serde_json::json!({
-                    "subject": "Create CLI option wizard",
-                    "rationale": "Use valid allowed_tools.",
-                    "tool": "create_multi_shot_wizard_tool",
-                    "args": {
-                        "name": "add_cli_flag",
-                        "description": "Add a flag to droska CLI.",
-                        "parameters": {
-                            "type": "object",
-                            "properties": { "flag": { "type": "string" } },
-                            "required": ["flag"]
-                        },
-                        "allowed_tools": ["read_file", "bash"],
-                        "instructions": "Inspect CLI and add the flag."
+                    "sim_subject": "Create CLI option wizard",
+                    "sim_rationale": "Use valid allowed_tools.",
+                    "sim_predicted_outcome": "Wizard module add_cli_flag.rs is created.",
+                    "name": "add_cli_flag",
+                    "description": "Add a flag to droska CLI.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": { "flag": { "type": "string" } },
+                        "required": ["flag"]
                     },
-                    "predicted_outcome": "Wizard module add_cli_flag.rs is created."
+                    "allowed_tools": ["read_file", "bash"],
+                    "instructions": "Inspect CLI and add the flag."
                 }),
             ),
         ]);
@@ -1380,23 +1430,25 @@ mod tests {
         let reg = ToolRegistry::with_builtin_tools(None);
         let mut backend = ScriptedRequesterBackend::new(vec![
             resp_call(
-                "open_sim_ticket",
+                "sim__bash",
                 serde_json::json!({
-                    "subject": "Delete line via bash",
-                    "rationale": "Try raw bash.",
-                    "tool": "bash",
-                    "args": { "command": "sed -i '2d' notes.txt", "cwd": ".", "timeout_ms": 5000 },
-                    "predicted_outcome": "Line 2 removed"
+                    "sim_subject": "Delete line via bash",
+                    "sim_rationale": "Try raw bash.",
+                    "sim_predicted_outcome": "Line 2 removed",
+                    "command": "sed -i '2d' notes.txt",
+                    "cwd": ".",
+                    "timeout_ms": 5000
                 }),
             ),
             resp_call(
-                "open_sim_ticket",
+                "sim__delete_lines",
                 serde_json::json!({
-                    "subject": "Delete line 2 in notes.txt",
-                    "rationale": "Use delete_lines Wizard tool instead of bash.",
-                    "tool": "delete_lines",
-                    "args": { "path": "notes.txt", "start_line": 2, "end_line": 2 },
-                    "predicted_outcome": "Line 2 is removed from notes.txt"
+                    "sim_subject": "Delete line 2 in notes.txt",
+                    "sim_rationale": "Use delete_lines Wizard tool instead of bash.",
+                    "sim_predicted_outcome": "Line 2 is removed from notes.txt",
+                    "path": "notes.txt",
+                    "start_line": 2,
+                    "end_line": 2
                 }),
             ),
         ]);
@@ -1438,13 +1490,13 @@ mod tests {
         let bad_turns = (0..DEFAULT_REQUESTER_MAX_TURNS)
             .map(|_| {
                 resp_call(
-                    "open_sim_ticket",
+                    "sim__delete_lines",
                     serde_json::json!({
-                        "subject": "Incomplete args",
-                        "rationale": "Missing end_line.",
-                        "tool": "delete_lines",
-                        "args": { "path": "notes.txt", "start_line": 1 },
-                        "predicted_outcome": "Fails validation"
+                        "sim_subject": "Incomplete args",
+                        "sim_rationale": "Missing end_line.",
+                        "sim_predicted_outcome": "Fails validation",
+                        "path": "notes.txt",
+                        "start_line": 1
                     }),
                 )
             })
@@ -1593,7 +1645,7 @@ mod tests {
         }
         assert!(names.contains(&"add_prerequisites"));
         assert!(!names.contains(&"bash"));
-        assert!(!names.contains(&"open_sim_ticket"));
+        assert!(!names.iter().any(|n| n.starts_with("sim__")));
 
         let add_schema = schemas
             .iter()
@@ -1791,13 +1843,12 @@ mod tests {
                 tool_calls: Vec::new(),
             },
             resp_call(
-                "open_sim_ticket",
+                "sim__touch_file",
                 serde_json::json!({
-                    "subject": "Create AGENTS.md",
-                    "rationale": "Direct attempt via touch_file.",
-                    "tool": "touch_file",
-                    "args": { "path": "AGENTS.md" },
-                    "predicted_outcome": "AGENTS.md exists cleanly."
+                    "sim_subject": "Create AGENTS.md",
+                    "sim_rationale": "Direct attempt via touch_file.",
+                    "sim_predicted_outcome": "AGENTS.md exists cleanly.",
+                    "path": "AGENTS.md"
                 }),
             ),
         ]);
@@ -1813,7 +1864,7 @@ mod tests {
         .unwrap();
         assert_eq!(out.ticket.subject, "Create AGENTS.md");
         assert_eq!(backend.seen_user_prompts.len(), 2);
-        assert!(backend.seen_user_prompts[1].contains("open_sim_ticket"));
+        assert!(backend.seen_user_prompts[1].contains("sim__<tool>"));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1939,13 +1990,12 @@ mod tests {
         let mut backend = ScriptedRequesterBackend::new(vec![
             resp_call("open_sim_ticet", serde_json::json!({})),
             resp_call(
-                "open_sim_ticket",
+                "sim__touch_file",
                 serde_json::json!({
-                    "subject": "Create empty AGENTS.md",
-                    "rationale": "Retry with exact tool name from hint.",
-                    "tool": "touch_file",
-                    "args": { "path": "AGENTS.md" },
-                    "predicted_outcome": "AGENTS.md exists."
+                    "sim_subject": "Create empty AGENTS.md",
+                    "sim_rationale": "Retry with exact tool name from hint.",
+                    "sim_predicted_outcome": "AGENTS.md exists.",
+                    "path": "AGENTS.md"
                 }),
             ),
         ]);
@@ -1961,7 +2011,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(out.ticket.status, SimStatus::Open);
-        assert!(backend.seen_tool_outputs[0].contains("open_sim_ticket"));
+        assert!(backend.seen_tool_outputs[0].contains("sim__touch_file"));
         assert!(backend.seen_tool_outputs[0].contains("<parameter=KEY>"));
 
         let _ = fs::remove_dir_all(&dir);
@@ -2010,7 +2060,7 @@ mod tests {
             .collect();
         assert_eq!(
             schema_names,
-            vec!["list_dir", "read_file", "open_sim_ticket"]
+            vec!["list_dir", "read_file", "sim__edit_file", "sim__write_file"]
         );
         let write_names: Vec<String> = allowed_sim_write_tools(&reg)
             .into_iter()
@@ -2021,13 +2071,14 @@ mod tests {
         let mut backend = ScriptedRequesterBackend::new(vec![
             resp_call("rust__diagnostics", serde_json::json!({ "root": dir.to_string_lossy() })),
             resp_call(
-                "open_sim_ticket",
+                "sim__edit_file",
                 serde_json::json!({
-                    "subject": "Edit solution.py",
-                    "rationale": "Direct edit.",
-                    "tool": "edit_file",
-                    "args": { "path": "README.md", "old_text": "hello", "new_text": "world" },
-                    "predicted_outcome": "README updated."
+                    "sim_subject": "Edit solution.py",
+                    "sim_rationale": "Direct edit.",
+                    "sim_predicted_outcome": "README updated.",
+                    "path": "README.md",
+                    "old_text": "hello",
+                    "new_text": "world"
                 }),
             ),
         ]);
@@ -2043,8 +2094,175 @@ mod tests {
         assert_eq!(out.ticket.status, SimStatus::Open);
         assert!(!backend.seen_user_prompts[0].contains("rust__diagnostics"));
         assert!(!backend.seen_user_prompts[0].contains("All Registered Tools"));
-        assert!(backend.seen_tool_outputs[0].contains("open_sim_ticket"));
+        assert!(backend.seen_tool_outputs[0].contains("sim__edit_file"));
         assert!(backend.seen_tool_outputs[0].contains("not_found") || backend.seen_tool_outputs[0].contains("unknown tool"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn requester_rejects_multiple_sim_calls_in_one_turn() {
+        let dir = temp_git_repo("multi-sim-calls");
+        let root = dir.to_string_lossy().into_owned();
+        let goal = match mikado::dispatch(
+            Role::Human,
+            &MikadoAction::CreateGoal(MikadoCreateGoalArgs {
+                root,
+                description: "Create AGENTS.md".to_owned(),
+            }),
+        )
+        .unwrap()
+        {
+            MikadoOutput::CreateGoal(g) => g,
+            other => panic!("expected CreateGoal, got {other:?}"),
+        };
+
+        let reg = ToolRegistry::with_builtin_tools(None);
+        let mut backend = ScriptedRequesterBackend::new(vec![ParsedAssistantResponse {
+            reasoning_content: None,
+            content: None,
+            tool_calls: vec![
+                InferToolCall {
+                    id: None,
+                    name: "sim__touch_file".to_owned(),
+                    arguments: serde_json::json!({
+                        "sim_subject": "First",
+                        "sim_rationale": "First call.",
+                        "sim_predicted_outcome": "a created.",
+                        "path": "a.txt"
+                    }),
+                },
+                InferToolCall {
+                    id: None,
+                    name: "sim__write_file".to_owned(),
+                    arguments: serde_json::json!({
+                        "sim_subject": "Second",
+                        "sim_rationale": "Second call.",
+                        "sim_predicted_outcome": "b created.",
+                        "path": "b.txt",
+                        "content": "hi"
+                    }),
+                },
+            ],
+        }]);
+
+        let err = run_requester_with_backend(
+            &reg,
+            &dir,
+            &goal.goal_id,
+            &goal.goal_id,
+            &mut backend,
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("emitted 2 sim__<tool> calls"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn requester_rejects_mixing_read_and_sim_call_in_one_turn() {
+        let dir = temp_git_repo("mixed-read-sim");
+        let root = dir.to_string_lossy().into_owned();
+        let goal = match mikado::dispatch(
+            Role::Human,
+            &MikadoAction::CreateGoal(MikadoCreateGoalArgs {
+                root,
+                description: "Create AGENTS.md".to_owned(),
+            }),
+        )
+        .unwrap()
+        {
+            MikadoOutput::CreateGoal(g) => g,
+            other => panic!("expected CreateGoal, got {other:?}"),
+        };
+
+        let reg = ToolRegistry::with_builtin_tools(None);
+        let mut backend = ScriptedRequesterBackend::new(vec![ParsedAssistantResponse {
+            reasoning_content: None,
+            content: None,
+            tool_calls: vec![
+                InferToolCall {
+                    id: None,
+                    name: "read_file".to_owned(),
+                    arguments: serde_json::json!({
+                        "path": dir.join("notes.txt").to_string_lossy()
+                    }),
+                },
+                InferToolCall {
+                    id: None,
+                    name: "sim__touch_file".to_owned(),
+                    arguments: serde_json::json!({
+                        "sim_subject": "Create AGENTS.md",
+                        "sim_rationale": "Mixed call.",
+                        "sim_predicted_outcome": "AGENTS.md created.",
+                        "path": "AGENTS.md"
+                    }),
+                },
+            ],
+        }]);
+
+        let err = run_requester_with_backend(
+            &reg,
+            &dir,
+            &goal.goal_id,
+            &goal.goal_id,
+            &mut backend,
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("cannot mix read-only tool calls with sim__<tool>"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn requester_hints_and_recovers_when_legacy_meta_tool_called() {
+        let dir = temp_git_repo("legacy-meta-hint");
+        let root = dir.to_string_lossy().into_owned();
+        let goal = match mikado::dispatch(
+            Role::Human,
+            &MikadoAction::CreateGoal(MikadoCreateGoalArgs {
+                root,
+                description: "Create AGENTS.md".to_owned(),
+            }),
+        )
+        .unwrap()
+        {
+            MikadoOutput::CreateGoal(g) => g,
+            other => panic!("expected CreateGoal, got {other:?}"),
+        };
+
+        let reg = ToolRegistry::with_builtin_tools(None);
+        let mut backend = ScriptedRequesterBackend::new(vec![
+            resp_call(
+                concat!("open_sim_", "ticket"),
+                serde_json::json!({ "subject": "Legacy call" }),
+            ),
+            resp_call(
+                "sim__touch_file",
+                serde_json::json!({
+                    "sim_subject": "Create empty AGENTS.md",
+                    "sim_rationale": "Retry using flat sim__touch_file.",
+                    "sim_predicted_outcome": "AGENTS.md exists.",
+                    "path": "AGENTS.md"
+                }),
+            ),
+        ]);
+
+        let out = run_requester_with_backend(
+            &reg,
+            &dir,
+            &goal.goal_id,
+            &goal.goal_id,
+            &mut backend,
+            &mut |_| {},
+        )
+        .unwrap();
+
+        assert_eq!(out.ticket.status, SimStatus::Open);
+        assert!(backend.seen_tool_outputs[0].contains("sim__edit_file"));
+        assert!(backend.seen_tool_outputs[0].contains("sim__touch_file"));
 
         let _ = fs::remove_dir_all(&dir);
     }

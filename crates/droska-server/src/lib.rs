@@ -2920,13 +2920,12 @@ mod tests {
                     content: None,
                     tool_calls: vec![InferToolCall {
                         id: None,
-                        name: "open_sim_ticket".to_owned(),
+                        name: "sim__touch_file".to_owned(),
                         arguments: serde_json::json!({
-                            "subject": "Create AGENTS.md",
-                            "rationale": "Solve Mikado goal directly via touch_file.",
-                            "tool": "touch_file",
-                            "args": { "path": "AGENTS.md" },
-                            "predicted_outcome": "AGENTS.md exists and is empty."
+                            "sim_subject": "Create AGENTS.md",
+                            "sim_rationale": "Solve Mikado goal directly via touch_file.",
+                            "sim_predicted_outcome": "AGENTS.md exists and is empty.",
+                            "path": "AGENTS.md"
                         }),
                     }],
                 })
@@ -3216,13 +3215,12 @@ mod tests {
                     );
                 }
                 let mut backend = QueuedBackend(VecDeque::from([call_resp(
-                    "open_sim_ticket",
+                    "sim__touch_file",
                     serde_json::json!({
-                        "subject": format!("Create {target_file}"),
-                        "rationale": format!("Execute touch_file for {target_file}."),
-                        "tool": "touch_file",
-                        "args": { "path": target_file },
-                        "predicted_outcome": format!("{target_file} exists cleanly.")
+                        "sim_subject": format!("Create {target_file}"),
+                        "sim_rationale": format!("Execute touch_file for {target_file}."),
+                        "sim_predicted_outcome": format!("{target_file} exists cleanly."),
+                        "path": target_file
                     }),
                 )]));
                 run_requester_with_backend(
@@ -3481,16 +3479,15 @@ mod tests {
                         .filter_map(|t| t["function"]["name"].as_str())
                         .collect();
 
-                    let (call_id, name, arguments) = if tool_names.contains(&"open_sim_ticket") {
+                    let (call_id, name, arguments) = if tool_names.contains(&"sim__touch_file") {
                         (
                             "call_req_1",
-                            "open_sim_ticket",
+                            "sim__touch_file",
                             serde_json::json!({
-                                "subject": "Create AGENTS.md",
-                                "rationale": "Attempt solving Mikado goal via touch_file.",
-                                "tool": "touch_file",
-                                "args": { "path": "AGENTS.md" },
-                                "predicted_outcome": "AGENTS.md exists and is empty."
+                                "sim_subject": "Create AGENTS.md",
+                                "sim_rationale": "Attempt solving Mikado goal via touch_file.",
+                                "sim_predicted_outcome": "AGENTS.md exists and is empty.",
+                                "path": "AGENTS.md"
                             })
                             .to_string(),
                         )
@@ -3625,13 +3622,12 @@ mod tests {
                     content: None,
                     tool_calls: vec![InferToolCall {
                         id: None,
-                        name: "open_sim_ticket".to_owned(),
+                        name: "sim__touch_file".to_owned(),
                         arguments: serde_json::json!({
-                            "subject": "Create target.txt",
-                            "rationale": "Solve goal under concurrent polling.",
-                            "tool": "touch_file",
-                            "args": { "path": "target.txt" },
-                            "predicted_outcome": "target.txt exists cleanly."
+                            "sim_subject": "Create target.txt",
+                            "sim_rationale": "Solve goal under concurrent polling.",
+                            "sim_predicted_outcome": "target.txt exists cleanly.",
+                            "path": "target.txt"
                         }),
                     }],
                 })

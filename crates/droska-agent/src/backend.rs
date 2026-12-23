@@ -151,6 +151,7 @@ pub struct Qwen4ChatBackend<'a> {
     effort: ReasoningEffort,
     max_tokens: usize,
     sampling: SamplingConfig,
+    tools: Vec<Value>,
     allowed_tool_names: Vec<String>,
 }
 
@@ -170,29 +171,29 @@ impl<'a> Qwen4ChatBackend<'a> {
             effort,
             max_tokens,
             sampling,
+            tools: Vec::new(),
             allowed_tool_names: Vec::new(),
         }
     }
 
     fn finish_turn(
+        &self,
         session: &mut ChatSession<'a>,
-        tokenizer: &Qwen4Tokenizer,
-        effort: ReasoningEffort,
-        max_tokens: usize,
-        sampling: &SamplingConfig,
-        allowed_tools: &[String],
         on_chunk: &mut dyn FnMut(&str),
     ) -> Result<ParsedAssistantResponse, AgentError> {
         finish_turn_with_retry(
             session,
-            allowed_tools,
-            |s| s.generate_turn(max_tokens, sampling, &mut *on_chunk),
+            &self.allowed_tool_names,
+            |s| s.generate_turn(self.max_tokens, &self.sampling, &mut *on_chunk),
             |s, msg| {
-                let suffix = tokenizer.encode_user_turn_suffix(msg, effort)?;
+                let suffix = self.tokenizer.encode_user_turn_suffix(msg, self.effort)?;
                 let _ = s.append_tokens(&suffix)?;
                 Ok(())
             },
-            |ids| tokenizer.parse_generated_turn(ids, effort),
+            |ids| {
+                self.tokenizer
+                    .parse_generated_turn_with_tools(ids, self.effort, &self.tools)
+            },
         )
     }
 }
@@ -205,6 +206,7 @@ impl ChatBackend for Qwen4ChatBackend<'_> {
         tools: &[Value],
         on_chunk: &mut dyn FnMut(&str),
     ) -> Result<ParsedAssistantResponse, AgentError> {
+        self.tools = tools.to_vec();
         self.allowed_tool_names = schema_tool_names(tools);
         let mut session = ChatSession::new(self.model, self.tokenizer, None)?;
         let msgs = [
@@ -215,15 +217,7 @@ impl ChatBackend for Qwen4ChatBackend<'_> {
             .tokenizer
             .encode_chat(&msgs, tools, true, self.effort, true)?;
         let _ = session.append_tokens(&prompt_ids)?;
-        let parsed = Self::finish_turn(
-            &mut session,
-            self.tokenizer,
-            self.effort,
-            self.max_tokens,
-            &self.sampling,
-            &self.allowed_tool_names,
-            on_chunk,
-        )?;
+        let parsed = self.finish_turn(&mut session, on_chunk)?;
         self.session = Some(session);
         Ok(parsed)
     }
@@ -233,25 +227,20 @@ impl ChatBackend for Qwen4ChatBackend<'_> {
         results: &[ToolResultMessage],
         on_chunk: &mut dyn FnMut(&str),
     ) -> Result<ParsedAssistantResponse, AgentError> {
-        let session = self.session.as_mut().ok_or_else(|| {
+        let mut session = self.session.take().ok_or_else(|| {
             AgentError::ContractViolation(
                 "continue_with_tool_results called before start_turn".to_owned(),
             )
         })?;
         let outputs: Vec<&str> = results.iter().map(|r| r.content.as_str()).collect();
-        let suffix_ids = self
+        let res = self
             .tokenizer
-            .encode_tool_turns_suffix(&outputs, self.effort)?;
-        let _ = session.append_tokens(&suffix_ids)?;
-        Self::finish_turn(
-            session,
-            self.tokenizer,
-            self.effort,
-            self.max_tokens,
-            &self.sampling,
-            &self.allowed_tool_names,
-            on_chunk,
-        )
+            .encode_tool_turns_suffix(&outputs, self.effort)
+            .map_err(AgentError::from)
+            .and_then(|suffix_ids| Ok(session.append_tokens(&suffix_ids)?))
+            .and_then(|_| self.finish_turn(&mut session, on_chunk));
+        self.session = Some(session);
+        res
     }
 
     fn continue_with_user_message(
@@ -259,24 +248,19 @@ impl ChatBackend for Qwen4ChatBackend<'_> {
         message: &str,
         on_chunk: &mut dyn FnMut(&str),
     ) -> Result<ParsedAssistantResponse, AgentError> {
-        let session = self.session.as_mut().ok_or_else(|| {
+        let mut session = self.session.take().ok_or_else(|| {
             AgentError::ContractViolation(
                 "continue_with_user_message called before start_turn".to_owned(),
             )
         })?;
-        let suffix_ids = self
+        let res = self
             .tokenizer
-            .encode_user_turn_suffix(message, self.effort)?;
-        let _ = session.append_tokens(&suffix_ids)?;
-        Self::finish_turn(
-            session,
-            self.tokenizer,
-            self.effort,
-            self.max_tokens,
-            &self.sampling,
-            &self.allowed_tool_names,
-            on_chunk,
-        )
+            .encode_user_turn_suffix(message, self.effort)
+            .map_err(AgentError::from)
+            .and_then(|suffix_ids| Ok(session.append_tokens(&suffix_ids)?))
+            .and_then(|_| self.finish_turn(&mut session, on_chunk));
+        self.session = Some(session);
+        res
     }
 }
 
@@ -644,7 +628,7 @@ mod tests {
         let mut calls = 0usize;
         let mut corrections = Vec::new();
         let mut state = 0usize;
-        let allowed = vec!["list_dir".to_owned(), "open_sim_ticket".to_owned()];
+        let allowed = vec!["list_dir".to_owned(), "sim__edit_file".to_owned()];
         let resp = finish_turn_with_retry(
             &mut state,
             &allowed,
@@ -674,7 +658,7 @@ mod tests {
         assert_eq!(calls, 2);
         assert_eq!(corrections.len(), 1);
         assert!(corrections[0].contains("bad xml"));
-        assert!(corrections[0].contains("open_sim_ticket"));
+        assert!(corrections[0].contains("sim__edit_file"));
         assert_eq!(resp.content.as_deref(), Some("ok"));
     }
 
@@ -738,7 +722,7 @@ mod tests {
         let mut calls = 0usize;
         let mut corrections = Vec::new();
         let mut state = 0usize;
-        let allowed = vec!["open_sim_ticket".to_owned()];
+        let allowed = vec!["sim__edit_file".to_owned()];
         let resp = finish_turn_with_retry(
             &mut state,
             &allowed,
@@ -775,7 +759,7 @@ mod tests {
         assert_eq!(calls, 2);
         assert_eq!(corrections.len(), 1);
         assert!(corrections[0].contains("repetition loop"));
-        assert!(corrections[0].contains("open_sim_ticket"));
+        assert!(corrections[0].contains("sim__edit_file"));
         assert_eq!(resp.content.as_deref(), Some("recovered"));
     }
 }
