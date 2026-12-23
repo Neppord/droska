@@ -22,11 +22,11 @@ DEFAULT_OUT_JSONL = Path("/data/virvel_miniswe_lmhead/droska_sft_traces_v2.jsonl
 DEFAULT_OUT_REPORT = Path("/data/virvel_miniswe_lmhead/droska_sft_traces_v2_report.json")
 DEFAULT_DROSKA_BIN = REPO_ROOT / "target" / "release" / "droska"
 DEFAULT_PI_MODEL = "google-ai-ultra/gemini-helium"
-DEFAULT_MAX_TICKS = 25
-DEFAULT_TASK_TIMEOUT_SEC = 240
+DEFAULT_MAX_TICKS = 100
+DEFAULT_TASK_TIMEOUT_SEC = 420
 DEFAULT_JOBS = 4
 
-TASK_GITIGNORE = "__pycache__/\n*.pyc\n.pytest_cache/\ntarget/\n"
+TASK_GITIGNORE = "__pycache__/\n*.pyc\n.pytest_cache/\ntarget/\nCargo.lock\n"
 PYTHON_SCOPED_DROSKA_CONFIG = (
     "tools:\n"
     "  - list_dir\n"
