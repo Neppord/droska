@@ -5,6 +5,7 @@ pub mod hebbian;
 pub mod lora;
 pub mod model;
 pub mod ops;
+pub mod quant;
 pub mod safetensors;
 pub mod tokenizer;
 pub mod train;

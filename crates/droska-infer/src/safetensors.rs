@@ -88,6 +88,55 @@ impl Bf16Tensor {
     }
 }
 
+/// Zero-copy read-only view over a raw `U8` tensor stored inside a memory-mapped safetensors shard.
+#[derive(Clone)]
+pub struct RawBytesTensor {
+    mmap: Arc<Mmap>,
+    byte_start: usize,
+    byte_len: usize,
+    pub shape: Vec<usize>,
+}
+
+impl RawBytesTensor {
+    /// Raw bytes for the entire tensor.
+    #[inline]
+    pub fn bytes(&self) -> &[u8] {
+        &self.mmap[self.byte_start..self.byte_start + self.byte_len]
+    }
+
+    /// Raw bytes for row `row` of width `row_bytes` bytes.
+    #[inline]
+    pub fn row_bytes(&self, row: usize, row_bytes: usize) -> &[u8] {
+        let start = row * row_bytes;
+        let end = start + row_bytes;
+        assert!(
+            end <= self.byte_len,
+            "row slice out of bounds: end={end} byte_len={}",
+            self.byte_len
+        );
+        &self.bytes()[start..end]
+    }
+
+    /// Raw bytes for `len` contiguous bytes starting at `byte_offset`.
+    #[inline]
+    pub fn slice_bytes(&self, byte_offset: usize, len: usize) -> &[u8] {
+        let end = byte_offset + len;
+        assert!(
+            end <= self.byte_len,
+            "tensor slice out of bounds: end={end} byte_len={}",
+            self.byte_len
+        );
+        &self.bytes()[byte_offset..end]
+    }
+
+    /// Advise the OS to asynchronously read ahead `len` bytes starting at `byte_offset`.
+    #[inline]
+    pub fn advise_willneed(&self, byte_offset: usize, len: usize) {
+        let start = self.byte_start + byte_offset;
+        let _ = self.mmap.advise_range(Advice::WillNeed, start, len);
+    }
+}
+
 /// Memory-mapped collection of sharded safetensors tensors filtered to what inference needs.
 pub struct SafetensorsStore {
     tensors: HashMap<String, TensorEntry>,
@@ -126,6 +175,11 @@ impl SafetensorsStore {
                 snapshot_dir.display()
             ))
         })?;
+        let hf_blobs_dir = canon_snapshot
+            .parent()
+            .filter(|p| p.file_name().is_some_and(|n| n == "snapshots"))
+            .and_then(Path::parent)
+            .and_then(|repo_dir| fs::canonicalize(repo_dir.join("blobs")).ok());
         let mut tensors = HashMap::with_capacity(expected_keys.len());
 
         for shard_name in shard_files {
@@ -146,7 +200,11 @@ impl SafetensorsStore {
                     shard_path.display()
                 ))
             })?;
-            if !canon_shard.starts_with(&canon_snapshot) {
+            let allowed = canon_shard.starts_with(&canon_snapshot)
+                || hf_blobs_dir
+                    .as_ref()
+                    .is_some_and(|blobs| canon_shard.starts_with(blobs));
+            if !allowed {
                 return Err(InferError::InvalidWeights(format!(
                     "safetensors shard path escapes snapshot dir: {shard_name:?}"
                 )));
@@ -223,6 +281,61 @@ impl SafetensorsStore {
         Ok(Self { tensors })
     }
 
+    /// Return whether `name` is present in this store.
+    pub fn contains(&self, name: &str) -> bool {
+        self.tensors.contains_key(name)
+    }
+
+    /// Fetch a raw `U8` tensor and validate its exact shape and byte size.
+    pub fn u8_tensor(
+        &self,
+        name: &str,
+        expected_shape: &[usize],
+    ) -> Result<RawBytesTensor, InferError> {
+        let entry = self.entry(name)?;
+        if entry.dtype != "U8" {
+            return Err(InferError::InvalidWeights(format!(
+                "tensor {name}: expected dtype U8, got {}",
+                entry.dtype
+            )));
+        }
+        let expected_bytes = checked_numel(name, expected_shape)?;
+        if entry.shape != expected_shape || entry.byte_len != expected_bytes {
+            return Err(InferError::ShapeMismatch(format!(
+                "tensor {name}: expected shape {expected_shape:?} (bytes {expected_bytes}), got {:?} (bytes {})",
+                entry.shape,
+                entry.byte_len
+            )));
+        }
+        Ok(RawBytesTensor {
+            mmap: Arc::clone(&entry.mmap),
+            byte_start: entry.byte_start,
+            byte_len: entry.byte_len,
+            shape: entry.shape.clone(),
+        })
+    }
+
+    /// Decode an `I8` tensor and validate its exact shape and byte size.
+    pub fn i8_vec(&self, name: &str, expected_shape: &[usize]) -> Result<Vec<i8>, InferError> {
+        let entry = self.entry(name)?;
+        if entry.dtype != "I8" {
+            return Err(InferError::InvalidWeights(format!(
+                "tensor {name}: expected dtype I8, got {}",
+                entry.dtype
+            )));
+        }
+        let expected_bytes = checked_numel(name, expected_shape)?;
+        if entry.shape != expected_shape || entry.byte_len != expected_bytes {
+            return Err(InferError::ShapeMismatch(format!(
+                "tensor {name}: expected shape {expected_shape:?} (bytes {expected_bytes}), got {:?} (bytes {})",
+                entry.shape,
+                entry.byte_len
+            )));
+        }
+        let raw = &entry.mmap[entry.byte_start..entry.byte_start + entry.byte_len];
+        Ok(raw.iter().map(|&b| b as i8).collect())
+    }
+
     /// Fetch a BF16 tensor and validate its exact shape and byte size.
     pub fn bf16_tensor(
         &self,
@@ -297,11 +410,7 @@ impl SafetensorsStore {
                 entry.dtype
             )));
         }
-        let numel = entry
-            .shape
-            .iter()
-            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
-            .ok_or_else(|| InferError::ShapeMismatch(format!("shape overflow for {name}")))?;
+        let numel = checked_numel(name, &entry.shape)?;
         let expected_bytes = numel
             .checked_mul(2)
             .ok_or_else(|| InferError::ShapeMismatch(format!("shape overflow for {name}")))?;
@@ -319,6 +428,13 @@ impl SafetensorsStore {
             shape: entry.shape.clone(),
         })
     }
+}
+
+fn checked_numel(name: &str, shape: &[usize]) -> Result<usize, InferError> {
+    shape
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| InferError::ShapeMismatch(format!("shape overflow for {name}")))
 }
 
 #[cfg(test)]
@@ -424,5 +540,66 @@ mod tests {
         ));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn allows_hf_blobs_symlink_and_rejects_external_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let root = temp_dir("hf_symlink");
+        let blobs = root.join("blobs");
+        let snapshot = root.join("snapshots").join("rev1");
+        let outside = temp_dir("hf_outside");
+        fs::create_dir_all(&blobs).unwrap();
+        fs::create_dir_all(&snapshot).unwrap();
+
+        let blob_path = blobs.join("deadbeef");
+        write_safetensors(
+            &blob_path,
+            serde_json::json!({
+                "w": {
+                    "dtype": "U8",
+                    "shape": [4],
+                    "data_offsets": [0, 4]
+                }
+            }),
+            &[1u8, 2, 3, 4],
+        );
+        symlink("../../blobs/deadbeef", snapshot.join("model-00001.safetensors")).unwrap();
+        fs::write(
+            snapshot.join("model.safetensors.index.json"),
+            serde_json::json!({
+                "weight_map": { "w": "model-00001.safetensors" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let store = SafetensorsStore::open(&snapshot, |_| true).unwrap();
+        assert!(store.contains("w"));
+        assert_eq!(store.u8_tensor("w", &[4]).unwrap().bytes(), &[1, 2, 3, 4]);
+
+        let ext_file = outside.join("ext.safetensors");
+        write_safetensors(
+            &ext_file,
+            serde_json::json!({
+                "w": {
+                    "dtype": "U8",
+                    "shape": [4],
+                    "data_offsets": [0, 4]
+                }
+            }),
+            &[5u8, 6, 7, 8],
+        );
+        fs::remove_file(snapshot.join("model-00001.safetensors")).unwrap();
+        symlink(&ext_file, snapshot.join("model-00001.safetensors")).unwrap();
+        assert!(matches!(
+            SafetensorsStore::open(&snapshot, |_| true),
+            Err(InferError::InvalidWeights(_))
+        ));
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
     }
 }
