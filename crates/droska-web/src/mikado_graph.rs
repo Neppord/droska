@@ -418,15 +418,31 @@ fn step_dot_class(status: ActivityStepStatus) -> &'static str {
 pub fn MikadoGraphSvg(
     graph: Memo<Option<MikadoActivityGraph>>,
     live_phase: Memo<Option<String>>,
+    title: Memo<String>,
 ) -> impl IntoView {
     let zoom = RwSignal::new(1.0_f64);
     let selected_id = RwSignal::new(None::<String>);
+    let fullscreen = RwSignal::new(false);
     let layout_memo = Memo::new(move |_| graph.with(|g| g.as_ref().map(layout_activity_graph)));
+    let _esc = window_event_listener(leptos::ev::keydown, move |ev| {
+        if ev.key() == "Escape" && fullscreen.get_untracked() {
+            fullscreen.set(false);
+        }
+    });
 
     view! {
-        <div class="mgraph-root">
+        <div class=move || {
+            if fullscreen.get() {
+                "mgraph-root mgraph-fullscreen"
+            } else {
+                "mgraph-root"
+            }
+        }>
             <div class="mgraph-toolbar">
                 <div class="mgraph-toolbar-left">
+                    <Show when=move || fullscreen.get()>
+                        <span class="mgraph-fs-title eval-mono">{move || title.get()}</span>
+                    </Show>
                     {move || live_phase.get().map(|phase| view! {
                         <span class="mgraph-live-pill">{format!("Live: {phase}")}</span>
                     })}
@@ -442,7 +458,7 @@ pub fn MikadoGraphSvg(
                         type="button"
                         class="nav-btn mgraph-zoom-btn"
                         title="Zoom out"
-                        on:click=move |_| zoom.set((zoom.get_untracked() - 0.15).clamp(0.5, 1.8))
+                        on:click=move |_| zoom.set((zoom.get_untracked() - 0.15).clamp(0.3, 2.5))
                     >
                         "-"
                     </button>
@@ -458,9 +474,29 @@ pub fn MikadoGraphSvg(
                         type="button"
                         class="nav-btn mgraph-zoom-btn"
                         title="Zoom in"
-                        on:click=move |_| zoom.set((zoom.get_untracked() + 0.15).clamp(0.5, 1.8))
+                        on:click=move |_| zoom.set((zoom.get_untracked() + 0.15).clamp(0.3, 2.5))
                     >
                         "+"
+                    </button>
+                    <button
+                        type="button"
+                        class=move || {
+                            if fullscreen.get() {
+                                "nav-btn mgraph-zoom-btn mgraph-fs-btn active"
+                            } else {
+                                "nav-btn mgraph-zoom-btn mgraph-fs-btn"
+                            }
+                        }
+                        title=move || {
+                            if fullscreen.get() {
+                                "Exit fullscreen (Esc)"
+                            } else {
+                                "Fullscreen graph"
+                            }
+                        }
+                        on:click=move |_| fullscreen.set(!fullscreen.get_untracked())
+                    >
+                        {move || if fullscreen.get() { "Exit Fullscreen" } else { "Fullscreen" }}
                     </button>
                 </div>
             </div>

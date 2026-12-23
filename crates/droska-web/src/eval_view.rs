@@ -395,6 +395,9 @@ pub fn EvalView(on_open_raw_file: Callback<String>) -> impl IntoView {
     let graph_memo = Memo::new(move |_| log_data.with(|l| l.as_ref().and_then(|x| x.graph.clone())));
     let live_phase_memo =
         Memo::new(move |_| log_data.with(|l| l.as_ref().and_then(|x| x.live_phase.clone())));
+    let task_id_memo = Memo::new(move |_| {
+        log_data.with(|l| l.as_ref().map(|x| x.task_id.clone()).unwrap_or_default())
+    });
     let filtered_slugs = Memo::new(move |_| {
         let active_filter = filter.get();
         let q = search_query.get().trim().to_ascii_lowercase();
@@ -982,7 +985,7 @@ pub fn EvalView(on_open_raw_file: Callback<String>) -> impl IntoView {
                                                     "eval-graph-pane"
                                                 }
                                             }>
-                                                <MikadoGraphSvg graph=graph_memo live_phase=live_phase_memo />
+                                                <MikadoGraphSvg graph=graph_memo live_phase=live_phase_memo title=task_id_memo />
                                             </div>
                                             <div class=move || {
                                                 if inspector_mode.get() == InspectorMode::Graph {

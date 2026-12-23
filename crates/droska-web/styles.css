@@ -1900,6 +1900,34 @@ body {
   overflow: hidden;
 }
 
+.mgraph-root.mgraph-fullscreen {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  background: var(--bg-canvas);
+}
+
+.mgraph-root.mgraph-fullscreen .mgraph-toolbar {
+  padding: 8px 14px;
+  background: var(--bg-elevated);
+}
+
+.mgraph-root.mgraph-fullscreen .mgraph-detail {
+  max-height: 28%;
+}
+
+.mgraph-fs-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.mgraph-fs-btn.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
 .mgraph-toolbar {
   display: flex;
   align-items: center;
