@@ -308,7 +308,7 @@ impl<'a> ChatSession<'a> {
     pub fn append_tokens_with_hebbian(
         &mut self,
         token_ids: &[u32],
-        mut hebbian: Option<&mut HebbianDownAdapter>,
+        hebbian: Option<&mut HebbianDownAdapter>,
     ) -> Result<f64, InferError> {
         if token_ids.is_empty() {
             return Err(InferError::InvalidConfig(
@@ -317,32 +317,38 @@ impl<'a> ChatSession<'a> {
         }
         let start = Instant::now();
         let mut scratch_hidden = vec![0.0_f32; self.model.config.hidden_size];
-        for &tok in &token_ids[..token_ids.len() - 1] {
-            match hebbian.as_deref_mut() {
-                Some(h) => self.model.forward_hidden_with_hebbian_into(
-                    &mut self.cache,
-                    tok,
-                    h,
-                    &mut scratch_hidden,
-                ),
-                None => self
-                    .model
-                    .forward_hidden_into(&mut self.cache, tok, &mut scratch_hidden),
-            }
-        }
         let mut logits = self
             .last_logits
             .take()
             .unwrap_or_else(|| vec![0.0_f32; self.model.config.lm_head_vocab_size]);
-        let last_tok = token_ids[token_ids.len() - 1];
         match hebbian {
             Some(h) => {
-                self.model
-                    .forward_logits_with_hebbian_into(&mut self.cache, last_tok, h, &mut logits)
+                for &tok in &token_ids[..token_ids.len() - 1] {
+                    self.model.forward_hidden_with_hebbian_into(
+                        &mut self.cache,
+                        tok,
+                        h,
+                        &mut scratch_hidden,
+                    );
+                }
+                let last_tok = token_ids[token_ids.len() - 1];
+                self.model.forward_logits_with_hebbian_into(
+                    &mut self.cache,
+                    last_tok,
+                    h,
+                    &mut logits,
+                );
             }
-            None => self
-                .model
-                .forward_logits_into(&mut self.cache, last_tok, &mut logits),
+            None => {
+                if token_ids.len() > 1 {
+                    self.model
+                        .prefill_tokens_into(&mut self.cache, token_ids, &mut scratch_hidden);
+                    self.model.logits_into(&scratch_hidden, &mut logits);
+                } else {
+                    self.model
+                        .forward_logits_into(&mut self.cache, token_ids[0], &mut logits);
+                }
+            }
         }
         self.last_logits = Some(logits);
         self.total_tokens += token_ids.len();
@@ -519,11 +525,13 @@ pub fn generate(
     let mut rng_state = init_rng(sampling.seed)?;
     let prefill_start = Instant::now();
     let mut scratch_hidden = vec![0.0_f32; model.config.hidden_size];
-    for &tok in &prompt_tokens[..prompt_tokens.len() - 1] {
-        model.forward_hidden_into(cache, tok, &mut scratch_hidden);
-    }
     let mut logits = vec![0.0_f32; model.config.lm_head_vocab_size];
-    model.forward_logits_into(cache, prompt_tokens[prompt_tokens.len() - 1], &mut logits);
+    if prompt_tokens.len() > 1 {
+        model.prefill_tokens_into(cache, prompt_tokens, &mut scratch_hidden);
+        model.logits_into(&scratch_hidden, &mut logits);
+    } else {
+        model.forward_logits_into(cache, prompt_tokens[0], &mut logits);
+    }
     let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
 
     let mut generated_ids = Vec::with_capacity(max_new_tokens);

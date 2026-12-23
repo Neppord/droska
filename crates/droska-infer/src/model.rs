@@ -16,7 +16,7 @@ use crate::ops::{
 };
 use crate::quant::{
     ExpertWeight, FWHT_REG_D4_SUPER_BLOCK, FWHT_W4_GROUP, FwhtRegD4Codebook, LinearWeight,
-    fwht_f32, fwht_f32_in_place, fwht_reg_d4_row_bytes, fwht_w4_row_bytes,
+    fwht_f32, fwht_f32_in_place, fwht_reg_d4_row_bytes, fwht_w4_row_bytes, matmat_bf16,
 };
 use crate::safetensors::{Bf16Tensor, SafetensorsStore};
 
@@ -1535,6 +1535,928 @@ impl Qwen4Model {
         let mut logits = vec![0.0_f32; self.config.lm_head_vocab_size];
         self.forward_logits_with_hebbian_into(cache, token_id, hebbian, &mut logits);
         logits
+    }
+
+    /// Prefill `token_ids` in batched chunks and write the final token's hidden state into `out_last_hidden`.
+    pub fn prefill_tokens_into(
+        &self,
+        cache: &mut DecodeCache,
+        token_ids: &[u32],
+        out_last_hidden: &mut [f32],
+    ) {
+        const PREFILL_CHUNK: usize = 64;
+        assert!(
+            !token_ids.is_empty(),
+            "prefill_tokens_into requires at least one token"
+        );
+        if token_ids.len() == 1 {
+            self.forward_hidden_into(cache, token_ids[0], out_last_hidden);
+            return;
+        }
+        let cfg = &self.config;
+        let hidden = cfg.hidden_size;
+        let hc_hidden = cfg.hc_count * hidden;
+        let rope_half = self.rope_inv_freq.len();
+        let max_t = token_ids.len().min(PREFILL_CHUNK);
+        let mut b = BatchScratch::new(cfg, max_t, rope_half);
+        let mut last_t_len = 0usize;
+
+        for chunk in token_ids.chunks(PREFILL_CHUNK) {
+            let t_len = chunk.len();
+            last_t_len = t_len;
+            let base_pos = cache.pos;
+            for (t, &tok) in chunk.iter().enumerate() {
+                assert!((tok as usize) < cfg.vocab_size, "token_id {tok} out of vocab");
+                let emb_row = self.embed_tokens.row_bytes(tok as usize, hidden);
+                decode_bf16_slice(emb_row, &mut b.mixed_all[..hidden]);
+                for c in 0..cfg.hc_count {
+                    b.h_buf[t * hc_hidden + c * hidden..t * hc_hidden + (c + 1) * hidden]
+                        .copy_from_slice(&b.mixed_all[..hidden]);
+                }
+                compute_rope_cos_sin(
+                    base_pos + t,
+                    &self.rope_inv_freq,
+                    &mut b.cos_all[t * rope_half..(t + 1) * rope_half],
+                    &mut b.sin_all[t * rope_half..(t + 1) * rope_half],
+                );
+            }
+
+            for (l_idx, layer) in self.layers.iter().enumerate() {
+                if let Some(ple) = &layer.ple {
+                    let ple_state = cache.ple_states[l_idx].as_mut().unwrap();
+                    step_ple_batch(cfg, ple, ple_state, chunk, &mut b, &mut cache.scratch);
+                }
+
+                if let Some(attn_hc) = &layer.attn_hc {
+                    hc_mix_batch(cfg, attn_hc, t_len, &mut b, true);
+                    match (&layer.attn, &mut cache.attn_states[l_idx]) {
+                        (
+                            LayerAttn::Linear(gdn),
+                            AttnState::Linear {
+                                conv_state,
+                                recurrent_state,
+                            },
+                        ) => {
+                            step_gdn_batch(cfg, gdn, conv_state, recurrent_state, t_len, &mut b);
+                        }
+                        (LayerAttn::Full(qsa), state @ AttnState::Full { .. }) => {
+                            step_qsa_batch(
+                                cfg,
+                                &self.rope_inv_freq,
+                                qsa,
+                                base_pos,
+                                t_len,
+                                state,
+                                &mut b,
+                                &mut cache.scratch,
+                            );
+                        }
+                        _ => unreachable!("layer type mismatch between model and cache"),
+                    }
+                    hc_inject_batch(cfg, t_len, &mut b);
+                } else {
+                    debug_assert!(matches!(layer.attn, LayerAttn::None));
+                    debug_assert!(matches!(cache.attn_states[l_idx], AttnState::None));
+                }
+
+                hc_mix_batch(cfg, &layer.mlp_hc, t_len, &mut b, true);
+                step_moe_batch(cfg, &layer.mlp, t_len, &mut b);
+                hc_inject_batch(cfg, t_len, &mut b);
+            }
+
+            cache.pos += t_len;
+            cache.fed_tokens.extend_from_slice(chunk);
+        }
+
+        let s = &mut cache.scratch;
+        let last_h = &b.h_buf[(last_t_len - 1) * hc_hidden..last_t_len * hc_hidden];
+        hc_mix_only(
+            cfg,
+            &self.final_hc,
+            last_h,
+            &mut s.hc_norm_buf,
+            &mut s.hc_norm_rot_buf,
+            &mut s.hc_down_buf,
+            &mut s.hc_down_rot_buf,
+            &mut s.hc_up_buf,
+            &mut s.mixed_buf,
+            None,
+        );
+        out_last_hidden.copy_from_slice(&s.mixed_buf);
+    }
+}
+
+struct BatchScratch {
+    h_buf: Vec<f32>,
+    h_next_buf: Vec<f32>,
+    hc_norm_all: Vec<f32>,
+    hc_norm_rot_all: Vec<f32>,
+    hc_down_all: Vec<f32>,
+    hc_down_rot_all: Vec<f32>,
+    hc_up_all: Vec<f32>,
+    hc_inject_all: Vec<f32>,
+    mixed_all: Vec<f32>,
+    mixed_rot_all: Vec<f32>,
+    sub_out_all: Vec<f32>,
+    cos_all: Vec<f32>,
+    sin_all: Vec<f32>,
+    ple_emb_all: Vec<f32>,
+    ple_key_raw_all: Vec<f32>,
+    ple_val_all: Vec<f32>,
+    gdn_qkv_all: Vec<f32>,
+    gdn_z_all: Vec<f32>,
+    gdn_b_all: Vec<f32>,
+    gdn_a_all: Vec<f32>,
+    gdn_heads_out_all: Vec<f32>,
+    gdn_out_rot_all: Vec<f32>,
+    qsa_qg_all: Vec<f32>,
+    qsa_k_all: Vec<f32>,
+    qsa_v_all: Vec<f32>,
+    qsa_iqk_all: Vec<f32>,
+    qsa_attn_out_all: Vec<f32>,
+    qsa_out_rot_all: Vec<f32>,
+    moe_router_all: Vec<f32>,
+    moe_sh_gate_all: Vec<f32>,
+    moe_sh_gate_rot_all: Vec<f32>,
+    moe_sh_up_all: Vec<f32>,
+    moe_sh_out_all: Vec<f32>,
+}
+
+impl BatchScratch {
+    fn new(cfg: &Qwen4Config, max_t: usize, rope_half: usize) -> Self {
+        let h = cfg.hidden_size;
+        let hc_hidden = cfg.hc_count * h;
+        let gdn_key_dim = cfg.linear_num_key_heads * cfg.linear_key_head_dim;
+        let gdn_val_dim = cfg.linear_num_value_heads * cfg.linear_value_head_dim;
+        let gdn_conv_dim = gdn_key_dim * 2 + gdn_val_dim;
+        let o_in = cfg.num_attention_heads * cfg.head_dim;
+        let kv_out = cfg.num_key_value_heads * cfg.head_dim;
+        let i_qk_out = (cfg.indexer_n_heads + cfg.indexer_kv_heads) * cfg.indexer_head_dim;
+        Self {
+            h_buf: vec![0.0; max_t * hc_hidden],
+            h_next_buf: vec![0.0; max_t * hc_hidden],
+            hc_norm_all: vec![0.0; max_t * hc_hidden],
+            hc_norm_rot_all: vec![0.0; max_t * hc_hidden],
+            hc_down_all: vec![0.0; max_t * cfg.hc_lowrank],
+            hc_down_rot_all: vec![0.0; max_t * cfg.hc_lowrank],
+            hc_up_all: vec![0.0; max_t * hc_hidden],
+            hc_inject_all: vec![0.0; max_t * cfg.hc_count],
+            mixed_all: vec![0.0; max_t * h],
+            mixed_rot_all: vec![0.0; max_t * h],
+            sub_out_all: vec![0.0; max_t * h],
+            cos_all: vec![0.0; max_t * rope_half],
+            sin_all: vec![0.0; max_t * rope_half],
+            ple_emb_all: vec![0.0; max_t * cfg.ple_embed_dim],
+            ple_key_raw_all: vec![0.0; max_t * hc_hidden],
+            ple_val_all: vec![0.0; max_t * h],
+            gdn_qkv_all: vec![0.0; max_t * gdn_conv_dim],
+            gdn_z_all: vec![0.0; max_t * gdn_val_dim],
+            gdn_b_all: vec![0.0; max_t * cfg.linear_num_value_heads],
+            gdn_a_all: vec![0.0; max_t * cfg.linear_num_value_heads],
+            gdn_heads_out_all: vec![0.0; max_t * gdn_val_dim],
+            gdn_out_rot_all: vec![0.0; max_t * gdn_val_dim],
+            qsa_qg_all: vec![0.0; max_t * o_in * 2],
+            qsa_k_all: vec![0.0; max_t * kv_out],
+            qsa_v_all: vec![0.0; max_t * kv_out],
+            qsa_iqk_all: vec![0.0; max_t * i_qk_out],
+            qsa_attn_out_all: vec![0.0; max_t * o_in],
+            qsa_out_rot_all: vec![0.0; max_t * o_in],
+            moe_router_all: vec![0.0; max_t * cfg.max_experts()],
+            moe_sh_gate_all: vec![0.0; max_t * cfg.shared_expert_intermediate_size],
+            moe_sh_gate_rot_all: vec![0.0; max_t * cfg.shared_expert_intermediate_size],
+            moe_sh_up_all: vec![0.0; max_t * cfg.shared_expert_intermediate_size],
+            moe_sh_out_all: vec![0.0; max_t * h],
+        }
+    }
+}
+
+#[inline]
+fn fwht_f32_batch(src: &[f32], cols: usize, batch: usize, dst: &mut [f32]) {
+    for t in 0..batch {
+        fwht_f32(
+            &src[t * cols..(t + 1) * cols],
+            &mut dst[t * cols..(t + 1) * cols],
+        );
+    }
+}
+
+fn hc_mix_batch(
+    cfg: &Qwen4Config,
+    hc: &HyperConnectionWeights,
+    t_len: usize,
+    b: &mut BatchScratch,
+    compute_inject: bool,
+) {
+    let hc_count = cfg.hc_count;
+    let hidden = cfg.hidden_size;
+    let hc_hidden = hc_count * hidden;
+    let lowrank = cfg.hc_lowrank;
+    let inv_hc = 1.0 / (hc_count as f32);
+
+    let norm_all = &mut b.hc_norm_all[..t_len * hc_hidden];
+    for t in 0..t_len {
+        rmsnorm_one_centered(
+            &b.h_buf[t * hc_hidden..(t + 1) * hc_hidden],
+            &hc.hc_norm,
+            Some(hidden),
+            cfg.rms_norm_eps,
+            &mut norm_all[t * hc_hidden..(t + 1) * hc_hidden],
+        );
+    }
+    let down_in = if hc.down.is_fwht() {
+        let rot = &mut b.hc_norm_rot_all[..t_len * hc_hidden];
+        fwht_f32_batch(norm_all, hc_hidden, t_len, rot);
+        &*rot
+    } else {
+        &*norm_all
+    };
+    let down_all = &mut b.hc_down_all[..t_len * lowrank];
+    hc.down.matmat(down_in, t_len, down_all);
+    for v in down_all.iter_mut() {
+        *v = silu(*v * inv_hc);
+    }
+    let up_in = if hc.up.is_fwht() {
+        let rot = &mut b.hc_down_rot_all[..t_len * lowrank];
+        fwht_f32_batch(down_all, lowrank, t_len, rot);
+        &*rot
+    } else {
+        &*down_all
+    };
+    let up_all = &mut b.hc_up_all[..t_len * hc_hidden];
+    hc.up.matmat(up_in, t_len, up_all);
+    for v in up_all.iter_mut() {
+        *v = sigmoid(*v);
+    }
+
+    let mixed_all = &mut b.mixed_all[..t_len * hidden];
+    mixed_all.fill(0.0);
+    for t in 0..t_len {
+        let m = &mut mixed_all[t * hidden..(t + 1) * hidden];
+        let u_t = &up_all[t * hc_hidden..(t + 1) * hc_hidden];
+        let x_t = &norm_all[t * hc_hidden..(t + 1) * hc_hidden];
+        for c in 0..hc_count {
+            let off = c * hidden;
+            for d in 0..hidden {
+                m[d] += u_t[off + d] * x_t[off + d];
+            }
+        }
+        for v in m.iter_mut() {
+            *v *= inv_hc;
+        }
+    }
+
+    if compute_inject && let Some(inj_w) = &hc.inject {
+        let inj_all = &mut b.hc_inject_all[..t_len * hc_count];
+        matmat_bf16(inj_w, norm_all, t_len, inj_all);
+        for v in inj_all.iter_mut() {
+            *v = 2.0 * sigmoid(*v * inv_hc);
+        }
+    }
+}
+
+fn hc_inject_batch(cfg: &Qwen4Config, t_len: usize, b: &mut BatchScratch) {
+    let hc_hidden = cfg.hc_count * cfg.hidden_size;
+    let hidden = cfg.hidden_size;
+    for t in 0..t_len {
+        hc_inject(
+            &b.h_buf[t * hc_hidden..(t + 1) * hc_hidden],
+            &b.sub_out_all[t * hidden..(t + 1) * hidden],
+            &b.hc_inject_all[t * cfg.hc_count..(t + 1) * cfg.hc_count],
+            &mut b.h_next_buf[t * hc_hidden..(t + 1) * hc_hidden],
+            cfg,
+        );
+    }
+    std::mem::swap(&mut b.h_buf, &mut b.h_next_buf);
+}
+
+fn step_ple_batch(
+    cfg: &Qwen4Config,
+    ple: &PleWeights,
+    state: &mut PleState,
+    tokens: &[u32],
+    b: &mut BatchScratch,
+    s: &mut Scratch,
+) {
+    let t_len = tokens.len();
+    let eos = cfg.eos_token_id;
+    let ctx_len = cfg.ngram_size - 1;
+    let ple_dim = cfg.ple_embed_dim;
+    let hidden = cfg.hidden_size;
+    let hc_count = cfg.hc_count;
+    let hc_hidden = hc_count * hidden;
+    let inv_sqrt_hidden = (hidden as f32).sqrt().recip();
+
+    for (t, &token_id) in tokens.iter().enumerate() {
+        let mut shifted = [0_i64; 8];
+        shifted[0] = token_id as i64;
+        for k in 1..cfg.ngram_size {
+            shifted[k] = if k <= state.hist_len {
+                state.hist[state.hist_len - k] as i64
+            } else {
+                eos as i64
+            };
+        }
+        if token_id == eos {
+            state.hist_len = 0;
+        } else if state.hist_len < ctx_len {
+            state.hist[state.hist_len] = token_id;
+            state.hist_len += 1;
+        } else {
+            state.hist.copy_within(1..ctx_len, 0);
+            state.hist[ctx_len - 1] = token_id;
+        }
+        let emb_t = &mut b.ple_emb_all[t * ple_dim..(t + 1) * ple_dim];
+        for ngram in 2..=cfg.ngram_size {
+            let mut mixed = shifted[0].wrapping_mul(ple.layer_multipliers[0]);
+            for pos in 1..ngram {
+                mixed ^= shifted[pos].wrapping_mul(ple.layer_multipliers[pos]);
+            }
+            let start_h = (ngram - 2) * cfg.heads_per_ngram;
+            let end_h = start_h + cfg.heads_per_ngram;
+            for h_idx in start_h..end_h {
+                let vocab = ple.ngram_heads_vocab_sizes[h_idx];
+                let offset = ple.ngram_heads_offsets[h_idx];
+                let row = (offset + mixed.rem_euclid(vocab)) as usize;
+                let shard_idx = row / ple.rows_per_shard;
+                let local_row = row % ple.rows_per_shard;
+                let row_bytes = ple.ngram_shards[shard_idx].row_bytes(local_row, ple.head_dim);
+                let dst = &mut emb_t[h_idx * ple.head_dim..(h_idx + 1) * ple.head_dim];
+                state.row_cache.get_or_decode(row, row_bytes, dst);
+            }
+        }
+    }
+
+    let emb_all = &b.ple_emb_all[..t_len * ple_dim];
+    let key_all = &mut b.ple_key_raw_all[..t_len * hc_hidden];
+    let val_all = &mut b.ple_val_all[..t_len * hidden];
+    matmat_bf16(&ple.key_proj, emb_all, t_len, key_all);
+    matmat_bf16(&ple.value_proj, emb_all, t_len, val_all);
+
+    let k_size = cfg.ple_conv_kernel_size;
+    let dilation = cfg.ngram_size;
+    let state_len = (k_size - 1) * dilation;
+    for t in 0..t_len {
+        let h_t = &mut b.h_buf[t * hc_hidden..(t + 1) * hc_hidden];
+        let key_t = &key_all[t * hc_hidden..(t + 1) * hc_hidden];
+        let val_t = &val_all[t * hidden..(t + 1) * hidden];
+        rmsnorm_one_centered(key_t, &ple.norm_key, Some(hidden), cfg.rms_norm_eps, &mut s.ple_key_norm_buf);
+        rmsnorm_one_centered(h_t, &ple.norm_query, Some(hidden), cfg.rms_norm_eps, &mut s.ple_query_norm_buf);
+        for c in 0..hc_count {
+            let off = c * hidden;
+            let k_c = &s.ple_key_norm_buf[off..off + hidden];
+            let q_c = &s.ple_query_norm_buf[off..off + hidden];
+            let raw_gate: f32 =
+                k_c.iter().zip(q_c).map(|(&kv, &qv)| kv * qv).sum::<f32>() * inv_sqrt_hidden;
+            let sign = if raw_gate > 0.0 {
+                1.0_f32
+            } else if raw_gate < 0.0 {
+                -1.0_f32
+            } else {
+                0.0_f32
+            };
+            let shaped_gate = sigmoid(raw_gate.abs().max(1e-6).sqrt() * sign);
+            for d in 0..hidden {
+                s.ple_gated_buf[off + d] = shaped_gate * val_t[d];
+            }
+        }
+        rmsnorm_one_centered(
+            &s.ple_gated_buf,
+            &ple.norm_conv,
+            Some(hidden),
+            cfg.rms_norm_eps,
+            &mut s.ple_conv_in_buf,
+        );
+        for ch in 0..hc_hidden {
+            let w = &ple.conv1d[ch * k_size..(ch + 1) * k_size];
+            let st = &mut state.conv_state[ch * state_len..(ch + 1) * state_len];
+            let x_cur = s.ple_conv_in_buf[ch];
+            let mut acc = w[k_size - 1] * x_cur;
+            for j in 0..(k_size - 1) {
+                acc += w[j] * st[j * dilation];
+            }
+            s.ple_conv_out_buf[ch] = silu(acc);
+            st.copy_within(1..state_len, 0);
+            st[state_len - 1] = x_cur;
+        }
+        for i in 0..hc_hidden {
+            h_t[i] += s.ple_gated_buf[i] + s.ple_conv_out_buf[i];
+        }
+    }
+}
+
+fn step_gdn_batch(
+    cfg: &Qwen4Config,
+    gdn: &GatedDeltaNetWeights,
+    conv_state: &mut [f32],
+    recurrent_state: &mut [f32],
+    t_len: usize,
+    b: &mut BatchScratch,
+) {
+    let h = cfg.hidden_size;
+    let key_dim = cfg.linear_num_key_heads * cfg.linear_key_head_dim;
+    let val_dim = cfg.linear_num_value_heads * cfg.linear_value_head_dim;
+    let conv_dim = key_dim * 2 + val_dim;
+    let nv = cfg.linear_num_value_heads;
+
+    let x_all = &b.mixed_all[..t_len * h];
+    let need_rot = gdn.in_proj_qkv.is_fwht() || gdn.in_proj_z.is_fwht();
+    let x_rot = &mut b.mixed_rot_all[..t_len * h];
+    if need_rot {
+        fwht_f32_batch(x_all, h, t_len, x_rot);
+    }
+
+    let qkv_all = &mut b.gdn_qkv_all[..t_len * conv_dim];
+    let z_all = &mut b.gdn_z_all[..t_len * val_dim];
+    let b_all = &mut b.gdn_b_all[..t_len * nv];
+    let a_all = &mut b.gdn_a_all[..t_len * nv];
+
+    gdn.in_proj_qkv.matmat(
+        if gdn.in_proj_qkv.is_fwht() { x_rot } else { x_all },
+        t_len,
+        qkv_all,
+    );
+    gdn.in_proj_z.matmat(
+        if gdn.in_proj_z.is_fwht() { x_rot } else { x_all },
+        t_len,
+        z_all,
+    );
+    matmat_bf16(&gdn.in_proj_b, x_all, t_len, b_all);
+    matmat_bf16(&gdn.in_proj_a, x_all, t_len, a_all);
+
+    let k_size = cfg.linear_conv_kernel_dim;
+    let state_len = k_size - 1;
+    let k_head_dim = cfg.linear_key_head_dim;
+    let v_head_dim = cfg.linear_value_head_dim;
+    let q_scale = (k_head_dim as f32).sqrt().recip();
+
+    for t in 0..t_len {
+        let qkv_t = &mut qkv_all[t * conv_dim..(t + 1) * conv_dim];
+        for (ch, qkv_val) in qkv_t.iter_mut().enumerate() {
+            let w = &gdn.conv1d[ch * k_size..(ch + 1) * k_size];
+            let st = &mut conv_state[ch * state_len..(ch + 1) * state_len];
+            let x_cur = *qkv_val;
+            let mut acc = w[k_size - 1] * x_cur;
+            for j in 0..state_len {
+                acc += w[j] * st[j];
+            }
+            st.copy_within(1..state_len, 0);
+            st[state_len - 1] = x_cur;
+            *qkv_val = silu(acc);
+        }
+        let (q_all, rest) = qkv_t.split_at_mut(key_dim);
+        let (k_all, _) = rest.split_at_mut(key_dim);
+        for kh in 0..cfg.linear_num_key_heads {
+            let qh = &mut q_all[kh * k_head_dim..(kh + 1) * k_head_dim];
+            l2norm_in_place(qh, 1e-6);
+            for v in qh.iter_mut() {
+                *v *= q_scale;
+            }
+            let kh_vec = &mut k_all[kh * k_head_dim..(kh + 1) * k_head_dim];
+            l2norm_in_place(kh_vec, 1e-6);
+        }
+    }
+
+    let v_per_k = nv / cfg.linear_num_key_heads;
+    let eps = cfg.rms_norm_eps;
+    let gate_act = cfg.output_gate_act;
+    let qkv_ro = &*qkv_all;
+    let z_ro = &*z_all;
+    let b_ro = &*b_all;
+    let a_ro = &*a_all;
+
+    let head_outs: Vec<Vec<f32>> = recurrent_state
+        .par_chunks_mut(k_head_dim * v_head_dim)
+        .enumerate()
+        .map(|(vh, s_mat)| {
+            let kh = vh / v_per_k;
+            let mut out_vh = vec![0.0_f32; t_len * v_head_dim];
+            let mut kv_mem = [0.0_f32; 256];
+            let mut delta = [0.0_f32; 256];
+            for t in 0..t_len {
+                let qkv_t = &qkv_ro[t * conv_dim..(t + 1) * conv_dim];
+                let q_vec = &qkv_t[kh * k_head_dim..(kh + 1) * k_head_dim];
+                let k_vec = &qkv_t[key_dim + kh * k_head_dim..key_dim + (kh + 1) * k_head_dim];
+                let v_vec =
+                    &qkv_t[key_dim * 2 + vh * v_head_dim..key_dim * 2 + (vh + 1) * v_head_dim];
+
+                let beta = sigmoid(b_ro[t * nv + vh]);
+                let decay =
+                    (-gdn.a_log[vh].exp() * softplus(a_ro[t * nv + vh] + gdn.dt_bias[vh])).exp();
+
+                let kv_s = &mut kv_mem[..v_head_dim];
+                kv_s.fill(0.0);
+                for k_i in 0..k_head_dim {
+                    let row = &mut s_mat[k_i * v_head_dim..(k_i + 1) * v_head_dim];
+                    let k_val = k_vec[k_i];
+                    for v_j in 0..v_head_dim {
+                        let decayed = row[v_j] * decay;
+                        row[v_j] = decayed;
+                        kv_s[v_j] += decayed * k_val;
+                    }
+                }
+                let d_s = &mut delta[..v_head_dim];
+                for v_j in 0..v_head_dim {
+                    d_s[v_j] = (v_vec[v_j] - kv_s[v_j]) * beta;
+                }
+                let out_head = &mut out_vh[t * v_head_dim..(t + 1) * v_head_dim];
+                for k_i in 0..k_head_dim {
+                    let row = &mut s_mat[k_i * v_head_dim..(k_i + 1) * v_head_dim];
+                    let k_val = k_vec[k_i];
+                    let q_val = q_vec[k_i];
+                    for v_j in 0..v_head_dim {
+                        let updated = row[v_j] + k_val * d_s[v_j];
+                        row[v_j] = updated;
+                        out_head[v_j] += updated * q_val;
+                    }
+                }
+                rmsnorm_gated_in_place(
+                    out_head,
+                    &z_ro[t * val_dim + vh * v_head_dim..t * val_dim + (vh + 1) * v_head_dim],
+                    &gdn.norm,
+                    eps,
+                    gate_act,
+                );
+            }
+            out_vh
+        })
+        .collect();
+
+    let heads_out_all = &mut b.gdn_heads_out_all[..t_len * val_dim];
+    for (vh, out_vh) in head_outs.into_iter().enumerate() {
+        for t in 0..t_len {
+            heads_out_all[t * val_dim + vh * v_head_dim..t * val_dim + (vh + 1) * v_head_dim]
+                .copy_from_slice(&out_vh[t * v_head_dim..(t + 1) * v_head_dim]);
+        }
+    }
+
+    let out_in = if gdn.out_proj.is_fwht() {
+        let rot = &mut b.gdn_out_rot_all[..t_len * val_dim];
+        fwht_f32_batch(heads_out_all, val_dim, t_len, rot);
+        &*rot
+    } else {
+        &*heads_out_all
+    };
+    gdn.out_proj
+        .matmat(out_in, t_len, &mut b.sub_out_all[..t_len * h]);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_qsa_batch(
+    cfg: &Qwen4Config,
+    rope_inv_freq: &[f32],
+    qsa: &QsaWeights,
+    base_pos: usize,
+    t_len: usize,
+    state: &mut AttnState,
+    b: &mut BatchScratch,
+    s: &mut Scratch,
+) {
+    let AttnState::Full {
+        k_cache,
+        v_cache,
+        compressed_k,
+        tail_k,
+        tail_len,
+        tail_start_pos,
+    } = state
+    else {
+        unreachable!();
+    };
+
+    let h = cfg.hidden_size;
+    let hd = cfg.head_dim;
+    let n_q = cfg.num_attention_heads;
+    let n_kv = cfg.num_key_value_heads;
+    let o_in = n_q * hd;
+    let kv_out = n_kv * hd;
+    let i_hd = cfg.indexer_head_dim;
+    let i_nq = cfg.indexer_n_heads;
+    let i_qk_out = (i_nq + cfg.indexer_kv_heads) * i_hd;
+    let rope_half = rope_inv_freq.len();
+    let eps = cfg.rms_norm_eps;
+    let compress_ratio = cfg.indexer_compress_ratio;
+    let scale = (hd as f32).sqrt().recip();
+    let kv_groups = n_q / n_kv;
+    let group_budget = cfg.indexer_budget / compress_ratio;
+    let inv_sqrt_ihd = (i_hd as f32).sqrt().recip();
+
+    let x_all = &b.mixed_all[..t_len * h];
+    let need_rot = qsa.q_proj.is_fwht() || qsa.k_proj.is_fwht() || qsa.v_proj.is_fwht();
+    let x_rot = &mut b.mixed_rot_all[..t_len * h];
+    if need_rot {
+        fwht_f32_batch(x_all, h, t_len, x_rot);
+    }
+
+    let qg_all = &mut b.qsa_qg_all[..t_len * o_in * 2];
+    let k_all = &mut b.qsa_k_all[..t_len * kv_out];
+    let v_all = &mut b.qsa_v_all[..t_len * kv_out];
+    let iqk_all = &mut b.qsa_iqk_all[..t_len * i_qk_out];
+
+    qsa.q_proj.matmat(if qsa.q_proj.is_fwht() { x_rot } else { x_all }, t_len, qg_all);
+    qsa.k_proj.matmat(if qsa.k_proj.is_fwht() { x_rot } else { x_all }, t_len, k_all);
+    qsa.v_proj.matmat(if qsa.v_proj.is_fwht() { x_rot } else { x_all }, t_len, v_all);
+    matmat_bf16(&qsa.index_qk_proj, x_all, t_len, iqk_all);
+
+    let attn_out_all = &mut b.qsa_attn_out_all[..t_len * o_in];
+    let mut k_tmp = [0.0_f32; 512];
+
+    for t in 0..t_len {
+        let pos = base_pos + t;
+        let cos = &b.cos_all[t * rope_half..(t + 1) * rope_half];
+        let sin = &b.sin_all[t * rope_half..(t + 1) * rope_half];
+        let qg_t = &qg_all[t * o_in * 2..(t + 1) * o_in * 2];
+        for qh in 0..n_q {
+            let qg_off = qh * hd * 2;
+            let q_dst = &mut s.qsa_q_buf[qh * hd..(qh + 1) * hd];
+            rmsnorm_one_centered(&qg_t[qg_off..qg_off + hd], &qsa.q_norm, None, eps, q_dst);
+            apply_partial_rope_in_place(q_dst, cos, sin);
+            s.qsa_gate_buf[qh * hd..(qh + 1) * hd]
+                .copy_from_slice(&qg_t[qg_off + hd..qg_off + hd * 2]);
+        }
+
+        let k_write_start = k_cache.len();
+        k_cache.resize(k_write_start + kv_out, 0);
+        let k_t = &k_all[t * kv_out..(t + 1) * kv_out];
+        for kh in 0..n_kv {
+            let k_dst_f32 = &mut k_tmp[..hd];
+            rmsnorm_one_centered(&k_t[kh * hd..(kh + 1) * hd], &qsa.k_norm, None, eps, k_dst_f32);
+            apply_partial_rope_in_place(k_dst_f32, cos, sin);
+            let k_dst = &mut k_cache[k_write_start + kh * hd..k_write_start + (kh + 1) * hd];
+            for (dst, &src) in k_dst.iter_mut().zip(k_dst_f32.iter()) {
+                *dst = f32_to_f16(src);
+            }
+        }
+        let v_write_start = v_cache.len();
+        v_cache.resize(v_write_start + kv_out, 0);
+        let v_t = &v_all[t * kv_out..(t + 1) * kv_out];
+        for (dst, &src) in v_cache[v_write_start..].iter_mut().zip(v_t.iter()) {
+            *dst = f32_to_f16(src);
+        }
+
+        let iqk_t = &iqk_all[t * i_qk_out..(t + 1) * i_qk_out];
+        for iq_h in 0..i_nq {
+            let iq_dst = &mut s.qsa_iq_buf[iq_h * i_hd..(iq_h + 1) * i_hd];
+            rmsnorm_one_centered(&iqk_t[iq_h * i_hd..(iq_h + 1) * i_hd], &qsa.index_q_norm, None, eps, iq_dst);
+            apply_partial_rope_in_place(iq_dst, cos, sin);
+        }
+        let ik = &iqk_t[i_nq * i_hd..(i_nq + 1) * i_hd];
+        if *tail_len == 0 {
+            *tail_start_pos = pos;
+        }
+        tail_k[*tail_len * i_hd..(*tail_len + 1) * i_hd].copy_from_slice(ik);
+        *tail_len += 1;
+
+        if *tail_len == compress_ratio {
+            s.qsa_k_mean_buf.fill(0.0);
+            for r in 0..compress_ratio {
+                let src = &tail_k[r * i_hd..(r + 1) * i_hd];
+                for d in 0..i_hd {
+                    s.qsa_k_mean_buf[d] += src[d];
+                }
+            }
+            let inv_r = 1.0 / (compress_ratio as f32);
+            for v in s.qsa_k_mean_buf.iter_mut().take(i_hd) {
+                *v *= inv_r;
+            }
+            rmsnorm_one_centered(&s.qsa_k_mean_buf, &qsa.index_k_norm, None, eps, &mut s.qsa_k_comp_buf);
+            compute_rope_cos_sin(*tail_start_pos, rope_inv_freq, &mut s.cos_g_buf, &mut s.sin_g_buf);
+            apply_partial_rope_in_place(&mut s.qsa_k_comp_buf, &s.cos_g_buf, &s.sin_g_buf);
+            compressed_k.extend_from_slice(&s.qsa_k_comp_buf);
+            *tail_len = 0;
+        }
+
+        let kv_len = pos + 1;
+        let complete_groups = kv_len / compress_ratio;
+        s.qsa_sel_pos_buf.clear();
+        if complete_groups <= group_budget {
+            s.qsa_sel_pos_buf.extend(0..kv_len);
+        } else {
+            s.qsa_scores_buf.clear();
+            for g in 0..complete_groups {
+                let gk = &compressed_k[g * i_hd..(g + 1) * i_hd];
+                let mut sum = 0.0_f32;
+                for iq_h in 0..i_nq {
+                    let iq_vec = &s.qsa_iq_buf[iq_h * i_hd..(iq_h + 1) * i_hd];
+                    let dot: f32 = iq_vec.iter().zip(gk).map(|(&qv, &kv)| qv * kv).sum();
+                    sum += dot.max(0.0);
+                }
+                s.qsa_scores_buf.push((sum * inv_sqrt_ihd, g));
+            }
+            s.qsa_scores_buf
+                .sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            for &(_, g) in s.qsa_scores_buf.iter().take(group_budget) {
+                let base = g * compress_ratio;
+                s.qsa_sel_pos_buf.extend(base..base + compress_ratio);
+            }
+            s.qsa_sel_pos_buf.extend(complete_groups * compress_ratio..kv_len);
+        }
+
+        let sel = &s.qsa_sel_pos_buf;
+        let out_t = &mut attn_out_all[t * o_in..(t + 1) * o_in];
+        if sel.len() >= 16 && n_q >= 4 {
+            let q_all_ref = &s.qsa_q_buf;
+            let g_all_ref = &s.qsa_gate_buf;
+            out_t
+                .par_chunks_mut(hd)
+                .enumerate()
+                .for_each_init(
+                    || Vec::with_capacity(sel.len()),
+                    |scores, (qh, out_h)| {
+                        let kvh = qh / kv_groups;
+                        let q_vec = &q_all_ref[qh * hd..(qh + 1) * hd];
+                        let g_vec = &g_all_ref[qh * hd..(qh + 1) * hd];
+                        scores.resize(sel.len(), 0.0);
+                        for (idx, &kt) in sel.iter().enumerate() {
+                            let k_vec = &k_cache[kt * kv_out + kvh * hd..kt * kv_out + (kvh + 1) * hd];
+                            scores[idx] = dot_f16_f32(q_vec, k_vec) * scale;
+                        }
+                        softmax_in_place(scores);
+                        out_h.fill(0.0);
+                        for (&w, &kt) in scores.iter().zip(sel.iter()) {
+                            let v_vec = &v_cache[kt * kv_out + kvh * hd..kt * kv_out + (kvh + 1) * hd];
+                            axpy_f16_f32(out_h, w, v_vec);
+                        }
+                        for d in 0..hd {
+                            out_h[d] *= sigmoid(g_vec[d]);
+                        }
+                    },
+                );
+        } else {
+            s.qsa_attn_scores_buf.resize(sel.len(), 0.0);
+            for qh in 0..n_q {
+                let kvh = qh / kv_groups;
+                let q_vec = &s.qsa_q_buf[qh * hd..(qh + 1) * hd];
+                let g_vec = &s.qsa_gate_buf[qh * hd..(qh + 1) * hd];
+                for (idx, &kt) in sel.iter().enumerate() {
+                    let k_vec = &k_cache[kt * kv_out + kvh * hd..kt * kv_out + (kvh + 1) * hd];
+                    s.qsa_attn_scores_buf[idx] = dot_f16_f32(q_vec, k_vec) * scale;
+                }
+                softmax_in_place(&mut s.qsa_attn_scores_buf);
+                let out_h = &mut out_t[qh * hd..(qh + 1) * hd];
+                out_h.fill(0.0);
+                for (&w, &kt) in s.qsa_attn_scores_buf.iter().zip(sel.iter()) {
+                    let v_vec = &v_cache[kt * kv_out + kvh * hd..kt * kv_out + (kvh + 1) * hd];
+                    axpy_f16_f32(out_h, w, v_vec);
+                }
+                for d in 0..hd {
+                    out_h[d] *= sigmoid(g_vec[d]);
+                }
+            }
+        }
+    }
+
+    let out_in = if qsa.o_proj.is_fwht() {
+        let rot = &mut b.qsa_out_rot_all[..t_len * o_in];
+        fwht_f32_batch(attn_out_all, o_in, t_len, rot);
+        &*rot
+    } else {
+        &*attn_out_all
+    };
+    qsa.o_proj
+        .matmat(out_in, t_len, &mut b.sub_out_all[..t_len * h]);
+}
+
+fn step_moe_batch(
+    cfg: &Qwen4Config,
+    moe: &MoeWeights,
+    t_len: usize,
+    b: &mut BatchScratch,
+) {
+    let h = cfg.hidden_size;
+    let i_sh = cfg.shared_expert_intermediate_size;
+    let i_moe = cfg.moe_intermediate_size;
+    let n_exp = moe.num_experts;
+    let k_exp = cfg.num_experts_per_tok;
+
+    let x_all = &b.mixed_all[..t_len * h];
+    let router_all = &mut b.moe_router_all[..t_len * n_exp];
+    matmat_bf16(&moe.gate, x_all, t_len, router_all);
+
+    let mut buckets: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n_exp];
+    let mut topk = Vec::with_capacity(k_exp);
+    for t in 0..t_len {
+        let router = &mut router_all[t * n_exp..(t + 1) * n_exp];
+        softmax_in_place(router);
+        topk.clear();
+        for (idx, &prob) in router.iter().enumerate() {
+            if topk.len() < k_exp {
+                topk.push((idx, prob));
+                if topk.len() == k_exp {
+                    topk.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                }
+            } else if let Some(&last) = topk.last()
+                && (prob > last.1 || (prob == last.1 && idx < last.0))
+            {
+                topk[k_exp - 1] = (idx, prob);
+                topk.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            }
+        }
+        if cfg.norm_topk_prob {
+            let sum: f32 = topk.iter().map(|&(_, w)| w).sum();
+            let inv = sum.recip();
+            for &mut (_, ref mut w) in &mut topk {
+                *w *= inv;
+            }
+        }
+        for &(exp_idx, weight) in &topk {
+            buckets[exp_idx].push((t, weight));
+        }
+    }
+
+    let need_rot =
+        moe.shared_gate.is_fwht() || moe.shared_up.is_fwht() || moe.experts_gate_up.is_fwht();
+    let x_rot = &mut b.mixed_rot_all[..t_len * h];
+    if need_rot {
+        fwht_f32_batch(x_all, h, t_len, x_rot);
+    }
+
+    let sh_gate_all = &mut b.moe_sh_gate_all[..t_len * i_sh];
+    let sh_up_all = &mut b.moe_sh_up_all[..t_len * i_sh];
+    let sh_out_all = &mut b.moe_sh_out_all[..t_len * h];
+    moe.shared_gate.matmat(
+        if moe.shared_gate.is_fwht() { x_rot } else { x_all },
+        t_len,
+        sh_gate_all,
+    );
+    moe.shared_up.matmat(
+        if moe.shared_up.is_fwht() { x_rot } else { x_all },
+        t_len,
+        sh_up_all,
+    );
+    for (g, &u) in sh_gate_all.iter_mut().zip(sh_up_all.iter()) {
+        *g = silu(*g) * u;
+    }
+    let sh_dn_in = if moe.shared_down.is_fwht() {
+        let rot = &mut b.moe_sh_gate_rot_all[..t_len * i_sh];
+        fwht_f32_batch(sh_gate_all, i_sh, t_len, rot);
+        &*rot
+    } else {
+        &*sh_gate_all
+    };
+    moe.shared_down.matmat(sh_dn_in, t_len, sh_out_all);
+
+    for t in 0..t_len {
+        let sh_scale = sigmoid(dot_bf16_f32(
+            moe.shared_expert_gate.bytes(),
+            &x_all[t * h..(t + 1) * h],
+        ));
+        let src = &sh_out_all[t * h..(t + 1) * h];
+        let dst = &mut b.sub_out_all[t * h..(t + 1) * h];
+        for d in 0..h {
+            dst[d] = src[d] * sh_scale;
+        }
+    }
+
+    let x_exp_gu = if moe.experts_gate_up.is_fwht() {
+        &*x_rot
+    } else {
+        x_all
+    };
+    let active: Vec<(usize, &[(usize, f32)])> = buckets
+        .iter()
+        .enumerate()
+        .filter(|(_, entries)| !entries.is_empty())
+        .map(|(exp_idx, entries)| (exp_idx, entries.as_slice()))
+        .collect();
+    let dn_fwht = moe.experts_down.is_fwht();
+
+    let results: Vec<_> = active
+        .par_iter()
+        .map(|&(exp_idx, entries)| {
+            let n_tok = entries.len();
+            let mut x_exp = vec![0.0_f32; n_tok * h];
+            for (k, &(t, _)) in entries.iter().enumerate() {
+                x_exp[k * h..(k + 1) * h].copy_from_slice(&x_exp_gu[t * h..(t + 1) * h]);
+            }
+            let mut gu_exp = vec![0.0_f32; n_tok * 2 * i_moe];
+            moe.experts_gate_up
+                .matmat_expert_seq(exp_idx, &x_exp, n_tok, &mut gu_exp);
+            let mut dn_in = vec![0.0_f32; n_tok * i_moe];
+            for k in 0..n_tok {
+                let gu_k = &gu_exp[k * 2 * i_moe..(k + 1) * 2 * i_moe];
+                let d_k = &mut dn_in[k * i_moe..(k + 1) * i_moe];
+                for i in 0..i_moe {
+                    d_k[i] = silu(gu_k[i]) * gu_k[i_moe + i];
+                }
+                if dn_fwht {
+                    fwht_f32_in_place(d_k);
+                }
+            }
+            let mut out_exp = vec![0.0_f32; n_tok * h];
+            moe.experts_down
+                .matmat_expert_seq(exp_idx, &dn_in, n_tok, &mut out_exp);
+            (entries, out_exp)
+        })
+        .collect();
+
+    for (entries, out_exp) in results {
+        for (k, &(t, weight)) in entries.iter().enumerate() {
+            let src = &out_exp[k * h..(k + 1) * h];
+            let dst = &mut b.sub_out_all[t * h..(t + 1) * h];
+            for d in 0..h {
+                dst[d] += weight * src[d];
+            }
+        }
     }
 }
 

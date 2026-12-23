@@ -1488,6 +1488,45 @@ fn compressed_fwht_dropped_attn_variable_experts_asymmetric_vocab_matches_dequan
         );
     }
 
+    // Batched prefill (12 tokens crossing QSA indexer_budget=8) must match step-by-step forward.
+    let prompt12 = [1u32, 5, 12, 31, 7, 9, 2, 18, 22, 4, 15, 29];
+    let mut cache_seq = model_q.new_cache();
+    let mut h_seq = vec![0.0_f32; hidden];
+    for &t in &prompt12 {
+        model_q.forward_hidden_into(&mut cache_seq, t, &mut h_seq);
+    }
+    let l_seq = model_q.logits(&h_seq);
+
+    let mut cache_bat = model_q.new_cache();
+    let mut h_bat = vec![0.0_f32; hidden];
+    model_q.prefill_tokens_into(&mut cache_bat, &prompt12, &mut h_bat);
+    let l_bat = model_q.logits(&h_bat);
+
+    let max_h_diff = h_seq
+        .iter()
+        .zip(h_bat.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    let max_l_diff = l_seq
+        .iter()
+        .zip(l_bat.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(max_h_diff < 1e-4, "prefill hidden diff={max_h_diff}");
+    assert!(max_l_diff < 1e-4, "prefill logits diff={max_l_diff}");
+    assert_eq!(cache_bat.seq_len(), prompt12.len());
+    assert_eq!(cache_bat.fed_tokens(), &prompt12);
+
+    // Next decoded token after batched prefill must also match sequential state.
+    let next_seq = model_q.forward_logits(&mut cache_seq, 6);
+    let next_bat = model_q.forward_logits(&mut cache_bat, 6);
+    let max_next_diff = next_seq
+        .iter()
+        .zip(next_bat.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(max_next_diff < 1e-4, "post-prefill decode diff={max_next_diff}");
+
     let _ = fs::remove_dir_all(&q_dir);
     let _ = fs::remove_dir_all(&ref_dir);
     let _ = fs::remove_dir_all(&ple_dir);

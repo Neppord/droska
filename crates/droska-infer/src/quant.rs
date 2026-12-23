@@ -734,6 +734,509 @@ pub fn matvec_fwht_w4_g64(
     });
 }
 
+/// Decode one `fwht_reg_d4_g32` row into `cols` rotated-domain `f32` weights.
+pub fn decode_row_fwht_reg_d4_g32(
+    row: &[u8],
+    cols: usize,
+    cb: &FwhtRegD4Codebook,
+    dst: &mut [f32],
+) {
+    assert_eq!(dst.len(), cols);
+    assert_eq!(row.len(), fwht_reg_d4_row_bytes(cols));
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            // SAFETY: Runtime check above guarantees AVX-512F.
+            unsafe { decode_row_fwht_reg_d4_g32_avx512(row, cols, cb, dst) };
+            return;
+        }
+    }
+    decode_row_fwht_reg_d4_g32_scalar(row, cols, cb, dst);
+}
+
+fn decode_row_fwht_reg_d4_g32_scalar(
+    row: &[u8],
+    cols: usize,
+    cb: &FwhtRegD4Codebook,
+    dst: &mut [f32],
+) {
+    let lut = &cb.lut;
+    let n_sb = cols / FWHT_REG_D4_SUPER_BLOCK;
+    for sb in 0..n_sb {
+        let b = &row[sb * FWHT_REG_D4_BLOCK_BYTES..(sb + 1) * FWHT_REG_D4_BLOCK_BYTES];
+        let s_super = bf16_to_f32(u16::from_le_bytes([b[0], b[1]]));
+        let sub_bits = u64::from_le_bytes([b[2], b[3], b[4], b[5], b[6], b[7], 0, 0]);
+        let codes = &b[8..72];
+        for sg in 0..8 {
+            let q_sub = ((sub_bits >> (sg * 6)) & 0x3f) as f32;
+            let sc = s_super * q_sub * cb.scale_over_63;
+            let base = sb * FWHT_REG_D4_SUPER_BLOCK + sg * FWHT_REG_D4_SUB_GROUP;
+            for v in 0..8 {
+                let c_off = (codes[sg * 8 + v] as usize) * 4;
+                let d_off = base + v * 4;
+                for j in 0..4 {
+                    dst[d_off + j] = lut[c_off + j] * sc;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn decode_row_fwht_reg_d4_g32_avx512(
+    row: &[u8],
+    cols: usize,
+    cb: &FwhtRegD4Codebook,
+    dst: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+
+    let lut_ptr = cb.lut.as_ptr();
+    let dst_ptr = dst.as_mut_ptr();
+    let n_sb = cols / FWHT_REG_D4_SUPER_BLOCK;
+    for sb in 0..n_sb {
+        let b = &row[sb * FWHT_REG_D4_BLOCK_BYTES..(sb + 1) * FWHT_REG_D4_BLOCK_BYTES];
+        let s_super = bf16_to_f32(u16::from_le_bytes([b[0], b[1]])) * cb.scale_over_63;
+        let sub_bits = u64::from_le_bytes([b[2], b[3], b[4], b[5], b[6], b[7], 0, 0]);
+        let codes = &b[8..72];
+        for sg in 0..8 {
+            let q_sub = ((sub_bits >> (sg * 6)) & 0x3f) as f32;
+            let sc = _mm512_set1_ps(s_super * q_sub);
+            let base_c = sg * 8;
+            let d_ptr = unsafe {
+                dst_ptr.add(sb * FWHT_REG_D4_SUPER_BLOCK + sg * FWHT_REG_D4_SUB_GROUP)
+            };
+            unsafe {
+                let mut w0 = _mm512_castps128_ps512(_mm_load_ps(
+                    lut_ptr.add((codes[base_c] as usize) * 4),
+                ));
+                w0 = _mm512_insertf32x4::<1>(
+                    w0,
+                    _mm_load_ps(lut_ptr.add((codes[base_c + 1] as usize) * 4)),
+                );
+                w0 = _mm512_insertf32x4::<2>(
+                    w0,
+                    _mm_load_ps(lut_ptr.add((codes[base_c + 2] as usize) * 4)),
+                );
+                w0 = _mm512_insertf32x4::<3>(
+                    w0,
+                    _mm_load_ps(lut_ptr.add((codes[base_c + 3] as usize) * 4)),
+                );
+                _mm512_storeu_ps(d_ptr, _mm512_mul_ps(w0, sc));
+
+                let mut w1 = _mm512_castps128_ps512(_mm_load_ps(
+                    lut_ptr.add((codes[base_c + 4] as usize) * 4),
+                ));
+                w1 = _mm512_insertf32x4::<1>(
+                    w1,
+                    _mm_load_ps(lut_ptr.add((codes[base_c + 5] as usize) * 4)),
+                );
+                w1 = _mm512_insertf32x4::<2>(
+                    w1,
+                    _mm_load_ps(lut_ptr.add((codes[base_c + 6] as usize) * 4)),
+                );
+                w1 = _mm512_insertf32x4::<3>(
+                    w1,
+                    _mm_load_ps(lut_ptr.add((codes[base_c + 7] as usize) * 4)),
+                );
+                _mm512_storeu_ps(d_ptr.add(16), _mm512_mul_ps(w1, sc));
+            }
+        }
+    }
+}
+
+/// Decode one `fwht_w4_g64` row into `cols` rotated-domain `f32` weights.
+pub fn decode_row_fwht_w4_g64(row: &[u8], cols: usize, dst: &mut [f32]) {
+    assert_eq!(dst.len(), cols);
+    assert_eq!(row.len(), fwht_w4_row_bytes(cols));
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+            && std::arch::is_x86_feature_detected!("avx2")
+        {
+            // SAFETY: Runtime check above guarantees AVX-512F + AVX-512BW + AVX2.
+            unsafe { decode_row_fwht_w4_g64_avx512(row, cols, dst) };
+            return;
+        }
+    }
+    decode_row_fwht_w4_g64_scalar(row, cols, dst);
+}
+
+fn decode_row_fwht_w4_g64_scalar(row: &[u8], cols: usize, dst: &mut [f32]) {
+    let n_groups = cols / FWHT_W4_GROUP;
+    for g in 0..n_groups {
+        let b = &row[g * FWHT_W4_BLOCK_BYTES..(g + 1) * FWHT_W4_BLOCK_BYTES];
+        let scale = bf16_to_f32(u16::from_le_bytes([b[0], b[1]]));
+        let nibbles = &b[2..34];
+        let base = g * FWHT_W4_GROUP;
+        for j in 0..32 {
+            let byte = nibbles[j];
+            let lo = ((byte & 0x0f) as i32) - 8;
+            let hi = ((byte >> 4) as i32) - 8;
+            dst[base + j] = (lo as f32) * scale;
+            dst[base + j + 32] = (hi as f32) * scale;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx2")]
+unsafe fn decode_row_fwht_w4_g64_avx512(row: &[u8], cols: usize, dst: &mut [f32]) {
+    use std::arch::x86_64::*;
+
+    let mask_lo = _mm256_set1_epi8(0x0f);
+    let bias8 = _mm256_set1_epi8(8);
+    let dst_ptr = dst.as_mut_ptr();
+    let n_groups = cols / FWHT_W4_GROUP;
+    for g in 0..n_groups {
+        let b = &row[g * FWHT_W4_BLOCK_BYTES..(g + 1) * FWHT_W4_BLOCK_BYTES];
+        let scale = _mm512_set1_ps(bf16_to_f32(u16::from_le_bytes([b[0], b[1]])));
+        let packed = unsafe { _mm256_loadu_si256(b[2..34].as_ptr() as *const __m256i) };
+        let lo_i8 = _mm256_sub_epi8(_mm256_and_si256(packed, mask_lo), bias8);
+        let hi_i8 = _mm256_sub_epi8(
+            _mm256_and_si256(_mm256_srli_epi16(packed, 4), mask_lo),
+            bias8,
+        );
+        let d_ptr = unsafe { dst_ptr.add(g * FWHT_W4_GROUP) };
+        unsafe {
+            _mm512_storeu_ps(
+                d_ptr,
+                _mm512_mul_ps(
+                    _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm256_castsi256_si128(lo_i8))),
+                    scale,
+                ),
+            );
+            _mm512_storeu_ps(
+                d_ptr.add(16),
+                _mm512_mul_ps(
+                    _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm256_extracti128_si256::<1>(lo_i8))),
+                    scale,
+                ),
+            );
+            _mm512_storeu_ps(
+                d_ptr.add(32),
+                _mm512_mul_ps(
+                    _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm256_castsi256_si128(hi_i8))),
+                    scale,
+                ),
+            );
+            _mm512_storeu_ps(
+                d_ptr.add(48),
+                _mm512_mul_ps(
+                    _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm256_extracti128_si256::<1>(hi_i8))),
+                    scale,
+                ),
+            );
+        }
+    }
+}
+
+/// Decode one row of little-endian BF16 bytes into `cols` `f32` weights.
+#[inline]
+pub fn decode_row_bf16(row: &[u8], cols: usize, dst: &mut [f32]) {
+    assert_eq!(row.len(), cols * 2);
+    assert_eq!(dst.len(), cols);
+    crate::ops::decode_bf16_slice(row, dst);
+}
+
+#[derive(Clone, Copy)]
+struct SendMutPtr(*mut f32);
+
+// SAFETY: Callers partition output rows into strictly disjoint index ranges across worker tasks.
+unsafe impl Send for SendMutPtr {}
+unsafe impl Sync for SendMutPtr {}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn gemm_rows_f32_scalar(
+    w_tile: &[f32],
+    n_r: usize,
+    cols: usize,
+    x_batch: &[f32],
+    batch: usize,
+    out_ptr: SendMutPtr,
+    row_start: usize,
+    total_rows: usize,
+) {
+    for t in 0..batch {
+        let xt = &x_batch[t * cols..(t + 1) * cols];
+        for r in 0..n_r {
+            let wr = &w_tile[r * cols..(r + 1) * cols];
+            let acc: f32 = wr.iter().zip(xt.iter()).map(|(a, b)| a * b).sum();
+            unsafe {
+                *out_ptr.0.add(t * total_rows + row_start + r) = acc;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn gemm_rows_f32_avx512(
+    w_tile: &[f32],
+    n_r: usize,
+    cols: usize,
+    x_batch: &[f32],
+    batch: usize,
+    out_ptr: SendMutPtr,
+    row_start: usize,
+    total_rows: usize,
+) {
+    use std::arch::x86_64::*;
+
+    let w_ptr = w_tile.as_ptr();
+    let x_ptr = x_batch.as_ptr();
+    let out_raw = out_ptr.0;
+    let mut t = 0usize;
+
+    if n_r == 4 {
+        while t + 4 <= batch {
+            let mut c00 = _mm512_setzero_ps();
+            let mut c01 = _mm512_setzero_ps();
+            let mut c02 = _mm512_setzero_ps();
+            let mut c03 = _mm512_setzero_ps();
+            let mut c10 = _mm512_setzero_ps();
+            let mut c11 = _mm512_setzero_ps();
+            let mut c12 = _mm512_setzero_ps();
+            let mut c13 = _mm512_setzero_ps();
+            let mut c20 = _mm512_setzero_ps();
+            let mut c21 = _mm512_setzero_ps();
+            let mut c22 = _mm512_setzero_ps();
+            let mut c23 = _mm512_setzero_ps();
+            let mut c30 = _mm512_setzero_ps();
+            let mut c31 = _mm512_setzero_ps();
+            let mut c32 = _mm512_setzero_ps();
+            let mut c33 = _mm512_setzero_ps();
+
+            let mut k = 0usize;
+            while k < cols {
+                unsafe {
+                    let w0 = _mm512_loadu_ps(w_ptr.add(k));
+                    let w1 = _mm512_loadu_ps(w_ptr.add(cols + k));
+                    let w2 = _mm512_loadu_ps(w_ptr.add(2 * cols + k));
+                    let w3 = _mm512_loadu_ps(w_ptr.add(3 * cols + k));
+
+                    let x0 = _mm512_loadu_ps(x_ptr.add(t * cols + k));
+                    let x1 = _mm512_loadu_ps(x_ptr.add((t + 1) * cols + k));
+                    let x2 = _mm512_loadu_ps(x_ptr.add((t + 2) * cols + k));
+                    let x3 = _mm512_loadu_ps(x_ptr.add((t + 3) * cols + k));
+
+                    c00 = _mm512_fmadd_ps(w0, x0, c00);
+                    c01 = _mm512_fmadd_ps(w0, x1, c01);
+                    c02 = _mm512_fmadd_ps(w0, x2, c02);
+                    c03 = _mm512_fmadd_ps(w0, x3, c03);
+
+                    c10 = _mm512_fmadd_ps(w1, x0, c10);
+                    c11 = _mm512_fmadd_ps(w1, x1, c11);
+                    c12 = _mm512_fmadd_ps(w1, x2, c12);
+                    c13 = _mm512_fmadd_ps(w1, x3, c13);
+
+                    c20 = _mm512_fmadd_ps(w2, x0, c20);
+                    c21 = _mm512_fmadd_ps(w2, x1, c21);
+                    c22 = _mm512_fmadd_ps(w2, x2, c22);
+                    c23 = _mm512_fmadd_ps(w2, x3, c23);
+
+                    c30 = _mm512_fmadd_ps(w3, x0, c30);
+                    c31 = _mm512_fmadd_ps(w3, x1, c31);
+                    c32 = _mm512_fmadd_ps(w3, x2, c32);
+                    c33 = _mm512_fmadd_ps(w3, x3, c33);
+                }
+                k += 16;
+            }
+
+            let o0 = t * total_rows + row_start;
+            let o1 = (t + 1) * total_rows + row_start;
+            let o2 = (t + 2) * total_rows + row_start;
+            let o3 = (t + 3) * total_rows + row_start;
+            unsafe {
+                *out_raw.add(o0) = _mm512_reduce_add_ps(c00);
+                *out_raw.add(o0 + 1) = _mm512_reduce_add_ps(c10);
+                *out_raw.add(o0 + 2) = _mm512_reduce_add_ps(c20);
+                *out_raw.add(o0 + 3) = _mm512_reduce_add_ps(c30);
+
+                *out_raw.add(o1) = _mm512_reduce_add_ps(c01);
+                *out_raw.add(o1 + 1) = _mm512_reduce_add_ps(c11);
+                *out_raw.add(o1 + 2) = _mm512_reduce_add_ps(c21);
+                *out_raw.add(o1 + 3) = _mm512_reduce_add_ps(c31);
+
+                *out_raw.add(o2) = _mm512_reduce_add_ps(c02);
+                *out_raw.add(o2 + 1) = _mm512_reduce_add_ps(c12);
+                *out_raw.add(o2 + 2) = _mm512_reduce_add_ps(c22);
+                *out_raw.add(o2 + 3) = _mm512_reduce_add_ps(c32);
+
+                *out_raw.add(o3) = _mm512_reduce_add_ps(c03);
+                *out_raw.add(o3 + 1) = _mm512_reduce_add_ps(c13);
+                *out_raw.add(o3 + 2) = _mm512_reduce_add_ps(c23);
+                *out_raw.add(o3 + 3) = _mm512_reduce_add_ps(c33);
+            }
+            t += 4;
+        }
+    }
+
+    while t < batch {
+        for r in 0..n_r {
+            let mut acc = _mm512_setzero_ps();
+            let mut k = 0usize;
+            while k < cols {
+                unsafe {
+                    acc = _mm512_fmadd_ps(
+                        _mm512_loadu_ps(w_ptr.add(r * cols + k)),
+                        _mm512_loadu_ps(x_ptr.add(t * cols + k)),
+                        acc,
+                    );
+                }
+                k += 16;
+            }
+            unsafe {
+                *out_raw.add(t * total_rows + row_start + r) = _mm512_reduce_add_ps(acc);
+            }
+        }
+        t += 1;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn gemm_rows_f32(
+    w_tile: &[f32],
+    n_r: usize,
+    cols: usize,
+    x_batch: &[f32],
+    batch: usize,
+    out_ptr: SendMutPtr,
+    row_start: usize,
+    total_rows: usize,
+) {
+    debug_assert!((1..=4).contains(&n_r));
+    #[cfg(target_arch = "x86_64")]
+    {
+        if cols.is_multiple_of(16) && std::arch::is_x86_feature_detected!("avx512f") {
+            // SAFETY: Runtime check guarantees AVX-512F and cols is a multiple of 16.
+            unsafe {
+                gemm_rows_f32_avx512(
+                    w_tile, n_r, cols, x_batch, batch, out_ptr, row_start, total_rows,
+                );
+            }
+            return;
+        }
+    }
+    gemm_rows_f32_scalar(
+        w_tile, n_r, cols, x_batch, batch, out_ptr, row_start, total_rows,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn matmat_rows_seq(
+    data: &[u8],
+    rows: usize,
+    cols: usize,
+    row_bytes: usize,
+    x_batch: &[f32],
+    batch: usize,
+    out_batch: &mut [f32],
+    decode_row: impl Fn(&[u8], usize, &mut [f32]),
+) {
+    assert_eq!(data.len(), rows * row_bytes);
+    assert_eq!(x_batch.len(), batch * cols);
+    assert_eq!(out_batch.len(), batch * rows);
+    let mut w_tile = vec![0.0_f32; 4 * cols];
+    let out_ptr = SendMutPtr(out_batch.as_mut_ptr());
+    let mut r = 0usize;
+    while r < rows {
+        let n_r = (rows - r).min(4);
+        for ri in 0..n_r {
+            let off = (r + ri) * row_bytes;
+            decode_row(
+                &data[off..off + row_bytes],
+                cols,
+                &mut w_tile[ri * cols..(ri + 1) * cols],
+            );
+        }
+        gemm_rows_f32(&w_tile, n_r, cols, x_batch, batch, out_ptr, r, rows);
+        r += n_r;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn matmat_rows_par(
+    data: &[u8],
+    rows: usize,
+    cols: usize,
+    row_bytes: usize,
+    x_batch: &[f32],
+    batch: usize,
+    out_batch: &mut [f32],
+    decode_row: impl Fn(&[u8], usize, &mut [f32]) + Sync,
+) {
+    assert_eq!(data.len(), rows * row_bytes);
+    assert_eq!(x_batch.len(), batch * cols);
+    assert_eq!(out_batch.len(), batch * rows);
+    if rows * cols * batch < PAR_WORK_THRESHOLD || rows < 16 {
+        matmat_rows_seq(data, rows, cols, row_bytes, x_batch, batch, out_batch, decode_row);
+        return;
+    }
+    let chunk_rows = 16usize;
+    let n_chunks = rows.div_ceil(chunk_rows);
+    let out_ptr = SendMutPtr(out_batch.as_mut_ptr());
+    (0..n_chunks).into_par_iter().for_each_init(
+        || vec![0.0_f32; 4 * cols],
+        |w_tile, ci| {
+            let r_start = ci * chunk_rows;
+            let r_end = (r_start + chunk_rows).min(rows);
+            let mut r = r_start;
+            while r < r_end {
+                let n_r = (r_end - r).min(4);
+                for ri in 0..n_r {
+                    let off = (r + ri) * row_bytes;
+                    decode_row(
+                        &data[off..off + row_bytes],
+                        cols,
+                        &mut w_tile[ri * cols..(ri + 1) * cols],
+                    );
+                }
+                gemm_rows_f32(w_tile, n_r, cols, x_batch, batch, out_ptr, r, rows);
+                r += n_r;
+            }
+        },
+    );
+}
+
+/// Batched matrix-matrix multiply `out_batch = x_batch @ W^T` for BF16 byte weights.
+pub fn matmat_bf16_bytes(
+    w_bytes: &[u8],
+    rows: usize,
+    cols: usize,
+    x_batch: &[f32],
+    batch: usize,
+    out_batch: &mut [f32],
+) {
+    if batch == 1 {
+        crate::ops::matvec_bf16_bytes(w_bytes, rows, cols, x_batch, out_batch);
+        return;
+    }
+    matmat_rows_par(
+        w_bytes,
+        rows,
+        cols,
+        cols * 2,
+        x_batch,
+        batch,
+        out_batch,
+        decode_row_bf16,
+    );
+}
+
+/// Batched matrix-matrix multiply `out_batch = x_batch @ W^T` for a BF16 tensor `[rows, cols]`.
+#[inline]
+pub fn matmat_bf16(w: &Bf16Tensor, x_batch: &[f32], batch: usize, out_batch: &mut [f32]) {
+    let rows = w.shape[0];
+    let cols = w.shape[1];
+    matmat_bf16_bytes(w.bytes(), rows, cols, x_batch, batch, out_batch);
+}
+
 /// Dense projection weight stored as BF16 or FWHT-rotated quantized bytes.
 #[derive(Clone)]
 pub enum LinearWeight {
@@ -786,6 +1289,46 @@ impl LinearWeight {
                 cols,
                 codebook,
             } => matvec_fwht_reg_d4_g32(data.bytes(), *rows, *cols, codebook, x_or_x_rot, out),
+        }
+    }
+
+    /// Batched projection `out_batch[t] = W @ x_batch[t]` for `batch` tokens.
+    #[inline]
+    pub fn matmat(&self, x_batch: &[f32], batch: usize, out_batch: &mut [f32]) {
+        if batch == 1 {
+            self.matvec(x_batch, out_batch);
+            return;
+        }
+        match self {
+            Self::Bf16(t) => matmat_bf16(t, x_batch, batch, out_batch),
+            Self::FwhtW4G64 { data, rows, cols } => matmat_rows_par(
+                data.bytes(),
+                *rows,
+                *cols,
+                fwht_w4_row_bytes(*cols),
+                x_batch,
+                batch,
+                out_batch,
+                decode_row_fwht_w4_g64,
+            ),
+            Self::FwhtRegD4G32 {
+                data,
+                rows,
+                cols,
+                codebook,
+            } => {
+                let cb = codebook.as_ref();
+                matmat_rows_par(
+                    data.bytes(),
+                    *rows,
+                    *cols,
+                    fwht_reg_d4_row_bytes(*cols),
+                    x_batch,
+                    batch,
+                    out_batch,
+                    |row, c, dst| decode_row_fwht_reg_d4_g32(row, c, cb, dst),
+                );
+            }
         }
     }
 
@@ -858,6 +1401,73 @@ impl ExpertWeight {
                 let e_bytes = rows * rb;
                 let slice = data.slice_bytes(expert * e_bytes, e_bytes);
                 matvec_fwht_reg_d4_g32_seq(slice, *rows, *cols, codebook, x_or_x_rot, out);
+            }
+        }
+    }
+
+    /// Single-threaded batched projection `out_batch[t] = W[expert] @ x_batch[t]`.
+    #[inline]
+    pub fn matmat_expert_seq(
+        &self,
+        expert: usize,
+        x_batch: &[f32],
+        batch: usize,
+        out_batch: &mut [f32],
+    ) {
+        if batch == 1 {
+            self.matvec_expert_seq(expert, x_batch, out_batch);
+            return;
+        }
+        match self {
+            Self::Bf16(t) => {
+                let rows = t.shape[1];
+                let cols = t.shape[2];
+                let slice = t.slice_bytes(expert * rows * cols, rows * cols);
+                matmat_rows_seq(slice, rows, cols, cols * 2, x_batch, batch, out_batch, decode_row_bf16);
+            }
+            Self::FwhtW4G64 {
+                data,
+                num_experts,
+                rows,
+                cols,
+            } => {
+                assert!(expert < *num_experts);
+                let rb = fwht_w4_row_bytes(*cols);
+                let e_bytes = rows * rb;
+                let slice = data.slice_bytes(expert * e_bytes, e_bytes);
+                matmat_rows_seq(
+                    slice,
+                    *rows,
+                    *cols,
+                    rb,
+                    x_batch,
+                    batch,
+                    out_batch,
+                    decode_row_fwht_w4_g64,
+                );
+            }
+            Self::FwhtRegD4G32 {
+                data,
+                num_experts,
+                rows,
+                cols,
+                codebook,
+            } => {
+                assert!(expert < *num_experts);
+                let rb = fwht_reg_d4_row_bytes(*cols);
+                let e_bytes = rows * rb;
+                let slice = data.slice_bytes(expert * e_bytes, e_bytes);
+                let cb = codebook.as_ref();
+                matmat_rows_seq(
+                    slice,
+                    *rows,
+                    *cols,
+                    rb,
+                    x_batch,
+                    batch,
+                    out_batch,
+                    |row, c, dst| decode_row_fwht_reg_d4_g32(row, c, cb, dst),
+                );
             }
         }
     }
@@ -1091,6 +1701,110 @@ mod tests {
                 matvec_fwht_w4_g64_rows(W4Kernel::Avx512, &packed, rb, 0, &x_rot, &mut avx512_out);
                 assert!(max_abs_diff(&scalar_out, &avx512_out) < 1e-5);
             }
+        }
+    }
+
+    #[test]
+    fn matmat_matches_matvec_for_all_weight_types() {
+        let mut seed = 0x9988_7766_5544_3322_u64;
+        let rows = 77usize;
+        let cols = 256usize;
+        let batch = 13usize;
+
+        let x_batch: Vec<f32> = (0..batch * cols).map(|_| lcg_next(&mut seed)).collect();
+
+        // BF16 (both aligned cols=256 and unaligned cols=19)
+        for &c in &[cols, 19usize] {
+            let xb: Vec<f32> = (0..batch * c).map(|_| lcg_next(&mut seed)).collect();
+            let mut wb = Vec::with_capacity(rows * c * 2);
+            for _ in 0..(rows * c) {
+                wb.extend_from_slice(&f32_to_bf16(lcg_next(&mut seed)).to_le_bytes());
+            }
+            let mut out_mm = vec![0.0_f32; batch * rows];
+            matmat_bf16_bytes(&wb, rows, c, &xb, batch, &mut out_mm);
+            let mut out_mv = vec![0.0_f32; rows];
+            for t in 0..batch {
+                crate::ops::matvec_bf16_bytes(&wb, rows, c, &xb[t * c..(t + 1) * c], &mut out_mv);
+                assert!(max_abs_diff(&out_mm[t * rows..(t + 1) * rows], &out_mv) < 1e-4);
+            }
+        }
+
+        // FWHT W4 G64
+        let rb_w4 = fwht_w4_row_bytes(cols);
+        let mut packed_w4 = vec![0u8; rows * rb_w4];
+        for r in 0..rows {
+            for g in 0..(cols / FWHT_W4_GROUP) {
+                let off = r * rb_w4 + g * FWHT_W4_BLOCK_BYTES;
+                let s_bits = f32_to_bf16((lcg_next(&mut seed).abs() * 0.2 + 0.01).max(1e-4));
+                packed_w4[off..off + 2].copy_from_slice(&s_bits.to_le_bytes());
+                for j in 0..32 {
+                    let lo = ((lcg_next(&mut seed) * 7.0).round() as i32).clamp(-7, 7);
+                    let hi = ((lcg_next(&mut seed) * 7.0).round() as i32).clamp(-7, 7);
+                    packed_w4[off + 2 + j] = ((lo + 8) as u8) | (((hi + 8) as u8) << 4);
+                }
+            }
+        }
+        let mut out_w4_mm = vec![0.0_f32; batch * rows];
+        matmat_rows_par(
+            &packed_w4,
+            rows,
+            cols,
+            rb_w4,
+            &x_batch,
+            batch,
+            &mut out_w4_mm,
+            decode_row_fwht_w4_g64,
+        );
+        let mut out_mv = vec![0.0_f32; rows];
+        for t in 0..batch {
+            matvec_fwht_w4_g64(&packed_w4, rows, cols, &x_batch[t * cols..(t + 1) * cols], &mut out_mv);
+            assert!(max_abs_diff(&out_w4_mm[t * rows..(t + 1) * rows], &out_mv) < 1e-4);
+        }
+
+        // FWHT REG D4 G32
+        let c_i8: Vec<i8> = (0..128 * 4)
+            .map(|_| (lcg_next(&mut seed) * 127.0).round().clamp(-127.0, 127.0) as i8)
+            .collect();
+        let cb = FwhtRegD4Codebook::from_i8(&c_i8, 0.0193).unwrap();
+        let rb_reg = fwht_reg_d4_row_bytes(cols);
+        let mut packed_reg = vec![0u8; rows * rb_reg];
+        for r in 0..rows {
+            for sb in 0..(cols / FWHT_REG_D4_SUPER_BLOCK) {
+                let off = r * rb_reg + sb * FWHT_REG_D4_BLOCK_BYTES;
+                let s_bits = f32_to_bf16((lcg_next(&mut seed).abs() * 0.5 + 0.05).max(1e-4));
+                packed_reg[off..off + 2].copy_from_slice(&s_bits.to_le_bytes());
+                let mut sub_bits = 0u64;
+                for sg in 0..8 {
+                    let q_sub = ((lcg_next(&mut seed).abs() * 64.0) as u64).min(63);
+                    sub_bits |= q_sub << (sg * 6);
+                    for v in 0..8 {
+                        packed_reg[off + 8 + sg * 8 + v] = (lcg_next(&mut seed).abs() * 256.0) as u8;
+                    }
+                }
+                packed_reg[off + 2..off + 8].copy_from_slice(&sub_bits.to_le_bytes()[..6]);
+            }
+        }
+        let mut out_reg_mm = vec![0.0_f32; batch * rows];
+        matmat_rows_par(
+            &packed_reg,
+            rows,
+            cols,
+            rb_reg,
+            &x_batch,
+            batch,
+            &mut out_reg_mm,
+            |row, c, dst| decode_row_fwht_reg_d4_g32(row, c, &cb, dst),
+        );
+        for t in 0..batch {
+            matvec_fwht_reg_d4_g32(
+                &packed_reg,
+                rows,
+                cols,
+                &cb,
+                &x_batch[t * cols..(t + 1) * cols],
+                &mut out_mv,
+            );
+            assert!(max_abs_diff(&out_reg_mm[t * rows..(t + 1) * rows], &out_mv) < 1e-4);
         }
     }
 }
