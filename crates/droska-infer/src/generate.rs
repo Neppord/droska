@@ -7,7 +7,7 @@ use crate::model::{DecodeCache, DecodeCacheCheckpoint, Qwen4Model};
 use crate::tokenizer::{Qwen4Tokenizer, ReasoningEffort};
 
 const PLD_NGRAM: usize = 4;
-const DEFAULT_PLD_DRAFT_TOKENS: usize = 4;
+const DEFAULT_PLD_DRAFT_TOKENS: usize = 6;
 
 /// Sampling parameters controlling token selection.
 #[derive(Debug, Clone, Copy)]
