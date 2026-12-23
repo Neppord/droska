@@ -1213,6 +1213,14 @@ pub struct EvalChallengeProgress {
     pub prompt_tokens: usize,
     #[serde(default)]
     pub generated_tokens: usize,
+    #[serde(default)]
+    pub draft_accepted: usize,
+    #[serde(default)]
+    pub draft_proposed: usize,
+    #[serde(default)]
+    pub draft_steps: usize,
+    #[serde(default)]
+    pub mean_draft_accept_len: Option<f64>,
     pub clean_worktree: Option<bool>,
     pub droska_exit_code: Option<i32>,
     pub error: Option<String>,
@@ -1242,6 +1250,10 @@ pub struct EvalRunSummary {
     pub avg_pp_tok_per_sec: Option<f64>,
     #[serde(default)]
     pub avg_tg_tok_per_sec: Option<f64>,
+    #[serde(default)]
+    pub avg_draft_accept_len: Option<f64>,
+    #[serde(default)]
+    pub draft_accept_rate_pct: Option<f64>,
     pub jobs: usize,
     pub updated_at_unix: f64,
 }

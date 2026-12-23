@@ -143,6 +143,63 @@ pub trait ChatBackend {
     ) -> Result<ParsedAssistantResponse, AgentError>;
 }
 
+struct LiveStatsWriter {
+    path: Option<PathBuf>,
+}
+
+impl LiveStatsWriter {
+    fn from_env() -> Self {
+        Self {
+            path: std::env::var_os("DROSKA_STATS_FILE")
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write(
+        &self,
+        pp_tokens: usize,
+        pp_ms: f64,
+        tg_tokens: usize,
+        tg_ms: f64,
+        draft_steps: usize,
+        draft_proposed: usize,
+        draft_accepted: usize,
+    ) {
+        let Some(path) = &self.path else {
+            return;
+        };
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let body = serde_json::json!({
+            "pp_tokens": pp_tokens,
+            "pp_ms": pp_ms,
+            "tg_tokens": tg_tokens,
+            "tg_ms": tg_ms,
+            "draft_steps": draft_steps,
+            "draft_proposed": draft_proposed,
+            "draft_accepted": draft_accepted,
+        })
+        .to_string();
+        let mut tmp_os = path.as_os_str().to_owned();
+        tmp_os.push(".tmp");
+        let tmp_path = PathBuf::from(tmp_os);
+        if std::fs::write(&tmp_path, body).is_ok() {
+            let _ = std::fs::rename(&tmp_path, path);
+        }
+    }
+
+    fn clear(&self) {
+        if let Some(path) = &self.path {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 /// Local Qwen4 backend preserving KV/GDN/PLE state across turns via [`ChatSession`].
 pub struct Qwen4ChatBackend<'a> {
     model: &'a Qwen4Model,
@@ -153,6 +210,13 @@ pub struct Qwen4ChatBackend<'a> {
     sampling: SamplingConfig,
     tools: Vec<Value>,
     allowed_tool_names: Vec<String>,
+    live_stats: LiveStatsWriter,
+}
+
+impl Drop for Qwen4ChatBackend<'_> {
+    fn drop(&mut self) {
+        self.live_stats.clear();
+    }
 }
 
 impl<'a> Qwen4ChatBackend<'a> {
@@ -173,6 +237,7 @@ impl<'a> Qwen4ChatBackend<'a> {
             sampling,
             tools: Vec::new(),
             allowed_tool_names: Vec::new(),
+            live_stats: LiveStatsWriter::from_env(),
         }
     }
 
@@ -188,9 +253,24 @@ impl<'a> Qwen4ChatBackend<'a> {
             &mut state,
             &self.allowed_tool_names,
             |(s, pending_toks, pending_ms)| {
-                let turn = s.generate_turn(self.max_tokens, &self.sampling, &mut *on_chunk)?;
                 let pp_toks = **pending_toks;
                 let pp_ms = **pending_ms;
+                let turn = s.generate_turn_with_progress(
+                    self.max_tokens,
+                    &self.sampling,
+                    &mut *on_chunk,
+                    |p| {
+                        self.live_stats.write(
+                            pp_toks,
+                            pp_ms,
+                            p.tg_tokens,
+                            p.tg_ms,
+                            p.draft_steps,
+                            p.draft_proposed,
+                            p.draft_accepted,
+                        );
+                    },
+                )?;
                 **pending_toks = 0;
                 **pending_ms = 0.0;
                 let pp_tps = if pp_ms > 0.0 {
@@ -205,7 +285,15 @@ impl<'a> Qwen4ChatBackend<'a> {
                     0.0
                 };
                 let pld_suffix = if turn.draft_proposed > 0 {
-                    format!(" | pld={}/{}", turn.draft_accepted, turn.draft_proposed)
+                    let mean_accept = if turn.draft_steps > 0 {
+                        (turn.draft_accepted as f64) / (turn.draft_steps as f64)
+                    } else {
+                        0.0
+                    };
+                    format!(
+                        " | pld={}/{} ({} hits, avg {:.2})",
+                        turn.draft_accepted, turn.draft_proposed, turn.draft_steps, mean_accept
+                    )
                 } else {
                     String::new()
                 };
@@ -213,13 +301,28 @@ impl<'a> Qwen4ChatBackend<'a> {
                     "\n[qwen4] pp={pp_toks} tok ({pp_tps:.1} tok/s, {pp_ms:.0}ms) | tg={tg_toks} tok ({tg_tps:.1} tok/s, {:.0}ms){pld_suffix}",
                     turn.decode_ms
                 );
+                self.live_stats.clear();
                 Ok(turn)
             },
             |(s, pending_toks, pending_ms), msg| {
                 let suffix = self.tokenizer.encode_user_turn_suffix(msg, self.effort)?;
-                let ms = s.append_tokens(&suffix)?;
+                let prior_toks = **pending_toks;
+                let prior_ms = **pending_ms;
+                let ms = s.append_tokens_with_progress(&suffix, |p| {
+                    self.live_stats.write(
+                        prior_toks + p.pp_tokens,
+                        prior_ms + p.pp_ms,
+                        0,
+                        0.0,
+                        0,
+                        0,
+                        0,
+                    );
+                })?;
                 **pending_toks += suffix.len();
                 **pending_ms += ms;
+                self.live_stats
+                    .write(**pending_toks, **pending_ms, 0, 0.0, 0, 0, 0);
                 Ok(())
             },
             |ids| {
@@ -249,7 +352,11 @@ impl ChatBackend for Qwen4ChatBackend<'_> {
             .tokenizer
             .encode_chat(&msgs, tools, true, self.effort, true)?;
         let mut pp_tokens = prompt_ids.len();
-        let mut pp_ms = session.append_tokens(&prompt_ids)?;
+        let mut pp_ms = session.append_tokens_with_progress(&prompt_ids, |p| {
+            self.live_stats
+                .write(p.pp_tokens, p.pp_ms, 0, 0.0, 0, 0, 0);
+        })?;
+        self.live_stats.write(pp_tokens, pp_ms, 0, 0.0, 0, 0, 0);
         let parsed = self.finish_turn(&mut session, &mut pp_tokens, &mut pp_ms, on_chunk)?;
         self.session = Some(session);
         Ok(parsed)
@@ -271,7 +378,12 @@ impl ChatBackend for Qwen4ChatBackend<'_> {
             .encode_tool_turns_suffix(&outputs, self.effort)
             .map_err(AgentError::from)
             .and_then(|suffix_ids| {
-                let ms = session.append_tokens(&suffix_ids)?;
+                let ms = session.append_tokens_with_progress(&suffix_ids, |p| {
+                    self.live_stats
+                        .write(p.pp_tokens, p.pp_ms, 0, 0.0, 0, 0, 0);
+                })?;
+                self.live_stats
+                    .write(suffix_ids.len(), ms, 0, 0.0, 0, 0, 0);
                 Ok((suffix_ids.len(), ms))
             })
             .and_then(|(mut pp_tokens, mut pp_ms)| {
@@ -296,7 +408,12 @@ impl ChatBackend for Qwen4ChatBackend<'_> {
             .encode_user_turn_suffix(message, self.effort)
             .map_err(AgentError::from)
             .and_then(|suffix_ids| {
-                let ms = session.append_tokens(&suffix_ids)?;
+                let ms = session.append_tokens_with_progress(&suffix_ids, |p| {
+                    self.live_stats
+                        .write(p.pp_tokens, p.pp_ms, 0, 0.0, 0, 0, 0);
+                })?;
+                self.live_stats
+                    .write(suffix_ids.len(), ms, 0, 0.0, 0, 0, 0);
                 Ok((suffix_ids.len(), ms))
             })
             .and_then(|(mut pp_tokens, mut pp_ms)| {
@@ -772,6 +889,7 @@ mod tests {
             aborted_loop: false,
             text: String::new(),
             decode_ms: 0.0,
+            draft_steps: 0,
             draft_proposed: 0,
             draft_accepted: 0,
         }
@@ -857,6 +975,7 @@ mod tests {
                     aborted_loop: false,
                     text: String::new(),
                     decode_ms: 0.0,
+                    draft_steps: 0,
                     draft_proposed: 0,
                     draft_accepted: 0,
                 })
@@ -894,6 +1013,7 @@ mod tests {
                         aborted_loop: true,
                         text: String::new(),
                         decode_ms: 0.0,
+                        draft_steps: 0,
                         draft_proposed: 0,
                         draft_accepted: 0,
                     })

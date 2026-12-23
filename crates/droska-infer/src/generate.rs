@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::error::InferError;
 use crate::hebbian::HebbianDownAdapter;
@@ -82,12 +82,25 @@ pub struct GenerateStats {
     pub generated_tokens: usize,
     pub prefill_ms: f64,
     pub decode_ms: f64,
+    pub draft_steps: usize,
     pub draft_proposed: usize,
     pub draft_accepted: usize,
     pub generated_ids: Vec<u32>,
     pub generated_logprobs: Vec<f32>,
     pub aborted_loop: bool,
     pub text: String,
+}
+
+/// Periodic telemetry emitted during prefill and token generation.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LiveProgress {
+    pub pp_tokens: usize,
+    pub pp_ms: f64,
+    pub tg_tokens: usize,
+    pub tg_ms: f64,
+    pub draft_steps: usize,
+    pub draft_proposed: usize,
+    pub draft_accepted: usize,
 }
 
 struct PromptLookupIndex {
@@ -563,6 +576,7 @@ pub struct TurnOutput {
     pub aborted_loop: bool,
     pub text: String,
     pub decode_ms: f64,
+    pub draft_steps: usize,
     pub draft_proposed: usize,
     pub draft_accepted: usize,
 }
@@ -622,7 +636,16 @@ impl<'a> ChatSession<'a> {
 
     /// Prefill `token_ids` into the persistent cache and return prefill duration in milliseconds.
     pub fn append_tokens(&mut self, token_ids: &[u32]) -> Result<f64, InferError> {
-        self.append_tokens_with_hebbian(token_ids, None)
+        self.append_tokens_with_progress(token_ids, |_| {})
+    }
+
+    /// Prefill `token_ids` into the persistent cache, reporting progress after each chunk.
+    pub fn append_tokens_with_progress(
+        &mut self,
+        token_ids: &[u32],
+        on_progress: impl FnMut(LiveProgress),
+    ) -> Result<f64, InferError> {
+        self.append_tokens_inner(token_ids, None, on_progress)
     }
 
     /// Prefill `token_ids` with an optional [`HebbianDownAdapter`] and return prefill duration in milliseconds.
@@ -630,6 +653,15 @@ impl<'a> ChatSession<'a> {
         &mut self,
         token_ids: &[u32],
         hebbian: Option<&mut HebbianDownAdapter>,
+    ) -> Result<f64, InferError> {
+        self.append_tokens_inner(token_ids, hebbian, |_| {})
+    }
+
+    fn append_tokens_inner(
+        &mut self,
+        token_ids: &[u32],
+        hebbian: Option<&mut HebbianDownAdapter>,
+        mut on_progress: impl FnMut(LiveProgress),
     ) -> Result<f64, InferError> {
         if token_ids.is_empty() {
             return Err(InferError::InvalidConfig(
@@ -659,15 +691,35 @@ impl<'a> ChatSession<'a> {
                     h,
                     &mut logits,
                 );
+                on_progress(LiveProgress {
+                    pp_tokens: token_ids.len(),
+                    pp_ms: start.elapsed().as_secs_f64() * 1000.0,
+                    ..Default::default()
+                });
             }
             None => {
                 if token_ids.len() > 1 {
-                    self.model
-                        .prefill_tokens_into(&mut self.cache, token_ids, &mut scratch_hidden);
+                    self.model.prefill_tokens_with_progress_into(
+                        &mut self.cache,
+                        token_ids,
+                        &mut scratch_hidden,
+                        |done| {
+                            on_progress(LiveProgress {
+                                pp_tokens: done,
+                                pp_ms: start.elapsed().as_secs_f64() * 1000.0,
+                                ..Default::default()
+                            });
+                        },
+                    );
                     self.model.logits_into(&scratch_hidden, &mut logits);
                 } else {
                     self.model
                         .forward_logits_into(&mut self.cache, token_ids[0], &mut logits);
+                    on_progress(LiveProgress {
+                        pp_tokens: 1,
+                        pp_ms: start.elapsed().as_secs_f64() * 1000.0,
+                        ..Default::default()
+                    });
                 }
             }
         }
@@ -687,7 +739,24 @@ impl<'a> ChatSession<'a> {
         sampling: &SamplingConfig,
         on_chunk: impl FnMut(&str),
     ) -> Result<TurnOutput, InferError> {
-        self.generate_turn_with_hebbian(max_new_tokens, sampling, None, on_chunk)
+        self.generate_turn_with_hebbian_and_progress(max_new_tokens, sampling, None, on_chunk, |_| {})
+    }
+
+    /// Generate up to `max_new_tokens`, streaming UTF-8 chunks and reporting periodic telemetry.
+    pub fn generate_turn_with_progress(
+        &mut self,
+        max_new_tokens: usize,
+        sampling: &SamplingConfig,
+        on_chunk: impl FnMut(&str),
+        on_progress: impl FnMut(LiveProgress),
+    ) -> Result<TurnOutput, InferError> {
+        self.generate_turn_with_hebbian_and_progress(
+            max_new_tokens,
+            sampling,
+            None,
+            on_chunk,
+            on_progress,
+        )
     }
 
     /// Generate up to `max_new_tokens` applying an optional [`HebbianDownAdapter`].
@@ -695,8 +764,25 @@ impl<'a> ChatSession<'a> {
         &mut self,
         max_new_tokens: usize,
         sampling: &SamplingConfig,
+        hebbian: Option<&mut HebbianDownAdapter>,
+        on_chunk: impl FnMut(&str),
+    ) -> Result<TurnOutput, InferError> {
+        self.generate_turn_with_hebbian_and_progress(
+            max_new_tokens,
+            sampling,
+            hebbian,
+            on_chunk,
+            |_| {},
+        )
+    }
+
+    fn generate_turn_with_hebbian_and_progress(
+        &mut self,
+        max_new_tokens: usize,
+        sampling: &SamplingConfig,
         mut hebbian: Option<&mut HebbianDownAdapter>,
         mut on_chunk: impl FnMut(&str),
+        mut on_progress: impl FnMut(LiveProgress),
     ) -> Result<TurnOutput, InferError> {
         if self.last_logits.is_none() {
             return Err(InferError::InvalidConfig(
@@ -714,6 +800,7 @@ impl<'a> ChatSession<'a> {
                 aborted_loop: false,
                 text: String::new(),
                 decode_ms: 0.0,
+                draft_steps: 0,
                 draft_proposed: 0,
                 draft_accepted: 0,
             });
@@ -740,10 +827,12 @@ impl<'a> ChatSession<'a> {
         let mut full_text = String::new();
         let mut stop_token = None;
         let mut aborted_loop = false;
+        let mut draft_steps = 0usize;
         let mut draft_proposed = 0usize;
         let mut draft_accepted = 0usize;
 
         let decode_start = Instant::now();
+        let mut last_progress = decode_start;
         let mut scratch_hidden = vec![0.0_f32; self.model.config.hidden_size];
         let mut checkpoint = DecodeCacheCheckpoint::default();
         let mut draft_buf = Vec::new();
@@ -864,9 +953,22 @@ impl<'a> ChatSession<'a> {
                         .model
                         .forward_logits_into(&mut self.cache, next_id, &mut logits),
                 }
+                if last_progress.elapsed() >= Duration::from_millis(1000) {
+                    on_progress(LiveProgress {
+                        pp_tokens: 0,
+                        pp_ms: 0.0,
+                        tg_tokens: generated_ids.len(),
+                        tg_ms: decode_start.elapsed().as_secs_f64() * 1000.0,
+                        draft_steps,
+                        draft_proposed,
+                        draft_accepted,
+                    });
+                    last_progress = Instant::now();
+                }
                 continue;
             }
 
+            draft_steps += 1;
             draft_proposed += draft_buf.len();
             self.cache.save_checkpoint(&mut checkpoint);
             verify_tokens.clear();
@@ -1019,6 +1121,18 @@ impl<'a> ChatSession<'a> {
                 let bonus_off = draft_buf.len() * vocab;
                 logits.copy_from_slice(&batch_logits[bonus_off..bonus_off + vocab]);
             }
+            if last_progress.elapsed() >= Duration::from_millis(1000) {
+                on_progress(LiveProgress {
+                    pp_tokens: 0,
+                    pp_ms: 0.0,
+                    tg_tokens: generated_ids.len(),
+                    tg_ms: decode_start.elapsed().as_secs_f64() * 1000.0,
+                    draft_steps,
+                    draft_proposed,
+                    draft_accepted,
+                });
+                last_progress = Instant::now();
+            }
         }
         flush_utf8_tail(&pending_bytes, &mut full_text, &mut on_chunk);
         let decode_ms = decode_start.elapsed().as_secs_f64() * 1000.0;
@@ -1030,6 +1144,7 @@ impl<'a> ChatSession<'a> {
             aborted_loop,
             text: full_text,
             decode_ms,
+            draft_steps,
             draft_proposed,
             draft_accepted,
         })
@@ -1103,6 +1218,7 @@ pub fn generate(
     let mut pending_bytes = Vec::new();
     let mut full_text = String::new();
     let mut aborted_loop = false;
+    let mut draft_steps = 0usize;
     let mut draft_proposed = 0usize;
     let mut draft_accepted = 0usize;
 
@@ -1157,6 +1273,7 @@ pub fn generate(
             continue;
         }
 
+        draft_steps += 1;
         draft_proposed += draft_buf.len();
         cache.save_checkpoint(&mut checkpoint);
         verify_tokens.clear();
@@ -1271,6 +1388,7 @@ pub fn generate(
         generated_tokens: generated_ids.len(),
         prefill_ms,
         decode_ms,
+        draft_steps,
         draft_proposed,
         draft_accepted,
         generated_ids,

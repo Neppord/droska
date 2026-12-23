@@ -169,6 +169,9 @@ struct SpeedAccum {
     pp_ms: f64,
     tg_tokens: usize,
     tg_ms: f64,
+    draft_steps: usize,
+    draft_proposed: usize,
+    draft_accepted: usize,
 }
 
 impl SpeedAccum {
@@ -177,6 +180,9 @@ impl SpeedAccum {
         self.pp_ms += other.pp_ms;
         self.tg_tokens += other.tg_tokens;
         self.tg_ms += other.tg_ms;
+        self.draft_steps += other.draft_steps;
+        self.draft_proposed += other.draft_proposed;
+        self.draft_accepted += other.draft_accepted;
     }
 
     fn pp_tok_per_sec(&self) -> Option<f64> {
@@ -188,6 +194,52 @@ impl SpeedAccum {
         (self.tg_tokens > 0 && self.tg_ms > 0.0)
             .then_some((self.tg_tokens as f64) * 1000.0 / self.tg_ms)
     }
+
+    fn mean_draft_accept_len(&self) -> Option<f64> {
+        (self.draft_steps > 0).then_some((self.draft_accepted as f64) / (self.draft_steps as f64))
+    }
+
+    fn draft_accept_rate_pct(&self) -> Option<f64> {
+        (self.draft_proposed > 0)
+            .then_some((self.draft_accepted as f64) * 100.0 / (self.draft_proposed as f64))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct LiveStatsRecord {
+    #[serde(default)]
+    pp_tokens: usize,
+    #[serde(default)]
+    pp_ms: f64,
+    #[serde(default)]
+    tg_tokens: usize,
+    #[serde(default)]
+    tg_ms: f64,
+    #[serde(default)]
+    draft_steps: usize,
+    #[serde(default)]
+    draft_proposed: usize,
+    #[serde(default)]
+    draft_accepted: usize,
+}
+
+fn load_live_stats(run_dir: &Path, slug: &str) -> Option<(SpeedAccum, f64)> {
+    let path = run_dir.join("active").join(format!("{slug}.stats.json"));
+    let raw = fs::read_to_string(&path).ok()?;
+    let rec: LiveStatsRecord = serde_json::from_str(&raw).ok()?;
+    let mtime = file_mtime_unix(&path);
+    Some((
+        SpeedAccum {
+            pp_tokens: rec.pp_tokens,
+            pp_ms: rec.pp_ms,
+            tg_tokens: rec.tg_tokens,
+            tg_ms: rec.tg_ms,
+            draft_steps: rec.draft_steps,
+            draft_proposed: rec.draft_proposed,
+            draft_accepted: rec.draft_accepted,
+        },
+        mtime,
+    ))
 }
 
 fn parse_tok_and_ms(segment: &str) -> Option<(usize, f64)> {
@@ -197,6 +249,19 @@ fn parse_tok_and_ms(segment: &str) -> Option<(usize, f64)> {
     let (ms_str, _) = after_comma.split_once("ms)")?;
     let ms: f64 = ms_str.trim().parse().ok()?;
     Some((tok, ms))
+}
+
+fn parse_pld_stats(pld_rest: &str) -> Option<(usize, usize, usize)> {
+    let ratio_part = pld_rest.split_whitespace().next()?;
+    let (acc_str, prop_str) = ratio_part.split_once('/')?;
+    let accepted: usize = acc_str.trim().parse().ok()?;
+    let proposed: usize = prop_str.trim().parse().ok()?;
+    let steps = pld_rest
+        .split_once(" (")
+        .and_then(|(_, inner)| inner.split_once(" hits"))
+        .and_then(|(s, _)| s.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    Some((accepted, proposed, steps))
 }
 
 fn parse_qwen4_speed_stats(log_path: &Path) -> SpeedAccum {
@@ -219,6 +284,13 @@ fn parse_qwen4_speed_stats(log_path: &Path) -> SpeedAccum {
             acc.pp_ms += pp_ms;
             acc.tg_tokens += tg_tok;
             acc.tg_ms += tg_ms;
+            if let Some((_, pld_rest)) = tg_part.split_once(" | pld=")
+                && let Some((accepted, proposed, steps)) = parse_pld_stats(pld_rest)
+            {
+                acc.draft_accepted += accepted;
+                acc.draft_proposed += proposed;
+                acc.draft_steps += steps;
+            }
         }
     }
     acc
@@ -312,7 +384,13 @@ fn load_active(run_dir: &Path, completed: &BTreeMap<String, ResultRecord>) -> BT
     };
     for entry in entries.filter_map(Result::ok) {
         let path = entry.path();
-        if !path.is_file() || path.extension().is_none_or(|e| e != "json") {
+        if !path.is_file()
+            || path.extension().is_none_or(|e| e != "json")
+            || path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".stats.json"))
+        {
             continue;
         }
         let Ok(raw) = fs::read_to_string(&path) else {
@@ -560,6 +638,10 @@ pub fn load_eval_run_detail(
                 tg_tok_per_sec: speed.tg_tok_per_sec(),
                 prompt_tokens: speed.pp_tokens,
                 generated_tokens: speed.tg_tokens,
+                draft_accepted: speed.draft_accepted,
+                draft_proposed: speed.draft_proposed,
+                draft_steps: speed.draft_steps,
+                mean_draft_accept_len: speed.mean_draft_accept_len(),
                 clean_worktree: rec.clean_worktree,
                 droska_exit_code: rec.droska_exit_code,
                 error,
@@ -569,7 +651,11 @@ pub fn load_eval_run_detail(
             running_tasks += 1;
             let elapsed = (now_unix - act.started_at_unix).max(0.0);
             let phase = parse_live_phase(&log_file);
-            let speed = parse_qwen4_speed_stats(&log_file);
+            let mut speed = parse_qwen4_speed_stats(&log_file);
+            if let Some((live, live_mtime)) = load_live_stats(&run_dir, &slug) {
+                speed.add(live);
+                updated_at_unix = updated_at_unix.max(live_mtime);
+            }
             total_speed.add(speed);
             let repo_dir = run_dir.join("repos").join(&slug);
             let sim_tickets = count_files_with_ext(&repo_dir.join(".sim"), "md");
@@ -606,6 +692,10 @@ pub fn load_eval_run_detail(
                 tg_tok_per_sec: speed.tg_tok_per_sec(),
                 prompt_tokens: speed.pp_tokens,
                 generated_tokens: speed.tg_tokens,
+                draft_accepted: speed.draft_accepted,
+                draft_proposed: speed.draft_proposed,
+                draft_steps: speed.draft_steps,
+                mean_draft_accept_len: speed.mean_draft_accept_len(),
                 clean_worktree: None,
                 droska_exit_code: None,
                 error: None,
@@ -629,6 +719,10 @@ pub fn load_eval_run_detail(
                 tg_tok_per_sec: None,
                 prompt_tokens: 0,
                 generated_tokens: 0,
+                draft_accepted: 0,
+                draft_proposed: 0,
+                draft_steps: 0,
+                mean_draft_accept_len: None,
                 clean_worktree: None,
                 droska_exit_code: None,
                 error: None,
@@ -690,6 +784,8 @@ pub fn load_eval_run_detail(
         total_transcripts,
         avg_pp_tok_per_sec: total_speed.pp_tok_per_sec(),
         avg_tg_tok_per_sec: total_speed.tg_tok_per_sec(),
+        avg_draft_accept_len: total_speed.mean_draft_accept_len(),
+        draft_accept_rate_pct: total_speed.draft_accept_rate_pct(),
         jobs,
         updated_at_unix,
     };
@@ -1214,7 +1310,7 @@ mod tests {
         fs::write(
             run_dir.join("logs").join("HumanEval_0.droska.log"),
             "some text[qwen4] pp=1000 tok (25.0 tok/s, 40000ms) | tg=100 tok (10.0 tok/s, 10000ms) | pld=12/20\n\
-             [qwen4] pp=500 tok (50.0 tok/s, 10000ms) | tg=200 tok (20.0 tok/s, 10000ms)\n",
+             [qwen4] pp=500 tok (50.0 tok/s, 10000ms) | tg=200 tok (20.0 tok/s, 10000ms) | pld=30/71 (18 hits, avg 1.67)\n",
         )
         .unwrap();
         fs::write(
@@ -1233,17 +1329,44 @@ mod tests {
             .to_string(),
         )
         .unwrap();
+        fs::write(
+            run_dir.join("active").join("HumanEval_1.stats.json"),
+            serde_json::json!({
+                "pp_tokens": 500,
+                "pp_ms": 50000.0,
+                "tg_tokens": 50,
+                "tg_ms": 10000.0,
+                "draft_steps": 2,
+                "draft_proposed": 9,
+                "draft_accepted": 6
+            })
+            .to_string(),
+        )
+        .unwrap();
 
         let detail = load_eval_run_detail(&repo, "humaneval", "spd").unwrap();
+        assert_eq!(detail.summary.total_tasks, 2);
+        assert_eq!(detail.summary.running_tasks, 1);
         assert!((detail.challenges[0].pp_tok_per_sec.unwrap() - 30.0).abs() < 1e-6);
         assert!((detail.challenges[0].tg_tok_per_sec.unwrap() - 15.0).abs() < 1e-6);
         assert_eq!(detail.challenges[0].prompt_tokens, 1500);
         assert_eq!(detail.challenges[0].generated_tokens, 300);
+        assert_eq!(detail.challenges[0].draft_accepted, 42);
+        assert_eq!(detail.challenges[0].draft_proposed, 91);
+        assert_eq!(detail.challenges[0].draft_steps, 18);
+        assert!((detail.challenges[0].mean_draft_accept_len.unwrap() - (42.0 / 18.0)).abs() < 1e-6);
+        // HumanEval/1 merges completed log (500/50s pp, 100/20s tg) + live stats (500/50s pp, 50/10s tg, 6/9 in 2 hits)
         assert!((detail.challenges[1].pp_tok_per_sec.unwrap() - 10.0).abs() < 1e-6);
         assert!((detail.challenges[1].tg_tok_per_sec.unwrap() - 5.0).abs() < 1e-6);
-        // Weighted summary: pp = 2000 / 100s = 20.0 t/s, tg = 400 / 40s = 10.0 t/s
-        assert!((detail.summary.avg_pp_tok_per_sec.unwrap() - 20.0).abs() < 1e-6);
-        assert!((detail.summary.avg_tg_tok_per_sec.unwrap() - 10.0).abs() < 1e-6);
+        assert_eq!(detail.challenges[1].draft_accepted, 6);
+        assert_eq!(detail.challenges[1].draft_proposed, 9);
+        assert_eq!(detail.challenges[1].draft_steps, 2);
+        assert!((detail.challenges[1].mean_draft_accept_len.unwrap() - 3.0).abs() < 1e-6);
+        // Weighted summary: pp = 2500 / 150s, tg = 450 / 50s = 9.0 t/s, pld = 48/100 (20 hits => avg 2.40, 48%)
+        assert!((detail.summary.avg_pp_tok_per_sec.unwrap() - (2500.0 / 150.0)).abs() < 1e-6);
+        assert!((detail.summary.avg_tg_tok_per_sec.unwrap() - 9.0).abs() < 1e-6);
+        assert!((detail.summary.avg_draft_accept_len.unwrap() - 2.4).abs() < 1e-6);
+        assert!((detail.summary.draft_accept_rate_pct.unwrap() - 48.0).abs() < 1e-6);
 
         let _ = fs::remove_dir_all(&repo);
     }

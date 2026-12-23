@@ -173,6 +173,7 @@ def run_task(
 
     started = time.monotonic()
     active_path = run_dir / "active" / f"{slug}.json"
+    stats_path = run_dir / "active" / f"{slug}.stats.json"
     atomic_write_json(
         active_path,
         {
@@ -212,12 +213,14 @@ def run_task(
                         cmd.extend(["--model-dir", model_dir])
                     else:
                         cmd.extend(["--pi", "--pi-model", model])
+                    task_env = dict(env)
+                    task_env["DROSKA_STATS_FILE"] = str(stats_path)
                     run_proc = subprocess.run(
                         cmd,
                         stdout=log_fh,
                         stderr=subprocess.STDOUT,
                         text=True,
-                        env=env,
+                        env=task_env,
                         timeout=task_timeout,
                     )
                     droska_exit_code = run_proc.returncode
@@ -246,6 +249,7 @@ def run_task(
         clean_worktree = status_proc.stdout.strip() == ""
         passed = grade_passed and droska_exit_code == 0 and clean_worktree
     finally:
+        stats_path.unlink(missing_ok=True)
         active_path.unlink(missing_ok=True)
 
     return {

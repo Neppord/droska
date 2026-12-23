@@ -709,6 +709,20 @@ pub fn EvalView(on_open_raw_file: Callback<String>) -> impl IntoView {
                                     }}
                                 </div>
                             </div>
+                            <div class="eval-kpi-card">
+                                <div class="eval-kpi-label">"PLD accept"</div>
+                                <div class="eval-kpi-value">
+                                    {move || {
+                                        summary_memo.with(|s| {
+                                            match s.as_ref().map(|x| (x.avg_draft_accept_len, x.draft_accept_rate_pct)) {
+                                                Some((Some(mean), Some(rate))) => format!("{mean:.2} tok ({rate:.0}%)"),
+                                                Some((None, Some(rate))) => format!("{rate:.0}%"),
+                                                _ => "—".to_owned(),
+                                            }
+                                        })
+                                    }}
+                                </div>
+                            </div>
                         </div>
 
                         <div class="eval-toolbar">
@@ -883,7 +897,7 @@ pub fn EvalView(on_open_raw_file: Callback<String>) -> impl IntoView {
                                                     <span class="eval-muted">
                                                         {move || row_data.with(|r| r.as_ref().map(|c| format!("sim:{} tr:{}", c.sim_tickets, c.transcripts)).unwrap_or_default())}
                                                     </span>
-                                                    <Show when=move || row_data.with(|r| r.as_ref().is_some_and(|c| c.pp_tok_per_sec.is_some() || c.tg_tok_per_sec.is_some()))>
+                                                    <Show when=move || row_data.with(|r| r.as_ref().is_some_and(|c| c.pp_tok_per_sec.is_some() || c.tg_tok_per_sec.is_some() || c.mean_draft_accept_len.is_some() || c.draft_proposed > 0))>
                                                         <span class="eval-muted eval-mono">
                                                             {move || {
                                                                 row_data.with(|r| {
@@ -891,7 +905,14 @@ pub fn EvalView(on_open_raw_file: Callback<String>) -> impl IntoView {
                                                                         .map(|c| {
                                                                             let pp = c.pp_tok_per_sec.map(|v| format!("{v:.1}")).unwrap_or_else(|| "—".to_owned());
                                                                             let tg = c.tg_tok_per_sec.map(|v| format!("{v:.1}")).unwrap_or_else(|| "—".to_owned());
-                                                                            format!("pp {pp} · tg {tg} t/s")
+                                                                            let pld = if let Some(mean) = c.mean_draft_accept_len {
+                                                                                format!(" · pld {mean:.2}")
+                                                                            } else if c.draft_proposed > 0 {
+                                                                                format!(" · pld {}/{}", c.draft_accepted, c.draft_proposed)
+                                                                            } else {
+                                                                                String::new()
+                                                                            };
+                                                                            format!("pp {pp} · tg {tg} t/s{pld}")
                                                                         })
                                                                         .unwrap_or_default()
                                                                 })
