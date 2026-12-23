@@ -9,7 +9,7 @@ use droska_agent::verifier::{VerifierConfig, VerificationOutcome, run_verifier};
 use droska_agent::executor::{ExecutorConfig, ExecutionOutcome, run_executor};
 use droska_infer::tokenizer::ReasoningEffort;
 
-const DEFAULT_MAX_TOKENS: usize = 512;
+const DEFAULT_MAX_TOKENS: usize = 4096;
 
 struct CliArgs {
     root: PathBuf,
@@ -18,7 +18,7 @@ struct CliArgs {
     openai: Option<OpenAiConfig>,
     reasoning_effort: ReasoningEffort,
     max_tokens: usize,
-    temperature: f32,
+    temperature: Option<f32>,
 }
 
 fn parse_cli_args(mut args: impl Iterator<Item = String>) -> Result<CliArgs, AgentError> {
@@ -26,9 +26,9 @@ fn parse_cli_args(mut args: impl Iterator<Item = String>) -> Result<CliArgs, Age
     let mut ticket_id = None;
     let mut model_dir = None;
     let mut openai_flags = OpenAiCliFlags::default();
-    let mut reasoning_effort = ReasoningEffort::Low;
+    let mut reasoning_effort = ReasoningEffort::High;
     let mut max_tokens = DEFAULT_MAX_TOKENS;
-    let mut temperature = 0.0_f32;
+    let mut temperature = None;
 
     while let Some(arg) = args.next() {
         if openai_flags
@@ -79,14 +79,15 @@ fn parse_cli_args(mut args: impl Iterator<Item = String>) -> Result<CliArgs, Age
                 let val = args.next().ok_or_else(|| {
                     AgentError::InvalidArgs("--temperature requires a float".into())
                 })?;
-                temperature = val.parse().map_err(|_| {
+                let parsed: f32 = val.parse().map_err(|_| {
                     AgentError::InvalidArgs(format!("invalid --temperature '{val}'"))
                 })?;
-                if !temperature.is_finite() || temperature < 0.0 {
+                if !parsed.is_finite() || parsed < 0.0 {
                     return Err(AgentError::InvalidArgs(
                         "--temperature must be finite and >= 0.0".into(),
                     ));
                 }
+                temperature = Some(parsed);
             }
             other => {
                 return Err(AgentError::InvalidArgs(format!(

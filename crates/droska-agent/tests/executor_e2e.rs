@@ -79,9 +79,9 @@ fn real_qwen4_executor_execute_and_revert_e2e() {
         ticket_id: None,
         model_dir: None,
         openai: None,
-        reasoning_effort: ReasoningEffort::Low,
+        reasoning_effort: ReasoningEffort::High,
         max_tokens: 512,
-        temperature: 0.0,
+        temperature: None,
     };
 
     let outcome = run_executor(&cfg, &mut |chunk| {
@@ -228,9 +228,9 @@ fn real_qwen4_touch_file_agents_md_e2e() {
         ticket_id: Some(opened.id.clone()),
         model_dir: None,
         openai: None,
-        reasoning_effort: ReasoningEffort::Low,
+        reasoning_effort: ReasoningEffort::High,
         max_tokens: 512,
-        temperature: 0.0,
+        temperature: None,
     };
 
     let outcome = run_executor(&cfg, &mut |chunk| {
@@ -355,9 +355,9 @@ fn real_qwen4_touch_file_executor_and_review_e2e() {
         ticket_id: Some(opened.id.clone()),
         model_dir: None,
         openai: None,
-        reasoning_effort: ReasoningEffort::Low,
+        reasoning_effort: ReasoningEffort::High,
         max_tokens: 512,
-        temperature: 0.0,
+        temperature: None,
     };
     let woot_out = run_executor(&woot_cfg, &mut |chunk| {
         let mut err = std::io::stderr().lock();
@@ -373,9 +373,9 @@ fn real_qwen4_touch_file_executor_and_review_e2e() {
         ticket_id: Some(opened.id.clone()),
         model_dir: None,
         openai: None,
-        reasoning_effort: ReasoningEffort::Low,
+        reasoning_effort: ReasoningEffort::High,
         max_tokens: 512,
-        temperature: 0.0,
+        temperature: None,
     };
     let review_out = run_verifier(&review_cfg, &mut |chunk| {
         let mut err = std::io::stderr().lock();

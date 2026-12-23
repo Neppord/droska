@@ -88,16 +88,15 @@ pub fn build_local_qwen4_runtime(
     initial_dir: PathBuf,
     model_dir: Option<PathBuf>,
 ) -> AgentRuntime {
-    const DEFAULT_REASONING_EFFORT: ReasoningEffort = ReasoningEffort::Low;
+    const DEFAULT_REASONING_EFFORT: ReasoningEffort = ReasoningEffort::High;
     const DEFAULT_MAX_TOKENS: usize = 4096;
-    const DEFAULT_TEMPERATURE: f32 = 0.0;
     build_agent_runtime_with_provider(
         initial_dir,
         BackendProvider::Qwen4 {
             model: Arc::new(SharedQwen4::new(model_dir)),
             reasoning_effort: DEFAULT_REASONING_EFFORT,
             max_tokens: DEFAULT_MAX_TOKENS,
-            temperature: DEFAULT_TEMPERATURE,
+            temperature: None,
         },
     )
 }

@@ -55,7 +55,7 @@ pub struct VerifierConfig {
     pub openai: Option<OpenAiConfig>,
     pub reasoning_effort: ReasoningEffort,
     pub max_tokens: usize,
-    pub temperature: f32,
+    pub temperature: Option<f32>,
 }
 
 /// Outcome produced after verifying one `awaiting_verification` SIM ticket.
@@ -921,7 +921,7 @@ pub fn run_verifier(
         Some(oa_cfg) => BackendProvider::OpenAi {
             client: Arc::new(OpenAiClient::new(oa_cfg.clone())),
             max_tokens: Some(cfg.max_tokens),
-            temperature: Some(cfg.temperature),
+            temperature: cfg.temperature,
         },
         None => BackendProvider::Qwen4 {
             model: Arc::new(SharedQwen4::new(cfg.model_dir.clone())),

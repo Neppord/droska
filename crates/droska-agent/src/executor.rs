@@ -43,7 +43,7 @@ pub struct ExecutorConfig {
     pub openai: Option<OpenAiConfig>,
     pub reasoning_effort: ReasoningEffort,
     pub max_tokens: usize,
-    pub temperature: f32,
+    pub temperature: Option<f32>,
 }
 
 /// Result produced after handling one `open` or `revert_requested` SIM ticket.
@@ -1088,7 +1088,7 @@ pub fn run_executor(
                 Some(oa_cfg) => BackendProvider::OpenAi {
                     client: Arc::new(OpenAiClient::new(oa_cfg.clone())),
                     max_tokens: Some(cfg.max_tokens),
-                    temperature: Some(cfg.temperature),
+                    temperature: cfg.temperature,
                 },
                 None => BackendProvider::Qwen4 {
                     model: Arc::new(SharedQwen4::new(cfg.model_dir.clone())),
@@ -1734,7 +1734,7 @@ mod tests {
             openai: None,
             reasoning_effort: ReasoningEffort::Low,
             max_tokens: 128,
-            temperature: 0.0,
+            temperature: None,
         };
         let rev = run_executor(&cfg, &mut |_| {}).unwrap();
         assert!(matches!(
@@ -1791,7 +1791,7 @@ mod tests {
             openai: None,
             reasoning_effort: ReasoningEffort::Low,
             max_tokens: 128,
-            temperature: 0.0,
+            temperature: None,
         };
         let outcome = run_executor(&cfg, &mut |_| {}).unwrap();
         match outcome {
@@ -1913,7 +1913,7 @@ mod tests {
             openai: None,
             reasoning_effort: ReasoningEffort::Low,
             max_tokens: 128,
-            temperature: 0.0,
+            temperature: None,
         };
         let rev = run_executor(&cfg, &mut |_| {}).unwrap();
         assert!(matches!(

@@ -27,9 +27,6 @@ use crate::executor::{
     execute_single_shot_wizard_tool_with_backend,
 };
 
-const DEFAULT_TOP_K: usize = 20;
-const DEFAULT_TOP_P: f32 = 0.95;
-
 /// One serialized tool execution result paired back to its optional model call ID.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolResultMessage {
@@ -76,19 +73,9 @@ impl<'a> Qwen4ChatBackend<'a> {
         tokenizer: &'a Qwen4Tokenizer,
         effort: ReasoningEffort,
         max_tokens: usize,
-        temperature: f32,
+        temperature: Option<f32>,
     ) -> Self {
-        let sampling = if temperature <= 0.0 {
-            SamplingConfig::greedy()
-        } else {
-            SamplingConfig {
-                temperature,
-                top_k: DEFAULT_TOP_K,
-                top_p: DEFAULT_TOP_P,
-                seed: None,
-                compute_logprobs: false,
-            }
-        };
+        let sampling = SamplingConfig::qwen4_with_temperature(effort, temperature);
         Self {
             model,
             tokenizer,
@@ -203,7 +190,7 @@ pub enum BackendProvider {
         model: Arc<SharedQwen4>,
         reasoning_effort: ReasoningEffort,
         max_tokens: usize,
-        temperature: f32,
+        temperature: Option<f32>,
     },
     OpenAi {
         client: Arc<OpenAiClient>,

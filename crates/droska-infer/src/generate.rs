@@ -3,7 +3,7 @@ use std::time::Instant;
 use crate::error::InferError;
 use crate::hebbian::HebbianDownAdapter;
 use crate::model::{DecodeCache, Qwen4Model};
-use crate::tokenizer::Qwen4Tokenizer;
+use crate::tokenizer::{Qwen4Tokenizer, ReasoningEffort};
 
 /// Sampling parameters controlling token selection.
 #[derive(Debug, Clone, Copy)]
@@ -11,6 +11,7 @@ pub struct SamplingConfig {
     pub temperature: f32,
     pub top_k: usize,
     pub top_p: f32,
+    pub presence_penalty: f32,
     pub seed: Option<u64>,
     pub compute_logprobs: bool,
 }
@@ -21,8 +22,43 @@ impl SamplingConfig {
             temperature: 0.0,
             top_k: 0,
             top_p: 1.0,
+            presence_penalty: 0.0,
             seed: None,
             compute_logprobs: false,
+        }
+    }
+
+    /// Official Qwen4-35B-A3B recommended sampling settings for thinking vs non-thinking mode.
+    pub fn qwen4_recommended(effort: ReasoningEffort) -> Self {
+        match effort {
+            ReasoningEffort::Off => Self {
+                temperature: 0.7,
+                top_k: 20,
+                top_p: 0.80,
+                presence_penalty: 1.5,
+                seed: None,
+                compute_logprobs: false,
+            },
+            ReasoningEffort::Low | ReasoningEffort::High | ReasoningEffort::XHigh => Self {
+                temperature: 1.0,
+                top_k: 20,
+                top_p: 0.95,
+                presence_penalty: 0.0,
+                seed: None,
+                compute_logprobs: false,
+            },
+        }
+    }
+
+    /// Resolve Qwen4 recommended sampling settings with an optional explicit temperature override.
+    pub fn qwen4_with_temperature(effort: ReasoningEffort, temperature: Option<f32>) -> Self {
+        match temperature {
+            None => Self::qwen4_recommended(effort),
+            Some(t) if !t.is_finite() || t <= 0.0 => Self::greedy(),
+            Some(t) => Self {
+                temperature: t,
+                ..Self::qwen4_recommended(effort)
+            },
         }
     }
 }
@@ -116,38 +152,82 @@ pub fn argmax_first(x: &[f32]) -> u32 {
     0
 }
 
-/// Select the next token ID from `logits` using greedy argmax or top-k/top-p sampling, reusing `cands`.
-pub fn sample_next_token_with_buf(
+fn sample_next_token_inner(
     logits: &[f32],
     cfg: &SamplingConfig,
+    seen_local: &[bool],
     rng_state: &mut u64,
     cands: &mut Vec<(u32, f32)>,
 ) -> u32 {
     if logits.is_empty() {
         return 0;
     }
+    let apply_presence = !seen_local.is_empty()
+        && cfg.presence_penalty.is_finite()
+        && cfg.presence_penalty != 0.0;
     if !cfg.temperature.is_finite() || cfg.temperature <= 0.0 {
-        return argmax_first(logits);
-    }
-
-    let max_raw = logits
-        .iter()
-        .copied()
-        .filter(|v| v.is_finite())
-        .fold(f32::NEG_INFINITY, f32::max);
-    if !max_raw.is_finite() {
-        return 0;
+        if !apply_presence {
+            return argmax_first(logits);
+        }
+        let mut best_idx = 0usize;
+        let mut best_val = f32::NEG_INFINITY;
+        let mut found = false;
+        for (i, &v) in logits.iter().enumerate() {
+            let eff = if seen_local[i] {
+                v - cfg.presence_penalty
+            } else {
+                v
+            };
+            if eff.is_finite() && (!found || eff > best_val) {
+                best_val = eff;
+                best_idx = i;
+                found = true;
+            }
+        }
+        return if found { best_idx as u32 } else { 0 };
     }
 
     cands.clear();
     cands.reserve(logits.len().saturating_sub(cands.capacity()));
-    for (i, &v) in logits.iter().enumerate() {
-        if v.is_finite() {
-            cands.push((i as u32, (v - max_raw) / cfg.temperature));
+    if apply_presence {
+        let mut max_raw = f32::NEG_INFINITY;
+        for (i, &v) in logits.iter().enumerate() {
+            let eff = if seen_local[i] {
+                v - cfg.presence_penalty
+            } else {
+                v
+            };
+            if eff.is_finite() {
+                if eff > max_raw {
+                    max_raw = eff;
+                }
+                cands.push((i as u32, eff));
+            }
         }
-    }
-    if cands.is_empty() {
-        return 0;
+        if !max_raw.is_finite() || cands.is_empty() {
+            return 0;
+        }
+        let inv_temp = cfg.temperature.recip();
+        for (_, val) in cands.iter_mut() {
+            *val = (*val - max_raw) * inv_temp;
+        }
+    } else {
+        let max_raw = logits
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite())
+            .fold(f32::NEG_INFINITY, f32::max);
+        if !max_raw.is_finite() {
+            return 0;
+        }
+        for (i, &v) in logits.iter().enumerate() {
+            if v.is_finite() {
+                cands.push((i as u32, (v - max_raw) / cfg.temperature));
+            }
+        }
+        if cands.is_empty() {
+            return 0;
+        }
     }
 
     if cfg.top_k > 0 && cfg.top_k < cands.len() {
@@ -199,6 +279,16 @@ pub fn sample_next_token_with_buf(
         }
     }
     kept[kept.len() - 1].0
+}
+
+/// Select the next token ID from `logits` using greedy argmax or top-k/top-p sampling, reusing `cands`.
+pub fn sample_next_token_with_buf(
+    logits: &[f32],
+    cfg: &SamplingConfig,
+    rng_state: &mut u64,
+    cands: &mut Vec<(u32, f32)>,
+) -> u32 {
+    sample_next_token_inner(logits, cfg, &[], rng_state, cands)
 }
 
 /// Select the next token ID from `logits` using greedy argmax or top-k/top-p sampling.
@@ -402,6 +492,13 @@ impl<'a> ChatSession<'a> {
         } else {
             Vec::new()
         };
+        let use_presence =
+            sampling.presence_penalty.is_finite() && sampling.presence_penalty != 0.0;
+        let mut seen_local = if use_presence {
+            vec![false; logits.len()]
+        } else {
+            Vec::new()
+        };
         let mut cands = Vec::new();
         let mut pending_bytes = Vec::new();
         let mut full_text = String::new();
@@ -410,8 +507,13 @@ impl<'a> ChatSession<'a> {
         let decode_start = Instant::now();
         let mut scratch_hidden = vec![0.0_f32; self.model.config.hidden_size];
         for step in 0..max_new_tokens {
-            let local_id =
-                sample_next_token_with_buf(&logits, sampling, &mut self.rng_state, &mut cands);
+            let local_id = sample_next_token_inner(
+                &logits,
+                sampling,
+                &seen_local,
+                &mut self.rng_state,
+                &mut cands,
+            );
             let next_id = self.model.map_local_to_global(local_id);
             if self.model.gen_config.eos_token_ids.contains(&next_id) {
                 match hebbian.as_deref_mut() {
@@ -433,6 +535,9 @@ impl<'a> ChatSession<'a> {
             }
             if sampling.compute_logprobs {
                 generated_logprobs.push(crate::train::log_softmax_at(&logits, local_id as usize));
+            }
+            if use_presence {
+                seen_local[local_id as usize] = true;
             }
             generated_ids.push(next_id);
             emit_token_utf8(
@@ -540,19 +645,29 @@ pub fn generate(
     } else {
         Vec::new()
     };
+    let use_presence = sampling.presence_penalty.is_finite() && sampling.presence_penalty != 0.0;
+    let mut seen_local = if use_presence {
+        vec![false; logits.len()]
+    } else {
+        Vec::new()
+    };
     let mut cands = Vec::new();
     let mut pending_bytes = Vec::new();
     let mut full_text = String::new();
 
     let decode_start = Instant::now();
     for step in 0..max_new_tokens {
-        let local_id = sample_next_token_with_buf(&logits, sampling, &mut rng_state, &mut cands);
+        let local_id =
+            sample_next_token_inner(&logits, sampling, &seen_local, &mut rng_state, &mut cands);
         let next_id = model.map_local_to_global(local_id);
         if model.gen_config.eos_token_ids.contains(&next_id) {
             break;
         }
         if sampling.compute_logprobs {
             generated_logprobs.push(crate::train::log_softmax_at(&logits, local_id as usize));
+        }
+        if use_presence {
+            seen_local[local_id as usize] = true;
         }
         generated_ids.push(next_id);
         emit_token_utf8(
@@ -643,6 +758,7 @@ mod tests {
             temperature: 1e-7,
             top_k: 2,
             top_p: 1.0,
+            presence_penalty: 0.0,
             seed: Some(7),
             compute_logprobs: false,
         };
@@ -656,10 +772,80 @@ mod tests {
             temperature: 1.0,
             top_k: 1,
             top_p: 1.0,
+            presence_penalty: 0.0,
             seed: Some(7),
             compute_logprobs: false,
         };
         let mut rng2 = init_rng(cfg_k1.seed).unwrap();
         assert_eq!(sample_next_token(&logits, &cfg_k1, &mut rng2), 1);
+    }
+
+    #[test]
+    fn qwen4_recommended_matches_thinking_and_non_thinking_presets() {
+        for effort in [
+            ReasoningEffort::Low,
+            ReasoningEffort::High,
+            ReasoningEffort::XHigh,
+        ] {
+            let cfg = SamplingConfig::qwen4_recommended(effort);
+            assert_eq!(cfg.temperature, 1.0);
+            assert_eq!(cfg.top_k, 20);
+            assert_eq!(cfg.top_p, 0.95);
+            assert_eq!(cfg.presence_penalty, 0.0);
+        }
+        let off = SamplingConfig::qwen4_recommended(ReasoningEffort::Off);
+        assert_eq!(off.temperature, 0.7);
+        assert_eq!(off.top_k, 20);
+        assert_eq!(off.top_p, 0.80);
+        assert_eq!(off.presence_penalty, 1.5);
+
+        let def_high = SamplingConfig::qwen4_with_temperature(ReasoningEffort::High, None);
+        assert_eq!(def_high.temperature, 1.0);
+        assert_eq!(def_high.top_p, 0.95);
+        assert_eq!(def_high.top_k, 20);
+        assert_eq!(def_high.presence_penalty, 0.0);
+
+        let greedy = SamplingConfig::qwen4_with_temperature(ReasoningEffort::High, Some(0.0));
+        assert_eq!(greedy.temperature, 0.0);
+        assert_eq!(greedy.top_k, 0);
+        assert_eq!(greedy.top_p, 1.0);
+        assert_eq!(greedy.presence_penalty, 0.0);
+
+        let custom = SamplingConfig::qwen4_with_temperature(ReasoningEffort::Off, Some(0.5));
+        assert_eq!(custom.temperature, 0.5);
+        assert_eq!(custom.top_k, 20);
+        assert_eq!(custom.top_p, 0.80);
+        assert_eq!(custom.presence_penalty, 1.5);
+    }
+
+    #[test]
+    fn presence_penalty_penalizes_seen_tokens() {
+        let logits = [5.0_f32, 4.0];
+        let seen = [true, false];
+        let mut cands = Vec::new();
+
+        let no_pen = SamplingConfig {
+            temperature: 1.0,
+            top_k: 1,
+            top_p: 1.0,
+            presence_penalty: 0.0,
+            seed: Some(1),
+            compute_logprobs: false,
+        };
+        let mut rng1 = init_rng(no_pen.seed).unwrap();
+        assert_eq!(
+            sample_next_token_inner(&logits, &no_pen, &seen, &mut rng1, &mut cands),
+            0
+        );
+
+        let with_pen = SamplingConfig {
+            presence_penalty: 2.0,
+            ..no_pen
+        };
+        let mut rng2 = init_rng(with_pen.seed).unwrap();
+        assert_eq!(
+            sample_next_token_inner(&logits, &with_pen, &seen, &mut rng2, &mut cands),
+            1
+        );
     }
 }

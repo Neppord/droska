@@ -11,15 +11,13 @@ use droska_infer::tokenizer::{ChatMessage, Qwen4Tokenizer, ReasoningEffort};
 use droska_infer::{DEFAULT_MODEL_REPO, resolve_hf_snapshot};
 
 const DEFAULT_MAX_TOKENS: usize = 64;
-const DEFAULT_TOP_K: usize = 20;
-const DEFAULT_TOP_P: f32 = 0.95;
 
 struct CliArgs {
     model_dir: Option<PathBuf>,
     raw: bool,
     reasoning_effort: ReasoningEffort,
     max_tokens: usize,
-    temperature: f32,
+    temperature: Option<f32>,
     prompt: String,
 }
 
@@ -29,7 +27,7 @@ fn parse_args() -> Result<CliArgs, InferError> {
     let mut raw = false;
     let mut reasoning_effort = ReasoningEffort::High;
     let mut max_tokens = DEFAULT_MAX_TOKENS;
-    let mut temperature = 0.0_f32;
+    let mut temperature = None;
     let mut prompt = None;
 
     while let Some(arg) = args.next() {
@@ -68,14 +66,15 @@ fn parse_args() -> Result<CliArgs, InferError> {
                 let val = args.next().ok_or_else(|| {
                     InferError::InvalidConfig("--temperature requires a float".into())
                 })?;
-                temperature = val.parse().map_err(|_| {
+                let parsed: f32 = val.parse().map_err(|_| {
                     InferError::InvalidConfig(format!("invalid --temperature '{val}'"))
                 })?;
-                if !temperature.is_finite() || temperature < 0.0 {
+                if !parsed.is_finite() || parsed < 0.0 {
                     return Err(InferError::InvalidConfig(
                         "--temperature must be finite and >= 0.0".into(),
                     ));
                 }
+                temperature = Some(parsed);
             }
             other if !other.starts_with("--") && prompt.is_none() => {
                 prompt = Some(other.to_string());
@@ -124,17 +123,7 @@ fn run() -> Result<(), InferError> {
         tokenizer.encode_chat(&msgs, &[], true, cli.reasoning_effort, true)?
     };
 
-    let sampling = if cli.temperature <= 0.0 {
-        SamplingConfig::greedy()
-    } else {
-        SamplingConfig {
-            temperature: cli.temperature,
-            top_k: DEFAULT_TOP_K,
-            top_p: DEFAULT_TOP_P,
-            seed: None,
-            compute_logprobs: false,
-        }
-    };
+    let sampling = SamplingConfig::qwen4_with_temperature(cli.reasoning_effort, cli.temperature);
 
     let mut cache = model.new_cache();
     let mut stdout = io::stdout().lock();
