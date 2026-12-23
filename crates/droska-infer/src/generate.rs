@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::time::Instant;
 
 use crate::error::InferError;
@@ -12,6 +13,7 @@ pub struct SamplingConfig {
     pub top_k: usize,
     pub top_p: f32,
     pub presence_penalty: f32,
+    pub abort_on_loop: bool,
     pub seed: Option<u64>,
     pub compute_logprobs: bool,
 }
@@ -23,6 +25,7 @@ impl SamplingConfig {
             top_k: 0,
             top_p: 1.0,
             presence_penalty: 0.0,
+            abort_on_loop: false,
             seed: None,
             compute_logprobs: false,
         }
@@ -36,6 +39,7 @@ impl SamplingConfig {
                 top_k: 20,
                 top_p: 0.80,
                 presence_penalty: 1.5,
+                abort_on_loop: true,
                 seed: None,
                 compute_logprobs: false,
             },
@@ -44,6 +48,7 @@ impl SamplingConfig {
                 top_k: 20,
                 top_p: 0.95,
                 presence_penalty: 0.0,
+                abort_on_loop: true,
                 seed: None,
                 compute_logprobs: false,
             },
@@ -72,7 +77,49 @@ pub struct GenerateStats {
     pub decode_ms: f64,
     pub generated_ids: Vec<u32>,
     pub generated_logprobs: Vec<f32>,
+    pub aborted_loop: bool,
     pub text: String,
+}
+
+/// Detect degenerate autoregressive repetition matching virvel's `qwen4_cached_gen.py`.
+pub fn should_abort_loop(gen_ids: &[u32]) -> bool {
+    if gen_ids.len() < 128 {
+        return false;
+    }
+    let win = &gen_ids[gen_ids.len().saturating_sub(192)..];
+    let n = win.len();
+    let total_ngrams = n - 7;
+    let unique = (0..total_ngrams)
+        .map(|i| &win[i..i + 8])
+        .collect::<HashSet<_>>()
+        .len();
+    let ratio = 1.0 - (unique as f64) / (total_ngrams as f64);
+    if ratio > 0.65 {
+        return true;
+    }
+    for p in 1..=24 {
+        if n < 2 * p {
+            continue;
+        }
+        let mut i = 0usize;
+        while i + 2 * p <= n {
+            if win[i..i + p] == win[i + p..i + 2 * p] {
+                let mut reps = 2usize;
+                while i + (reps + 1) * p <= n
+                    && win[i..i + p] == win[i + reps * p..i + (reps + 1) * p]
+                {
+                    reps += 1;
+                }
+                if (p == 1 && reps >= 24) || (p > 1 && reps >= 6) {
+                    return true;
+                }
+                i += reps * p;
+            } else {
+                i += 1;
+            }
+        }
+    }
+    false
 }
 
 fn next_u64(state: &mut u64) -> u64 {
@@ -335,6 +382,7 @@ pub struct TurnOutput {
     pub generated_ids: Vec<u32>,
     pub generated_logprobs: Vec<f32>,
     pub stop_token: Option<u32>,
+    pub aborted_loop: bool,
     pub text: String,
     pub decode_ms: f64,
 }
@@ -479,6 +527,7 @@ impl<'a> ChatSession<'a> {
                 generated_ids: Vec::new(),
                 generated_logprobs: Vec::new(),
                 stop_token: None,
+                aborted_loop: false,
                 text: String::new(),
                 decode_ms: 0.0,
             });
@@ -503,6 +552,7 @@ impl<'a> ChatSession<'a> {
         let mut pending_bytes = Vec::new();
         let mut full_text = String::new();
         let mut stop_token = None;
+        let mut aborted_loop = false;
 
         let decode_start = Instant::now();
         let mut scratch_hidden = vec![0.0_f32; self.model.config.hidden_size];
@@ -549,6 +599,38 @@ impl<'a> ChatSession<'a> {
             )?;
 
             self.total_tokens += 1;
+            if sampling.abort_on_loop
+                && generated_ids.len() >= 128
+                && generated_ids.len().is_multiple_of(64)
+                && should_abort_loop(&generated_ids)
+            {
+                let im_end = self.model.gen_config.eos_token_ids[0];
+                match hebbian.as_deref_mut() {
+                    Some(h) => {
+                        self.model.forward_hidden_with_hebbian_into(
+                            &mut self.cache,
+                            next_id,
+                            h,
+                            &mut scratch_hidden,
+                        );
+                        self.model.forward_hidden_with_hebbian_into(
+                            &mut self.cache,
+                            im_end,
+                            h,
+                            &mut scratch_hidden,
+                        );
+                    }
+                    None => {
+                        self.model
+                            .forward_hidden_into(&mut self.cache, next_id, &mut scratch_hidden);
+                        self.model
+                            .forward_hidden_into(&mut self.cache, im_end, &mut scratch_hidden);
+                    }
+                }
+                self.total_tokens += 1;
+                aborted_loop = true;
+                break;
+            }
             if step + 1 < max_new_tokens {
                 match hebbian.as_deref_mut() {
                     Some(h) => self.model.forward_logits_with_hebbian_into(
@@ -584,6 +666,7 @@ impl<'a> ChatSession<'a> {
             generated_ids,
             generated_logprobs,
             stop_token,
+            aborted_loop,
             text: full_text,
             decode_ms,
         })
@@ -654,6 +737,7 @@ pub fn generate(
     let mut cands = Vec::new();
     let mut pending_bytes = Vec::new();
     let mut full_text = String::new();
+    let mut aborted_loop = false;
 
     let decode_start = Instant::now();
     for step in 0..max_new_tokens {
@@ -677,6 +761,14 @@ pub fn generate(
             &mut full_text,
             &mut on_chunk,
         )?;
+        if sampling.abort_on_loop
+            && generated_ids.len() >= 128
+            && generated_ids.len().is_multiple_of(64)
+            && should_abort_loop(&generated_ids)
+        {
+            aborted_loop = true;
+            break;
+        }
 
         if step + 1 < max_new_tokens {
             model.forward_logits_into(cache, next_id, &mut logits);
@@ -692,6 +784,7 @@ pub fn generate(
         decode_ms,
         generated_ids,
         generated_logprobs,
+        aborted_loop,
         text: full_text,
     })
 }
@@ -759,6 +852,7 @@ mod tests {
             top_k: 2,
             top_p: 1.0,
             presence_penalty: 0.0,
+            abort_on_loop: false,
             seed: Some(7),
             compute_logprobs: false,
         };
@@ -773,6 +867,7 @@ mod tests {
             top_k: 1,
             top_p: 1.0,
             presence_penalty: 0.0,
+            abort_on_loop: false,
             seed: Some(7),
             compute_logprobs: false,
         };
@@ -792,30 +887,35 @@ mod tests {
             assert_eq!(cfg.top_k, 20);
             assert_eq!(cfg.top_p, 0.95);
             assert_eq!(cfg.presence_penalty, 0.0);
+            assert!(cfg.abort_on_loop);
         }
         let off = SamplingConfig::qwen4_recommended(ReasoningEffort::Off);
         assert_eq!(off.temperature, 0.7);
         assert_eq!(off.top_k, 20);
         assert_eq!(off.top_p, 0.80);
         assert_eq!(off.presence_penalty, 1.5);
+        assert!(off.abort_on_loop);
 
         let def_high = SamplingConfig::qwen4_with_temperature(ReasoningEffort::High, None);
         assert_eq!(def_high.temperature, 1.0);
         assert_eq!(def_high.top_p, 0.95);
         assert_eq!(def_high.top_k, 20);
         assert_eq!(def_high.presence_penalty, 0.0);
+        assert!(def_high.abort_on_loop);
 
         let greedy = SamplingConfig::qwen4_with_temperature(ReasoningEffort::High, Some(0.0));
         assert_eq!(greedy.temperature, 0.0);
         assert_eq!(greedy.top_k, 0);
         assert_eq!(greedy.top_p, 1.0);
         assert_eq!(greedy.presence_penalty, 0.0);
+        assert!(!greedy.abort_on_loop);
 
         let custom = SamplingConfig::qwen4_with_temperature(ReasoningEffort::Off, Some(0.5));
         assert_eq!(custom.temperature, 0.5);
         assert_eq!(custom.top_k, 20);
         assert_eq!(custom.top_p, 0.80);
         assert_eq!(custom.presence_penalty, 1.5);
+        assert!(custom.abort_on_loop);
     }
 
     #[test]
@@ -829,6 +929,7 @@ mod tests {
             top_k: 1,
             top_p: 1.0,
             presence_penalty: 0.0,
+            abort_on_loop: false,
             seed: Some(1),
             compute_logprobs: false,
         };
@@ -847,5 +948,26 @@ mod tests {
             sample_next_token_inner(&logits, &with_pen, &seen, &mut rng2, &mut cands),
             1
         );
+    }
+
+    #[test]
+    fn should_abort_loop_detects_single_multi_and_long_ngram_cycles() {
+        assert!(!should_abort_loop(&vec![7u32; 127]));
+        let unique: Vec<u32> = (0..200).collect();
+        assert!(!should_abort_loop(&unique));
+
+        let mut single_rep: Vec<u32> = (0..120).collect();
+        single_rep.extend(std::iter::repeat_n(999, 24));
+        assert!(should_abort_loop(&single_rep));
+
+        let mut period10: Vec<u32> = (0..100).collect();
+        for _ in 0..6 {
+            period10.extend(1000..1010);
+        }
+        assert!(should_abort_loop(&period10));
+
+        let phrase: Vec<u32> = (2000..2035).collect();
+        let long_ngram: Vec<u32> = phrase.iter().copied().cycle().take(192).collect();
+        assert!(should_abort_loop(&long_ngram));
     }
 }

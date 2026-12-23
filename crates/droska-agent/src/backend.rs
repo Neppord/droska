@@ -64,6 +64,27 @@ where
 {
     for attempt in 0..=MAX_PARSE_RETRIES {
         let turn = generate(state)?;
+        if turn.aborted_loop {
+            if attempt < MAX_PARSE_RETRIES {
+                eprintln!(
+                    "\n[qwen4] aborted repetition loop after {} tokens; requesting retry {}/{MAX_PARSE_RETRIES}",
+                    turn.generated_ids.len(),
+                    attempt + 1
+                );
+                let mut msg = "Your previous response entered a repetition loop and was aborted. \
+                    Stop repeating and emit a single concise, valid response or tool call using:\n\
+                    <tool_call>\n<function=TOOL_NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n</function>\n</tool_call>"
+                    .to_owned();
+                if !allowed_tools.is_empty() {
+                    msg.push_str(&format!("\nAllowed tools: {}", allowed_tools.join(", ")));
+                }
+                append_correction(state, &msg)?;
+                continue;
+            }
+            return Err(AgentError::ContractViolation(
+                "local Qwen4 entered a repetition loop".to_owned(),
+            ));
+        }
         if turn.stop_token.is_none() {
             return Err(AgentError::ContractViolation(
                 "local Qwen4 response hit max_tokens before stop token".to_owned(),
@@ -612,6 +633,7 @@ mod tests {
             generated_ids: ids,
             generated_logprobs: Vec::new(),
             stop_token: Some(248046),
+            aborted_loop: false,
             text: String::new(),
             decode_ms: 0.0,
         }
@@ -694,6 +716,7 @@ mod tests {
                     generated_ids: vec![1],
                     generated_logprobs: Vec::new(),
                     stop_token: None,
+                    aborted_loop: false,
                     text: String::new(),
                     decode_ms: 0.0,
                 })
@@ -708,5 +731,51 @@ mod tests {
         assert_eq!(calls, 1);
         assert_eq!(corrections, 0);
         assert!(matches!(err, AgentError::ContractViolation(_)));
+    }
+
+    #[test]
+    fn finish_turn_retries_aborted_repetition_loop_and_succeeds() {
+        let mut calls = 0usize;
+        let mut corrections = Vec::new();
+        let mut state = 0usize;
+        let allowed = vec!["open_sim_ticket".to_owned()];
+        let resp = finish_turn_with_retry(
+            &mut state,
+            &allowed,
+            |s| {
+                let idx = *s;
+                *s += 1;
+                calls += 1;
+                if idx == 0 {
+                    Ok(TurnOutput {
+                        generated_ids: vec![42; 128],
+                        generated_logprobs: Vec::new(),
+                        stop_token: None,
+                        aborted_loop: true,
+                        text: String::new(),
+                        decode_ms: 0.0,
+                    })
+                } else {
+                    Ok(ok_turn(vec![1]))
+                }
+            },
+            |_, msg| {
+                corrections.push(msg.to_owned());
+                Ok(())
+            },
+            |_| {
+                Ok(ParsedAssistantResponse {
+                    reasoning_content: None,
+                    content: Some("recovered".to_owned()),
+                    tool_calls: Vec::new(),
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(corrections.len(), 1);
+        assert!(corrections[0].contains("repetition loop"));
+        assert!(corrections[0].contains("open_sim_ticket"));
+        assert_eq!(resp.content.as_deref(), Some("recovered"));
     }
 }

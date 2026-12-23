@@ -391,6 +391,7 @@ fn synthetic_qwen4_generate_and_utf8_streaming() {
         top_k: 8,
         top_p: 0.9,
         presence_penalty: 0.0,
+        abort_on_loop: false,
         seed: Some(12345),
         compute_logprobs: false,
     };
