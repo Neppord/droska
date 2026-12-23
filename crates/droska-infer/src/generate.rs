@@ -333,7 +333,7 @@ impl<'a> ChatSession<'a> {
         let mut logits = self
             .last_logits
             .take()
-            .unwrap_or_else(|| vec![0.0_f32; self.model.config.vocab_size]);
+            .unwrap_or_else(|| vec![0.0_f32; self.model.config.lm_head_vocab_size]);
         let last_tok = token_ids[token_ids.len() - 1];
         match hebbian {
             Some(h) => {
@@ -404,8 +404,9 @@ impl<'a> ChatSession<'a> {
         let decode_start = Instant::now();
         let mut scratch_hidden = vec![0.0_f32; self.model.config.hidden_size];
         for step in 0..max_new_tokens {
-            let next_id =
+            let local_id =
                 sample_next_token_with_buf(&logits, sampling, &mut self.rng_state, &mut cands);
+            let next_id = self.model.map_local_to_global(local_id);
             if self.model.gen_config.eos_token_ids.contains(&next_id) {
                 match hebbian.as_deref_mut() {
                     Some(h) => self.model.forward_hidden_with_hebbian_into(
@@ -425,7 +426,7 @@ impl<'a> ChatSession<'a> {
                 break;
             }
             if sampling.compute_logprobs {
-                generated_logprobs.push(crate::train::log_softmax_at(&logits, next_id as usize));
+                generated_logprobs.push(crate::train::log_softmax_at(&logits, local_id as usize));
             }
             generated_ids.push(next_id);
             emit_token_utf8(
@@ -521,7 +522,7 @@ pub fn generate(
     for &tok in &prompt_tokens[..prompt_tokens.len() - 1] {
         model.forward_hidden_into(cache, tok, &mut scratch_hidden);
     }
-    let mut logits = vec![0.0_f32; model.config.vocab_size];
+    let mut logits = vec![0.0_f32; model.config.lm_head_vocab_size];
     model.forward_logits_into(cache, prompt_tokens[prompt_tokens.len() - 1], &mut logits);
     let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
 
@@ -537,12 +538,13 @@ pub fn generate(
 
     let decode_start = Instant::now();
     for step in 0..max_new_tokens {
-        let next_id = sample_next_token_with_buf(&logits, sampling, &mut rng_state, &mut cands);
+        let local_id = sample_next_token_with_buf(&logits, sampling, &mut rng_state, &mut cands);
+        let next_id = model.map_local_to_global(local_id);
         if model.gen_config.eos_token_ids.contains(&next_id) {
             break;
         }
         if sampling.compute_logprobs {
-            generated_logprobs.push(crate::train::log_softmax_at(&logits, next_id as usize));
+            generated_logprobs.push(crate::train::log_softmax_at(&logits, local_id as usize));
         }
         generated_ids.push(next_id);
         emit_token_utf8(

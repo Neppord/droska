@@ -12,6 +12,15 @@ pub enum LayerType {
     LinearAttention,
     #[serde(rename = "full_attention", alias = "indexed_attention")]
     FullAttention,
+    #[serde(rename = "mlp_only")]
+    MlpOnly,
+}
+
+/// Optional FWHT quantization metadata embedded in `config.json`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct QuantizationConfig {
+    #[serde(default)]
+    pub codebook_scale: Option<f32>,
 }
 
 /// Gate activation supported by Qwen4 gated RMSNorm.
@@ -26,13 +35,16 @@ pub enum GateActivation {
 #[derive(Debug, Clone)]
 pub struct Qwen4Config {
     pub vocab_size: usize,
+    pub lm_head_vocab_size: usize,
     pub hidden_size: usize,
     pub num_hidden_layers: usize,
     pub layer_types: Vec<LayerType>,
+    pub dropped_attn_layers: Vec<usize>,
     pub rms_norm_eps: f32,
     pub hc_count: usize,
     pub hc_lowrank: usize,
     pub ple_layer_ids: Vec<usize>,
+    pub ple_base_snapshot: Option<String>,
     pub ple_embed_dim: usize,
     pub ple_conv_kernel_size: usize,
     pub ngram_size: usize,
@@ -56,10 +68,12 @@ pub struct Qwen4Config {
     pub indexer_budget: usize,
     pub indexer_compress_ratio: usize,
     pub num_experts: usize,
+    pub layer_num_experts: Vec<usize>,
     pub num_experts_per_tok: usize,
     pub moe_intermediate_size: usize,
     pub shared_expert_intermediate_size: usize,
     pub norm_topk_prob: bool,
+    pub codebook_scale: Option<f32>,
 }
 
 /// Sampling/stopping metadata loaded from `generation_config.json`.
@@ -94,10 +108,14 @@ struct RawRopeParameters {
 #[derive(Deserialize)]
 struct RawTextConfig {
     vocab_size: usize,
+    #[serde(default)]
+    lm_head_vocab_size: Option<usize>,
     hidden_size: usize,
     num_hidden_layers: usize,
     #[serde(default)]
     layer_types: Option<Vec<LayerType>>,
+    #[serde(default)]
+    dropped_attn_layers: Vec<usize>,
     #[serde(default = "default_full_attention_interval")]
     full_attention_interval: usize,
     #[serde(default = "default_rms_norm_eps")]
@@ -106,6 +124,8 @@ struct RawTextConfig {
     hc_lowrank: usize,
     #[serde(default)]
     ple_layer_ids: Vec<usize>,
+    #[serde(default)]
+    ple_base_snapshot: Option<String>,
     #[serde(default)]
     ple_embed_dim: Option<usize>,
     #[serde(default = "default_ple_conv_kernel_size")]
@@ -138,11 +158,15 @@ struct RawTextConfig {
     indexer_budget: usize,
     indexer_compress_ratio: usize,
     num_experts: usize,
+    #[serde(default)]
+    layer_num_experts: Option<Vec<usize>>,
     num_experts_per_tok: usize,
     moe_intermediate_size: usize,
     shared_expert_intermediate_size: usize,
     #[serde(default = "default_norm_topk_prob")]
     norm_topk_prob: bool,
+    #[serde(default)]
+    quantization: Option<QuantizationConfig>,
 }
 
 #[derive(Deserialize)]
@@ -202,7 +226,7 @@ impl Qwen4Config {
     }
 
     fn from_raw(raw: RawTextConfig) -> Result<Self, InferError> {
-        let layer_types = match raw.layer_types {
+        let mut layer_types = match raw.layer_types {
             Some(types) => types,
             None => (0..raw.num_hidden_layers)
                 .map(|idx| {
@@ -220,6 +244,19 @@ impl Qwen4Config {
                 layer_types.len(),
                 raw.num_hidden_layers
             )));
+        }
+
+        let mut dropped_attn_layers = raw.dropped_attn_layers;
+        dropped_attn_layers.sort_unstable();
+        dropped_attn_layers.dedup();
+        for &layer_idx in &dropped_attn_layers {
+            if layer_idx >= raw.num_hidden_layers {
+                return Err(InferError::InvalidConfig(format!(
+                    "dropped_attn_layers index {layer_idx} out of range for num_hidden_layers {}",
+                    raw.num_hidden_layers
+                )));
+            }
+            layer_types[layer_idx] = LayerType::MlpOnly;
         }
 
         let mut ple_layer_ids = raw.ple_layer_ids;
@@ -380,24 +417,53 @@ impl Qwen4Config {
                 raw.head_dim, raw.indexer_head_dim
             )));
         }
-        if raw.num_experts == 0
-            || raw.num_experts_per_tok == 0
-            || raw.num_experts_per_tok > raw.num_experts
-        {
+        let lm_head_vocab_size = raw.lm_head_vocab_size.unwrap_or(raw.vocab_size);
+        if lm_head_vocab_size == 0 || lm_head_vocab_size > raw.vocab_size {
+            return Err(InferError::InvalidConfig(format!(
+                "lm_head_vocab_size {lm_head_vocab_size} must be in 1..=vocab_size ({})",
+                raw.vocab_size
+            )));
+        }
+
+        let layer_num_experts = match raw.layer_num_experts {
+            Some(counts) => {
+                if counts.len() != raw.num_hidden_layers {
+                    return Err(InferError::InvalidConfig(format!(
+                        "layer_num_experts length {} does not match num_hidden_layers {}",
+                        counts.len(),
+                        raw.num_hidden_layers
+                    )));
+                }
+                counts
+            }
+            None => vec![raw.num_experts; raw.num_hidden_layers],
+        };
+        if raw.num_experts == 0 || raw.num_experts_per_tok == 0 {
             return Err(InferError::InvalidConfig(
-                "num_experts_per_tok must be in 1..=num_experts".into(),
+                "num_experts and num_experts_per_tok must be > 0".into(),
             ));
+        }
+        for (l_idx, &cnt) in layer_num_experts.iter().enumerate() {
+            if raw.num_experts_per_tok > cnt {
+                return Err(InferError::InvalidConfig(format!(
+                    "num_experts_per_tok {} exceeds layer {l_idx} expert count {cnt}",
+                    raw.num_experts_per_tok
+                )));
+            }
         }
 
         Ok(Self {
             vocab_size: raw.vocab_size,
+            lm_head_vocab_size,
             hidden_size: raw.hidden_size,
             num_hidden_layers: raw.num_hidden_layers,
             layer_types,
+            dropped_attn_layers,
             rms_norm_eps: raw.rms_norm_eps,
             hc_count: raw.hc_count,
             hc_lowrank: raw.hc_lowrank,
             ple_layer_ids,
+            ple_base_snapshot: raw.ple_base_snapshot,
             ple_embed_dim,
             ple_conv_kernel_size: raw.ple_conv_kernel_size,
             ngram_size: raw.ngram_size,
@@ -421,10 +487,12 @@ impl Qwen4Config {
             indexer_budget: raw.indexer_budget,
             indexer_compress_ratio: raw.indexer_compress_ratio,
             num_experts: raw.num_experts,
+            layer_num_experts,
             num_experts_per_tok: raw.num_experts_per_tok,
             moe_intermediate_size: raw.moe_intermediate_size,
             shared_expert_intermediate_size: raw.shared_expert_intermediate_size,
             norm_topk_prob: raw.norm_topk_prob,
+            codebook_scale: raw.quantization.and_then(|q| q.codebook_scale),
         })
     }
 
@@ -434,6 +502,14 @@ impl Qwen4Config {
 
     pub fn has_ple(&self, layer_idx: usize) -> bool {
         self.ple_layer_ids.contains(&(layer_idx + 1))
+    }
+
+    pub fn max_experts(&self) -> usize {
+        self.layer_num_experts
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(self.num_experts)
     }
 }
 

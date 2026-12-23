@@ -364,9 +364,9 @@ impl HebbianDownAdapter {
         );
         let vocab = logits.len();
         assert_eq!(
-            vocab, model.config.vocab_size,
-            "logits len {vocab} does not match model vocab_size {}",
-            model.config.vocab_size
+            vocab, model.config.lm_head_vocab_size,
+            "logits len {vocab} does not match model lm_head_vocab_size {}",
+            model.config.lm_head_vocab_size
         );
         let target = target_token as usize;
         assert!(

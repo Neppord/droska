@@ -1,6 +1,7 @@
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
+use std::sync::Arc;
 
 use rayon::prelude::*;
 
@@ -10,15 +11,19 @@ use crate::hebbian::HebbianDownAdapter;
 use crate::ops::{
     apply_partial_rope_in_place, axpy_bf16_f32, axpy_f16_f32, compute_rope_cos_sin,
     compute_rope_inv_freq, decode_bf16_slice, dot_bf16_f32, dot_f16_f32, f32_to_f16,
-    l2norm_in_place, matvec_bf16, matvec_bf16_bytes_seq, rmsnorm_gated_in_place,
-    rmsnorm_one_centered, sigmoid, silu, softmax_in_place, softplus,
+    l2norm_in_place, matvec_bf16, rmsnorm_gated_in_place, rmsnorm_one_centered, sigmoid, silu,
+    softmax_in_place, softplus,
+};
+use crate::quant::{
+    ExpertWeight, FWHT_REG_D4_SUPER_BLOCK, FWHT_W4_GROUP, FwhtRegD4Codebook, LinearWeight,
+    fwht_f32, fwht_f32_in_place, fwht_reg_d4_row_bytes, fwht_w4_row_bytes,
 };
 use crate::safetensors::{Bf16Tensor, SafetensorsStore};
 
 struct HyperConnectionWeights {
     hc_norm: Vec<f32>,
-    down: Bf16Tensor,
-    up: Bf16Tensor,
+    down: LinearWeight,
+    up: LinearWeight,
     inject: Option<Bf16Tensor>,
 }
 
@@ -38,22 +43,22 @@ struct PleWeights {
 }
 
 struct GatedDeltaNetWeights {
-    in_proj_qkv: Bf16Tensor,
-    in_proj_z: Bf16Tensor,
+    in_proj_qkv: LinearWeight,
+    in_proj_z: LinearWeight,
     in_proj_b: Bf16Tensor,
     in_proj_a: Bf16Tensor,
     conv1d: Vec<f32>,
     a_log: Vec<f32>,
     dt_bias: Vec<f32>,
     norm: Vec<f32>,
-    out_proj: Bf16Tensor,
+    out_proj: LinearWeight,
 }
 
 struct QsaWeights {
-    q_proj: Bf16Tensor,
-    k_proj: Bf16Tensor,
-    v_proj: Bf16Tensor,
-    o_proj: Bf16Tensor,
+    q_proj: LinearWeight,
+    k_proj: LinearWeight,
+    v_proj: LinearWeight,
+    o_proj: LinearWeight,
     q_norm: Vec<f32>,
     k_norm: Vec<f32>,
     index_qk_proj: Bf16Tensor,
@@ -62,23 +67,25 @@ struct QsaWeights {
 }
 
 struct MoeWeights {
+    num_experts: usize,
     gate: Bf16Tensor,
-    experts_gate_up: Bf16Tensor,
-    experts_down: Bf16Tensor,
-    shared_gate: Bf16Tensor,
-    shared_up: Bf16Tensor,
-    shared_down: Bf16Tensor,
+    experts_gate_up: ExpertWeight,
+    experts_down: ExpertWeight,
+    shared_gate: LinearWeight,
+    shared_up: LinearWeight,
+    shared_down: LinearWeight,
     shared_expert_gate: Bf16Tensor,
 }
 
 enum LayerAttn {
     Linear(GatedDeltaNetWeights),
     Full(QsaWeights),
+    None,
 }
 
 struct DecoderLayerWeights {
     ple: Option<PleWeights>,
-    attn_hc: HyperConnectionWeights,
+    attn_hc: Option<HyperConnectionWeights>,
     attn: LayerAttn,
     mlp_hc: HyperConnectionWeights,
     mlp: MoeWeights,
@@ -92,6 +99,7 @@ pub struct Qwen4Model {
     layers: Vec<DecoderLayerWeights>,
     final_hc: HyperConnectionWeights,
     lm_head: Bf16Tensor,
+    kept_ids: Option<Vec<u32>>,
     rope_inv_freq: Vec<f32>,
 }
 
@@ -150,16 +158,20 @@ enum AttnState {
         tail_len: usize,
         tail_start_pos: usize,
     },
+    None,
 }
 
 struct Scratch {
     h_buf: Vec<f32>,
     h_next_buf: Vec<f32>,
     hc_norm_buf: Vec<f32>,
+    hc_norm_rot_buf: Vec<f32>,
     hc_down_buf: Vec<f32>,
+    hc_down_rot_buf: Vec<f32>,
     hc_up_buf: Vec<f32>,
     hc_inject_buf: Vec<f32>,
     mixed_buf: Vec<f32>,
+    mixed_rot_buf: Vec<f32>,
     sub_out_buf: Vec<f32>,
     cos_buf: Vec<f32>,
     sin_buf: Vec<f32>,
@@ -178,6 +190,7 @@ struct Scratch {
     gdn_b_buf: Vec<f32>,
     gdn_a_buf: Vec<f32>,
     gdn_heads_out_buf: Vec<f32>,
+    gdn_out_rot_buf: Vec<f32>,
     qsa_qg_buf: Vec<f32>,
     qsa_q_buf: Vec<f32>,
     qsa_gate_buf: Vec<f32>,
@@ -191,9 +204,11 @@ struct Scratch {
     qsa_sel_pos_buf: Vec<usize>,
     qsa_attn_scores_buf: Vec<f32>,
     qsa_attn_out_buf: Vec<f32>,
+    qsa_out_rot_buf: Vec<f32>,
     moe_router_buf: Vec<f32>,
     moe_topk_buf: Vec<(usize, f32)>,
     moe_sh_gate_buf: Vec<f32>,
+    moe_sh_gate_rot_buf: Vec<f32>,
     moe_sh_up_buf: Vec<f32>,
     moe_sh_out_buf: Vec<f32>,
     moe_exp_gu_buf: Vec<f32>,
@@ -409,6 +424,9 @@ impl DecodeCache {
                     write_u64(&mut w, *tail_len as u64)?;
                     write_u64(&mut w, *tail_start_pos as u64)?;
                 }
+                AttnState::None => {
+                    w.write_all(&[2u8])?;
+                }
             }
         }
         w.flush()?;
@@ -449,9 +467,100 @@ impl DecodeCache {
                     *tail_len = 0;
                     *tail_start_pos = 0;
                 }
+                AttnState::None => {}
             }
         }
     }
+}
+
+fn load_linear_weight(
+    store: &SafetensorsStore,
+    name: &str,
+    rows: usize,
+    cols: usize,
+    reg_cb: Option<&Arc<FwhtRegD4Codebook>>,
+) -> Result<LinearWeight, InferError> {
+    let reg_name = format!("{name}.fwht_reg_d4_g32");
+    if store.contains(&reg_name) {
+        if !cols.is_power_of_two() || !cols.is_multiple_of(FWHT_REG_D4_SUPER_BLOCK) {
+            return Err(InferError::ShapeMismatch(format!(
+                "tensor {reg_name}: cols={cols} must be power of 2 and multiple of {FWHT_REG_D4_SUPER_BLOCK}"
+            )));
+        }
+        let codebook = reg_cb.cloned().ok_or_else(|| {
+            InferError::InvalidWeights(format!(
+                "tensor {reg_name} requires quant.fwht_reg_d4_k256.c_i8 codebook"
+            ))
+        })?;
+        let data = store.u8_tensor(&reg_name, &[rows, fwht_reg_d4_row_bytes(cols)])?;
+        return Ok(LinearWeight::FwhtRegD4G32 {
+            data,
+            rows,
+            cols,
+            codebook,
+        });
+    }
+    let w4_name = format!("{name}.fwht_w4_g64");
+    if store.contains(&w4_name) {
+        if !cols.is_power_of_two() || !cols.is_multiple_of(FWHT_W4_GROUP) {
+            return Err(InferError::ShapeMismatch(format!(
+                "tensor {w4_name}: cols={cols} must be power of 2 and multiple of {FWHT_W4_GROUP}"
+            )));
+        }
+        let data = store.u8_tensor(&w4_name, &[rows, fwht_w4_row_bytes(cols)])?;
+        return Ok(LinearWeight::FwhtW4G64 { data, rows, cols });
+    }
+    Ok(LinearWeight::Bf16(store.bf16_tensor(name, &[rows, cols])?))
+}
+
+fn load_expert_weight(
+    store: &SafetensorsStore,
+    name: &str,
+    num_experts: usize,
+    rows: usize,
+    cols: usize,
+    reg_cb: Option<&Arc<FwhtRegD4Codebook>>,
+) -> Result<ExpertWeight, InferError> {
+    let reg_name = format!("{name}.fwht_reg_d4_g32");
+    if store.contains(&reg_name) {
+        if !cols.is_power_of_two() || !cols.is_multiple_of(FWHT_REG_D4_SUPER_BLOCK) {
+            return Err(InferError::ShapeMismatch(format!(
+                "tensor {reg_name}: cols={cols} must be power of 2 and multiple of {FWHT_REG_D4_SUPER_BLOCK}"
+            )));
+        }
+        let codebook = reg_cb.cloned().ok_or_else(|| {
+            InferError::InvalidWeights(format!(
+                "tensor {reg_name} requires quant.fwht_reg_d4_k256.c_i8 codebook"
+            ))
+        })?;
+        let data =
+            store.u8_tensor(&reg_name, &[num_experts, rows, fwht_reg_d4_row_bytes(cols)])?;
+        return Ok(ExpertWeight::FwhtRegD4G32 {
+            data,
+            num_experts,
+            rows,
+            cols,
+            codebook,
+        });
+    }
+    let w4_name = format!("{name}.fwht_w4_g64");
+    if store.contains(&w4_name) {
+        if !cols.is_power_of_two() || !cols.is_multiple_of(FWHT_W4_GROUP) {
+            return Err(InferError::ShapeMismatch(format!(
+                "tensor {w4_name}: cols={cols} must be power of 2 and multiple of {FWHT_W4_GROUP}"
+            )));
+        }
+        let data = store.u8_tensor(&w4_name, &[num_experts, rows, fwht_w4_row_bytes(cols)])?;
+        return Ok(ExpertWeight::FwhtW4G64 {
+            data,
+            num_experts,
+            rows,
+            cols,
+        });
+    }
+    Ok(ExpertWeight::Bf16(
+        store.bf16_tensor(name, &[num_experts, rows, cols])?,
+    ))
 }
 
 fn load_hc_weights(
@@ -459,18 +568,25 @@ fn load_hc_weights(
     prefix: &str,
     cfg: &Qwen4Config,
     use_combine: bool,
+    reg_cb: Option<&Arc<FwhtRegD4Codebook>>,
 ) -> Result<HyperConnectionWeights, InferError> {
     let hc_hidden = cfg.hc_count * cfg.hidden_size;
     let hc_norm = store
         .bf16_tensor(&format!("{prefix}.hc_norm.weight"), &[hc_hidden])?
         .to_f32_vec();
-    let down = store.bf16_tensor(
+    let down = load_linear_weight(
+        store,
         &format!("{prefix}.input_mix_weight_down.weight"),
-        &[cfg.hc_lowrank, hc_hidden],
+        cfg.hc_lowrank,
+        hc_hidden,
+        reg_cb,
     )?;
-    let up = store.bf16_tensor(
+    let up = load_linear_weight(
+        store,
         &format!("{prefix}.input_mix_weight_up.weight"),
-        &[hc_hidden, cfg.hc_lowrank],
+        hc_hidden,
+        cfg.hc_lowrank,
+        reg_cb,
     )?;
     let inject = if use_combine {
         Some(store.bf16_tensor(
@@ -490,6 +606,7 @@ fn load_hc_weights(
 
 fn load_ple_weights(
     store: &SafetensorsStore,
+    shard_store: &SafetensorsStore,
     layer_prefix: &str,
     cfg: &Qwen4Config,
 ) -> Result<PleWeights, InferError> {
@@ -521,7 +638,7 @@ fn load_ple_weights(
     let mut rows_per_shard = 0usize;
     for s_idx in 0..cfg.split_ngram_parts {
         let name = format!("{ep}.ngram_embedding.shard_{s_idx}.weight");
-        let (shard, rows) = store.bf16_matrix_cols(&name, head_dim)?;
+        let (shard, rows) = shard_store.bf16_matrix_cols(&name, head_dim)?;
         if s_idx == 0 {
             rows_per_shard = rows;
         } else if rows != rows_per_shard {
@@ -566,6 +683,7 @@ fn load_gdn_weights(
     store: &SafetensorsStore,
     layer_prefix: &str,
     cfg: &Qwen4Config,
+    reg_cb: Option<&Arc<FwhtRegD4Codebook>>,
 ) -> Result<GatedDeltaNetWeights, InferError> {
     let key_dim = cfg.linear_num_key_heads * cfg.linear_key_head_dim;
     let val_dim = cfg.linear_num_value_heads * cfg.linear_value_head_dim;
@@ -573,8 +691,20 @@ fn load_gdn_weights(
     let p = format!("{layer_prefix}.linear_attn");
 
     Ok(GatedDeltaNetWeights {
-        in_proj_qkv: store.bf16_tensor(&format!("{p}.in_proj_qkv.weight"), &[conv_dim, cfg.hidden_size])?,
-        in_proj_z: store.bf16_tensor(&format!("{p}.in_proj_z.weight"), &[val_dim, cfg.hidden_size])?,
+        in_proj_qkv: load_linear_weight(
+            store,
+            &format!("{p}.in_proj_qkv.weight"),
+            conv_dim,
+            cfg.hidden_size,
+            reg_cb,
+        )?,
+        in_proj_z: load_linear_weight(
+            store,
+            &format!("{p}.in_proj_z.weight"),
+            val_dim,
+            cfg.hidden_size,
+            reg_cb,
+        )?,
         in_proj_b: store.bf16_tensor(&format!("{p}.in_proj_b.weight"), &[cfg.linear_num_value_heads, cfg.hidden_size])?,
         in_proj_a: store.bf16_tensor(&format!("{p}.in_proj_a.weight"), &[cfg.linear_num_value_heads, cfg.hidden_size])?,
         conv1d: store
@@ -583,7 +713,13 @@ fn load_gdn_weights(
         a_log: store.bf16_tensor(&format!("{p}.A_log"), &[cfg.linear_num_value_heads])?.to_f32_vec(),
         dt_bias: store.bf16_tensor(&format!("{p}.dt_bias"), &[cfg.linear_num_value_heads])?.to_f32_vec(),
         norm: store.bf16_tensor(&format!("{p}.norm.weight"), &[cfg.linear_value_head_dim])?.to_f32_vec(),
-        out_proj: store.bf16_tensor(&format!("{p}.out_proj.weight"), &[cfg.hidden_size, val_dim])?,
+        out_proj: load_linear_weight(
+            store,
+            &format!("{p}.out_proj.weight"),
+            cfg.hidden_size,
+            val_dim,
+            reg_cb,
+        )?,
     })
 }
 
@@ -591,6 +727,7 @@ fn load_qsa_weights(
     store: &SafetensorsStore,
     layer_prefix: &str,
     cfg: &Qwen4Config,
+    reg_cb: Option<&Arc<FwhtRegD4Codebook>>,
 ) -> Result<QsaWeights, InferError> {
     let p = format!("{layer_prefix}.self_attn");
     let q_out = cfg.num_attention_heads * cfg.head_dim * 2;
@@ -599,10 +736,10 @@ fn load_qsa_weights(
     let i_qk_out = (cfg.indexer_n_heads + cfg.indexer_kv_heads) * cfg.indexer_head_dim;
 
     Ok(QsaWeights {
-        q_proj: store.bf16_tensor(&format!("{p}.q_proj.weight"), &[q_out, cfg.hidden_size])?,
-        k_proj: store.bf16_tensor(&format!("{p}.k_proj.weight"), &[kv_out, cfg.hidden_size])?,
-        v_proj: store.bf16_tensor(&format!("{p}.v_proj.weight"), &[kv_out, cfg.hidden_size])?,
-        o_proj: store.bf16_tensor(&format!("{p}.o_proj.weight"), &[cfg.hidden_size, o_in])?,
+        q_proj: load_linear_weight(store, &format!("{p}.q_proj.weight"), q_out, cfg.hidden_size, reg_cb)?,
+        k_proj: load_linear_weight(store, &format!("{p}.k_proj.weight"), kv_out, cfg.hidden_size, reg_cb)?,
+        v_proj: load_linear_weight(store, &format!("{p}.v_proj.weight"), kv_out, cfg.hidden_size, reg_cb)?,
+        o_proj: load_linear_weight(store, &format!("{p}.o_proj.weight"), cfg.hidden_size, o_in, reg_cb)?,
         q_norm: store.bf16_tensor(&format!("{p}.q_norm.weight"), &[cfg.head_dim])?.to_f32_vec(),
         k_norm: store.bf16_tensor(&format!("{p}.k_norm.weight"), &[cfg.head_dim])?.to_f32_vec(),
         index_qk_proj: store.bf16_tensor(
@@ -621,61 +758,181 @@ fn load_qsa_weights(
 fn load_moe_weights(
     store: &SafetensorsStore,
     layer_prefix: &str,
+    num_experts: usize,
     cfg: &Qwen4Config,
+    reg_cb: Option<&Arc<FwhtRegD4Codebook>>,
 ) -> Result<MoeWeights, InferError> {
     let p = format!("{layer_prefix}.mlp");
     let h = cfg.hidden_size;
-    let e = cfg.num_experts;
     let i_moe = cfg.moe_intermediate_size;
     let i_sh = cfg.shared_expert_intermediate_size;
 
     Ok(MoeWeights {
-        gate: store.bf16_tensor(&format!("{p}.gate.weight"), &[e, h])?,
-        experts_gate_up: store.bf16_tensor(&format!("{p}.experts.gate_up_proj"), &[e, 2 * i_moe, h])?,
-        experts_down: store.bf16_tensor(&format!("{p}.experts.down_proj"), &[e, h, i_moe])?,
-        shared_gate: store.bf16_tensor(&format!("{p}.shared_expert.gate_proj.weight"), &[i_sh, h])?,
-        shared_up: store.bf16_tensor(&format!("{p}.shared_expert.up_proj.weight"), &[i_sh, h])?,
-        shared_down: store.bf16_tensor(&format!("{p}.shared_expert.down_proj.weight"), &[h, i_sh])?,
+        num_experts,
+        gate: store.bf16_tensor(&format!("{p}.gate.weight"), &[num_experts, h])?,
+        experts_gate_up: load_expert_weight(
+            store,
+            &format!("{p}.experts.gate_up_proj"),
+            num_experts,
+            2 * i_moe,
+            h,
+            reg_cb,
+        )?,
+        experts_down: load_expert_weight(
+            store,
+            &format!("{p}.experts.down_proj"),
+            num_experts,
+            h,
+            i_moe,
+            reg_cb,
+        )?,
+        shared_gate: load_linear_weight(
+            store,
+            &format!("{p}.shared_expert.gate_proj.weight"),
+            i_sh,
+            h,
+            reg_cb,
+        )?,
+        shared_up: load_linear_weight(
+            store,
+            &format!("{p}.shared_expert.up_proj.weight"),
+            i_sh,
+            h,
+            reg_cb,
+        )?,
+        shared_down: load_linear_weight(
+            store,
+            &format!("{p}.shared_expert.down_proj.weight"),
+            h,
+            i_sh,
+            reg_cb,
+        )?,
         shared_expert_gate: store.bf16_tensor(&format!("{p}.shared_expert_gate.weight"), &[1, h])?,
     })
 }
 
 impl Qwen4Model {
-    /// Load Qwen4-MoE configuration and memory-mapped BF16 weights from a snapshot directory.
+    /// Load Qwen4-MoE configuration and memory-mapped BF16 or FWHT-quantized weights from a snapshot directory.
     pub fn load(snapshot_dir: &Path) -> Result<Self, InferError> {
         let config = Qwen4Config::from_dir(snapshot_dir)?;
         let gen_config = GenerationConfig::from_dir(snapshot_dir, &config)?;
         let store = SafetensorsStore::open(snapshot_dir, |name| {
-            name == "lm_head.weight" || name.starts_with("model.language_model.")
+            name == "lm_head.weight"
+                || name == "lm_head.kept_ids"
+                || name.starts_with("model.language_model.")
+                || name.starts_with("quant.")
         })?;
+
+        let reg_cb = if store.contains("quant.fwht_reg_d4_k256.c_i8") {
+            let scale = config.codebook_scale.ok_or_else(|| {
+                InferError::InvalidConfig(
+                    "quant.fwht_reg_d4_k256.c_i8 present but quantization.codebook_scale missing in config.json".into(),
+                )
+            })?;
+            let c_i8 = store.i8_vec("quant.fwht_reg_d4_k256.c_i8", &[128, 4])?;
+            Some(Arc::new(FwhtRegD4Codebook::from_i8(&c_i8, scale)?))
+        } else {
+            None
+        };
 
         let embed_tokens = store.bf16_tensor(
             "model.language_model.embed_tokens.weight",
             &[config.vocab_size, config.hidden_size],
         )?;
-        let lm_head = store.bf16_tensor("lm_head.weight", &[config.vocab_size, config.hidden_size])?;
+        let lm_head = store.bf16_tensor(
+            "lm_head.weight",
+            &[config.lm_head_vocab_size, config.hidden_size],
+        )?;
+        let kept_ids = if config.lm_head_vocab_size != config.vocab_size {
+            let raw = store.i64_vec("lm_head.kept_ids", config.lm_head_vocab_size)?;
+            let mut ids = Vec::with_capacity(raw.len());
+            for (idx, id) in raw.into_iter().enumerate() {
+                if id < 0 || (id as usize) >= config.vocab_size {
+                    return Err(InferError::InvalidWeights(format!(
+                        "lm_head.kept_ids[{idx}]={id} out of range for vocab_size {}",
+                        config.vocab_size
+                    )));
+                }
+                ids.push(id as u32);
+            }
+            Some(ids)
+        } else {
+            None
+        };
+
         let final_hc = load_hc_weights(
             &store,
             "model.language_model.hyper_connection_mixer",
             &config,
             false,
+            reg_cb.as_ref(),
         )?;
 
+        let mut ple_shard_store: Option<SafetensorsStore> = None;
         let mut layers = Vec::with_capacity(config.num_hidden_layers);
         for l_idx in 0..config.num_hidden_layers {
             let prefix = format!("model.language_model.layers.{l_idx}");
             let ple = if config.has_ple(l_idx) {
-                Some(load_ple_weights(&store, &prefix, &config)?)
+                let first_shard = format!(
+                    "{prefix}.ple.ple_embedding.ngram_embedding.shard_0.weight"
+                );
+                let shard_store = if store.contains(&first_shard) {
+                    &store
+                } else {
+                    if ple_shard_store.is_none() {
+                        let base_snap = config.ple_base_snapshot.as_deref().ok_or_else(|| {
+                            InferError::InvalidConfig(format!(
+                                "PLE shard {first_shard} missing and ple_base_snapshot not set in config.json"
+                            ))
+                        })?;
+                        ple_shard_store = Some(SafetensorsStore::open(
+                            Path::new(base_snap),
+                            |name| name.contains(".ple.ple_embedding.ngram_embedding."),
+                        )?);
+                    }
+                    ple_shard_store.as_ref().unwrap()
+                };
+                Some(load_ple_weights(&store, shard_store, &prefix, &config)?)
             } else {
                 None
             };
-            let attn_hc = load_hc_weights(&store, &format!("{prefix}.attn_hyper_connection"), &config, true)?;
-            let attn = match config.layer_types[l_idx] {
-                LayerType::LinearAttention => LayerAttn::Linear(load_gdn_weights(&store, &prefix, &config)?),
-                LayerType::FullAttention => LayerAttn::Full(load_qsa_weights(&store, &prefix, &config)?),
+            let (attn_hc, attn) = match config.layer_types[l_idx] {
+                LayerType::LinearAttention => (
+                    Some(load_hc_weights(
+                        &store,
+                        &format!("{prefix}.attn_hyper_connection"),
+                        &config,
+                        true,
+                        reg_cb.as_ref(),
+                    )?),
+                    LayerAttn::Linear(load_gdn_weights(&store, &prefix, &config, reg_cb.as_ref())?),
+                ),
+                LayerType::FullAttention => (
+                    Some(load_hc_weights(
+                        &store,
+                        &format!("{prefix}.attn_hyper_connection"),
+                        &config,
+                        true,
+                        reg_cb.as_ref(),
+                    )?),
+                    LayerAttn::Full(load_qsa_weights(&store, &prefix, &config, reg_cb.as_ref())?),
+                ),
+                LayerType::MlpOnly => (None, LayerAttn::None),
             };
-            let mlp_hc = load_hc_weights(&store, &format!("{prefix}.mlp_hyper_connection"), &config, true)?;
-            let mlp = load_moe_weights(&store, &prefix, &config)?;
+            let mlp_hc = load_hc_weights(
+                &store,
+                &format!("{prefix}.mlp_hyper_connection"),
+                &config,
+                true,
+                reg_cb.as_ref(),
+            )?;
+            let mlp = load_moe_weights(
+                &store,
+                &prefix,
+                config.layer_num_experts[l_idx],
+                &config,
+                reg_cb.as_ref(),
+            )?;
             layers.push(DecoderLayerWeights {
                 ple,
                 attn_hc,
@@ -694,8 +951,23 @@ impl Qwen4Model {
             layers,
             final_hc,
             lm_head,
+            kept_ids,
             rope_inv_freq,
         })
+    }
+
+    /// Map a local `lm_head` logit index to a global tokenizer ID.
+    #[inline]
+    pub fn map_local_to_global(&self, local_id: u32) -> u32 {
+        match &self.kept_ids {
+            Some(ids) => ids[local_id as usize],
+            None => local_id,
+        }
+    }
+
+    /// Return the `lm_head` -> global vocab ID mapping when the output head is trimmed.
+    pub fn kept_ids(&self) -> Option<&[u32]> {
+        self.kept_ids.as_deref()
     }
 
     /// Allocate a fresh incremental decode cache and scratch buffers for this model.
@@ -739,6 +1011,7 @@ impl Qwen4Model {
                     tail_len: 0,
                     tail_start_pos: 0,
                 },
+                LayerType::MlpOnly => AttnState::None,
             })
             .collect();
 
@@ -751,10 +1024,13 @@ impl Qwen4Model {
                 h_buf: vec![0.0; hc_hidden],
                 h_next_buf: vec![0.0; hc_hidden],
                 hc_norm_buf: vec![0.0; hc_hidden],
+                hc_norm_rot_buf: vec![0.0; hc_hidden],
                 hc_down_buf: vec![0.0; cfg.hc_lowrank],
+                hc_down_rot_buf: vec![0.0; cfg.hc_lowrank],
                 hc_up_buf: vec![0.0; hc_hidden],
                 hc_inject_buf: vec![0.0; cfg.hc_count],
                 mixed_buf: vec![0.0; cfg.hidden_size],
+                mixed_rot_buf: vec![0.0; cfg.hidden_size],
                 sub_out_buf: vec![0.0; cfg.hidden_size],
                 cos_buf: vec![0.0; rope_half],
                 sin_buf: vec![0.0; rope_half],
@@ -773,6 +1049,7 @@ impl Qwen4Model {
                 gdn_b_buf: vec![0.0; cfg.linear_num_value_heads],
                 gdn_a_buf: vec![0.0; cfg.linear_num_value_heads],
                 gdn_heads_out_buf: vec![0.0; gdn_val_dim],
+                gdn_out_rot_buf: vec![0.0; gdn_val_dim],
                 qsa_qg_buf: vec![0.0; cfg.num_attention_heads * cfg.head_dim * 2],
                 qsa_q_buf: vec![0.0; cfg.num_attention_heads * cfg.head_dim],
                 qsa_gate_buf: vec![0.0; cfg.num_attention_heads * cfg.head_dim],
@@ -786,9 +1063,11 @@ impl Qwen4Model {
                 qsa_sel_pos_buf: Vec::new(),
                 qsa_attn_scores_buf: Vec::new(),
                 qsa_attn_out_buf: vec![0.0; cfg.num_attention_heads * cfg.head_dim],
-                moe_router_buf: vec![0.0; cfg.num_experts],
+                qsa_out_rot_buf: vec![0.0; cfg.num_attention_heads * cfg.head_dim],
+                moe_router_buf: vec![0.0; cfg.max_experts()],
                 moe_topk_buf: Vec::with_capacity(cfg.num_experts_per_tok),
                 moe_sh_gate_buf: vec![0.0; cfg.shared_expert_intermediate_size],
+                moe_sh_gate_rot_buf: vec![0.0; cfg.shared_expert_intermediate_size],
                 moe_sh_up_buf: vec![0.0; cfg.shared_expert_intermediate_size],
                 moe_sh_out_buf: vec![0.0; cfg.hidden_size],
                 moe_exp_gu_buf: vec![0.0; cfg.num_experts_per_tok * 2 * cfg.moe_intermediate_size],
@@ -999,6 +1278,7 @@ impl Qwen4Model {
                         )));
                     }
                 }
+                (2, AttnState::None) => {}
                 _ => {
                     return Err(InferError::ShapeMismatch(
                         "KV cache attention layer type mismatch with model".into(),
@@ -1085,36 +1365,45 @@ impl Qwen4Model {
                 step_ple(cfg, ple, ple_state, token_id, s);
             }
 
-            hc_mix_only(
-                cfg,
-                &layer.attn_hc,
-                &s.h_buf,
-                &mut s.hc_norm_buf,
-                &mut s.hc_down_buf,
-                &mut s.hc_up_buf,
-                &mut s.mixed_buf,
-                Some(&mut s.hc_inject_buf),
-            );
+            if let Some(attn_hc) = &layer.attn_hc {
+                hc_mix_only(
+                    cfg,
+                    attn_hc,
+                    &s.h_buf,
+                    &mut s.hc_norm_buf,
+                    &mut s.hc_norm_rot_buf,
+                    &mut s.hc_down_buf,
+                    &mut s.hc_down_rot_buf,
+                    &mut s.hc_up_buf,
+                    &mut s.mixed_buf,
+                    Some(&mut s.hc_inject_buf),
+                );
 
-            match (&layer.attn, &mut cache.attn_states[l_idx]) {
-                (LayerAttn::Linear(gdn), AttnState::Linear { conv_state, recurrent_state }) => {
-                    step_gdn(cfg, gdn, conv_state, recurrent_state, s);
+                match (&layer.attn, &mut cache.attn_states[l_idx]) {
+                    (LayerAttn::Linear(gdn), AttnState::Linear { conv_state, recurrent_state }) => {
+                        step_gdn(cfg, gdn, conv_state, recurrent_state, s);
+                    }
+                    (LayerAttn::Full(qsa), state @ AttnState::Full { .. }) => {
+                        step_qsa(cfg, &self.rope_inv_freq, qsa, cache.pos, state, s);
+                    }
+                    _ => unreachable!("layer type mismatch between model and cache"),
                 }
-                (LayerAttn::Full(qsa), state @ AttnState::Full { .. }) => {
-                    step_qsa(cfg, &self.rope_inv_freq, qsa, cache.pos, state, s);
-                }
-                _ => unreachable!("layer type mismatch between model and cache"),
+
+                hc_inject(&s.h_buf, &s.sub_out_buf, &s.hc_inject_buf, &mut s.h_next_buf, cfg);
+                std::mem::swap(&mut s.h_buf, &mut s.h_next_buf);
+            } else {
+                debug_assert!(matches!(layer.attn, LayerAttn::None));
+                debug_assert!(matches!(cache.attn_states[l_idx], AttnState::None));
             }
-
-            hc_inject(&s.h_buf, &s.sub_out_buf, &s.hc_inject_buf, &mut s.h_next_buf, cfg);
-            std::mem::swap(&mut s.h_buf, &mut s.h_next_buf);
 
             hc_mix_only(
                 cfg,
                 &layer.mlp_hc,
                 &s.h_buf,
                 &mut s.hc_norm_buf,
+                &mut s.hc_norm_rot_buf,
                 &mut s.hc_down_buf,
+                &mut s.hc_down_rot_buf,
                 &mut s.hc_up_buf,
                 &mut s.mixed_buf,
                 Some(&mut s.hc_inject_buf),
@@ -1136,7 +1425,9 @@ impl Qwen4Model {
             &self.final_hc,
             &s.h_buf,
             &mut s.hc_norm_buf,
+            &mut s.hc_norm_rot_buf,
             &mut s.hc_down_buf,
+            &mut s.hc_down_rot_buf,
             &mut s.hc_up_buf,
             &mut s.mixed_buf,
             None,
@@ -1144,15 +1435,15 @@ impl Qwen4Model {
         out_hidden.copy_from_slice(&s.mixed_buf);
     }
 
-    /// Project a hidden state `[hidden_size]` through `lm_head` into `out_logits` (`[vocab_size]`).
+    /// Project a hidden state `[hidden_size]` through `lm_head` into `out_logits` (`[lm_head_vocab_size]`).
     pub fn logits_into(&self, hidden: &[f32], out_logits: &mut [f32]) {
         matvec_bf16(&self.lm_head, hidden, out_logits);
     }
 
-    /// Project a vocabulary-space signal `[vocab_size]` through `lm_head^T` into `out_hidden` (`[hidden_size]`).
+    /// Project a vocabulary-space signal `[lm_head_vocab_size]` through `lm_head^T` into `out_hidden` (`[hidden_size]`).
     pub fn lm_head_transpose_into(&self, vocab_vec: &[f32], out_hidden: &mut [f32]) {
         let h = self.config.hidden_size;
-        assert_eq!(vocab_vec.len(), self.config.vocab_size);
+        assert_eq!(vocab_vec.len(), self.config.lm_head_vocab_size);
         assert_eq!(out_hidden.len(), h);
 
         out_hidden.fill(0.0);
@@ -1188,14 +1479,14 @@ impl Qwen4Model {
         }
     }
 
-    /// Project a hidden state `[hidden_size]` through `lm_head` to vocabulary logits `[vocab_size]`.
+    /// Project a hidden state `[hidden_size]` through `lm_head` to vocabulary logits `[lm_head_vocab_size]`.
     pub fn logits(&self, hidden: &[f32]) -> Vec<f32> {
-        let mut logits = vec![0.0_f32; self.config.vocab_size];
+        let mut logits = vec![0.0_f32; self.config.lm_head_vocab_size];
         self.logits_into(hidden, &mut logits);
         logits
     }
 
-    /// Run a single-token forward pass and write vocabulary logits `[vocab_size]` into `out_logits`.
+    /// Run a single-token forward pass and write vocabulary logits `[lm_head_vocab_size]` into `out_logits`.
     pub fn forward_logits_into(&self, cache: &mut DecodeCache, token_id: u32, out_logits: &mut [f32]) {
         let mut hidden = [0.0_f32; 8192];
         let h = self.config.hidden_size;
@@ -1208,9 +1499,9 @@ impl Qwen4Model {
         }
     }
 
-    /// Run a single-token forward pass and return vocabulary logits `[vocab_size]`.
+    /// Run a single-token forward pass and return vocabulary logits `[lm_head_vocab_size]`.
     pub fn forward_logits(&self, cache: &mut DecodeCache, token_id: u32) -> Vec<f32> {
-        let mut logits = vec![0.0_f32; self.config.vocab_size];
+        let mut logits = vec![0.0_f32; self.config.lm_head_vocab_size];
         self.forward_logits_into(cache, token_id, &mut logits);
         logits
     }
@@ -1241,7 +1532,7 @@ impl Qwen4Model {
         token_id: u32,
         hebbian: &mut HebbianDownAdapter,
     ) -> Vec<f32> {
-        let mut logits = vec![0.0_f32; self.config.vocab_size];
+        let mut logits = vec![0.0_f32; self.config.lm_head_vocab_size];
         self.forward_logits_with_hebbian_into(cache, token_id, hebbian, &mut logits);
         logits
     }
@@ -1253,7 +1544,9 @@ fn hc_mix_only(
     hc: &HyperConnectionWeights,
     hyper_input: &[f32],
     norm_buf: &mut [f32],
+    norm_rot_buf: &mut [f32],
     down_buf: &mut [f32],
+    down_rot_buf: &mut [f32],
     up_buf: &mut [f32],
     mixed_out: &mut [f32],
     inject_out: Option<&mut Vec<f32>>,
@@ -1263,11 +1556,21 @@ fn hc_mix_only(
     let inv_hc = 1.0 / (hc_count as f32);
 
     rmsnorm_one_centered(hyper_input, &hc.hc_norm, Some(hidden), cfg.rms_norm_eps, norm_buf);
-    matvec_bf16(&hc.down, norm_buf, down_buf);
+    if hc.down.is_fwht() {
+        fwht_f32(norm_buf, norm_rot_buf);
+        hc.down.matvec(norm_rot_buf, down_buf);
+    } else {
+        hc.down.matvec(norm_buf, down_buf);
+    }
     for v in down_buf.iter_mut() {
         *v = silu(*v * inv_hc);
     }
-    matvec_bf16(&hc.up, down_buf, up_buf);
+    if hc.up.is_fwht() {
+        fwht_f32(down_buf, down_rot_buf);
+        hc.up.matvec(down_rot_buf, up_buf);
+    } else {
+        hc.up.matvec(down_buf, up_buf);
+    }
     for v in up_buf.iter_mut() {
         *v = sigmoid(*v);
     }
@@ -1435,8 +1738,17 @@ fn step_gdn(
     s: &mut Scratch,
 ) {
     let x = &s.mixed_buf;
-    matvec_bf16(&gdn.in_proj_qkv, x, &mut s.gdn_qkv_buf);
-    matvec_bf16(&gdn.in_proj_z, x, &mut s.gdn_z_buf);
+    if gdn.in_proj_qkv.is_fwht() || gdn.in_proj_z.is_fwht() {
+        fwht_f32(x, &mut s.mixed_rot_buf);
+    }
+    gdn.in_proj_qkv.matvec(
+        if gdn.in_proj_qkv.is_fwht() { &s.mixed_rot_buf } else { x },
+        &mut s.gdn_qkv_buf,
+    );
+    gdn.in_proj_z.matvec(
+        if gdn.in_proj_z.is_fwht() { &s.mixed_rot_buf } else { x },
+        &mut s.gdn_z_buf,
+    );
     matvec_bf16(&gdn.in_proj_b, x, &mut s.gdn_b_buf);
     matvec_bf16(&gdn.in_proj_a, x, &mut s.gdn_a_buf);
 
@@ -1535,7 +1847,12 @@ fn step_gdn(
             );
         });
 
-    matvec_bf16(&gdn.out_proj, &s.gdn_heads_out_buf, &mut s.sub_out_buf);
+    if gdn.out_proj.is_fwht() {
+        fwht_f32(&s.gdn_heads_out_buf, &mut s.gdn_out_rot_buf);
+        gdn.out_proj.matvec(&s.gdn_out_rot_buf, &mut s.sub_out_buf);
+    } else {
+        gdn.out_proj.matvec(&s.gdn_heads_out_buf, &mut s.sub_out_buf);
+    }
 }
 
 fn step_qsa(
@@ -1564,9 +1881,21 @@ fn step_qsa(
     let n_kv = cfg.num_key_value_heads;
     let eps = cfg.rms_norm_eps;
 
-    matvec_bf16(&qsa.q_proj, x, &mut s.qsa_qg_buf);
-    matvec_bf16(&qsa.k_proj, x, &mut s.qsa_k_buf);
-    matvec_bf16(&qsa.v_proj, x, &mut s.qsa_v_buf);
+    if qsa.q_proj.is_fwht() || qsa.k_proj.is_fwht() || qsa.v_proj.is_fwht() {
+        fwht_f32(x, &mut s.mixed_rot_buf);
+    }
+    qsa.q_proj.matvec(
+        if qsa.q_proj.is_fwht() { &s.mixed_rot_buf } else { x },
+        &mut s.qsa_qg_buf,
+    );
+    qsa.k_proj.matvec(
+        if qsa.k_proj.is_fwht() { &s.mixed_rot_buf } else { x },
+        &mut s.qsa_k_buf,
+    );
+    qsa.v_proj.matvec(
+        if qsa.v_proj.is_fwht() { &s.mixed_rot_buf } else { x },
+        &mut s.qsa_v_buf,
+    );
 
     for h in 0..n_q {
         let qg_off = h * hd * 2;
@@ -1720,7 +2049,12 @@ fn step_qsa(
         }
     }
 
-    matvec_bf16(&qsa.o_proj, &s.qsa_attn_out_buf, &mut s.sub_out_buf);
+    if qsa.o_proj.is_fwht() {
+        fwht_f32(&s.qsa_attn_out_buf, &mut s.qsa_out_rot_buf);
+        qsa.o_proj.matvec(&s.qsa_out_rot_buf, &mut s.sub_out_buf);
+    } else {
+        qsa.o_proj.matvec(&s.qsa_attn_out_buf, &mut s.sub_out_buf);
+    }
 }
 
 fn step_moe(
@@ -1737,11 +2071,12 @@ fn step_moe(
 
     // Route first so we can issue async MADV_WILLNEED for all selected experts
     // while the shared expert computes.
-    matvec_bf16(&moe.gate, x, &mut s.moe_router_buf);
-    softmax_in_place(&mut s.moe_router_buf);
+    let router = &mut s.moe_router_buf[..moe.num_experts];
+    matvec_bf16(&moe.gate, x, router);
+    softmax_in_place(router);
 
     s.moe_topk_buf.clear();
-    for (idx, &prob) in s.moe_router_buf.iter().enumerate() {
+    for (idx, &prob) in router.iter().enumerate() {
         if s.moe_topk_buf.len() < cfg.num_experts_per_tok {
             s.moe_topk_buf.push((idx, prob));
             if s.moe_topk_buf.len() == cfg.num_experts_per_tok {
@@ -1766,18 +2101,42 @@ fn step_moe(
     }
 
     for &(exp_idx, _) in &s.moe_topk_buf {
-        moe.experts_gate_up
-            .advise_willneed(exp_idx * 2 * i_moe * h, 2 * i_moe * h);
-        moe.experts_down
-            .advise_willneed(exp_idx * h * i_moe, h * i_moe);
+        moe.experts_gate_up.advise_willneed(exp_idx);
+        moe.experts_down.advise_willneed(exp_idx);
     }
 
-    matvec_bf16(&moe.shared_gate, x, &mut s.moe_sh_gate_buf);
-    matvec_bf16(&moe.shared_up, x, &mut s.moe_sh_up_buf);
+    if moe.shared_gate.is_fwht() || moe.shared_up.is_fwht() || moe.experts_gate_up.is_fwht() {
+        fwht_f32(x, &mut s.mixed_rot_buf);
+    }
+    let x_sh_gate = if moe.shared_gate.is_fwht() {
+        &s.mixed_rot_buf
+    } else {
+        x
+    };
+    let x_sh_up = if moe.shared_up.is_fwht() {
+        &s.mixed_rot_buf
+    } else {
+        x
+    };
+    let x_exp_gu = if moe.experts_gate_up.is_fwht() {
+        &s.mixed_rot_buf
+    } else {
+        x
+    };
+
+    moe.shared_gate.matvec(x_sh_gate, &mut s.moe_sh_gate_buf);
+    moe.shared_up.matvec(x_sh_up, &mut s.moe_sh_up_buf);
     for i in 0..i_sh {
         s.moe_sh_gate_buf[i] = silu(s.moe_sh_gate_buf[i]) * s.moe_sh_up_buf[i];
     }
-    matvec_bf16(&moe.shared_down, &s.moe_sh_gate_buf, &mut s.moe_sh_out_buf);
+    if moe.shared_down.is_fwht() {
+        fwht_f32(&s.moe_sh_gate_buf, &mut s.moe_sh_gate_rot_buf);
+        moe.shared_down
+            .matvec(&s.moe_sh_gate_rot_buf, &mut s.moe_sh_out_buf);
+    } else {
+        moe.shared_down
+            .matvec(&s.moe_sh_gate_buf, &mut s.moe_sh_out_buf);
+    }
     let sh_scale = sigmoid(dot_bf16_f32(moe.shared_expert_gate.bytes(), x));
     if let Some(adapter) = hebbian {
         adapter.apply_and_record(
@@ -1797,15 +2156,16 @@ fn step_moe(
         .zip(s.moe_exp_out_buf.par_chunks_mut(h))
         .zip(topk.par_iter())
         .for_each(|((gu_buf, out_buf), &(exp_idx, _weight))| {
-            let gu_bytes = moe
-                .experts_gate_up
-                .slice_bytes(exp_idx * 2 * i_moe * h, 2 * i_moe * h);
-            matvec_bf16_bytes_seq(gu_bytes, 2 * i_moe, h, x, gu_buf);
+            moe.experts_gate_up
+                .matvec_expert_seq(exp_idx, x_exp_gu, gu_buf);
             for i in 0..i_moe {
                 gu_buf[i] = silu(gu_buf[i]) * gu_buf[i_moe + i];
             }
-            let dn_bytes = moe.experts_down.slice_bytes(exp_idx * h * i_moe, h * i_moe);
-            matvec_bf16_bytes_seq(dn_bytes, h, i_moe, &gu_buf[..i_moe], out_buf);
+            if moe.experts_down.is_fwht() {
+                fwht_f32_in_place(&mut gu_buf[..i_moe]);
+            }
+            moe.experts_down
+                .matvec_expert_seq(exp_idx, &gu_buf[..i_moe], out_buf);
         });
 
     for (slot, &(_exp_idx, weight)) in topk.iter().enumerate() {

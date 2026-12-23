@@ -48,7 +48,7 @@ impl Qwen4LoraAdapter {
         Self {
             lm_head: LoraLinear::new(
                 model.config.hidden_size,
-                model.config.vocab_size,
+                model.config.lm_head_vocab_size,
                 cfg.rank,
                 cfg.alpha,
                 cfg.seed,
@@ -242,7 +242,7 @@ pub fn sft_step_lora(
         return (0.0, 0.0);
     }
 
-    let vocab = model.config.vocab_size;
+    let vocab = model.config.lm_head_vocab_size;
     let inv_n = 1.0 / (active_count as f32);
     let mut cache = model.new_cache();
     let mut hidden = vec![0.0_f32; model.config.hidden_size];
@@ -294,7 +294,7 @@ pub fn grpo_step_lora(
         return (0.0, 0.0, 0.0);
     }
 
-    let vocab = model.config.vocab_size;
+    let vocab = model.config.lm_head_vocab_size;
     let inv_n = 1.0 / (n as f32);
     let mut cache = model.new_cache();
     let mut hidden = vec![0.0_f32; model.config.hidden_size];
