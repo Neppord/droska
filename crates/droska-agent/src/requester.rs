@@ -5,13 +5,13 @@ use droska_protocol::{
     MikadoGoalGraph, MikadoLoopState, MikadoNode, MikadoNodeStatus, MikadoOutput,
     MikadoPrerequisiteSpec, MikadoStartExperimentArgs, MikadoStartExperimentOutput, Role,
     SimAction, SimGetArgs, SimOutput, SimStatus, SimTicket, SimToolCall, ToolDescriptor,
-    TranscriptOutcome,
+    ToolErrorCode, TranscriptOutcome,
 };
 use droska_tools::{ToolRegistry, mikado, sim};
 
 use crate::backend::{
-    ChatBackend, ToolResultMessage, require_non_blank_str, tool_descriptor_to_schema,
-    truncate_with_marker,
+    ChatBackend, ToolResultMessage, require_non_blank_str, schema_tool_names,
+    tool_descriptor_to_schema, truncate_with_marker, unknown_tool_hint,
 };
 use crate::error::AgentError;
 use crate::verifier::{attach_final_turn_warning, turn_budget_exhausted_result};
@@ -480,6 +480,7 @@ fn parse_and_validate_ticket_proposal(
 fn invoke_requester_read_tool(
     registry: &ToolRegistry,
     repo_root: &Path,
+    allowed_tools: &[String],
     call: &droska_infer::tokenizer::ToolCall,
 ) -> serde_json::Value {
     match registry.invoke_json_in(
@@ -493,11 +494,17 @@ fn invoke_requester_read_tool(
             "status": "ok",
             "output": output,
         }),
-        Err(error) => serde_json::json!({
-            "tool": call.name,
-            "status": "err",
-            "error": error,
-        }),
+        Err(error) => {
+            let mut val = serde_json::json!({
+                "tool": call.name,
+                "status": "err",
+                "error": error,
+            });
+            if error.code == ToolErrorCode::NotFound {
+                val["hint"] = serde_json::Value::String(unknown_tool_hint(&call.name, allowed_tools));
+            }
+            val
+        }
     }
 }
 
@@ -518,6 +525,7 @@ fn run_terminal_requester_turns<T>(
     on_chunk: &mut dyn FnMut(&str),
 ) -> Result<T, AgentError> {
     let terminal_tool_name = spec.terminal_tool_name;
+    let allowed_tools = schema_tool_names(spec.schemas);
     recorder.push_system(spec.system_prompt);
     recorder.push_user(spec.user_prompt);
     let mut parsed =
@@ -641,7 +649,7 @@ fn run_terminal_requester_turns<T>(
         } else {
             eprintln!("[requester] executing read tool(s): {}", tool_names.join(", "));
             for call in read_calls {
-                let mut val = invoke_requester_read_tool(registry, repo_root, call);
+                let mut val = invoke_requester_read_tool(registry, repo_root, &allowed_tools, call);
                 if turn == REQUESTER_MAX_INSPECTION_TURNS {
                     attach_final_turn_warning(
                         &mut val,
@@ -1881,6 +1889,55 @@ mod tests {
         assert!(backend.seen_user_prompts[0].contains("broken_draft.txt"));
         assert!(backend.seen_user_prompts[0].contains("compile error marker"));
         assert!(backend.seen_tool_outputs[0].contains("compile error marker"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn requester_recovers_from_misspelled_tool_name_with_hint() {
+        let dir = temp_git_repo("misspelled-tool-hint");
+        let root = dir.to_string_lossy().into_owned();
+        let goal = match mikado::dispatch(
+            Role::Human,
+            &MikadoAction::CreateGoal(MikadoCreateGoalArgs {
+                root,
+                description: "Create AGENTS.md".to_owned(),
+            }),
+        )
+        .unwrap()
+        {
+            MikadoOutput::CreateGoal(g) => g,
+            other => panic!("expected CreateGoal, got {other:?}"),
+        };
+
+        let reg = ToolRegistry::with_builtin_tools(None);
+        let mut backend = ScriptedRequesterBackend::new(vec![
+            resp_call("open_sim_ticet", serde_json::json!({})),
+            resp_call(
+                "open_sim_ticket",
+                serde_json::json!({
+                    "subject": "Create empty AGENTS.md",
+                    "rationale": "Retry with exact tool name from hint.",
+                    "tool": "touch_file",
+                    "args": { "path": "AGENTS.md" },
+                    "predicted_outcome": "AGENTS.md exists."
+                }),
+            ),
+        ]);
+
+        let out = run_requester_with_backend(
+            &reg,
+            &dir,
+            &goal.goal_id,
+            &goal.goal_id,
+            &mut backend,
+            &mut |_| {},
+        )
+        .unwrap();
+
+        assert_eq!(out.ticket.status, SimStatus::Open);
+        assert!(backend.seen_tool_outputs[0].contains("open_sim_ticket"));
+        assert!(backend.seen_tool_outputs[0].contains("<parameter=KEY>"));
 
         let _ = fs::remove_dir_all(&dir);
     }

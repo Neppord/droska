@@ -5,7 +5,7 @@ use droska_infer::tokenizer::ReasoningEffort;
 use droska_protocol::{
     Actor, MikadoAction, MikadoGetArgs, MikadoListArgs, MikadoLoopState, MikadoOutput, Role,
     SimAction, SimGetArgs, SimKeepArgs, SimListArgs, SimOutput, SimRequestRevertArgs, SimStatus,
-    SimTicket, TranscriptOutcome,
+    SimTicket, ToolErrorCode, TranscriptOutcome,
 };
 use droska_tools::mikado;
 use droska_tools::sim::{self, ActionDiff};
@@ -13,7 +13,8 @@ use droska_tools::{DEFAULT_BASH_TIMEOUT_MS, ToolRegistry};
 
 use crate::backend::{
     AgentWizardExecutor, BackendProvider, ChatBackend, Qwen4ChatBackend, ToolResultMessage,
-    require_non_blank_str, tool_descriptor_to_schema, truncate_utf8, truncate_with_marker,
+    require_non_blank_str, schema_tool_names, tool_descriptor_to_schema, truncate_utf8,
+    truncate_with_marker, unknown_tool_hint,
 };
 use crate::error::AgentError;
 use crate::openai::{OpenAiChatBackend, OpenAiClient, OpenAiConfig};
@@ -464,6 +465,7 @@ pub(crate) fn turn_budget_exhausted_result(tool_name: &str, message: String) -> 
 fn invoke_review_tool(
     registry: &ToolRegistry,
     root_str: &str,
+    allowed_tools: &[String],
     call: &droska_infer::tokenizer::ToolCall,
 ) -> serde_json::Value {
     let mut args = call.arguments.clone();
@@ -492,11 +494,17 @@ fn invoke_review_tool(
             "status": "ok",
             "output": output,
         }),
-        Err(error) => serde_json::json!({
-            "tool": call.name,
-            "status": "err",
-            "error": error,
-        }),
+        Err(error) => {
+            let mut val = serde_json::json!({
+                "tool": call.name,
+                "status": "err",
+                "error": error,
+            });
+            if error.code == ToolErrorCode::NotFound {
+                val["hint"] = serde_json::Value::String(unknown_tool_hint(&call.name, allowed_tools));
+            }
+            val
+        }
     }
 }
 
@@ -509,6 +517,7 @@ fn run_verifier_turns(
 ) -> (Result<Verdict, AgentError>, usize) {
     let root_str = prepared.root_str.as_str();
     let tools = verifier_tool_schemas(registry);
+    let allowed_tools = schema_tool_names(&tools);
     let user_prompt = build_verifier_user_prompt(
         root_str,
         &prepared.ticket,
@@ -650,7 +659,7 @@ fn run_verifier_turns(
         } else {
             eprintln!("[review] executing tool(s): {}", tool_names.join(", "));
             for call in tool_calls {
-                let mut val = invoke_review_tool(registry, root_str, call);
+                let mut val = invoke_review_tool(registry, root_str, &allowed_tools, call);
                 if turn == VERIFIER_MAX_TOOL_TURNS {
                     attach_final_turn_warning(
                         &mut val,

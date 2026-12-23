@@ -30,8 +30,29 @@ use crate::executor::{
 
 const MAX_PARSE_RETRIES: usize = 2;
 
+pub(crate) fn schema_tool_names(schemas: &[Value]) -> Vec<String> {
+    schemas
+        .iter()
+        .filter_map(|s| {
+            s.get("function")
+                .and_then(|f| f.get("name"))
+                .or_else(|| s.get("name"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
+pub(crate) fn unknown_tool_hint(tool_name: &str, allowed_tools: &[String]) -> String {
+    format!(
+        "Unknown tool '{tool_name}'. Allowed tools: {}. Use `<function=NAME>` with `<parameter=KEY>\\nVALUE\\n</parameter>` tags.",
+        allowed_tools.join(", ")
+    )
+}
+
 fn finish_turn_with_retry<S, G, A, P>(
     state: &mut S,
+    allowed_tools: &[String],
     mut generate: G,
     mut append_correction: A,
     mut parse: P,
@@ -55,11 +76,14 @@ where
                     "\n[qwen4] malformed response ({err}); requesting retry {}/{MAX_PARSE_RETRIES}",
                     attempt + 1
                 );
-                let msg = format!(
+                let mut msg = format!(
                     "Your previous response had a formatting error ({err}). \
                      Re-emit your response using valid tool-call XML:\n\
                      <tool_call>\n<function=TOOL_NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n</function>\n</tool_call>"
                 );
+                if !allowed_tools.is_empty() {
+                    msg.push_str(&format!("\nAllowed tools: {}", allowed_tools.join(", ")));
+                }
                 append_correction(state, &msg)?;
             }
             Err(err) => return Err(err.into()),
@@ -106,6 +130,7 @@ pub struct Qwen4ChatBackend<'a> {
     effort: ReasoningEffort,
     max_tokens: usize,
     sampling: SamplingConfig,
+    allowed_tool_names: Vec<String>,
 }
 
 impl<'a> Qwen4ChatBackend<'a> {
@@ -124,6 +149,7 @@ impl<'a> Qwen4ChatBackend<'a> {
             effort,
             max_tokens,
             sampling,
+            allowed_tool_names: Vec::new(),
         }
     }
 
@@ -133,10 +159,12 @@ impl<'a> Qwen4ChatBackend<'a> {
         effort: ReasoningEffort,
         max_tokens: usize,
         sampling: &SamplingConfig,
+        allowed_tools: &[String],
         on_chunk: &mut dyn FnMut(&str),
     ) -> Result<ParsedAssistantResponse, AgentError> {
         finish_turn_with_retry(
             session,
+            allowed_tools,
             |s| s.generate_turn(max_tokens, sampling, &mut *on_chunk),
             |s, msg| {
                 let suffix = tokenizer.encode_user_turn_suffix(msg, effort)?;
@@ -156,6 +184,7 @@ impl ChatBackend for Qwen4ChatBackend<'_> {
         tools: &[Value],
         on_chunk: &mut dyn FnMut(&str),
     ) -> Result<ParsedAssistantResponse, AgentError> {
+        self.allowed_tool_names = schema_tool_names(tools);
         let mut session = ChatSession::new(self.model, self.tokenizer, None)?;
         let msgs = [
             ChatMessage::system(system_prompt),
@@ -171,6 +200,7 @@ impl ChatBackend for Qwen4ChatBackend<'_> {
             self.effort,
             self.max_tokens,
             &self.sampling,
+            &self.allowed_tool_names,
             on_chunk,
         )?;
         self.session = Some(session);
@@ -198,6 +228,7 @@ impl ChatBackend for Qwen4ChatBackend<'_> {
             self.effort,
             self.max_tokens,
             &self.sampling,
+            &self.allowed_tool_names,
             on_chunk,
         )
     }
@@ -222,6 +253,7 @@ impl ChatBackend for Qwen4ChatBackend<'_> {
             self.effort,
             self.max_tokens,
             &self.sampling,
+            &self.allowed_tool_names,
             on_chunk,
         )
     }
@@ -590,8 +622,10 @@ mod tests {
         let mut calls = 0usize;
         let mut corrections = Vec::new();
         let mut state = 0usize;
+        let allowed = vec!["list_dir".to_owned(), "open_sim_ticket".to_owned()];
         let resp = finish_turn_with_retry(
             &mut state,
+            &allowed,
             |s| {
                 let id = *s as u32;
                 *s += 1;
@@ -618,6 +652,7 @@ mod tests {
         assert_eq!(calls, 2);
         assert_eq!(corrections.len(), 1);
         assert!(corrections[0].contains("bad xml"));
+        assert!(corrections[0].contains("open_sim_ticket"));
         assert_eq!(resp.content.as_deref(), Some("ok"));
     }
 
@@ -628,6 +663,7 @@ mod tests {
         let mut state = ();
         let err = finish_turn_with_retry(
             &mut state,
+            &[],
             |_| {
                 calls += 1;
                 Ok(ok_turn(vec![calls as u32]))
@@ -651,6 +687,7 @@ mod tests {
         let mut state = ();
         let err = finish_turn_with_retry(
             &mut state,
+            &[],
             |_| {
                 calls += 1;
                 Ok(TurnOutput {
