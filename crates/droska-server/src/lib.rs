@@ -1,3 +1,4 @@
+pub mod eval;
 pub mod event_loop;
 
 use std::path::PathBuf;
@@ -264,6 +265,12 @@ fn build_router(dist_dir: PathBuf, state: AppState) -> Router {
         .route("/api/sim/executions/{id}", get(get_sim_execution))
         .route("/api/mikado", post(handle_mikado))
         .route("/api/mikado/executions/{goal_id}", get(get_mikado_execution))
+        .route("/api/eval/runs", get(list_eval_runs_handler))
+        .route("/api/eval/runs/{benchmark}/{run_name}", get(get_eval_run_handler))
+        .route(
+            "/api/eval/runs/{benchmark}/{run_name}/logs/{slug}",
+            get(get_eval_log_handler),
+        )
         .fallback_service(static_files)
         .layer(middleware::from_fn(localhost_guard))
         .with_state(state)
@@ -293,6 +300,29 @@ async fn get_context(State(state): State<AppState>) -> Json<AppContext> {
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned()),
     })
+}
+
+async fn list_eval_runs_handler(
+    State(state): State<AppState>,
+) -> Json<droska_protocol::EvalRunsList> {
+    let root = state.event_loop.watched_root();
+    Json(eval::list_eval_runs(&root))
+}
+
+async fn get_eval_run_handler(
+    State(state): State<AppState>,
+    AxumPath((benchmark, run_name)): AxumPath<(String, String)>,
+) -> Result<Json<droska_protocol::EvalRunDetail>, (StatusCode, String)> {
+    let root = state.event_loop.watched_root();
+    eval::load_eval_run_detail(&root, &benchmark, &run_name).map(Json)
+}
+
+async fn get_eval_log_handler(
+    State(state): State<AppState>,
+    AxumPath((benchmark, run_name, slug)): AxumPath<(String, String, String)>,
+) -> Result<Json<droska_protocol::EvalChallengeLog>, (StatusCode, String)> {
+    let root = state.event_loop.watched_root();
+    eval::load_eval_challenge_log(&root, &benchmark, &run_name, &slug).map(Json)
 }
 
 #[derive(Deserialize)]
@@ -3893,5 +3923,78 @@ mod tests {
                 "expected 403 for {method} {uri} with {headers:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn eval_api_routes_list_and_return_run_detail() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "droska_eval_api_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let run_dir = dir
+            .join("benchmarks")
+            .join("humaneval")
+            .join("runs")
+            .join("smoke");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::write(
+            run_dir.join("manifest.json"),
+            serde_json::json!({
+                "run_name": "smoke",
+                "benchmark": "humaneval",
+                "target": "model=test",
+                "jobs": 1,
+                "tasks": [{ "task_id": "HumanEval/0", "entry_point": "fn0" }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let app = router(dir.clone(), dir.clone(), None);
+        let list_resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/eval/runs")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list_bytes = http_body_util::BodyExt::collect(list_resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let list_json: droska_protocol::EvalRunsList =
+            serde_json::from_slice(&list_bytes).unwrap();
+        assert_eq!(list_json.runs.len(), 1);
+        assert_eq!(list_json.runs[0].run_name, "smoke");
+
+        let detail_resp = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/eval/runs/humaneval/smoke")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(detail_resp.status(), StatusCode::OK);
+        let detail_bytes = http_body_util::BodyExt::collect(detail_resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let detail_json: droska_protocol::EvalRunDetail =
+            serde_json::from_slice(&detail_bytes).unwrap();
+        assert_eq!(detail_json.challenges.len(), 1);
+        assert_eq!(detail_json.challenges[0].task_id, "HumanEval/0");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

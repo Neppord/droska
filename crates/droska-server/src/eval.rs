@@ -1,0 +1,817 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use axum::http::StatusCode;
+use droska_protocol::{
+    EvalChallengeLog, EvalChallengeProgress, EvalRunDetail, EvalRunSummary, EvalRunsList,
+    EvalTaskStatus,
+};
+use droska_tools::sim;
+use serde::Deserialize;
+
+const LOG_TAIL_MAX_BYTES: u64 = 24 * 1024;
+
+#[derive(Debug, Deserialize)]
+struct ManifestTask {
+    task_id: String,
+    entry_point: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RunManifest {
+    #[serde(default)]
+    run_name: Option<String>,
+    #[serde(default)]
+    benchmark: Option<String>,
+    #[serde(default)]
+    target: Option<String>,
+    #[serde(default)]
+    started_at_unix: Option<f64>,
+    #[serde(default)]
+    jobs: Option<usize>,
+    #[serde(default)]
+    tasks: Vec<ManifestTask>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ResultRecord {
+    task_id: String,
+    #[serde(default)]
+    entry_point: String,
+    #[serde(default)]
+    droska_exit_code: Option<i32>,
+    passed: bool,
+    duration_sec: f64,
+    #[serde(default)]
+    sim_tickets: usize,
+    #[serde(default)]
+    transcripts: usize,
+    #[serde(default)]
+    clean_worktree: Option<bool>,
+    #[serde(default)]
+    grade_error: Option<String>,
+    #[serde(default)]
+    droska_error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ActiveRecord {
+    task_id: String,
+    #[serde(default)]
+    entry_point: String,
+    started_at_unix: f64,
+    #[serde(default)]
+    pid: Option<u32>,
+}
+
+fn now_unix_sec() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+fn is_safe_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg != "."
+        && seg != ".."
+        && !seg.contains('/')
+        && !seg.contains('\\')
+        && !seg.contains('\0')
+}
+
+fn validate_segment(seg: &str, label: &str) -> Result<(), (StatusCode, String)> {
+    if is_safe_segment(seg) {
+        Ok(())
+    } else {
+        Err((
+            StatusCode::BAD_REQUEST,
+            format!("invalid {label} path segment: {seg:?}"),
+        ))
+    }
+}
+
+fn benchmarks_root(initial_dir: &Path) -> PathBuf {
+    sim::resolve_git_root(initial_dir)
+        .unwrap_or_else(|_| initial_dir.to_path_buf())
+        .join("benchmarks")
+}
+
+fn task_slug(task_id: &str) -> String {
+    task_id.replace('/', "_")
+}
+
+fn slug_to_task_id(slug: &str) -> String {
+    if let Some((prefix, suffix)) = slug.rsplit_once('_')
+        && !prefix.is_empty()
+        && !suffix.is_empty()
+        && suffix.bytes().all(|b| b.is_ascii_digit())
+    {
+        return format!("{prefix}/{suffix}");
+    }
+    slug.to_owned()
+}
+
+fn natural_task_key(task_id: &str) -> (String, u64, String) {
+    if let Some((prefix, suffix)) = task_id.rsplit_once('/')
+        && let Ok(num) = suffix.parse::<u64>()
+    {
+        return (prefix.to_owned(), num, task_id.to_owned());
+    }
+    if let Some((prefix, suffix)) = task_id.rsplit_once('_')
+        && let Ok(num) = suffix.parse::<u64>()
+    {
+        return (prefix.to_owned(), num, task_id.to_owned());
+    }
+    (task_id.to_owned(), u64::MAX, task_id.to_owned())
+}
+
+fn file_mtime_unix(path: &Path) -> f64 {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+fn count_files_with_ext(dir: &Path, ext: &str) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter(|e| {
+            let p = e.path();
+            p.is_file() && p.extension().is_some_and(|x| x == ext)
+        })
+        .count()
+}
+
+fn is_pid_alive(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        Path::new("/proc").join(pid.to_string()).exists()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
+fn parse_live_phase(log_path: &Path) -> String {
+    let Ok(text) = read_log_tail(log_path, LOG_TAIL_MAX_BYTES) else {
+        return "Starting".to_owned();
+    };
+    for line in text.lines().rev() {
+        if line.contains("[verifier]") {
+            return "Verifier".to_owned();
+        }
+        if line.contains("ExecutingTool")
+            || line.contains("[single-shot-wizard]")
+            || line.contains("[multi-shot-wizard]")
+        {
+            return "Tool".to_owned();
+        }
+        if line.contains("discovering prerequisites") {
+            return "Discovering".to_owned();
+        }
+        if line.contains("[requester]") {
+            return "Requester".to_owned();
+        }
+    }
+    "Starting".to_owned()
+}
+
+fn phase_fallback_pct(phase: &str) -> f64 {
+    match phase {
+        "Requester" => 30.0,
+        "Tool" => 55.0,
+        "Discovering" => 60.0,
+        "Verifier" => 75.0,
+        _ => 10.0,
+    }
+}
+
+fn read_log_tail(path: &Path, max_bytes: u64) -> Result<String, std::io::Error> {
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    let start = len.saturating_sub(max_bytes);
+    if start > 0 {
+        file.seek(SeekFrom::Start(start))?;
+    }
+    let mut buf = Vec::with_capacity((len - start) as usize);
+    file.read_to_end(&mut buf)?;
+    let mut offset = 0usize;
+    if start > 0 {
+        // Advance past any partial UTF-8 continuation byte at the truncation boundary.
+        while offset < buf.len() && (buf[offset] & 0xC0) == 0x80 {
+            offset += 1;
+        }
+    }
+    Ok(String::from_utf8_lossy(&buf[offset..]).into_owned())
+}
+
+fn load_manifest(run_dir: &Path) -> Option<RunManifest> {
+    let raw = fs::read_to_string(run_dir.join("manifest.json")).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn load_results(run_dir: &Path) -> BTreeMap<String, ResultRecord> {
+    let mut out = BTreeMap::new();
+    let Ok(raw) = fs::read_to_string(run_dir.join("results.jsonl")) else {
+        return out;
+    };
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(rec) = serde_json::from_str::<ResultRecord>(trimmed) {
+            out.insert(rec.task_id.clone(), rec);
+        }
+    }
+    out
+}
+
+fn load_active(run_dir: &Path, completed: &BTreeMap<String, ResultRecord>) -> BTreeMap<String, ActiveRecord> {
+    let mut out = BTreeMap::new();
+    let Ok(entries) = fs::read_dir(run_dir.join("active")) else {
+        return out;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        if !path.is_file() || path.extension().is_none_or(|e| e != "json") {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(rec) = serde_json::from_str::<ActiveRecord>(&raw) else {
+            continue;
+        };
+        if completed.contains_key(&rec.task_id) {
+            continue;
+        }
+        if rec.pid.is_some_and(|pid| !is_pid_alive(pid)) {
+            continue;
+        }
+        out.insert(rec.task_id.clone(), rec);
+    }
+    out
+}
+
+/// Discover all evaluation runs under `<repo>/benchmarks/<benchmark>/runs/<run_name>`.
+pub fn list_eval_runs(initial_dir: &Path) -> EvalRunsList {
+    let root = benchmarks_root(initial_dir);
+    let mut runs = Vec::new();
+    if let Ok(bench_entries) = fs::read_dir(&root) {
+        for bench_entry in bench_entries.filter_map(Result::ok) {
+            let bench_path = bench_entry.path();
+            if !bench_path.is_dir() {
+                continue;
+            }
+            let Some(benchmark) = bench_entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if !is_safe_segment(&benchmark) {
+                continue;
+            }
+            let runs_dir = bench_path.join("runs");
+            let Ok(run_entries) = fs::read_dir(&runs_dir) else {
+                continue;
+            };
+            for run_entry in run_entries.filter_map(Result::ok) {
+                let run_path = run_entry.path();
+                if !run_path.is_dir() {
+                    continue;
+                }
+                let Some(run_name) = run_entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                if !is_safe_segment(&run_name) {
+                    continue;
+                }
+                if let Ok(detail) = load_eval_run_detail(initial_dir, &benchmark, &run_name) {
+                    runs.push(detail.summary);
+                }
+            }
+        }
+    }
+    runs.sort_by(|a, b| {
+        b.updated_at_unix
+            .total_cmp(&a.updated_at_unix)
+            .then_with(|| a.benchmark.cmp(&b.benchmark))
+            .then_with(|| a.run_name.cmp(&b.run_name))
+    });
+    EvalRunsList {
+        runs_dir: root.to_string_lossy().into_owned(),
+        runs,
+    }
+}
+
+/// Load full summary and per-challenge ETA progress for one evaluation run.
+pub fn load_eval_run_detail(
+    initial_dir: &Path,
+    benchmark: &str,
+    run_name: &str,
+) -> Result<EvalRunDetail, (StatusCode, String)> {
+    validate_segment(benchmark, "benchmark")?;
+    validate_segment(run_name, "run_name")?;
+
+    let run_dir = benchmarks_root(initial_dir)
+        .join(benchmark)
+        .join("runs")
+        .join(run_name);
+    if !run_dir.is_dir() {
+        return Err((
+            StatusCode::NOT_FOUND,
+            format!("eval run not found: {benchmark}/{run_name}"),
+        ));
+    }
+
+    let now_unix = now_unix_sec();
+    let manifest = load_manifest(&run_dir);
+    let results = load_results(&run_dir);
+    let active = load_active(&run_dir, &results);
+
+    let mut updated_at_unix = file_mtime_unix(&run_dir);
+    for p in [
+        run_dir.join("manifest.json"),
+        run_dir.join("results.jsonl"),
+        run_dir.join("active"),
+        run_dir.join("logs"),
+    ] {
+        updated_at_unix = updated_at_unix.max(file_mtime_unix(&p));
+    }
+
+    let mut task_entries: BTreeMap<String, String> = BTreeMap::new();
+    let ordered_ids: Vec<String> = if let Some(m) = &manifest
+        && !m.tasks.is_empty()
+    {
+        let mut ids = Vec::with_capacity(m.tasks.len());
+        let mut seen = BTreeSet::new();
+        for t in &m.tasks {
+            task_entries.insert(t.task_id.clone(), t.entry_point.clone());
+            if seen.insert(t.task_id.clone()) {
+                ids.push(t.task_id.clone());
+            }
+        }
+        for (tid, rec) in &results {
+            task_entries
+                .entry(tid.clone())
+                .or_insert_with(|| rec.entry_point.clone());
+            if seen.insert(tid.clone()) {
+                ids.push(tid.clone());
+            }
+        }
+        for (tid, rec) in &active {
+            task_entries
+                .entry(tid.clone())
+                .or_insert_with(|| rec.entry_point.clone());
+            if seen.insert(tid.clone()) {
+                ids.push(tid.clone());
+            }
+        }
+        ids
+    } else {
+        let mut id_set = BTreeSet::new();
+        for (tid, rec) in &results {
+            task_entries.insert(tid.clone(), rec.entry_point.clone());
+            id_set.insert(tid.clone());
+        }
+        for (tid, rec) in &active {
+            task_entries
+                .entry(tid.clone())
+                .or_insert_with(|| rec.entry_point.clone());
+            id_set.insert(tid.clone());
+        }
+        if let Ok(repo_entries) = fs::read_dir(run_dir.join("repos")) {
+            for entry in repo_entries.filter_map(Result::ok) {
+                if !entry.path().is_dir() {
+                    continue;
+                }
+                if let Some(slug) = entry.file_name().to_str() {
+                    let tid = slug_to_task_id(slug);
+                    task_entries.entry(tid.clone()).or_default();
+                    id_set.insert(tid);
+                }
+            }
+        }
+        let mut ids: Vec<String> = id_set.into_iter().collect();
+        ids.sort_by_key(|tid| natural_task_key(tid));
+        ids
+    };
+
+    let jobs = manifest
+        .as_ref()
+        .and_then(|m| m.jobs)
+        .unwrap_or(1)
+        .max(1);
+
+    let mut passed_tasks = 0usize;
+    let mut failed_tasks = 0usize;
+    let mut sum_completed_dur = 0.0_f64;
+    for tid in &ordered_ids {
+        if let Some(rec) = results.get(tid) {
+            sum_completed_dur += rec.duration_sec.max(0.0);
+            if rec.passed {
+                passed_tasks += 1;
+            } else {
+                failed_tasks += 1;
+            }
+        }
+    }
+    let completed_tasks = passed_tasks + failed_tasks;
+    let avg_duration_sec = (completed_tasks > 0).then_some(sum_completed_dur / (completed_tasks as f64));
+
+    let mut running_tasks = 0usize;
+    let mut pending_tasks = 0usize;
+    let mut total_sim_tickets = 0usize;
+    let mut total_transcripts = 0usize;
+    let mut sum_running_frac = 0.0_f64;
+    let mut sum_running_eta = 0.0_f64;
+    let mut challenges = Vec::with_capacity(ordered_ids.len());
+
+    for tid in ordered_ids {
+        let slug = task_slug(&tid);
+        let log_file = run_dir.join("logs").join(format!("{slug}.droska.log"));
+        let log_path = log_file.is_file().then(|| {
+            updated_at_unix = updated_at_unix.max(file_mtime_unix(&log_file));
+            log_file.to_string_lossy().into_owned()
+        });
+        let entry_point = task_entries.get(&tid).cloned().unwrap_or_default();
+
+        if let Some(rec) = results.get(&tid) {
+            total_sim_tickets += rec.sim_tickets;
+            total_transcripts += rec.transcripts;
+            let error = rec
+                .grade_error
+                .as_deref()
+                .or(rec.droska_error.as_deref())
+                .map(|s| s.lines().last().unwrap_or(s).to_owned());
+            challenges.push(EvalChallengeProgress {
+                task_id: tid,
+                slug,
+                entry_point: if entry_point.is_empty() {
+                    rec.entry_point.clone()
+                } else {
+                    entry_point
+                },
+                status: if rec.passed {
+                    EvalTaskStatus::Passed
+                } else {
+                    EvalTaskStatus::Failed
+                },
+                phase: None,
+                duration_sec: Some(rec.duration_sec),
+                elapsed_sec: None,
+                eta_sec: Some(0.0),
+                progress_pct: 100.0,
+                sim_tickets: rec.sim_tickets,
+                transcripts: rec.transcripts,
+                clean_worktree: rec.clean_worktree,
+                droska_exit_code: rec.droska_exit_code,
+                error,
+                log_path,
+            });
+        } else if let Some(act) = active.get(&tid) {
+            running_tasks += 1;
+            let elapsed = (now_unix - act.started_at_unix).max(0.0);
+            let phase = parse_live_phase(&log_file);
+            let repo_dir = run_dir.join("repos").join(&slug);
+            let sim_tickets = count_files_with_ext(&repo_dir.join(".sim"), "md");
+            let transcripts = count_files_with_ext(&repo_dir.join(".droska").join("transcripts"), "json");
+            total_sim_tickets += sim_tickets;
+            total_transcripts += transcripts;
+            let (progress_pct, eta_sec) = match avg_duration_sec {
+                Some(avg) if avg > 0.0 => {
+                    let pct = ((elapsed / avg) * 100.0).clamp(2.0, 99.0);
+                    let eta = (avg - elapsed).max(0.0);
+                    sum_running_eta += eta;
+                    (pct, Some(eta))
+                }
+                _ => (phase_fallback_pct(&phase), None),
+            };
+            sum_running_frac += progress_pct / 100.0;
+            challenges.push(EvalChallengeProgress {
+                task_id: tid,
+                slug,
+                entry_point: if entry_point.is_empty() {
+                    act.entry_point.clone()
+                } else {
+                    entry_point
+                },
+                status: EvalTaskStatus::Running,
+                phase: Some(phase),
+                duration_sec: None,
+                elapsed_sec: Some(elapsed),
+                eta_sec,
+                progress_pct,
+                sim_tickets,
+                transcripts,
+                clean_worktree: None,
+                droska_exit_code: None,
+                error: None,
+                log_path,
+            });
+        } else {
+            pending_tasks += 1;
+            challenges.push(EvalChallengeProgress {
+                task_id: tid,
+                slug,
+                entry_point,
+                status: EvalTaskStatus::Pending,
+                phase: None,
+                duration_sec: None,
+                elapsed_sec: None,
+                eta_sec: avg_duration_sec,
+                progress_pct: 0.0,
+                sim_tickets: 0,
+                transcripts: 0,
+                clean_worktree: None,
+                droska_exit_code: None,
+                error: None,
+                log_path,
+            });
+        }
+    }
+
+    let total_tasks = challenges.len();
+    let progress_pct = if total_tasks == 0 {
+        0.0
+    } else {
+        (((completed_tasks as f64) + sum_running_frac) / (total_tasks as f64) * 100.0)
+            .clamp(0.0, 100.0)
+    };
+    let pass_rate_pct = (completed_tasks > 0)
+        .then_some((passed_tasks as f64) / (completed_tasks as f64) * 100.0);
+    let eta_sec = if pending_tasks == 0 && running_tasks == 0 {
+        Some(0.0)
+    } else {
+        avg_duration_sec.map(|avg| ((pending_tasks as f64) * avg + sum_running_eta) / (jobs as f64))
+    };
+    let elapsed_sec = if running_tasks > 0
+        && let Some(st) = manifest.as_ref().and_then(|m| m.started_at_unix)
+    {
+        Some((now_unix - st).max(0.0))
+    } else if completed_tasks > 0 {
+        Some(sum_completed_dur / (jobs as f64))
+    } else {
+        None
+    };
+
+    let target = manifest
+        .as_ref()
+        .and_then(|m| m.target.clone())
+        .unwrap_or_else(|| "legacy run".to_owned());
+    let summary = EvalRunSummary {
+        run_name: manifest
+            .as_ref()
+            .and_then(|m| m.run_name.clone())
+            .unwrap_or_else(|| run_name.to_owned()),
+        benchmark: manifest
+            .as_ref()
+            .and_then(|m| m.benchmark.clone())
+            .unwrap_or_else(|| benchmark.to_owned()),
+        target,
+        total_tasks,
+        completed_tasks,
+        passed_tasks,
+        failed_tasks,
+        running_tasks,
+        pending_tasks,
+        progress_pct,
+        pass_rate_pct,
+        avg_duration_sec,
+        eta_sec,
+        elapsed_sec,
+        total_sim_tickets,
+        total_transcripts,
+        jobs,
+        updated_at_unix,
+    };
+
+    Ok(EvalRunDetail {
+        summary,
+        challenges,
+    })
+}
+
+/// Read up to the trailing 24 KiB of `<repo>/benchmarks/<benchmark>/runs/<run_name>/logs/<slug>.droska.log`.
+pub fn load_eval_challenge_log(
+    initial_dir: &Path,
+    benchmark: &str,
+    run_name: &str,
+    slug: &str,
+) -> Result<EvalChallengeLog, (StatusCode, String)> {
+    validate_segment(benchmark, "benchmark")?;
+    validate_segment(run_name, "run_name")?;
+    validate_segment(slug, "slug")?;
+
+    let log_file = benchmarks_root(initial_dir)
+        .join(benchmark)
+        .join("runs")
+        .join(run_name)
+        .join("logs")
+        .join(format!("{slug}.droska.log"));
+    if !log_file.is_file() {
+        return Err((
+            StatusCode::NOT_FOUND,
+            format!("eval log not found: {benchmark}/{run_name}/{slug}"),
+        ));
+    }
+    let log_tail = read_log_tail(&log_file, LOG_TAIL_MAX_BYTES).map_err(|err| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed reading eval log: {err}"),
+        )
+    })?;
+    Ok(EvalChallengeLog {
+        task_id: slug_to_task_id(slug),
+        log_path: log_file.to_string_lossy().into_owned(),
+        log_tail,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "droska_eval_{label}_{}_{}_{}",
+            std::process::id(),
+            seq,
+            nanos
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn loads_manifest_completed_active_and_pending_with_eta_and_phase() {
+        let repo = temp_dir("manifest");
+        let run_dir = repo.join("benchmarks").join("humaneval").join("runs").join("demo");
+        fs::create_dir_all(run_dir.join("active")).unwrap();
+        fs::create_dir_all(run_dir.join("logs")).unwrap();
+        fs::create_dir_all(run_dir.join("repos").join("HumanEval_1").join(".sim")).unwrap();
+        fs::create_dir_all(
+            run_dir
+                .join("repos")
+                .join("HumanEval_1")
+                .join(".droska")
+                .join("transcripts"),
+        )
+        .unwrap();
+
+        let now = now_unix_sec();
+        fs::write(
+            run_dir.join("manifest.json"),
+            serde_json::json!({
+                "run_name": "demo",
+                "benchmark": "humaneval",
+                "target": "model_dir=/m",
+                "started_at_unix": now - 100.0,
+                "jobs": 1,
+                "tasks": [
+                    { "task_id": "HumanEval/0", "entry_point": "has_close" },
+                    { "task_id": "HumanEval/1", "entry_point": "separate_paren" },
+                    { "task_id": "HumanEval/2", "entry_point": "truncate_num" }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            run_dir.join("results.jsonl"),
+            serde_json::json!({
+                "task_id": "HumanEval/0",
+                "entry_point": "has_close",
+                "droska_exit_code": 0,
+                "passed": true,
+                "duration_sec": 80.0,
+                "sim_tickets": 1,
+                "transcripts": 3,
+                "clean_worktree": true,
+                "grade_error": null,
+                "droska_error": null
+            })
+            .to_string()
+                + "\n",
+        )
+        .unwrap();
+        fs::write(
+            run_dir.join("active").join("HumanEval_1.json"),
+            serde_json::json!({
+                "task_id": "HumanEval/1",
+                "entry_point": "separate_paren",
+                "started_at_unix": now - 20.0,
+                "pid": std::process::id()
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            run_dir.join("logs").join("HumanEval_1.droska.log"),
+            "[requester] creating SIM ticket\n[verifier] verifying ticket\n",
+        )
+        .unwrap();
+        fs::write(
+            run_dir.join("repos").join("HumanEval_1").join(".sim").join("t1.md"),
+            "ticket",
+        )
+        .unwrap();
+        fs::write(
+            run_dir
+                .join("repos")
+                .join("HumanEval_1")
+                .join(".droska")
+                .join("transcripts")
+                .join("tr1.json"),
+            "{}",
+        )
+        .unwrap();
+
+        let runs = list_eval_runs(&repo);
+        assert_eq!(runs.runs.len(), 1);
+        assert_eq!(runs.runs[0].total_tasks, 3);
+        assert_eq!(runs.runs[0].passed_tasks, 1);
+        assert_eq!(runs.runs[0].running_tasks, 1);
+        assert_eq!(runs.runs[0].pending_tasks, 1);
+
+        let detail = load_eval_run_detail(&repo, "humaneval", "demo").unwrap();
+        assert_eq!(detail.challenges[0].status, EvalTaskStatus::Passed);
+        assert_eq!(detail.challenges[0].progress_pct, 100.0);
+        assert_eq!(detail.challenges[1].status, EvalTaskStatus::Running);
+        assert_eq!(detail.challenges[1].phase.as_deref(), Some("Verifier"));
+        assert!(detail.challenges[1].progress_pct >= 20.0 && detail.challenges[1].progress_pct <= 40.0);
+        assert!(detail.challenges[1].eta_sec.unwrap() > 40.0);
+        assert_eq!(detail.challenges[1].sim_tickets, 1);
+        assert_eq!(detail.challenges[1].transcripts, 1);
+        assert_eq!(detail.challenges[2].status, EvalTaskStatus::Pending);
+        assert_eq!(detail.challenges[2].progress_pct, 0.0);
+        assert_eq!(detail.challenges[2].eta_sec, Some(80.0));
+        assert!(detail.summary.eta_sec.unwrap() > 120.0);
+
+        let log = load_eval_challenge_log(&repo, "humaneval", "demo", "HumanEval_1").unwrap();
+        assert!(log.log_tail.contains("[verifier]"));
+
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn supports_legacy_runs_and_rejects_path_traversal() {
+        let repo = temp_dir("legacy");
+        let run_dir = repo.join("benchmarks").join("humaneval").join("runs").join("old");
+        fs::create_dir_all(run_dir.join("repos").join("HumanEval_10")).unwrap();
+        fs::write(
+            run_dir.join("results.jsonl"),
+            serde_json::json!({
+                "task_id": "HumanEval/2",
+                "entry_point": "trunc",
+                "passed": false,
+                "duration_sec": 12.0,
+                "sim_tickets": 1,
+                "transcripts": 2,
+                "grade_error": "line1\nAssertionError"
+            })
+            .to_string()
+                + "\n",
+        )
+        .unwrap();
+
+        let detail = load_eval_run_detail(&repo, "humaneval", "old").unwrap();
+        assert_eq!(detail.summary.total_tasks, 2);
+        assert_eq!(detail.challenges[0].task_id, "HumanEval/2");
+        assert_eq!(detail.challenges[0].error.as_deref(), Some("AssertionError"));
+        assert_eq!(detail.challenges[1].task_id, "HumanEval/10");
+        assert_eq!(detail.challenges[1].status, EvalTaskStatus::Pending);
+
+        assert_eq!(
+            load_eval_run_detail(&repo, "..", "old").unwrap_err().0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            load_eval_run_detail(&repo, "humaneval", "a/b").unwrap_err().0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            load_eval_challenge_log(&repo, "humaneval", "old", "../x").unwrap_err().0,
+            StatusCode::BAD_REQUEST
+        );
+
+        let _ = fs::remove_dir_all(&repo);
+    }
+}
