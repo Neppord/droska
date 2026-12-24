@@ -79,10 +79,12 @@ fn parse_cpu_list(raw: &str) -> Vec<usize> {
     out
 }
 
-/// Detect physical cores (lowest logical CPU per core, excluding SMT siblings) and interleave
-/// round-robin across L3 cache clusters so partial thread counts balance DRAM channels across CCDs.
+/// Detect all logical CPUs grouped by physical core, returning `(phys_count, ordered_cpus)`.
+/// The first `phys_count` entries are CCD-interleaved primary physical cores; any remaining
+/// entries are CCD-interleaved SMT siblings so `RAYON_NUM_THREADS > phys_count` pins every
+/// worker cleanly while the default stays at `phys_count`.
 #[cfg(target_os = "linux")]
-fn detect_ordered_physical_cpus() -> Vec<usize> {
+fn detect_ordered_cpus() -> (usize, Vec<usize>) {
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
 
@@ -93,52 +95,64 @@ fn detect_ordered_physical_cpus() -> Vec<usize> {
         let n = thread::available_parallelism()
             .map(|x| x.get())
             .unwrap_or(1);
-        return (0..n).collect();
+        return (n, (0..n).collect());
     }
     present.sort_unstable();
     present.dedup();
 
     let mut seen_cores = BTreeSet::new();
-    let mut clusters: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    let mut primary_clusters: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    let mut sibling_clusters: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for cpu in present {
         let sib_path = format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list");
         let core_rep = fs::read_to_string(&sib_path)
             .ok()
             .and_then(|s| parse_cpu_list(&s).into_iter().min())
             .unwrap_or(cpu);
-        if !seen_cores.insert(core_rep) {
-            continue;
-        }
         let l3_path = format!("/sys/devices/system/cpu/cpu{cpu}/cache/index3/shared_cpu_list");
         let cluster_id = fs::read_to_string(&l3_path)
             .ok()
             .and_then(|s| parse_cpu_list(&s).into_iter().min())
             .unwrap_or(0);
-        clusters.entry(cluster_id).or_default().push(core_rep);
-    }
-
-    let groups: Vec<Vec<usize>> = clusters.into_values().collect();
-    if groups.is_empty() {
-        return vec![0];
-    }
-    let max_len = groups.iter().map(Vec::len).max().unwrap_or(0);
-    let mut ordered = Vec::with_capacity(seen_cores.len());
-    for i in 0..max_len {
-        for g in &groups {
-            if let Some(&cpu) = g.get(i) {
-                ordered.push(cpu);
-            }
+        if seen_cores.insert(core_rep) {
+            primary_clusters.entry(cluster_id).or_default().push(cpu);
+        } else {
+            sibling_clusters.entry(cluster_id).or_default().push(cpu);
         }
     }
-    ordered
+
+    let interleave = |clusters: BTreeMap<usize, Vec<usize>>| -> Vec<usize> {
+        let groups: Vec<Vec<usize>> = clusters.into_values().collect();
+        let max_len = groups.iter().map(Vec::len).max().unwrap_or(0);
+        let mut out = Vec::new();
+        for i in 0..max_len {
+            for g in &groups {
+                if let Some(&cpu) = g.get(i) {
+                    out.push(cpu);
+                }
+            }
+        }
+        out
+    };
+
+    let primary = interleave(primary_clusters);
+    if primary.is_empty() {
+        return (1, vec![0]);
+    }
+    let phys_count = primary.len();
+    let siblings = interleave(sibling_clusters);
+    let mut ordered = Vec::with_capacity(primary.len() + siblings.len());
+    ordered.extend(primary);
+    ordered.extend(siblings);
+    (phys_count, ordered)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn detect_ordered_physical_cpus() -> Vec<usize> {
+fn detect_ordered_cpus() -> (usize, Vec<usize>) {
     let n = thread::available_parallelism()
         .map(|x| x.get())
         .unwrap_or(1);
-    (0..n).collect()
+    (n, (0..n).collect())
 }
 
 fn resolve_num_threads(phys_count: usize) -> usize {
@@ -218,8 +232,8 @@ fn worker_loop(tid: usize, state: &'static PoolState, cpu: Option<usize>) {
 
 fn get_pool() -> &'static ThreadPool {
     GLOBAL_POOL.get_or_init(|| {
-        let ordered_cpus = detect_ordered_physical_cpus();
-        let num_threads = resolve_num_threads(ordered_cpus.len());
+        let (phys_count, ordered_cpus) = detect_ordered_cpus();
+        let num_threads = resolve_num_threads(phys_count);
         let state: &'static PoolState = Box::leak(Box::new(PoolState {
             epoch: CacheAlignedU64(AtomicU64::new(0)),
             done_cnt: CacheAlignedUsize(AtomicUsize::new(0)),

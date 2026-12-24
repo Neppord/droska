@@ -325,6 +325,95 @@ fn bench_mode(model: &Qwen4Model, prompt: &[u32], mode: &str) {
     }
 }
 
+fn bench32(model: &Qwen4Model, prompt: &[u32]) {
+    const N_SLOTS: usize = 32;
+    const CTX_LEN: usize = 1024;
+    const CHUNK: usize = 256;
+
+    let vocab = model.config.lm_head_vocab_size;
+    let mut caches: Vec<_> = (0..N_SLOTS).map(|_| model.new_cache()).collect();
+    let mut scratch = model.new_multi_slot_scratch(CHUNK);
+    let mut out_logits = vec![0.0_f32; vocab];
+    let mut empty_logits = Vec::new();
+    let mut last_toks = [0u32; N_SLOTS];
+
+    let t0 = Instant::now();
+    for (si, cache) in caches.iter_mut().enumerate() {
+        for off in (0..CTX_LEN).step_by(CHUNK) {
+            let p_off = (si * 13 + off) % (prompt.len() - CHUNK + 1);
+            let chunk = &prompt[p_off..p_off + CHUNK];
+            let is_final = off + CHUNK == CTX_LEN;
+            let mut items = [SlotForwardItem {
+                cache,
+                tokens: chunk,
+                logits_start: if is_final { CHUNK - 1 } else { CHUNK },
+            }];
+            if is_final {
+                model.forward_multi_slot_into(&mut items, &mut scratch, &mut out_logits);
+                last_toks[si] = model.map_local_to_global(argmax(&out_logits) as u32);
+            } else {
+                model.forward_multi_slot_into(&mut items, &mut scratch, &mut empty_logits);
+            }
+        }
+    }
+    let dt_pp32 = t0.elapsed().as_secs_f64();
+    let pp32_tok = (N_SLOTS * CTX_LEN) as f64;
+    let pp32_tps = pp32_tok / dt_pp32;
+    let pp32_gbs = pp32_tps * (9.94 / 256.0);
+    println!("  32-slot PP  (32x1024=32768): {dt_pp32:6.3} s | {pp32_tps:6.2} tok/s | ~{pp32_gbs:5.1} GB/s eff");
+
+    // 32-slot TG (B=32, 16 steps = 512 tok)
+    let tg_steps = 16usize;
+    let mut out_b32 = vec![0.0_f32; N_SLOTS * vocab];
+    let t0 = Instant::now();
+    for _ in 0..tg_steps {
+        let mut items: Vec<SlotForwardItem<'_>> = caches
+            .iter_mut()
+            .zip(last_toks.iter())
+            .map(|(cache, tok)| SlotForwardItem {
+                cache,
+                tokens: std::slice::from_ref(tok),
+                logits_start: 0,
+            })
+            .collect();
+        model.forward_multi_slot_into(&mut items, &mut scratch, &mut out_b32);
+        for si in 0..N_SLOTS {
+            last_toks[si] = model.map_local_to_global(argmax(&out_b32[si * vocab..(si + 1) * vocab]) as u32);
+        }
+    }
+    let dt_tg32 = t0.elapsed().as_secs_f64();
+    let tg32_tok = (tg_steps * N_SLOTS) as f64;
+    let tg32_tps = tg32_tok / dt_tg32;
+    println!("  32-slot TG  (B=32, 512 tok): {dt_tg32:6.3} s | {tg32_tps:6.2} tok/s ({:.2}/slot)", tg32_tps / N_SLOTS as f64);
+
+    // 32-slot PLD (B=96, 12 steps = 1152 tok)
+    let pld_steps = 12usize;
+    let mut out_b96 = vec![0.0_f32; N_SLOTS * 3 * vocab];
+    let tok_seqs: Vec<[u32; 3]> = (0..N_SLOTS)
+        .map(|si| {
+            let p_idx = (si * 17) % (prompt.len() - 2);
+            [last_toks[si], prompt[p_idx], prompt[p_idx + 1]]
+        })
+        .collect();
+    let t0 = Instant::now();
+    for _ in 0..pld_steps {
+        let mut items: Vec<SlotForwardItem<'_>> = caches
+            .iter_mut()
+            .zip(tok_seqs.iter())
+            .map(|(cache, seq)| SlotForwardItem {
+                cache,
+                tokens: seq.as_slice(),
+                logits_start: 0,
+            })
+            .collect();
+        model.forward_multi_slot_into(&mut items, &mut scratch, &mut out_b96);
+    }
+    let dt_pld32 = t0.elapsed().as_secs_f64();
+    let pld32_tok = (pld_steps * N_SLOTS * 3) as f64;
+    let pld32_tps = pld32_tok / dt_pld32;
+    println!("  32-slot PLD (B=96,1152 tok): {dt_pld32:6.3} s | {pld32_tps:6.2} tok/s ({:.2}/slot)", pld32_tps / N_SLOTS as f64);
+}
+
 fn main() {
     droska_infer::pool::pin_current_to_core0();
     let args: Vec<String> = env::args().collect();
@@ -342,6 +431,10 @@ fn main() {
         "all" | "baseline" | "pp1" | "tg1" | "pp4" | "tg4" | "pld" => {
             println!("=== BENCH RESULTS ({mode}) ===");
             bench_mode(&model, &prompt, mode);
+        }
+        "bench32" => {
+            println!("=== BENCH RESULTS (bench32) ===");
+            bench32(&model, &prompt);
         }
         "dump_ref" => {
             let path = args.get(3).expect("dump_ref requires <path>");
