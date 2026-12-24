@@ -1553,7 +1553,9 @@ fn compressed_fwht_dropped_attn_variable_experts_asymmetric_vocab_matches_dequan
         .zip(bat_logits_prefix.iter().chain(bat_logits_tail.iter()))
         .map(|(a, b)| (a - b).abs())
         .fold(0.0_f32, f32::max);
-    assert!(max_batch_diff < 1e-4, "batch logits diff={max_batch_diff}");
+    // FP16 KV cache (1 ULP ≈ 2e-3 around |v| ≈ 2) can flip 1 ULP on ~1e-6 f32 accumulation
+    // differences at a tie-to-even midpoint (e.g. v[pos=9, d=3] == 2.1748046875).
+    assert!(max_batch_diff < 5e-4, "batch logits diff={max_batch_diff}");
 
     // Roll back to token 6 and replay tail differently then restore again.
     bat_cache.restore_checkpoint(&ckpt);

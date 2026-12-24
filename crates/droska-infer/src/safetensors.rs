@@ -120,6 +120,20 @@ impl RawBytesTensor {
         );
         &self.bytes()[byte_offset..end]
     }
+
+    #[cfg(test)]
+    pub(crate) fn from_bytes_for_test(bytes: Vec<u8>, shape: Vec<usize>) -> Self {
+        let mut anon = MmapOptions::new().len(bytes.len()).map_anon().unwrap();
+        anon.copy_from_slice(&bytes);
+        let mmap = anon.make_read_only().unwrap();
+        let byte_len = bytes.len();
+        Self {
+            mmap: Arc::new(mmap),
+            byte_start: 0,
+            byte_len,
+            shape,
+        }
+    }
 }
 
 /// Memory-mapped collection of sharded safetensors tensors filtered to what inference needs.

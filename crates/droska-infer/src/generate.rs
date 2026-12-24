@@ -1021,7 +1021,7 @@ impl<'a> ChatSession<'a> {
                         && should_abort_loop(&generated_ids)
                     {
                         let im_end = self.model.gen_config.eos_token_ids[0];
-                        self.cache.restore_checkpoint(&checkpoint);
+                        self.cache.restore_checkpoint_swap(&mut checkpoint);
                         commit_tokens.clear();
                         commit_tokens.push(next_id);
                         commit_tokens.extend_from_slice(&draft_buf[..=j]);
@@ -1042,7 +1042,7 @@ impl<'a> ChatSession<'a> {
 
                 all_accepted = false;
                 if self.model.gen_config.eos_token_ids.contains(&chosen_global) {
-                    self.cache.restore_checkpoint(&checkpoint);
+                    self.cache.restore_checkpoint_swap(&mut checkpoint);
                     commit_tokens.clear();
                     commit_tokens.push(next_id);
                     commit_tokens.extend_from_slice(&draft_buf[..j]);
@@ -1076,7 +1076,7 @@ impl<'a> ChatSession<'a> {
                 self.lookup.push(chosen_global);
                 self.total_tokens += 1;
 
-                self.cache.restore_checkpoint(&checkpoint);
+                self.cache.restore_checkpoint_swap(&mut checkpoint);
                 commit_tokens.clear();
                 commit_tokens.push(next_id);
                 commit_tokens.extend_from_slice(&draft_buf[..j]);
@@ -1331,7 +1331,7 @@ pub fn generate(
 
             all_accepted = false;
             if model.gen_config.eos_token_ids.contains(&chosen_global) {
-                cache.restore_checkpoint(&checkpoint);
+                cache.restore_checkpoint_swap(&mut checkpoint);
                 stopped = true;
                 break;
             }
@@ -1352,7 +1352,7 @@ pub fn generate(
             )?;
             lookup.push(chosen_global);
 
-            cache.restore_checkpoint(&checkpoint);
+            cache.restore_checkpoint_swap(&mut checkpoint);
             if sampling.abort_on_loop
                 && generated_ids.len() >= 128
                 && generated_ids.len().is_multiple_of(64)

@@ -802,18 +802,36 @@ unsafe fn dot_w8_g64_row_avx2(row: &[u8], x: &[f32]) -> f32 {
     _mm_cvtss_f32(_mm_add_ss(s2, _mm_movehl_ps(s2, s2)))
 }
 
+#[inline]
+fn has_avx512f() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx512f")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    false
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
 unsafe fn dot_w8_g64_row_avx512(row: &[u8], x: &[f32]) -> f32 {
     use std::arch::x86_64::*;
 
     let n_groups = x.len() / W8_GROUP;
-    let mut total = _mm512_setzero_ps();
+    assert!(row.len() >= n_groups * W8_BLOCK_BYTES);
+    let r_ptr = row.as_ptr();
     let x_ptr = x.as_ptr();
+    let mut total = _mm512_setzero_ps();
     for g in 0..n_groups {
-        let blk = &row[g * W8_BLOCK_BYTES..(g + 1) * W8_BLOCK_BYTES];
-        let scale = _mm512_set1_ps(bf16_to_f32(u16::from_le_bytes([blk[0], blk[1]])));
-        let q_ptr = blk[2..66].as_ptr();
+        let off = g * W8_BLOCK_BYTES;
+        if g + 2 < n_groups {
+            unsafe {
+                _mm_prefetch::<_MM_HINT_T0>(r_ptr.add(off + 2 * W8_BLOCK_BYTES) as *const i8);
+            }
+        }
+        let s_bits = unsafe { u16::from_le_bytes(std::ptr::read_unaligned(r_ptr.add(off) as *const [u8; 2])) };
+        let scale = _mm512_set1_ps(bf16_to_f32(s_bits));
+        let q_ptr = unsafe { r_ptr.add(off + 2) };
         let gx_ptr = unsafe { x_ptr.add(g * W8_GROUP) };
         let mut acc = _mm512_setzero_ps();
         for c in 0..4 {
@@ -841,17 +859,41 @@ unsafe fn dot_w8_g64_4rows_avx512(
     use std::arch::x86_64::*;
 
     let n_groups = x.len() / W8_GROUP;
+    let need = n_groups * W8_BLOCK_BYTES;
+    assert!(r0.len() >= need && r1.len() >= need && r2.len() >= need && r3.len() >= need);
+    let r0_ptr = r0.as_ptr();
+    let r1_ptr = r1.as_ptr();
+    let r2_ptr = r2.as_ptr();
+    let r3_ptr = r3.as_ptr();
+    let x_ptr = x.as_ptr();
+
     let mut t0 = _mm512_setzero_ps();
     let mut t1 = _mm512_setzero_ps();
     let mut t2 = _mm512_setzero_ps();
     let mut t3 = _mm512_setzero_ps();
-    let x_ptr = x.as_ptr();
     for g in 0..n_groups {
         let off = g * W8_BLOCK_BYTES;
-        let s0 = _mm512_set1_ps(bf16_to_f32(u16::from_le_bytes([r0[off], r0[off + 1]])));
-        let s1 = _mm512_set1_ps(bf16_to_f32(u16::from_le_bytes([r1[off], r1[off + 1]])));
-        let s2 = _mm512_set1_ps(bf16_to_f32(u16::from_le_bytes([r2[off], r2[off + 1]])));
-        let s3 = _mm512_set1_ps(bf16_to_f32(u16::from_le_bytes([r3[off], r3[off + 1]])));
+        if g + 2 < n_groups {
+            let pf = off + 2 * W8_BLOCK_BYTES;
+            unsafe {
+                _mm_prefetch::<_MM_HINT_T0>(r0_ptr.add(pf) as *const i8);
+                _mm_prefetch::<_MM_HINT_T0>(r1_ptr.add(pf) as *const i8);
+                _mm_prefetch::<_MM_HINT_T0>(r2_ptr.add(pf) as *const i8);
+                _mm_prefetch::<_MM_HINT_T0>(r3_ptr.add(pf) as *const i8);
+            }
+        }
+        let s0 = _mm512_set1_ps(bf16_to_f32(unsafe {
+            u16::from_le_bytes(std::ptr::read_unaligned(r0_ptr.add(off) as *const [u8; 2]))
+        }));
+        let s1 = _mm512_set1_ps(bf16_to_f32(unsafe {
+            u16::from_le_bytes(std::ptr::read_unaligned(r1_ptr.add(off) as *const [u8; 2]))
+        }));
+        let s2 = _mm512_set1_ps(bf16_to_f32(unsafe {
+            u16::from_le_bytes(std::ptr::read_unaligned(r2_ptr.add(off) as *const [u8; 2]))
+        }));
+        let s3 = _mm512_set1_ps(bf16_to_f32(unsafe {
+            u16::from_le_bytes(std::ptr::read_unaligned(r3_ptr.add(off) as *const [u8; 2]))
+        }));
         let gx_ptr = unsafe { x_ptr.add(g * W8_GROUP) };
         let mut a0 = _mm512_setzero_ps();
         let mut a1 = _mm512_setzero_ps();
@@ -862,16 +904,16 @@ unsafe fn dot_w8_g64_4rows_avx512(
                 let q_off = off + 2 + c * 16;
                 let xv = _mm512_loadu_ps(gx_ptr.add(c * 16));
                 let q0 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(
-                    r0.as_ptr().add(q_off) as *const __m128i,
+                    r0_ptr.add(q_off) as *const __m128i,
                 )));
                 let q1 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(
-                    r1.as_ptr().add(q_off) as *const __m128i,
+                    r1_ptr.add(q_off) as *const __m128i,
                 )));
                 let q2 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(
-                    r2.as_ptr().add(q_off) as *const __m128i,
+                    r2_ptr.add(q_off) as *const __m128i,
                 )));
                 let q3 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(
-                    r3.as_ptr().add(q_off) as *const __m128i,
+                    r3_ptr.add(q_off) as *const __m128i,
                 )));
                 a0 = _mm512_fmadd_ps(q0, xv, a0);
                 a1 = _mm512_fmadd_ps(q1, xv, a1);
@@ -890,6 +932,268 @@ unsafe fn dot_w8_g64_4rows_avx512(
         _mm512_reduce_add_ps(t2),
         _mm512_reduce_add_ps(t3),
     ]
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn dot_w8_g64_4rows_xt_avx512<const N_T: usize>(
+    r0: *const u8,
+    r1: *const u8,
+    r2: *const u8,
+    r3: *const u8,
+    n_groups: usize,
+    x_ptrs: [*const f32; N_T],
+) -> [[f32; 4]; N_T] {
+    use std::arch::x86_64::*;
+
+    let r_ptrs = [r0, r1, r2, r3];
+    let mut tot = [[_mm512_setzero_ps(); N_T]; 4];
+    for g in 0..n_groups {
+        let off = g * W8_BLOCK_BYTES;
+        if g + 2 < n_groups {
+            let pf = off + 2 * W8_BLOCK_BYTES;
+            unsafe {
+                _mm_prefetch::<_MM_HINT_T0>(r0.add(pf) as *const i8);
+                _mm_prefetch::<_MM_HINT_T0>(r1.add(pf) as *const i8);
+                _mm_prefetch::<_MM_HINT_T0>(r2.add(pf) as *const i8);
+                _mm_prefetch::<_MM_HINT_T0>(r3.add(pf) as *const i8);
+            }
+        }
+        let scales = [
+            _mm512_set1_ps(bf16_to_f32(unsafe {
+                u16::from_le_bytes(std::ptr::read_unaligned(r0.add(off) as *const [u8; 2]))
+            })),
+            _mm512_set1_ps(bf16_to_f32(unsafe {
+                u16::from_le_bytes(std::ptr::read_unaligned(r1.add(off) as *const [u8; 2]))
+            })),
+            _mm512_set1_ps(bf16_to_f32(unsafe {
+                u16::from_le_bytes(std::ptr::read_unaligned(r2.add(off) as *const [u8; 2]))
+            })),
+            _mm512_set1_ps(bf16_to_f32(unsafe {
+                u16::from_le_bytes(std::ptr::read_unaligned(r3.add(off) as *const [u8; 2]))
+            })),
+        ];
+        let x_base = g * W8_GROUP;
+        for c in 0..4 {
+            let q_off = off + 2 + c * 16;
+            let mut xv = [_mm512_setzero_ps(); N_T];
+            for ti in 0..N_T {
+                xv[ti] = unsafe { _mm512_loadu_ps(x_ptrs[ti].add(x_base + c * 16)) };
+            }
+            for ri in 0..4 {
+                let w = unsafe {
+                    let q16 = _mm_loadu_si128(r_ptrs[ri].add(q_off) as *const __m128i);
+                    _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(q16)), scales[ri])
+                };
+                for ti in 0..N_T {
+                    tot[ri][ti] = _mm512_fmadd_ps(w, xv[ti], tot[ri][ti]);
+                }
+            }
+        }
+    }
+    let mut out = [[0.0_f32; 4]; N_T];
+    for ti in 0..N_T {
+        for ri in 0..4 {
+            out[ti][ri] = _mm512_reduce_add_ps(tot[ri][ti]);
+        }
+    }
+    out
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn dot_w8_g64_1row_xt_avx512<const N_T: usize>(
+    r0: *const u8,
+    n_groups: usize,
+    x_ptrs: [*const f32; N_T],
+) -> [f32; N_T] {
+    use std::arch::x86_64::*;
+
+    let mut tot = [_mm512_setzero_ps(); N_T];
+    for g in 0..n_groups {
+        let off = g * W8_BLOCK_BYTES;
+        if g + 2 < n_groups {
+            unsafe {
+                _mm_prefetch::<_MM_HINT_T0>(r0.add(off + 2 * W8_BLOCK_BYTES) as *const i8);
+            }
+        }
+        let s = _mm512_set1_ps(bf16_to_f32(unsafe {
+            u16::from_le_bytes(std::ptr::read_unaligned(r0.add(off) as *const [u8; 2]))
+        }));
+        let x_base = g * W8_GROUP;
+        for c in 0..4 {
+            let q_off = off + 2 + c * 16;
+            let w = unsafe {
+                let q16 = _mm_loadu_si128(r0.add(q_off) as *const __m128i);
+                _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(q16)), s)
+            };
+            for ti in 0..N_T {
+                let xv = unsafe { _mm512_loadu_ps(x_ptrs[ti].add(x_base + c * 16)) };
+                tot[ti] = _mm512_fmadd_ps(w, xv, tot[ti]);
+            }
+        }
+    }
+    let mut out = [0.0_f32; N_T];
+    for ti in 0..N_T {
+        out[ti] = _mm512_reduce_add_ps(tot[ti]);
+    }
+    out
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
+fn matmat_w8_g64_row_range_avx512(
+    data: &[u8],
+    rb: usize,
+    cols: usize,
+    x_batch: &[f32],
+    batch: usize,
+    row_start: usize,
+    n_rows: usize,
+    out_ptr: SendMutPtr,
+    total_rows: usize,
+) {
+    assert!(cols.is_multiple_of(W8_GROUP));
+    let n_groups = cols / W8_GROUP;
+    assert_eq!(rb, n_groups * W8_BLOCK_BYTES);
+    assert!(data.len() >= (row_start + n_rows) * rb);
+    assert_eq!(x_batch.len(), batch * cols);
+
+    let r_end = row_start + n_rows;
+    let base_ptr = data.as_ptr();
+    let x_base = x_batch.as_ptr();
+    let out_raw = out_ptr.0;
+    let mut r = row_start;
+    while r + 4 <= r_end {
+        let r0 = unsafe { base_ptr.add(r * rb) };
+        let r1 = unsafe { base_ptr.add((r + 1) * rb) };
+        let r2 = unsafe { base_ptr.add((r + 2) * rb) };
+        let r3 = unsafe { base_ptr.add((r + 3) * rb) };
+        let mut t = 0usize;
+        while t + 4 <= batch {
+            let x_ptrs = unsafe {
+                [
+                    x_base.add(t * cols),
+                    x_base.add((t + 1) * cols),
+                    x_base.add((t + 2) * cols),
+                    x_base.add((t + 3) * cols),
+                ]
+            };
+            let vals = unsafe { dot_w8_g64_4rows_xt_avx512(r0, r1, r2, r3, n_groups, x_ptrs) };
+            for (ti, v4) in vals.iter().enumerate() {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        v4.as_ptr(),
+                        out_raw.add((t + ti) * total_rows + r),
+                        4,
+                    );
+                }
+            }
+            t += 4;
+        }
+        let rem = batch - t;
+        if rem == 3 {
+            let x_ptrs = unsafe {
+                [
+                    x_base.add(t * cols),
+                    x_base.add((t + 1) * cols),
+                    x_base.add((t + 2) * cols),
+                ]
+            };
+            let vals = unsafe { dot_w8_g64_4rows_xt_avx512(r0, r1, r2, r3, n_groups, x_ptrs) };
+            for (ti, v4) in vals.iter().enumerate() {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        v4.as_ptr(),
+                        out_raw.add((t + ti) * total_rows + r),
+                        4,
+                    );
+                }
+            }
+        } else if rem == 2 {
+            let x_ptrs = unsafe { [x_base.add(t * cols), x_base.add((t + 1) * cols)] };
+            let vals = unsafe { dot_w8_g64_4rows_xt_avx512(r0, r1, r2, r3, n_groups, x_ptrs) };
+            for (ti, v4) in vals.iter().enumerate() {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        v4.as_ptr(),
+                        out_raw.add((t + ti) * total_rows + r),
+                        4,
+                    );
+                }
+            }
+        } else if rem == 1 {
+            let v4 = unsafe {
+                dot_w8_g64_4rows_avx512(
+                    &data[r * rb..(r + 1) * rb],
+                    &data[(r + 1) * rb..(r + 2) * rb],
+                    &data[(r + 2) * rb..(r + 3) * rb],
+                    &data[(r + 3) * rb..(r + 4) * rb],
+                    &x_batch[t * cols..(t + 1) * cols],
+                )
+            };
+            unsafe {
+                std::ptr::copy_nonoverlapping(v4.as_ptr(), out_raw.add(t * total_rows + r), 4);
+            }
+        }
+        r += 4;
+    }
+    while r < r_end {
+        let r0 = unsafe { base_ptr.add(r * rb) };
+        let mut t = 0usize;
+        while t + 4 <= batch {
+            let x_ptrs = unsafe {
+                [
+                    x_base.add(t * cols),
+                    x_base.add((t + 1) * cols),
+                    x_base.add((t + 2) * cols),
+                    x_base.add((t + 3) * cols),
+                ]
+            };
+            let vals = unsafe { dot_w8_g64_1row_xt_avx512(r0, n_groups, x_ptrs) };
+            for (ti, &v) in vals.iter().enumerate() {
+                unsafe {
+                    *out_raw.add((t + ti) * total_rows + r) = v;
+                }
+            }
+            t += 4;
+        }
+        let rem = batch - t;
+        if rem == 3 {
+            let x_ptrs = unsafe {
+                [
+                    x_base.add(t * cols),
+                    x_base.add((t + 1) * cols),
+                    x_base.add((t + 2) * cols),
+                ]
+            };
+            let vals = unsafe { dot_w8_g64_1row_xt_avx512(r0, n_groups, x_ptrs) };
+            for (ti, &v) in vals.iter().enumerate() {
+                unsafe {
+                    *out_raw.add((t + ti) * total_rows + r) = v;
+                }
+            }
+        } else if rem == 2 {
+            let x_ptrs = unsafe { [x_base.add(t * cols), x_base.add((t + 1) * cols)] };
+            let vals = unsafe { dot_w8_g64_1row_xt_avx512(r0, n_groups, x_ptrs) };
+            for (ti, &v) in vals.iter().enumerate() {
+                unsafe {
+                    *out_raw.add((t + ti) * total_rows + r) = v;
+                }
+            }
+        } else if rem == 1 {
+            let v = unsafe {
+                dot_w8_g64_row_avx512(
+                    &data[r * rb..(r + 1) * rb],
+                    &x_batch[t * cols..(t + 1) * cols],
+                )
+            };
+            unsafe {
+                *out_raw.add(t * total_rows + r) = v;
+            }
+        }
+        r += 1;
+    }
 }
 
 fn matvec_w8_g64_rows(
@@ -1297,31 +1601,30 @@ unsafe fn gemm_rows_f32_avx512(
             let mut k = 0usize;
             while k < cols {
                 unsafe {
-                    let w0 = _mm512_loadu_ps(w_ptr.add(k));
-                    let w1 = _mm512_loadu_ps(w_ptr.add(cols + k));
-                    let w2 = _mm512_loadu_ps(w_ptr.add(2 * cols + k));
-                    let w3 = _mm512_loadu_ps(w_ptr.add(3 * cols + k));
-
                     let x0 = _mm512_loadu_ps(x_ptr.add(t * cols + k));
                     let x1 = _mm512_loadu_ps(x_ptr.add((t + 1) * cols + k));
                     let x2 = _mm512_loadu_ps(x_ptr.add((t + 2) * cols + k));
                     let x3 = _mm512_loadu_ps(x_ptr.add((t + 3) * cols + k));
 
+                    let w0 = _mm512_loadu_ps(w_ptr.add(k));
                     c00 = _mm512_fmadd_ps(w0, x0, c00);
                     c01 = _mm512_fmadd_ps(w0, x1, c01);
                     c02 = _mm512_fmadd_ps(w0, x2, c02);
                     c03 = _mm512_fmadd_ps(w0, x3, c03);
 
+                    let w1 = _mm512_loadu_ps(w_ptr.add(cols + k));
                     c10 = _mm512_fmadd_ps(w1, x0, c10);
                     c11 = _mm512_fmadd_ps(w1, x1, c11);
                     c12 = _mm512_fmadd_ps(w1, x2, c12);
                     c13 = _mm512_fmadd_ps(w1, x3, c13);
 
+                    let w2 = _mm512_loadu_ps(w_ptr.add(2 * cols + k));
                     c20 = _mm512_fmadd_ps(w2, x0, c20);
                     c21 = _mm512_fmadd_ps(w2, x1, c21);
                     c22 = _mm512_fmadd_ps(w2, x2, c22);
                     c23 = _mm512_fmadd_ps(w2, x3, c23);
 
+                    let w3 = _mm512_loadu_ps(w_ptr.add(3 * cols + k));
                     c30 = _mm512_fmadd_ps(w3, x0, c30);
                     c31 = _mm512_fmadd_ps(w3, x1, c31);
                     c32 = _mm512_fmadd_ps(w3, x2, c32);
@@ -1356,6 +1659,130 @@ unsafe fn gemm_rows_f32_avx512(
                 *out_raw.add(o3 + 3) = _mm512_reduce_add_ps(c33);
             }
             t += 4;
+        }
+        let rem = batch - t;
+        if rem == 3 {
+            let mut c00 = _mm512_setzero_ps();
+            let mut c01 = _mm512_setzero_ps();
+            let mut c02 = _mm512_setzero_ps();
+            let mut c10 = _mm512_setzero_ps();
+            let mut c11 = _mm512_setzero_ps();
+            let mut c12 = _mm512_setzero_ps();
+            let mut c20 = _mm512_setzero_ps();
+            let mut c21 = _mm512_setzero_ps();
+            let mut c22 = _mm512_setzero_ps();
+            let mut c30 = _mm512_setzero_ps();
+            let mut c31 = _mm512_setzero_ps();
+            let mut c32 = _mm512_setzero_ps();
+            let mut k = 0usize;
+            while k < cols {
+                unsafe {
+                    let x0 = _mm512_loadu_ps(x_ptr.add(t * cols + k));
+                    let x1 = _mm512_loadu_ps(x_ptr.add((t + 1) * cols + k));
+                    let x2 = _mm512_loadu_ps(x_ptr.add((t + 2) * cols + k));
+                    let w0 = _mm512_loadu_ps(w_ptr.add(k));
+                    c00 = _mm512_fmadd_ps(w0, x0, c00);
+                    c01 = _mm512_fmadd_ps(w0, x1, c01);
+                    c02 = _mm512_fmadd_ps(w0, x2, c02);
+                    let w1 = _mm512_loadu_ps(w_ptr.add(cols + k));
+                    c10 = _mm512_fmadd_ps(w1, x0, c10);
+                    c11 = _mm512_fmadd_ps(w1, x1, c11);
+                    c12 = _mm512_fmadd_ps(w1, x2, c12);
+                    let w2 = _mm512_loadu_ps(w_ptr.add(2 * cols + k));
+                    c20 = _mm512_fmadd_ps(w2, x0, c20);
+                    c21 = _mm512_fmadd_ps(w2, x1, c21);
+                    c22 = _mm512_fmadd_ps(w2, x2, c22);
+                    let w3 = _mm512_loadu_ps(w_ptr.add(3 * cols + k));
+                    c30 = _mm512_fmadd_ps(w3, x0, c30);
+                    c31 = _mm512_fmadd_ps(w3, x1, c31);
+                    c32 = _mm512_fmadd_ps(w3, x2, c32);
+                }
+                k += 16;
+            }
+            let o0 = t * total_rows + row_start;
+            let o1 = (t + 1) * total_rows + row_start;
+            let o2 = (t + 2) * total_rows + row_start;
+            unsafe {
+                *out_raw.add(o0) = _mm512_reduce_add_ps(c00);
+                *out_raw.add(o0 + 1) = _mm512_reduce_add_ps(c10);
+                *out_raw.add(o0 + 2) = _mm512_reduce_add_ps(c20);
+                *out_raw.add(o0 + 3) = _mm512_reduce_add_ps(c30);
+                *out_raw.add(o1) = _mm512_reduce_add_ps(c01);
+                *out_raw.add(o1 + 1) = _mm512_reduce_add_ps(c11);
+                *out_raw.add(o1 + 2) = _mm512_reduce_add_ps(c21);
+                *out_raw.add(o1 + 3) = _mm512_reduce_add_ps(c31);
+                *out_raw.add(o2) = _mm512_reduce_add_ps(c02);
+                *out_raw.add(o2 + 1) = _mm512_reduce_add_ps(c12);
+                *out_raw.add(o2 + 2) = _mm512_reduce_add_ps(c22);
+                *out_raw.add(o2 + 3) = _mm512_reduce_add_ps(c32);
+            }
+            return;
+        } else if rem == 2 {
+            let mut c00 = _mm512_setzero_ps();
+            let mut c01 = _mm512_setzero_ps();
+            let mut c10 = _mm512_setzero_ps();
+            let mut c11 = _mm512_setzero_ps();
+            let mut c20 = _mm512_setzero_ps();
+            let mut c21 = _mm512_setzero_ps();
+            let mut c30 = _mm512_setzero_ps();
+            let mut c31 = _mm512_setzero_ps();
+            let mut k = 0usize;
+            while k < cols {
+                unsafe {
+                    let x0 = _mm512_loadu_ps(x_ptr.add(t * cols + k));
+                    let x1 = _mm512_loadu_ps(x_ptr.add((t + 1) * cols + k));
+                    let w0 = _mm512_loadu_ps(w_ptr.add(k));
+                    c00 = _mm512_fmadd_ps(w0, x0, c00);
+                    c01 = _mm512_fmadd_ps(w0, x1, c01);
+                    let w1 = _mm512_loadu_ps(w_ptr.add(cols + k));
+                    c10 = _mm512_fmadd_ps(w1, x0, c10);
+                    c11 = _mm512_fmadd_ps(w1, x1, c11);
+                    let w2 = _mm512_loadu_ps(w_ptr.add(2 * cols + k));
+                    c20 = _mm512_fmadd_ps(w2, x0, c20);
+                    c21 = _mm512_fmadd_ps(w2, x1, c21);
+                    let w3 = _mm512_loadu_ps(w_ptr.add(3 * cols + k));
+                    c30 = _mm512_fmadd_ps(w3, x0, c30);
+                    c31 = _mm512_fmadd_ps(w3, x1, c31);
+                }
+                k += 16;
+            }
+            let o0 = t * total_rows + row_start;
+            let o1 = (t + 1) * total_rows + row_start;
+            unsafe {
+                *out_raw.add(o0) = _mm512_reduce_add_ps(c00);
+                *out_raw.add(o0 + 1) = _mm512_reduce_add_ps(c10);
+                *out_raw.add(o0 + 2) = _mm512_reduce_add_ps(c20);
+                *out_raw.add(o0 + 3) = _mm512_reduce_add_ps(c30);
+                *out_raw.add(o1) = _mm512_reduce_add_ps(c01);
+                *out_raw.add(o1 + 1) = _mm512_reduce_add_ps(c11);
+                *out_raw.add(o1 + 2) = _mm512_reduce_add_ps(c21);
+                *out_raw.add(o1 + 3) = _mm512_reduce_add_ps(c31);
+            }
+            return;
+        } else if rem == 1 {
+            let mut c0 = _mm512_setzero_ps();
+            let mut c1 = _mm512_setzero_ps();
+            let mut c2 = _mm512_setzero_ps();
+            let mut c3 = _mm512_setzero_ps();
+            let mut k = 0usize;
+            while k < cols {
+                unsafe {
+                    let x0 = _mm512_loadu_ps(x_ptr.add(t * cols + k));
+                    c0 = _mm512_fmadd_ps(_mm512_loadu_ps(w_ptr.add(k)), x0, c0);
+                    c1 = _mm512_fmadd_ps(_mm512_loadu_ps(w_ptr.add(cols + k)), x0, c1);
+                    c2 = _mm512_fmadd_ps(_mm512_loadu_ps(w_ptr.add(2 * cols + k)), x0, c2);
+                    c3 = _mm512_fmadd_ps(_mm512_loadu_ps(w_ptr.add(3 * cols + k)), x0, c3);
+                }
+                k += 16;
+            }
+            let o0 = t * total_rows + row_start;
+            unsafe {
+                *out_raw.add(o0) = _mm512_reduce_add_ps(c0);
+                *out_raw.add(o0 + 1) = _mm512_reduce_add_ps(c1);
+                *out_raw.add(o0 + 2) = _mm512_reduce_add_ps(c2);
+                *out_raw.add(o0 + 3) = _mm512_reduce_add_ps(c3);
+            }
+            return;
         }
     }
 
@@ -1596,16 +2023,56 @@ impl LinearWeight {
         }
         match self {
             Self::Bf16(t) => matmat_bf16(t, x_batch, batch, out_batch),
-            Self::W8G64 { data, rows, cols } => matmat_rows_par(
-                data.bytes(),
-                *rows,
-                *cols,
-                w8_row_bytes(*cols),
-                x_batch,
-                batch,
-                out_batch,
-                decode_row_w8_g64,
-            ),
+            Self::W8G64 { data, rows, cols } => {
+                #[cfg(target_arch = "x86_64")]
+                if has_avx512f() {
+                    let rb = w8_row_bytes(*cols);
+                    assert_eq!(out_batch.len(), batch * *rows);
+                    let out_ptr = SendMutPtr(out_batch.as_mut_ptr());
+                    if *rows * *cols * batch < PAR_WORK_THRESHOLD || *rows < 16 {
+                        matmat_w8_g64_row_range_avx512(
+                            data.bytes(),
+                            rb,
+                            *cols,
+                            x_batch,
+                            batch,
+                            0,
+                            *rows,
+                            out_ptr,
+                            *rows,
+                        );
+                    } else {
+                        let chunk_rows = par_chunk_rows(*rows);
+                        let n_chunks = rows.div_ceil(chunk_rows);
+                        (0..n_chunks).into_par_iter().for_each(|ci| {
+                            let r_start = ci * chunk_rows;
+                            let n_r = (*rows - r_start).min(chunk_rows);
+                            matmat_w8_g64_row_range_avx512(
+                                data.bytes(),
+                                rb,
+                                *cols,
+                                x_batch,
+                                batch,
+                                r_start,
+                                n_r,
+                                out_ptr,
+                                *rows,
+                            );
+                        });
+                    }
+                    return;
+                }
+                matmat_rows_par(
+                    data.bytes(),
+                    *rows,
+                    *cols,
+                    w8_row_bytes(*cols),
+                    x_batch,
+                    batch,
+                    out_batch,
+                    decode_row_w8_g64,
+                );
+            }
             Self::FwhtW4G64 { data, rows, cols } => matmat_rows_par(
                 data.bytes(),
                 *rows,
@@ -1681,6 +2148,23 @@ impl LinearWeight {
         total_rows: usize,
         w_tile: &mut [f32],
     ) {
+        #[cfg(target_arch = "x86_64")]
+        if let Self::W8G64 { data, cols, .. } = self
+            && has_avx512f()
+        {
+            matmat_w8_g64_row_range_avx512(
+                data.bytes(),
+                w8_row_bytes(*cols),
+                *cols,
+                x_batch,
+                batch,
+                row_start,
+                n_rows,
+                out_ptr,
+                total_rows,
+            );
+            return;
+        }
         let (bytes, cols, row_bytes, kind): (&[u8], usize, usize, Option<&FwhtRegD4Codebook>) = match self {
             Self::Bf16(t) => (t.bytes(), t.shape[1], t.shape[1] * 2, None),
             Self::W8G64 { data, cols, .. } => (data.bytes(), *cols, w8_row_bytes(*cols), None),
@@ -1751,9 +2235,18 @@ pub fn matmat_fused_par(items: &mut [(&LinearWeight, &[f32], &mut [f32])], batch
         .iter()
         .map(|(w, _, _)| w.rows() * w.cols() * batch)
         .sum();
+    let need_tile = !(has_avx512f() && items.iter().all(|(w, _, _)| matches!(w, LinearWeight::W8G64 { .. })));
     if total_work < PAR_WORK_THRESHOLD {
-        let max_cols = items.iter().map(|(w, _, _)| w.cols()).max().unwrap_or(0);
-        let mut w_tile = vec![0.0_f32; 4 * max_cols];
+        let max_cols = if need_tile {
+            items.iter().map(|(w, _, _)| w.cols()).max().unwrap_or(0)
+        } else {
+            0
+        };
+        let mut w_tile = if need_tile {
+            vec![0.0_f32; 4 * max_cols]
+        } else {
+            Vec::new()
+        };
         for (w, x, out) in items.iter_mut() {
             let rows = w.rows();
             let ptr = SendMutPtr(out.as_mut_ptr());
@@ -1763,7 +2256,11 @@ pub fn matmat_fused_par(items: &mut [(&LinearWeight, &[f32], &mut [f32])], batch
     }
     let total_rows: usize = items.iter().map(|(w, _, _)| w.rows()).sum();
     let chunk_rows = par_chunk_rows(total_rows);
-    let max_cols = items.iter().map(|(w, _, _)| w.cols()).max().unwrap_or(0);
+    let max_cols = if need_tile {
+        items.iter().map(|(w, _, _)| w.cols()).max().unwrap_or(0)
+    } else {
+        0
+    };
     let meta: Vec<(&LinearWeight, &[f32], SendMutPtr, usize)> = items
         .iter_mut()
         .map(|(w, x, out)| {
@@ -1781,13 +2278,20 @@ pub fn matmat_fused_par(items: &mut [(&LinearWeight, &[f32], &mut [f32])], batch
             r += n_r;
         }
     }
-    tasks.into_par_iter().for_each_init(
-        || vec![0.0_f32; 4 * max_cols],
-        |w_tile, (idx, row_start, n_rows)| {
+    if need_tile {
+        tasks.into_par_iter().for_each_init(
+            || vec![0.0_f32; 4 * max_cols],
+            |w_tile, (idx, row_start, n_rows)| {
+                let (w, x, out_ptr, rows) = meta[idx];
+                w.matmat_row_range(x, batch, row_start, n_rows, out_ptr, rows, w_tile);
+            },
+        );
+    } else {
+        tasks.into_par_iter().for_each(|(idx, row_start, n_rows)| {
             let (w, x, out_ptr, rows) = meta[idx];
-            w.matmat_row_range(x, batch, row_start, n_rows, out_ptr, rows, w_tile);
-        },
-    );
+            w.matmat_row_range(x, batch, row_start, n_rows, out_ptr, rows, &mut []);
+        });
+    }
 }
 
 /// Fused MoE expert projection weight stored as BF16, unrotated W8, or FWHT-rotated quantized bytes.
@@ -1900,6 +2404,22 @@ impl ExpertWeight {
                 let rb = w8_row_bytes(*cols);
                 let e_bytes = rows * rb;
                 let slice = data.slice_bytes(expert * e_bytes, e_bytes);
+                #[cfg(target_arch = "x86_64")]
+                if has_avx512f() {
+                    let out_ptr = SendMutPtr(out_batch.as_mut_ptr());
+                    matmat_w8_g64_row_range_avx512(
+                        slice,
+                        rb,
+                        *cols,
+                        x_batch,
+                        batch,
+                        0,
+                        *rows,
+                        out_ptr,
+                        *rows,
+                    );
+                    return;
+                }
                 matmat_rows_seq(
                     slice,
                     *rows,
@@ -2055,6 +2575,32 @@ impl ExpertWeight {
         total_rows: usize,
         w_tile: &mut [f32],
     ) {
+        #[cfg(target_arch = "x86_64")]
+        if let Self::W8G64 {
+            data,
+            num_experts,
+            rows,
+            cols,
+        } = self
+            && has_avx512f()
+        {
+            assert!(expert < *num_experts);
+            let rb = w8_row_bytes(*cols);
+            let e_bytes = rows * rb;
+            let slice = data.slice_bytes(expert * e_bytes, e_bytes);
+            matmat_w8_g64_row_range_avx512(
+                slice,
+                rb,
+                *cols,
+                x_batch,
+                batch,
+                row_start,
+                n_rows,
+                out_ptr,
+                total_rows,
+            );
+            return;
+        }
         let (slice, cols, rb, cb_opt) = match self {
             Self::Bf16(t) => {
                 let rows = t.shape[1];
@@ -2175,9 +2721,36 @@ pub fn matmat_experts_par(
         }
     }
     let out_ptr = SendMutPtr(out_all.as_mut_ptr());
-    tasks.into_par_iter().for_each_init(
-        || vec![0.0_f32; 4 * cols],
-        |w_tile, (exp_idx, tok_off, n_tok, row_start, n_rows)| {
+    let need_tile = !(has_avx512f() && matches!(weight, ExpertWeight::W8G64 { .. }));
+    if need_tile {
+        tasks.into_par_iter().for_each_init(
+            || vec![0.0_f32; 4 * cols],
+            |w_tile, (exp_idx, tok_off, n_tok, row_start, n_rows)| {
+                let x_slice = &x_all[tok_off * cols..(tok_off + n_tok) * cols];
+                let p = out_ptr;
+                if n_tok == 1 {
+                    // SAFETY: Each task owns a strictly disjoint `[row_start..row_start + n_rows)` slice for this `tok_off`.
+                    let dst = unsafe {
+                        std::slice::from_raw_parts_mut({ p }.0.add(tok_off * rows + row_start), n_rows)
+                    };
+                    weight.matvec_expert_row_range(exp_idx, x_slice, row_start, dst);
+                } else {
+                    let sub_out_ptr = SendMutPtr(unsafe { { p }.0.add(tok_off * rows) });
+                    weight.matmat_expert_row_range(
+                        exp_idx,
+                        x_slice,
+                        n_tok,
+                        row_start,
+                        n_rows,
+                        sub_out_ptr,
+                        rows,
+                        w_tile,
+                    );
+                }
+            },
+        );
+    } else {
+        tasks.into_par_iter().for_each(|(exp_idx, tok_off, n_tok, row_start, n_rows)| {
             let x_slice = &x_all[tok_off * cols..(tok_off + n_tok) * cols];
             let p = out_ptr;
             if n_tok == 1 {
@@ -2196,11 +2769,11 @@ pub fn matmat_experts_par(
                     n_rows,
                     sub_out_ptr,
                     rows,
-                    w_tile,
+                    &mut [],
                 );
             }
-        },
-    );
+        });
+    }
 }
 
 #[inline]
@@ -2487,6 +3060,127 @@ mod tests {
                 let mut avx512_out = vec![0.0_f32; rows];
                 matvec_w8_g64_rows(W4Kernel::Avx512, &packed, rb, 0, &x, &mut avx512_out);
                 assert!(max_abs_diff(&scalar_out, &avx512_out) < 1e-4);
+
+                for &b_sz in &[1usize, 2, 3, 4, 5, 7, 13] {
+                    let xb: Vec<f32> = (0..b_sz * cols).map(|_| lcg_next(&mut seed)).collect();
+                    let mut fused_out = vec![0.0_f32; b_sz * rows];
+                    let ptr = SendMutPtr(fused_out.as_mut_ptr());
+                    matmat_w8_g64_row_range_avx512(
+                        &packed, rb, cols, &xb, b_sz, 0, rows, ptr, rows,
+                    );
+                    for t in 0..b_sz {
+                        let ref_t: Vec<f32> = (0..rows)
+                            .map(|r| {
+                                dot_w8_g64_row_scalar(
+                                    &packed[r * rb..(r + 1) * rb],
+                                    &xb[t * cols..(t + 1) * cols],
+                                )
+                            })
+                            .collect();
+                        assert!(
+                            max_abs_diff(&ref_t, &fused_out[t * rows..(t + 1) * rows]) < 1e-4,
+                            "w8 fused matmat batch={b_sz} t={t}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w8_g64_linear_fused_and_experts_matmat_parity() {
+        let mut seed = 0xabcd_ef01_2345_6789_u64;
+        let rows = 83usize;
+        let cols = 256usize;
+        let rb = w8_row_bytes(cols);
+        let num_experts = 3usize;
+        let mut packed = vec![0u8; num_experts * rows * rb];
+        for e in 0..num_experts {
+            for r in 0..rows {
+                for g in 0..(cols / W8_GROUP) {
+                    let off = (e * rows + r) * rb + g * W8_BLOCK_BYTES;
+                    let s_bits = f32_to_bf16((lcg_next(&mut seed).abs() * 0.05 + 0.002).max(1e-4));
+                    packed[off..off + 2].copy_from_slice(&s_bits.to_le_bytes());
+                    for i in 0..W8_GROUP {
+                        let q = ((lcg_next(&mut seed) * 127.0).round() as i32).clamp(-127, 127) as i8;
+                        packed[off + 2 + i] = q as u8;
+                    }
+                }
+            }
+        }
+
+        let w0 = LinearWeight::W8G64 {
+            data: RawBytesTensor::from_bytes_for_test(packed[..rows * rb].to_vec(), vec![rows, rb]),
+            rows,
+            cols,
+        };
+        let w1 = LinearWeight::W8G64 {
+            data: RawBytesTensor::from_bytes_for_test(
+                packed[rows * rb..2 * rows * rb].to_vec(),
+                vec![rows, rb],
+            ),
+            rows,
+            cols,
+        };
+        let exp = ExpertWeight::W8G64 {
+            data: RawBytesTensor::from_bytes_for_test(packed.clone(), vec![num_experts, rows, rb]),
+            num_experts,
+            rows,
+            cols,
+        };
+
+        for &b_sz in &[1usize, 2, 3, 4, 5, 7, 13] {
+            let xb: Vec<f32> = (0..b_sz * cols).map(|_| lcg_next(&mut seed)).collect();
+            let mut o0 = vec![0.0_f32; b_sz * rows];
+            w0.matmat(&xb, b_sz, &mut o0);
+            let mut fo0 = vec![0.0_f32; b_sz * rows];
+            let mut fo1 = vec![0.0_f32; b_sz * rows];
+            matmat_fused_par(&mut [(&w0, &xb, &mut fo0), (&w1, &xb, &mut fo1)], b_sz);
+
+            for t in 0..b_sz {
+                let r0: Vec<f32> = (0..rows)
+                    .map(|r| {
+                        dot_w8_g64_row_scalar(
+                            &packed[r * rb..(r + 1) * rb],
+                            &xb[t * cols..(t + 1) * cols],
+                        )
+                    })
+                    .collect();
+                let r1: Vec<f32> = (0..rows)
+                    .map(|r| {
+                        dot_w8_g64_row_scalar(
+                            &packed[(rows + r) * rb..(rows + r + 1) * rb],
+                            &xb[t * cols..(t + 1) * cols],
+                        )
+                    })
+                    .collect();
+                assert!(max_abs_diff(&r0, &o0[t * rows..(t + 1) * rows]) < 1e-4);
+                assert!(max_abs_diff(&r0, &fo0[t * rows..(t + 1) * rows]) < 1e-4);
+                assert!(max_abs_diff(&r1, &fo1[t * rows..(t + 1) * rows]) < 1e-4);
+            }
+        }
+
+        // Heterogeneous expert batch sizes (1, 3, 7 tokens) in one matmat_experts_par dispatch.
+        let specs = [(0usize, 0usize, 1usize), (1, 1, 3), (2, 4, 7)];
+        let total_tok = 11usize;
+        let x_all: Vec<f32> = (0..total_tok * cols).map(|_| lcg_next(&mut seed)).collect();
+        let mut out_all = vec![0.0_f32; total_tok * rows];
+        matmat_experts_par(&exp, &specs, &x_all, &mut out_all);
+        for &(e, off, n) in &specs {
+            for ti in 0..n {
+                let t = off + ti;
+                let ref_t: Vec<f32> = (0..rows)
+                    .map(|r| {
+                        dot_w8_g64_row_scalar(
+                            &packed[(e * rows + r) * rb..(e * rows + r + 1) * rb],
+                            &x_all[t * cols..(t + 1) * cols],
+                        )
+                    })
+                    .collect();
+                assert!(
+                    max_abs_diff(&ref_t, &out_all[t * rows..(t + 1) * rows]) < 1e-4,
+                    "expert={e} t={t}"
+                );
             }
         }
     }

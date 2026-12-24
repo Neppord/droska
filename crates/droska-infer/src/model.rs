@@ -10,9 +10,10 @@ use crate::error::InferError;
 use crate::hebbian::HebbianDownAdapter;
 use crate::ops::{
     apply_partial_rope_in_place, axpy_bf16_f32, axpy_f16_f32, compute_rope_cos_sin,
-    compute_rope_inv_freq, decode_bf16_slice, dot_bf16_f32, dot_f16_f32, f32_to_f16,
-    l2norm_in_place, matvec_bf16, rmsnorm_gated_in_place, rmsnorm_one_centered, sigmoid, silu,
-    softmax_in_place, softplus,
+    compute_rope_inv_freq, decode_bf16_slice, dot_bf16_f32, dot_f16_f32, f32_slice_to_f16,
+    f32_to_f16, l2norm_in_place, matvec_bf16, rmsnorm_gated_in_place, rmsnorm_one_centered,
+    sigmoid, sigmoid_slice_in_place, silu, silu_slice_in_place, softmax_in_place, softplus,
+    swiglu_in_place, swiglu_slice,
 };
 use crate::quant::{
     ExpertWeight, FWHT_REG_D4_SUPER_BLOCK, FWHT_W4_GROUP, FwhtRegD4Codebook, LinearWeight,
@@ -21,6 +22,13 @@ use crate::quant::{
     matvec_fused_par, w8_row_bytes,
 };
 use crate::safetensors::{Bf16Tensor, SafetensorsStore};
+
+#[derive(Clone, Copy)]
+struct SendMutPtr(*mut f32);
+
+// SAFETY: Callers partition output buffers into strictly disjoint index ranges across worker tasks.
+unsafe impl Send for SendMutPtr {}
+unsafe impl Sync for SendMutPtr {}
 
 struct HyperConnectionWeights {
     hc_norm: Vec<f32>,
@@ -47,8 +55,8 @@ struct PleWeights {
 struct GatedDeltaNetWeights {
     in_proj_qkv: LinearWeight,
     in_proj_z: LinearWeight,
-    in_proj_b: Bf16Tensor,
-    in_proj_a: Bf16Tensor,
+    in_proj_b: LinearWeight,
+    in_proj_a: LinearWeight,
     conv1d: Vec<f32>,
     a_log: Vec<f32>,
     dt_bias: Vec<f32>,
@@ -63,14 +71,14 @@ struct QsaWeights {
     o_proj: LinearWeight,
     q_norm: Vec<f32>,
     k_norm: Vec<f32>,
-    index_qk_proj: Bf16Tensor,
+    index_qk_proj: LinearWeight,
     index_q_norm: Vec<f32>,
     index_k_norm: Vec<f32>,
 }
 
 struct MoeWeights {
     num_experts: usize,
-    gate: Bf16Tensor,
+    gate: LinearWeight,
     experts_gate_up: ExpertWeight,
     experts_down: ExpertWeight,
     shared_gate: LinearWeight,
@@ -534,8 +542,10 @@ impl DecodeCache {
 
         out.attn_states
             .resize_with(self.attn_states.len(), || AttnCheckpoint::None);
-        for (dst, src) in out.attn_states.iter_mut().zip(self.attn_states.iter()) {
-            match src {
+        out.attn_states
+            .par_iter_mut()
+            .zip(self.attn_states.par_iter())
+            .for_each(|(dst, src)| match src {
                 AttnState::Linear {
                     conv_state,
                     recurrent_state,
@@ -589,8 +599,7 @@ impl DecodeCache {
                     }
                 }
                 AttnState::None => *dst = AttnCheckpoint::None,
-            }
-        }
+            });
     }
 
     /// Restore sequence state from a [`DecodeCacheCheckpoint`] previously captured from this cache.
@@ -606,8 +615,10 @@ impl DecodeCache {
             }
         }
         assert_eq!(self.attn_states.len(), ckpt.attn_states.len());
-        for (dst, src) in self.attn_states.iter_mut().zip(ckpt.attn_states.iter()) {
-            match (dst, src) {
+        self.attn_states
+            .par_iter_mut()
+            .zip(ckpt.attn_states.par_iter())
+            .for_each(|(dst, src)| match (dst, src) {
                 (
                     AttnState::Linear {
                         conv_state,
@@ -643,6 +654,64 @@ impl DecodeCache {
                     v_cache.truncate(*v_len);
                     compressed_k.truncate(*compressed_k_len);
                     tail_k.clone_from(src_tail);
+                    *tail_len = *src_tail_len;
+                    *tail_start_pos = *src_tail_start;
+                }
+                (AttnState::None, AttnCheckpoint::None) => {}
+                _ => unreachable!("checkpoint layer type mismatch"),
+            });
+    }
+
+    /// Restore sequence state in O(1) by swapping state buffers with `ckpt` (consuming the checkpoint snapshot).
+    pub fn restore_checkpoint_swap(&mut self, ckpt: &mut DecodeCacheCheckpoint) {
+        self.pos = ckpt.pos;
+        self.fed_tokens.truncate(ckpt.fed_len);
+        assert_eq!(self.ple_states.len(), ckpt.ple_states.len());
+        for (dst, src) in self.ple_states.iter_mut().zip(ckpt.ple_states.iter_mut()) {
+            if let (Some(ple), Some(cp)) = (dst.as_mut(), src.as_mut()) {
+                std::mem::swap(&mut ple.hist, &mut cp.hist);
+                ple.hist_len = cp.hist_len;
+                std::mem::swap(&mut ple.conv_state, &mut cp.conv_state);
+            }
+        }
+        assert_eq!(self.attn_states.len(), ckpt.attn_states.len());
+        for (dst, src) in self.attn_states.iter_mut().zip(ckpt.attn_states.iter_mut()) {
+            match (dst, src) {
+                (
+                    AttnState::Linear {
+                        conv_state,
+                        recurrent_state,
+                    },
+                    AttnCheckpoint::Linear {
+                        conv_state: src_conv,
+                        recurrent_state: src_rec,
+                    },
+                ) => {
+                    std::mem::swap(conv_state, src_conv);
+                    std::mem::swap(recurrent_state, src_rec);
+                }
+                (
+                    AttnState::Full {
+                        k_cache,
+                        v_cache,
+                        compressed_k,
+                        tail_k,
+                        tail_len,
+                        tail_start_pos,
+                    },
+                    AttnCheckpoint::Full {
+                        k_len,
+                        v_len,
+                        compressed_k_len,
+                        tail_k: src_tail,
+                        tail_len: src_tail_len,
+                        tail_start_pos: src_tail_start,
+                    },
+                ) => {
+                    k_cache.truncate(*k_len);
+                    v_cache.truncate(*v_len);
+                    compressed_k.truncate(*compressed_k_len);
+                    std::mem::swap(tail_k, src_tail);
                     *tail_len = *src_tail_len;
                     *tail_start_pos = *src_tail_start;
                 }
@@ -910,8 +979,8 @@ fn load_gdn_weights(
             cfg.hidden_size,
             reg_cb,
         )?,
-        in_proj_b: store.bf16_tensor(&format!("{p}.in_proj_b.weight"), &[cfg.linear_num_value_heads, cfg.hidden_size])?,
-        in_proj_a: store.bf16_tensor(&format!("{p}.in_proj_a.weight"), &[cfg.linear_num_value_heads, cfg.hidden_size])?,
+        in_proj_b: LinearWeight::Bf16(store.bf16_tensor(&format!("{p}.in_proj_b.weight"), &[cfg.linear_num_value_heads, cfg.hidden_size])?),
+        in_proj_a: LinearWeight::Bf16(store.bf16_tensor(&format!("{p}.in_proj_a.weight"), &[cfg.linear_num_value_heads, cfg.hidden_size])?),
         conv1d: store
             .bf16_tensor(&format!("{p}.conv1d.weight"), &[conv_dim, 1, cfg.linear_conv_kernel_dim])?
             .to_f32_vec(),
@@ -947,10 +1016,10 @@ fn load_qsa_weights(
         o_proj: load_linear_weight(store, &format!("{p}.o_proj.weight"), cfg.hidden_size, o_in, reg_cb)?,
         q_norm: store.bf16_tensor(&format!("{p}.q_norm.weight"), &[cfg.head_dim])?.to_f32_vec(),
         k_norm: store.bf16_tensor(&format!("{p}.k_norm.weight"), &[cfg.head_dim])?.to_f32_vec(),
-        index_qk_proj: store.bf16_tensor(
+        index_qk_proj: LinearWeight::Bf16(store.bf16_tensor(
             &format!("{p}.indexer.index_qk_proj.weight"),
             &[i_qk_out, cfg.hidden_size],
-        )?,
+        )?),
         index_q_norm: store
             .bf16_tensor(&format!("{p}.indexer.q_layernorm.weight"), &[cfg.indexer_head_dim])?
             .to_f32_vec(),
@@ -974,7 +1043,7 @@ fn load_moe_weights(
 
     Ok(MoeWeights {
         num_experts,
-        gate: store.bf16_tensor(&format!("{p}.gate.weight"), &[num_experts, h])?,
+        gate: LinearWeight::Bf16(store.bf16_tensor(&format!("{p}.gate.weight"), &[num_experts, h])?),
         experts_gate_up: load_expert_weight(
             store,
             &format!("{p}.experts.gate_up_proj"),
@@ -2421,22 +2490,27 @@ fn step_gdn_multi(
                 if gdn.in_proj_z.is_fwht() { x_rot } else { x_all },
                 z_all,
             ),
+            (&gdn.in_proj_b, x_all, b_all),
+            (&gdn.in_proj_a, x_all, a_all),
         ],
         t_total,
     );
-    matmat_bf16(&gdn.in_proj_b, x_all, t_total, b_all);
-    matmat_bf16(&gdn.in_proj_a, x_all, t_total, a_all);
 
     let k_size = cfg.linear_conv_kernel_dim;
     let state_len = k_size - 1;
     let k_head_dim = cfg.linear_key_head_dim;
     let v_head_dim = cfg.linear_value_head_dim;
+    let n_kh = cfg.linear_num_key_heads;
     let q_scale = (k_head_dim as f32).sqrt().recip();
 
-    // Per-slot conv1d + L2-norm, and gather (start, end, vh, state_slice) across all slots.
-    let mut head_tasks: Vec<(usize, usize, usize, &mut [f32])> =
-        Vec::with_capacity(slots.len() * nv);
+    // Extract disjoint per-slot slices, run conv1d + silu + l2norm in parallel across slots.
+    let mut qkv_rest = qkv_all;
+    type GdnSlotWork<'q, 'c, 'r> = (usize, usize, &'q mut [f32], &'c mut [f32], &'r mut [f32]);
+    let mut slot_work: Vec<GdnSlotWork<'_, '_, '_>> = Vec::with_capacity(slots.len());
     for (slot, &(start, end)) in slots.iter_mut().zip(ranges.iter()) {
+        let len = end - start;
+        let (qkv_slot, rest) = qkv_rest.split_at_mut(len * conv_dim);
+        qkv_rest = rest;
         let AttnState::Linear {
             conv_state,
             recurrent_state,
@@ -2444,8 +2518,12 @@ fn step_gdn_multi(
         else {
             unreachable!("layer type mismatch between model and cache");
         };
-        for t in start..end {
-            let qkv_t = &mut qkv_all[t * conv_dim..(t + 1) * conv_dim];
+        slot_work.push((start, end, qkv_slot, conv_state, recurrent_state));
+    }
+    let conv_and_norm = |(_, _, qkv_slot, conv_state, _): &mut GdnSlotWork<'_, '_, '_>| {
+        let len = qkv_slot.len() / conv_dim;
+        for lt in 0..len {
+            let qkv_t = &mut qkv_slot[lt * conv_dim..(lt + 1) * conv_dim];
             for (ch, qkv_val) in qkv_t.iter_mut().enumerate() {
                 let w = &gdn.conv1d[ch * k_size..(ch + 1) * k_size];
                 let st = &mut conv_state[ch * state_len..(ch + 1) * state_len];
@@ -2456,11 +2534,12 @@ fn step_gdn_multi(
                 }
                 st.copy_within(1..state_len, 0);
                 st[state_len - 1] = x_cur;
-                *qkv_val = silu(acc);
+                *qkv_val = acc;
             }
+            silu_slice_in_place(qkv_t);
             let (q_all, rest) = qkv_t.split_at_mut(key_dim);
             let (k_all, _) = rest.split_at_mut(key_dim);
-            for kh in 0..cfg.linear_num_key_heads {
+            for kh in 0..n_kh {
                 let qh = &mut q_all[kh * k_head_dim..(kh + 1) * k_head_dim];
                 l2norm_in_place(qh, 1e-6);
                 for v in qh.iter_mut() {
@@ -2470,27 +2549,40 @@ fn step_gdn_multi(
                 l2norm_in_place(kh_vec, 1e-6);
             }
         }
+    };
+    if slot_work.len() >= 2 {
+        slot_work.par_iter_mut().for_each(conv_and_norm);
+    } else {
+        for item in &mut slot_work {
+            conv_and_norm(item);
+        }
+    }
+
+    let mut head_tasks: Vec<(usize, usize, usize, &mut [f32])> =
+        Vec::with_capacity(slot_work.len() * nv);
+    for (start, end, _, _, recurrent_state) in slot_work {
         for (vh, s_mat) in recurrent_state.chunks_mut(k_head_dim * v_head_dim).enumerate() {
             head_tasks.push((start, end, vh, s_mat));
         }
     }
 
-    let v_per_k = nv / cfg.linear_num_key_heads;
+    let v_per_k = nv / n_kh;
     let eps = cfg.rms_norm_eps;
     let gate_act = cfg.output_gate_act;
-    let qkv_ro = &*qkv_all;
+    let qkv_ro = &*b.gdn_qkv_all;
     let z_ro = &*z_all;
     let b_ro = &*b_all;
     let a_ro = &*a_all;
+    let heads_out_ptr = SendMutPtr(b.gdn_heads_out_all.as_mut_ptr());
 
-    let head_outs: Vec<(usize, usize, Vec<f32>)> = head_tasks
+    head_tasks
         .into_par_iter()
-        .map(|(start, end, vh, s_mat)| {
+        .for_each(|(start, end, vh, s_mat)| {
             let kh = vh / v_per_k;
             let len = end - start;
-            let mut out_vh = vec![0.0_f32; len * v_head_dim];
             let mut kv_mem = [0.0_f32; 256];
             let mut delta = [0.0_f32; 256];
+            let out_p = heads_out_ptr;
             for local_t in 0..len {
                 let t = start + local_t;
                 let qkv_t = &qkv_ro[t * conv_dim..(t + 1) * conv_dim];
@@ -2518,7 +2610,14 @@ fn step_gdn_multi(
                 for v_j in 0..v_head_dim {
                     d_s[v_j] = (v_vec[v_j] - kv_s[v_j]) * beta;
                 }
-                let out_head = &mut out_vh[local_t * v_head_dim..(local_t + 1) * v_head_dim];
+                // SAFETY: Each `(start..end, vh)` task owns strictly disjoint output slices `[t * val_dim + vh * v_head_dim .. + v_head_dim]`.
+                let out_head = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        { out_p }.0.add(t * val_dim + vh * v_head_dim),
+                        v_head_dim,
+                    )
+                };
+                out_head.fill(0.0);
                 for k_i in 0..k_head_dim {
                     let row = &mut s_mat[k_i * v_head_dim..(k_i + 1) * v_head_dim];
                     let k_val = k_vec[k_i];
@@ -2537,26 +2636,15 @@ fn step_gdn_multi(
                     gate_act,
                 );
             }
-            (start, vh, out_vh)
-        })
-        .collect();
+        });
 
-    let heads_out_all = &mut b.gdn_heads_out_all[..t_total * val_dim];
-    for (start, vh, out_vh) in head_outs {
-        let len = out_vh.len() / v_head_dim;
-        for local_t in 0..len {
-            let t = start + local_t;
-            heads_out_all[t * val_dim + vh * v_head_dim..t * val_dim + (vh + 1) * v_head_dim]
-                .copy_from_slice(&out_vh[local_t * v_head_dim..(local_t + 1) * v_head_dim]);
-        }
-    }
-
+    let heads_out_all = &b.gdn_heads_out_all[..t_total * val_dim];
     let out_in = if gdn.out_proj.is_fwht() {
         let rot = &mut b.gdn_out_rot_all[..t_total * val_dim];
         fwht_f32_batch(heads_out_all, val_dim, t_total, rot);
         &*rot
     } else {
-        &*heads_out_all
+        heads_out_all
     };
     gdn.out_proj
         .matmat(out_in, t_total, &mut b.sub_out_all[..t_total * h]);
@@ -2619,184 +2707,282 @@ fn step_qsa_multi(
                 if qsa.v_proj.is_fwht() { x_rot } else { x_all },
                 v_all,
             ),
+            (&qsa.index_qk_proj, x_all, iqk_all),
         ],
         t_total,
     );
-    matmat_bf16(&qsa.index_qk_proj, x_all, t_total, iqk_all);
 
-    let attn_out_all = &mut b.qsa_attn_out_all[..t_total * o_in];
-    let mut k_tmp = [0.0_f32; 512];
+    // Phase A: per-slot Q/K/V/indexer norm + RoPE + KV cache append + selection (parallel across slots).
+    let qg_ro = &*qg_all;
+    let k_ro = &*k_all;
+    let v_ro = &*v_all;
+    let iqk_ro = &*iqk_all;
+    let cos_ro = &b.cos_all[..t_total * rope_half];
+    let sin_ro = &b.sin_all[..t_total * rope_half];
+    {
+        let mut q_rest = &mut b.qsa_q_all[..t_total * o_in];
+        let mut gate_rest = &mut b.qsa_gate_all[..t_total * o_in];
+        let mut sel_rest = &mut b.qsa_sel_all[..t_total];
+        let mut slot_jobs = Vec::with_capacity(slots.len());
+        for (slot, &(start, end)) in slots.iter_mut().zip(ranges.iter()) {
+            let len = end - start;
+            let (q_slot, qr) = q_rest.split_at_mut(len * o_in);
+            q_rest = qr;
+            let (gate_slot, gr) = gate_rest.split_at_mut(len * o_in);
+            gate_rest = gr;
+            let (sel_slot, sr) = sel_rest.split_at_mut(len);
+            sel_rest = sr;
+            let base_pos = slot.cache.pos;
+            let attn_state = &mut slot.cache.attn_states[layer_idx];
+            let s = &mut slot.cache.scratch;
+            slot_jobs.push((start, end, base_pos, attn_state, s, q_slot, gate_slot, sel_slot));
+        }
 
-    for (slot, &(start, end)) in slots.iter_mut().zip(ranges.iter()) {
-        let base_pos = slot.cache.pos;
-        let AttnState::Full {
-            k_cache,
-            v_cache,
-            compressed_k,
-            tail_k,
-            tail_len,
-            tail_start_pos,
-        } = &mut slot.cache.attn_states[layer_idx]
-        else {
-            unreachable!("layer type mismatch between model and cache");
-        };
-        let s = &mut slot.cache.scratch;
-        for (local_t, t) in (start..end).enumerate() {
-            let pos = base_pos + local_t;
-            let cos = &b.cos_all[t * rope_half..(t + 1) * rope_half];
-            let sin = &b.sin_all[t * rope_half..(t + 1) * rope_half];
-            let qg_t = &qg_all[t * o_in * 2..(t + 1) * o_in * 2];
-            for qh in 0..n_q {
-                let qg_off = qh * hd * 2;
-                let q_dst = &mut s.qsa_q_buf[qh * hd..(qh + 1) * hd];
-                rmsnorm_one_centered(&qg_t[qg_off..qg_off + hd], &qsa.q_norm, None, eps, q_dst);
-                apply_partial_rope_in_place(q_dst, cos, sin);
-                s.qsa_gate_buf[qh * hd..(qh + 1) * hd]
-                    .copy_from_slice(&qg_t[qg_off + hd..qg_off + hd * 2]);
-            }
-
-            let k_write_start = k_cache.len();
-            k_cache.resize(k_write_start + kv_out, 0);
-            let k_t = &k_all[t * kv_out..(t + 1) * kv_out];
-            for kh in 0..n_kv {
-                let k_dst_f32 = &mut k_tmp[..hd];
-                rmsnorm_one_centered(&k_t[kh * hd..(kh + 1) * hd], &qsa.k_norm, None, eps, k_dst_f32);
-                apply_partial_rope_in_place(k_dst_f32, cos, sin);
-                let k_dst = &mut k_cache[k_write_start + kh * hd..k_write_start + (kh + 1) * hd];
-                for (dst, &src) in k_dst.iter_mut().zip(k_dst_f32.iter()) {
-                    *dst = f32_to_f16(src);
-                }
-            }
-            let v_write_start = v_cache.len();
-            v_cache.resize(v_write_start + kv_out, 0);
-            let v_t = &v_all[t * kv_out..(t + 1) * kv_out];
-            for (dst, &src) in v_cache[v_write_start..].iter_mut().zip(v_t.iter()) {
-                *dst = f32_to_f16(src);
-            }
-
-            let iqk_t = &iqk_all[t * i_qk_out..(t + 1) * i_qk_out];
-            for iq_h in 0..i_nq {
-                let iq_dst = &mut s.qsa_iq_buf[iq_h * i_hd..(iq_h + 1) * i_hd];
-                rmsnorm_one_centered(
-                    &iqk_t[iq_h * i_hd..(iq_h + 1) * i_hd],
-                    &qsa.index_q_norm,
-                    None,
-                    eps,
-                    iq_dst,
-                );
-                apply_partial_rope_in_place(iq_dst, cos, sin);
-            }
-            let ik = &iqk_t[i_nq * i_hd..(i_nq + 1) * i_hd];
-            if *tail_len == 0 {
-                *tail_start_pos = pos;
-            }
-            tail_k[*tail_len * i_hd..(*tail_len + 1) * i_hd].copy_from_slice(ik);
-            *tail_len += 1;
-
-            if *tail_len == compress_ratio {
-                s.qsa_k_mean_buf.fill(0.0);
-                for r in 0..compress_ratio {
-                    let src = &tail_k[r * i_hd..(r + 1) * i_hd];
-                    for d in 0..i_hd {
-                        s.qsa_k_mean_buf[d] += src[d];
-                    }
-                }
-                let inv_r = 1.0 / (compress_ratio as f32);
-                for v in s.qsa_k_mean_buf.iter_mut().take(i_hd) {
-                    *v *= inv_r;
-                }
-                rmsnorm_one_centered(
-                    &s.qsa_k_mean_buf,
-                    &qsa.index_k_norm,
-                    None,
-                    eps,
-                    &mut s.qsa_k_comp_buf,
-                );
-                compute_rope_cos_sin(*tail_start_pos, rope_inv_freq, &mut s.cos_g_buf, &mut s.sin_g_buf);
-                apply_partial_rope_in_place(&mut s.qsa_k_comp_buf, &s.cos_g_buf, &s.sin_g_buf);
-                compressed_k.extend_from_slice(&s.qsa_k_comp_buf);
-                *tail_len = 0;
-            }
-
-            let kv_len = pos + 1;
-            let complete_groups = kv_len / compress_ratio;
-            s.qsa_sel_pos_buf.clear();
-            if complete_groups <= group_budget {
-                s.qsa_sel_pos_buf.extend(0..kv_len);
-            } else {
-                s.qsa_scores_buf.clear();
-                for g in 0..complete_groups {
-                    let gk = &compressed_k[g * i_hd..(g + 1) * i_hd];
-                    let mut sum = 0.0_f32;
-                    for iq_h in 0..i_nq {
-                        let iq_vec = &s.qsa_iq_buf[iq_h * i_hd..(iq_h + 1) * i_hd];
-                        let dot: f32 = iq_vec.iter().zip(gk).map(|(&qv, &kv)| qv * kv).sum();
-                        sum += dot.max(0.0);
-                    }
-                    s.qsa_scores_buf.push((sum * inv_sqrt_ihd, g));
-                }
-                s.qsa_scores_buf
-                    .sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-                for &(_, g) in s.qsa_scores_buf.iter().take(group_budget) {
-                    let base = g * compress_ratio;
-                    s.qsa_sel_pos_buf.extend(base..base + compress_ratio);
-                }
-                s.qsa_sel_pos_buf.extend(complete_groups * compress_ratio..kv_len);
-            }
-
-            let sel = &s.qsa_sel_pos_buf;
-            let out_t = &mut attn_out_all[t * o_in..(t + 1) * o_in];
-            if sel.len() >= 16 && n_q >= 4 {
-                let q_all_ref = &s.qsa_q_buf;
-                let g_all_ref = &s.qsa_gate_buf;
-                out_t
-                    .par_chunks_mut(hd)
-                    .enumerate()
-                    .for_each_init(
-                        || Vec::with_capacity(sel.len()),
-                        |scores, (qh, out_h)| {
-                            let kvh = qh / kv_groups;
-                            let q_vec = &q_all_ref[qh * hd..(qh + 1) * hd];
-                            let g_vec = &g_all_ref[qh * hd..(qh + 1) * hd];
-                            scores.resize(sel.len(), 0.0);
-                            for (idx, &kt) in sel.iter().enumerate() {
-                                let k_vec = &k_cache[kt * kv_out + kvh * hd..kt * kv_out + (kvh + 1) * hd];
-                                scores[idx] = dot_f16_f32(q_vec, k_vec) * scale;
-                            }
-                            softmax_in_place(scores);
-                            out_h.fill(0.0);
-                            for (&w, &kt) in scores.iter().zip(sel.iter()) {
-                                let v_vec = &v_cache[kt * kv_out + kvh * hd..kt * kv_out + (kvh + 1) * hd];
-                                axpy_f16_f32(out_h, w, v_vec);
-                            }
-                            for d in 0..hd {
-                                out_h[d] *= sigmoid(g_vec[d]);
-                            }
-                        },
-                    );
-            } else {
-                s.qsa_attn_scores_buf.resize(sel.len(), 0.0);
+        type QsaSlotJob<'a> = (
+            usize,
+            usize,
+            usize,
+            &'a mut AttnState,
+            &'a mut Scratch,
+            &'a mut [f32],
+            &'a mut [f32],
+            &'a mut [Vec<usize>],
+        );
+        let prep_slot =
+            |(start, end, base_pos, attn_state, s, q_slot, gate_slot, sel_slot): QsaSlotJob<'_>| {
+            let AttnState::Full {
+                k_cache,
+                v_cache,
+                compressed_k,
+                tail_k,
+                tail_len,
+                tail_start_pos,
+            } = attn_state
+            else {
+                unreachable!("layer type mismatch between model and cache");
+            };
+            let mut k_tmp = [0.0_f32; 512];
+            for (local_t, t) in (start..end).enumerate() {
+                let pos = base_pos + local_t;
+                let cos = &cos_ro[t * rope_half..(t + 1) * rope_half];
+                let sin = &sin_ro[t * rope_half..(t + 1) * rope_half];
+                let qg_t = &qg_ro[t * o_in * 2..(t + 1) * o_in * 2];
                 for qh in 0..n_q {
-                    let kvh = qh / kv_groups;
-                    let q_vec = &s.qsa_q_buf[qh * hd..(qh + 1) * hd];
-                    let g_vec = &s.qsa_gate_buf[qh * hd..(qh + 1) * hd];
-                    for (idx, &kt) in sel.iter().enumerate() {
-                        let k_vec = &k_cache[kt * kv_out + kvh * hd..kt * kv_out + (kvh + 1) * hd];
-                        s.qsa_attn_scores_buf[idx] = dot_f16_f32(q_vec, k_vec) * scale;
+                    let qg_off = qh * hd * 2;
+                    let q_dst = &mut q_slot[local_t * o_in + qh * hd..local_t * o_in + (qh + 1) * hd];
+                    rmsnorm_one_centered(&qg_t[qg_off..qg_off + hd], &qsa.q_norm, None, eps, q_dst);
+                    apply_partial_rope_in_place(q_dst, cos, sin);
+                    gate_slot[local_t * o_in + qh * hd..local_t * o_in + (qh + 1) * hd]
+                        .copy_from_slice(&qg_t[qg_off + hd..qg_off + hd * 2]);
+                }
+
+                let k_write_start = k_cache.len();
+                k_cache.resize(k_write_start + kv_out, 0);
+                let k_t = &k_ro[t * kv_out..(t + 1) * kv_out];
+                for kh in 0..n_kv {
+                    let k_dst_f32 = &mut k_tmp[..hd];
+                    rmsnorm_one_centered(&k_t[kh * hd..(kh + 1) * hd], &qsa.k_norm, None, eps, k_dst_f32);
+                    apply_partial_rope_in_place(k_dst_f32, cos, sin);
+                    f32_slice_to_f16(
+                        k_dst_f32,
+                        &mut k_cache[k_write_start + kh * hd..k_write_start + (kh + 1) * hd],
+                    );
+                }
+                let v_write_start = v_cache.len();
+                v_cache.resize(v_write_start + kv_out, 0);
+                f32_slice_to_f16(&v_ro[t * kv_out..(t + 1) * kv_out], &mut v_cache[v_write_start..]);
+
+                let iqk_t = &iqk_ro[t * i_qk_out..(t + 1) * i_qk_out];
+                for iq_h in 0..i_nq {
+                    let iq_dst = &mut s.qsa_iq_buf[iq_h * i_hd..(iq_h + 1) * i_hd];
+                    rmsnorm_one_centered(
+                        &iqk_t[iq_h * i_hd..(iq_h + 1) * i_hd],
+                        &qsa.index_q_norm,
+                        None,
+                        eps,
+                        iq_dst,
+                    );
+                    apply_partial_rope_in_place(iq_dst, cos, sin);
+                }
+                let ik = &iqk_t[i_nq * i_hd..(i_nq + 1) * i_hd];
+                if *tail_len == 0 {
+                    *tail_start_pos = pos;
+                }
+                tail_k[*tail_len * i_hd..(*tail_len + 1) * i_hd].copy_from_slice(ik);
+                *tail_len += 1;
+
+                if *tail_len == compress_ratio {
+                    s.qsa_k_mean_buf.fill(0.0);
+                    for r in 0..compress_ratio {
+                        let src = &tail_k[r * i_hd..(r + 1) * i_hd];
+                        for d in 0..i_hd {
+                            s.qsa_k_mean_buf[d] += src[d];
+                        }
                     }
-                    softmax_in_place(&mut s.qsa_attn_scores_buf);
-                    let out_h = &mut out_t[qh * hd..(qh + 1) * hd];
-                    out_h.fill(0.0);
-                    for (&w, &kt) in s.qsa_attn_scores_buf.iter().zip(sel.iter()) {
-                        let v_vec = &v_cache[kt * kv_out + kvh * hd..kt * kv_out + (kvh + 1) * hd];
-                        axpy_f16_f32(out_h, w, v_vec);
+                    let inv_r = 1.0 / (compress_ratio as f32);
+                    for v in s.qsa_k_mean_buf.iter_mut().take(i_hd) {
+                        *v *= inv_r;
                     }
+                    rmsnorm_one_centered(
+                        &s.qsa_k_mean_buf,
+                        &qsa.index_k_norm,
+                        None,
+                        eps,
+                        &mut s.qsa_k_comp_buf,
+                    );
+                    compute_rope_cos_sin(
+                        *tail_start_pos,
+                        rope_inv_freq,
+                        &mut s.cos_g_buf,
+                        &mut s.sin_g_buf,
+                    );
+                    apply_partial_rope_in_place(&mut s.qsa_k_comp_buf, &s.cos_g_buf, &s.sin_g_buf);
+                    compressed_k.extend_from_slice(&s.qsa_k_comp_buf);
+                    *tail_len = 0;
+                }
+
+                let kv_len = pos + 1;
+                let complete_groups = kv_len / compress_ratio;
+                let sel = &mut sel_slot[local_t];
+                sel.clear();
+                if complete_groups <= group_budget {
+                    sel.extend(0..kv_len);
+                } else {
+                    s.qsa_scores_buf.clear();
+                    for g in 0..complete_groups {
+                        let gk = &compressed_k[g * i_hd..(g + 1) * i_hd];
+                        let mut sum = 0.0_f32;
+                        for iq_h in 0..i_nq {
+                            let iq_vec = &s.qsa_iq_buf[iq_h * i_hd..(iq_h + 1) * i_hd];
+                            let dot: f32 = iq_vec.iter().zip(gk).map(|(&qv, &kv)| qv * kv).sum();
+                            sum += dot.max(0.0);
+                        }
+                        s.qsa_scores_buf.push((sum * inv_sqrt_ihd, g));
+                    }
+                    s.qsa_scores_buf
+                        .sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                    for &(_, g) in s.qsa_scores_buf.iter().take(group_budget) {
+                        let base = g * compress_ratio;
+                        sel.extend(base..base + compress_ratio);
+                    }
+                    sel.extend(complete_groups * compress_ratio..kv_len);
+                }
+            }
+        };
+
+        if slot_jobs.len() >= 2 {
+            slot_jobs.into_par_iter().for_each(prep_slot);
+        } else {
+            for job in slot_jobs {
+                prep_slot(job);
+            }
+        }
+    }
+
+    // Phase B: ONE Rayon dispatch across all slots/tokens/heads with GQA KV reuse when saturated.
+    let kv_refs: Vec<(&[u16], &[u16])> = slots
+        .iter()
+        .map(|slot| match &slot.cache.attn_states[layer_idx] {
+            AttnState::Full {
+                k_cache, v_cache, ..
+            } => (k_cache.as_slice(), v_cache.as_slice()),
+            _ => unreachable!("layer type mismatch between model and cache"),
+        })
+        .collect();
+    let q_ro = &b.qsa_q_all[..t_total * o_in];
+    let gate_ro = &b.qsa_gate_all[..t_total * o_in];
+    let sel_ro = &b.qsa_sel_all[..t_total];
+    let attn_out_all = &mut b.qsa_attn_out_all[..t_total * o_in];
+    let n_threads = rayon::current_num_threads().max(1);
+
+    if t_total * n_kv >= n_threads {
+        attn_out_all
+            .par_chunks_mut(kv_groups * hd)
+            .enumerate()
+            .for_each_init(Vec::new, |scores_buf, (tk, out_group)| {
+                let t = tk / n_kv;
+                let kvh = tk % n_kv;
+                let slot_idx = ranges.iter().position(|&(s, e)| t >= s && t < e).unwrap();
+                let (k_cache, v_cache) = kv_refs[slot_idx];
+                let sel = &sel_ro[t];
+                let sl = sel.len();
+                scores_buf.resize(kv_groups * sl, 0.0);
+                let q_base = t * o_in + kvh * kv_groups * hd;
+                for (idx, &kt) in sel.iter().enumerate() {
+                    let k_vec = &k_cache[kt * kv_out + kvh * hd..kt * kv_out + (kvh + 1) * hd];
+                    for g in 0..kv_groups {
+                        let q_vec = &q_ro[q_base + g * hd..q_base + (g + 1) * hd];
+                        scores_buf[g * sl + idx] = dot_f16_f32(q_vec, k_vec) * scale;
+                    }
+                }
+                for g in 0..kv_groups {
+                    softmax_in_place(&mut scores_buf[g * sl..(g + 1) * sl]);
+                }
+                out_group.fill(0.0);
+                for (idx, &kt) in sel.iter().enumerate() {
+                    let v_vec = &v_cache[kt * kv_out + kvh * hd..kt * kv_out + (kvh + 1) * hd];
+                    for g in 0..kv_groups {
+                        axpy_f16_f32(
+                            &mut out_group[g * hd..(g + 1) * hd],
+                            scores_buf[g * sl + idx],
+                            v_vec,
+                        );
+                    }
+                }
+                let mut gate_tmp = [0.0_f32; 512];
+                for g in 0..kv_groups {
+                    let g_vec = &gate_ro[q_base + g * hd..q_base + (g + 1) * hd];
+                    let out_h = &mut out_group[g * hd..(g + 1) * hd];
+                    if hd <= gate_tmp.len() {
+                        gate_tmp[..hd].copy_from_slice(g_vec);
+                        sigmoid_slice_in_place(&mut gate_tmp[..hd]);
+                        for d in 0..hd {
+                            out_h[d] *= gate_tmp[d];
+                        }
+                    } else {
+                        for d in 0..hd {
+                            out_h[d] *= sigmoid(g_vec[d]);
+                        }
+                    }
+                }
+            });
+    } else {
+        attn_out_all
+            .par_chunks_mut(hd)
+            .enumerate()
+            .for_each_init(Vec::new, |scores_buf, (tq, out_h)| {
+                let t = tq / n_q;
+                let qh = tq % n_q;
+                let kvh = qh / kv_groups;
+                let slot_idx = ranges.iter().position(|&(s, e)| t >= s && t < e).unwrap();
+                let (k_cache, v_cache) = kv_refs[slot_idx];
+                let sel = &sel_ro[t];
+                let q_vec = &q_ro[t * o_in + qh * hd..t * o_in + (qh + 1) * hd];
+                let g_vec = &gate_ro[t * o_in + qh * hd..t * o_in + (qh + 1) * hd];
+                scores_buf.resize(sel.len(), 0.0);
+                for (idx, &kt) in sel.iter().enumerate() {
+                    let k_vec = &k_cache[kt * kv_out + kvh * hd..kt * kv_out + (kvh + 1) * hd];
+                    scores_buf[idx] = dot_f16_f32(q_vec, k_vec) * scale;
+                }
+                softmax_in_place(scores_buf);
+                out_h.fill(0.0);
+                for (&w, &kt) in scores_buf.iter().zip(sel.iter()) {
+                    let v_vec = &v_cache[kt * kv_out + kvh * hd..kt * kv_out + (kvh + 1) * hd];
+                    axpy_f16_f32(out_h, w, v_vec);
+                }
+                let mut gate_tmp = [0.0_f32; 512];
+                if hd <= gate_tmp.len() {
+                    gate_tmp[..hd].copy_from_slice(g_vec);
+                    sigmoid_slice_in_place(&mut gate_tmp[..hd]);
+                    for d in 0..hd {
+                        out_h[d] *= gate_tmp[d];
+                    }
+                } else {
                     for d in 0..hd {
                         out_h[d] *= sigmoid(g_vec[d]);
                     }
                 }
-            }
-        }
+            });
     }
 
     let out_in = if qsa.o_proj.is_fwht() {
@@ -2835,6 +3021,9 @@ struct BatchScratch {
     gdn_heads_out_all: Vec<f32>,
     gdn_out_rot_all: Vec<f32>,
     qsa_qg_all: Vec<f32>,
+    qsa_q_all: Vec<f32>,
+    qsa_gate_all: Vec<f32>,
+    qsa_sel_all: Vec<Vec<usize>>,
     qsa_k_all: Vec<f32>,
     qsa_v_all: Vec<f32>,
     qsa_iqk_all: Vec<f32>,
@@ -2848,6 +3037,8 @@ struct BatchScratch {
     moe_buckets: Vec<Vec<(usize, f32)>>,
     moe_topk_buf: Vec<(usize, f32)>,
     moe_active_specs: Vec<(usize, usize, usize)>,
+    moe_tok_pairs: Vec<(usize, f32)>,
+    moe_tok_counts: Vec<usize>,
     moe_exp_x_all: Vec<f32>,
     moe_exp_gu_all: Vec<f32>,
     moe_exp_dn_in_all: Vec<f32>,
@@ -2891,6 +3082,9 @@ impl BatchScratch {
             gdn_heads_out_all: vec![0.0; max_t * gdn_val_dim],
             gdn_out_rot_all: vec![0.0; max_t * gdn_val_dim],
             qsa_qg_all: vec![0.0; max_t * o_in * 2],
+            qsa_q_all: vec![0.0; max_t * o_in],
+            qsa_gate_all: vec![0.0; max_t * o_in],
+            qsa_sel_all: (0..max_t).map(|_| Vec::new()).collect(),
             qsa_k_all: vec![0.0; max_t * kv_out],
             qsa_v_all: vec![0.0; max_t * kv_out],
             qsa_iqk_all: vec![0.0; max_t * i_qk_out],
@@ -2904,6 +3098,8 @@ impl BatchScratch {
             moe_buckets: (0..max_exp).map(|_| Vec::new()).collect(),
             moe_topk_buf: Vec::with_capacity(cfg.num_experts_per_tok),
             moe_active_specs: Vec::with_capacity(max_exp),
+            moe_tok_pairs: vec![(0, 0.0); max_pairs],
+            moe_tok_counts: vec![0; max_t],
             moe_exp_x_all: vec![0.0; max_pairs * h],
             moe_exp_gu_all: vec![0.0; max_pairs * 2 * cfg.moe_intermediate_size],
             moe_exp_dn_in_all: vec![0.0; max_pairs * cfg.moe_intermediate_size],
@@ -2936,14 +3132,22 @@ fn hc_mix_batch(
     let inv_hc = 1.0 / (hc_count as f32);
 
     let norm_all = &mut b.hc_norm_all[..t_len * hc_hidden];
-    for t in 0..t_len {
-        rmsnorm_one_centered(
-            &b.h_buf[t * hc_hidden..(t + 1) * hc_hidden],
-            &hc.hc_norm,
-            Some(hidden),
-            cfg.rms_norm_eps,
-            &mut norm_all[t * hc_hidden..(t + 1) * hc_hidden],
-        );
+    let h_ro = &b.h_buf[..t_len * hc_hidden];
+    if t_len >= 2 {
+        norm_all
+            .par_chunks_mut(hc_hidden)
+            .enumerate()
+            .for_each(|(t, out_t)| {
+                rmsnorm_one_centered(
+                    &h_ro[t * hc_hidden..(t + 1) * hc_hidden],
+                    &hc.hc_norm,
+                    Some(hidden),
+                    cfg.rms_norm_eps,
+                    out_t,
+                );
+            });
+    } else {
+        rmsnorm_one_centered(h_ro, &hc.hc_norm, Some(hidden), cfg.rms_norm_eps, norm_all);
     }
     let down_in = if hc.down.is_fwht() {
         let rot = &mut b.hc_norm_rot_all[..t_len * hc_hidden];
@@ -2955,8 +3159,9 @@ fn hc_mix_batch(
     let down_all = &mut b.hc_down_all[..t_len * lowrank];
     hc.down.matmat(down_in, t_len, down_all);
     for v in down_all.iter_mut() {
-        *v = silu(*v * inv_hc);
+        *v *= inv_hc;
     }
+    silu_slice_in_place(down_all);
     let up_in = if hc.up.is_fwht() {
         let rot = &mut b.hc_down_rot_all[..t_len * lowrank];
         fwht_f32_batch(down_all, lowrank, t_len, rot);
@@ -2966,23 +3171,37 @@ fn hc_mix_batch(
     };
     let up_all = &mut b.hc_up_all[..t_len * hc_hidden];
     hc.up.matmat(up_in, t_len, up_all);
-    for v in up_all.iter_mut() {
-        *v = sigmoid(*v);
-    }
 
     let mixed_all = &mut b.mixed_all[..t_len * hidden];
-    mixed_all.fill(0.0);
-    for t in 0..t_len {
-        let m = &mut mixed_all[t * hidden..(t + 1) * hidden];
-        let u_t = &up_all[t * hc_hidden..(t + 1) * hc_hidden];
-        let x_t = &norm_all[t * hc_hidden..(t + 1) * hc_hidden];
+    if t_len >= 2 {
+        up_all
+            .par_chunks_mut(hc_hidden)
+            .zip(mixed_all.par_chunks_mut(hidden))
+            .enumerate()
+            .for_each(|(t, (u_t, m))| {
+                sigmoid_slice_in_place(u_t);
+                m.fill(0.0);
+                let x_t = &norm_all[t * hc_hidden..(t + 1) * hc_hidden];
+                for c in 0..hc_count {
+                    let off = c * hidden;
+                    for d in 0..hidden {
+                        m[d] += u_t[off + d] * x_t[off + d];
+                    }
+                }
+                for v in m.iter_mut() {
+                    *v *= inv_hc;
+                }
+            });
+    } else {
+        sigmoid_slice_in_place(up_all);
+        mixed_all.fill(0.0);
         for c in 0..hc_count {
             let off = c * hidden;
             for d in 0..hidden {
-                m[d] += u_t[off + d] * x_t[off + d];
+                mixed_all[d] += up_all[off + d] * norm_all[off + d];
             }
         }
-        for v in m.iter_mut() {
+        for v in mixed_all.iter_mut() {
             *v *= inv_hc;
         }
     }
@@ -2991,7 +3210,11 @@ fn hc_mix_batch(
         let inj_all = &mut b.hc_inject_all[..t_len * hc_count];
         matmat_bf16(inj_w, norm_all, t_len, inj_all);
         for v in inj_all.iter_mut() {
-            *v = 2.0 * sigmoid(*v * inv_hc);
+            *v *= inv_hc;
+        }
+        sigmoid_slice_in_place(inj_all);
+        for v in inj_all.iter_mut() {
+            *v *= 2.0;
         }
     }
 }
@@ -2999,12 +3222,28 @@ fn hc_mix_batch(
 fn hc_inject_batch(cfg: &Qwen4Config, t_len: usize, b: &mut BatchScratch) {
     let hc_hidden = cfg.hc_count * cfg.hidden_size;
     let hidden = cfg.hidden_size;
-    for t in 0..t_len {
+    if t_len >= 2 {
+        let h_ro = &b.h_buf[..t_len * hc_hidden];
+        let sub_ro = &b.sub_out_all[..t_len * hidden];
+        let inj_ro = &b.hc_inject_all[..t_len * cfg.hc_count];
+        b.h_next_buf[..t_len * hc_hidden]
+            .par_chunks_mut(hc_hidden)
+            .enumerate()
+            .for_each(|(t, out_t)| {
+                hc_inject(
+                    &h_ro[t * hc_hidden..(t + 1) * hc_hidden],
+                    &sub_ro[t * hidden..(t + 1) * hidden],
+                    &inj_ro[t * cfg.hc_count..(t + 1) * cfg.hc_count],
+                    out_t,
+                    cfg,
+                );
+            });
+    } else {
         hc_inject(
-            &b.h_buf[t * hc_hidden..(t + 1) * hc_hidden],
-            &b.sub_out_all[t * hidden..(t + 1) * hidden],
-            &b.hc_inject_all[t * cfg.hc_count..(t + 1) * cfg.hc_count],
-            &mut b.h_next_buf[t * hc_hidden..(t + 1) * hc_hidden],
+            &b.h_buf[..hc_hidden],
+            &b.sub_out_all[..hidden],
+            &b.hc_inject_all[..cfg.hc_count],
+            &mut b.h_next_buf[..hc_hidden],
             cfg,
         );
     }
@@ -3164,11 +3403,11 @@ fn step_gdn_batch(
                 if gdn.in_proj_z.is_fwht() { x_rot } else { x_all },
                 z_all,
             ),
+            (&gdn.in_proj_b, x_all, b_all),
+            (&gdn.in_proj_a, x_all, a_all),
         ],
         t_len,
     );
-    matmat_bf16(&gdn.in_proj_b, x_all, t_len, b_all);
-    matmat_bf16(&gdn.in_proj_a, x_all, t_len, a_all);
 
     let k_size = cfg.linear_conv_kernel_dim;
     let state_len = k_size - 1;
@@ -3188,8 +3427,9 @@ fn step_gdn_batch(
             }
             st.copy_within(1..state_len, 0);
             st[state_len - 1] = x_cur;
-            *qkv_val = silu(acc);
+            *qkv_val = acc;
         }
+        silu_slice_in_place(qkv_t);
         let (q_all, rest) = qkv_t.split_at_mut(key_dim);
         let (k_all, _) = rest.split_at_mut(key_dim);
         for kh in 0..cfg.linear_num_key_heads {
@@ -3356,10 +3596,10 @@ fn step_qsa_batch(
                 if qsa.v_proj.is_fwht() { x_rot } else { x_all },
                 v_all,
             ),
+            (&qsa.index_qk_proj, x_all, iqk_all),
         ],
         t_len,
     );
-    matmat_bf16(&qsa.index_qk_proj, x_all, t_len, iqk_all);
 
     let attn_out_all = &mut b.qsa_attn_out_all[..t_len * o_in];
     let mut k_tmp = [0.0_f32; 512];
@@ -3533,12 +3773,38 @@ fn step_moe_batch(
     let k_exp = cfg.num_experts_per_tok;
 
     let x_all = &b.mixed_all[..t_len * h];
+    let need_rot =
+        moe.shared_gate.is_fwht() || moe.shared_up.is_fwht() || moe.experts_gate_up.is_fwht();
+    let x_rot = &mut b.mixed_rot_all[..t_len * h];
+    if need_rot {
+        fwht_f32_batch(x_all, h, t_len, x_rot);
+    }
+
     let router_all = &mut b.moe_router_all[..t_len * n_exp];
-    matmat_bf16(&moe.gate, x_all, t_len, router_all);
+    let sh_gate_all = &mut b.moe_sh_gate_all[..t_len * i_sh];
+    let sh_up_all = &mut b.moe_sh_up_all[..t_len * i_sh];
+    let sh_out_all = &mut b.moe_sh_out_all[..t_len * h];
+    matmat_fused_par(
+        &mut [
+            (&moe.gate, x_all, router_all),
+            (
+                &moe.shared_gate,
+                if moe.shared_gate.is_fwht() { x_rot } else { x_all },
+                sh_gate_all,
+            ),
+            (
+                &moe.shared_up,
+                if moe.shared_up.is_fwht() { x_rot } else { x_all },
+                sh_up_all,
+            ),
+        ],
+        t_len,
+    );
 
     for bucket in b.moe_buckets.iter_mut().take(n_exp) {
         bucket.clear();
     }
+    b.moe_tok_counts[..t_len].fill(0);
     let topk = &mut b.moe_topk_buf;
     for t in 0..t_len {
         let router = &mut router_all[t * n_exp..(t + 1) * n_exp];
@@ -3569,40 +3835,13 @@ fn step_moe_batch(
         }
     }
 
-    let need_rot =
-        moe.shared_gate.is_fwht() || moe.shared_up.is_fwht() || moe.experts_gate_up.is_fwht();
-    let x_rot = &mut b.mixed_rot_all[..t_len * h];
-    if need_rot {
-        fwht_f32_batch(x_all, h, t_len, x_rot);
-    }
-
-    let sh_gate_all = &mut b.moe_sh_gate_all[..t_len * i_sh];
-    let sh_up_all = &mut b.moe_sh_up_all[..t_len * i_sh];
-    let sh_out_all = &mut b.moe_sh_out_all[..t_len * h];
-    matmat_fused_par(
-        &mut [
-            (
-                &moe.shared_gate,
-                if moe.shared_gate.is_fwht() { x_rot } else { x_all },
-                sh_gate_all,
-            ),
-            (
-                &moe.shared_up,
-                if moe.shared_up.is_fwht() { x_rot } else { x_all },
-                sh_up_all,
-            ),
-        ],
-        t_len,
-    );
-    for (g, &u) in sh_gate_all.iter_mut().zip(sh_up_all.iter()) {
-        *g = silu(*g) * u;
-    }
+    let sh_mid = &mut b.moe_sh_gate_rot_all[..t_len * i_sh];
+    swiglu_slice(sh_gate_all, sh_up_all, sh_mid);
     let sh_dn_in = if moe.shared_down.is_fwht() {
-        let rot = &mut b.moe_sh_gate_rot_all[..t_len * i_sh];
-        fwht_f32_batch(sh_gate_all, i_sh, t_len, rot);
-        &*rot
-    } else {
+        fwht_f32_batch(sh_mid, i_sh, t_len, sh_gate_all);
         &*sh_gate_all
+    } else {
+        &*sh_mid
     };
     moe.shared_down.matmat(sh_dn_in, t_len, sh_out_all);
 
@@ -3632,10 +3871,13 @@ fn step_moe_batch(
         }
         let n_tok = entries.len();
         specs.push((exp_idx, total_pairs, n_tok));
-        for (k, &(t, _)) in entries.iter().enumerate() {
+        for (k, &(t, weight)) in entries.iter().enumerate() {
             let p = total_pairs + k;
             b.moe_exp_x_all[p * h..(p + 1) * h]
                 .copy_from_slice(&x_exp_gu[t * h..(t + 1) * h]);
+            let slot_idx = b.moe_tok_counts[t];
+            b.moe_tok_pairs[t * k_exp + slot_idx] = (p, weight);
+            b.moe_tok_counts[t] = slot_idx + 1;
         }
         total_pairs += n_tok;
     }
@@ -3647,14 +3889,26 @@ fn step_moe_batch(
         &b.moe_exp_x_all[..total_pairs * h],
         &mut b.moe_exp_gu_all[..total_pairs * 2 * i_moe],
     );
-    for p in 0..total_pairs {
-        let gu_p = &b.moe_exp_gu_all[p * 2 * i_moe..(p + 1) * 2 * i_moe];
-        let d_p = &mut b.moe_exp_dn_in_all[p * i_moe..(p + 1) * i_moe];
-        for i in 0..i_moe {
-            d_p[i] = silu(gu_p[i]) * gu_p[i_moe + i];
-        }
-        if dn_fwht {
-            fwht_f32_in_place(d_p);
+    let gu_ro = &b.moe_exp_gu_all[..total_pairs * 2 * i_moe];
+    if total_pairs >= 4 {
+        b.moe_exp_dn_in_all[..total_pairs * i_moe]
+            .par_chunks_mut(i_moe)
+            .enumerate()
+            .for_each(|(p, d_p)| {
+                let gu_p = &gu_ro[p * 2 * i_moe..(p + 1) * 2 * i_moe];
+                swiglu_slice(&gu_p[..i_moe], &gu_p[i_moe..], d_p);
+                if dn_fwht {
+                    fwht_f32_in_place(d_p);
+                }
+            });
+    } else {
+        for p in 0..total_pairs {
+            let gu_p = &gu_ro[p * 2 * i_moe..(p + 1) * 2 * i_moe];
+            let d_p = &mut b.moe_exp_dn_in_all[p * i_moe..(p + 1) * i_moe];
+            swiglu_slice(&gu_p[..i_moe], &gu_p[i_moe..], d_p);
+            if dn_fwht {
+                fwht_f32_in_place(d_p);
+            }
         }
     }
     matmat_experts_par(
@@ -3664,11 +3918,27 @@ fn step_moe_batch(
         &mut b.moe_exp_out_all[..total_pairs * h],
     );
 
-    for &(exp_idx, tok_off, _) in specs.iter() {
-        for (k, &(t, weight)) in b.moe_buckets[exp_idx].iter().enumerate() {
-            let p = tok_off + k;
-            let src = &b.moe_exp_out_all[p * h..(p + 1) * h];
-            let dst = &mut b.sub_out_all[t * h..(t + 1) * h];
+    let exp_out_ro = &b.moe_exp_out_all[..total_pairs * h];
+    let tok_pairs_ro = &b.moe_tok_pairs[..t_len * k_exp];
+    let tok_counts_ro = &b.moe_tok_counts[..t_len];
+    if t_len >= 2 {
+        b.sub_out_all[..t_len * h]
+            .par_chunks_mut(h)
+            .enumerate()
+            .for_each(|(t, dst)| {
+                let cnt = tok_counts_ro[t];
+                for &(p, weight) in &tok_pairs_ro[t * k_exp..t * k_exp + cnt] {
+                    let src = &exp_out_ro[p * h..(p + 1) * h];
+                    for d in 0..h {
+                        dst[d] += weight * src[d];
+                    }
+                }
+            });
+    } else {
+        let dst = &mut b.sub_out_all[..h];
+        let cnt = tok_counts_ro[0];
+        for &(p, weight) in &tok_pairs_ro[..cnt] {
+            let src = &exp_out_ro[p * h..(p + 1) * h];
             for d in 0..h {
                 dst[d] += weight * src[d];
             }
@@ -3701,17 +3971,16 @@ fn hc_mix_only(
         hc.down.matvec(norm_buf, down_buf);
     }
     for v in down_buf.iter_mut() {
-        *v = silu(*v * inv_hc);
+        *v *= inv_hc;
     }
+    silu_slice_in_place(down_buf);
     if hc.up.is_fwht() {
         fwht_f32(down_buf, down_rot_buf);
         hc.up.matvec(down_rot_buf, up_buf);
     } else {
         hc.up.matvec(down_buf, up_buf);
     }
-    for v in up_buf.iter_mut() {
-        *v = sigmoid(*v);
-    }
+    sigmoid_slice_in_place(up_buf);
 
     mixed_out.fill(0.0);
     for c in 0..hc_count {
@@ -3729,7 +3998,11 @@ fn hc_mix_only(
     if let (Some(inj_w), Some(inj_out)) = (&hc.inject, inject_out) {
         matvec_bf16(inj_w, norm_buf, inj_out);
         for v in inj_out.iter_mut() {
-            *v = 2.0 * sigmoid(*v * inv_hc);
+            *v *= inv_hc;
+        }
+        sigmoid_slice_in_place(inj_out);
+        for v in inj_out.iter_mut() {
+            *v *= 2.0;
         }
     }
 }
@@ -3890,9 +4163,9 @@ fn step_gdn(
             if gdn.in_proj_z.is_fwht() { &s.mixed_rot_buf } else { x },
             &mut s.gdn_z_buf,
         ),
+        (&gdn.in_proj_b, x, &mut s.gdn_b_buf),
+        (&gdn.in_proj_a, x, &mut s.gdn_a_buf),
     ]);
-    matvec_bf16(&gdn.in_proj_b, x, &mut s.gdn_b_buf);
-    matvec_bf16(&gdn.in_proj_a, x, &mut s.gdn_a_buf);
 
     let key_dim = cfg.linear_num_key_heads * cfg.linear_key_head_dim;
     let val_dim = cfg.linear_num_value_heads * cfg.linear_value_head_dim;
@@ -3910,8 +4183,9 @@ fn step_gdn(
         }
         st.copy_within(1..state_len, 0);
         st[state_len - 1] = x_cur;
-        s.gdn_qkv_buf[ch] = silu(acc);
+        s.gdn_qkv_buf[ch] = acc;
     }
+    silu_slice_in_place(&mut s.gdn_qkv_buf[..conv_dim]);
 
     let (q_all, rest) = s.gdn_qkv_buf.split_at_mut(key_dim);
     let (k_all, v_all) = rest.split_at_mut(key_dim);
@@ -4042,6 +4316,7 @@ fn step_qsa(
             if qsa.v_proj.is_fwht() { &s.mixed_rot_buf } else { x },
             &mut s.qsa_v_buf,
         ),
+        (&qsa.index_qk_proj, x, &mut s.qsa_iqk_buf),
     ]);
 
     for h in 0..n_q {
@@ -4076,8 +4351,6 @@ fn step_qsa(
     let i_hd = cfg.indexer_head_dim;
     let i_nq = cfg.indexer_n_heads;
     let compress_ratio = cfg.indexer_compress_ratio;
-
-    matvec_bf16(&qsa.index_qk_proj, x, &mut s.qsa_iqk_buf);
     for h in 0..i_nq {
         let iq_dst = &mut s.qsa_iq_buf[h * i_hd..(h + 1) * i_hd];
         rmsnorm_one_centered(&s.qsa_iqk_buf[h * i_hd..(h + 1) * i_hd], &qsa.index_q_norm, None, eps, iq_dst);
@@ -4216,10 +4489,30 @@ fn step_moe(
     let i_sh = cfg.shared_expert_intermediate_size;
     let i_moe = cfg.moe_intermediate_size;
 
-    // Route first so we can issue async MADV_WILLNEED for all selected experts
-    // while the shared expert computes.
+    if moe.shared_gate.is_fwht() || moe.shared_up.is_fwht() || moe.experts_gate_up.is_fwht() {
+        fwht_f32(x, &mut s.mixed_rot_buf);
+    }
+    let x_sh_gate = if moe.shared_gate.is_fwht() {
+        &s.mixed_rot_buf
+    } else {
+        x
+    };
+    let x_sh_up = if moe.shared_up.is_fwht() {
+        &s.mixed_rot_buf
+    } else {
+        x
+    };
+    let x_exp_gu = if moe.experts_gate_up.is_fwht() {
+        &s.mixed_rot_buf
+    } else {
+        x
+    };
     let router = &mut s.moe_router_buf[..moe.num_experts];
-    matvec_bf16(&moe.gate, x, router);
+    matvec_fused_par(&mut [
+        (&moe.gate, x, router),
+        (&moe.shared_gate, x_sh_gate, &mut s.moe_sh_gate_buf),
+        (&moe.shared_up, x_sh_up, &mut s.moe_sh_up_buf),
+    ]);
     softmax_in_place(router);
 
     s.moe_topk_buf.clear();
@@ -4247,39 +4540,14 @@ fn step_moe(
         }
     }
 
-    if moe.shared_gate.is_fwht() || moe.shared_up.is_fwht() || moe.experts_gate_up.is_fwht() {
-        fwht_f32(x, &mut s.mixed_rot_buf);
-    }
-    let x_sh_gate = if moe.shared_gate.is_fwht() {
-        &s.mixed_rot_buf
-    } else {
-        x
-    };
-    let x_sh_up = if moe.shared_up.is_fwht() {
-        &s.mixed_rot_buf
-    } else {
-        x
-    };
-    let x_exp_gu = if moe.experts_gate_up.is_fwht() {
-        &s.mixed_rot_buf
-    } else {
-        x
-    };
-
-    matvec_fused_par(&mut [
-        (&moe.shared_gate, x_sh_gate, &mut s.moe_sh_gate_buf),
-        (&moe.shared_up, x_sh_up, &mut s.moe_sh_up_buf),
-    ]);
-    for i in 0..i_sh {
-        s.moe_sh_gate_buf[i] = silu(s.moe_sh_gate_buf[i]) * s.moe_sh_up_buf[i];
-    }
+    swiglu_in_place(&mut s.moe_sh_gate_buf[..i_sh], &s.moe_sh_up_buf[..i_sh]);
     if moe.shared_down.is_fwht() {
-        fwht_f32(&s.moe_sh_gate_buf, &mut s.moe_sh_gate_rot_buf);
+        fwht_f32(&s.moe_sh_gate_buf[..i_sh], &mut s.moe_sh_gate_rot_buf[..i_sh]);
         moe.shared_down
-            .matvec(&s.moe_sh_gate_rot_buf, &mut s.moe_sh_out_buf);
+            .matvec(&s.moe_sh_gate_rot_buf[..i_sh], &mut s.moe_sh_out_buf);
     } else {
         moe.shared_down
-            .matvec(&s.moe_sh_gate_buf, &mut s.moe_sh_out_buf);
+            .matvec(&s.moe_sh_gate_buf[..i_sh], &mut s.moe_sh_out_buf);
     }
     let sh_scale = sigmoid(dot_bf16_f32(moe.shared_expert_gate.bytes(), x));
     if let Some(adapter) = hebbian {
@@ -4306,9 +4574,8 @@ fn step_moe(
 
     let dn_fwht = moe.experts_down.is_fwht();
     for gu_buf in s.moe_exp_gu_buf.chunks_mut(2 * i_moe).take(topk.len()) {
-        for i in 0..i_moe {
-            gu_buf[i] = silu(gu_buf[i]) * gu_buf[i_moe + i];
-        }
+        let (gate, up) = gu_buf.split_at_mut(i_moe);
+        swiglu_in_place(gate, up);
         if dn_fwht {
             fwht_f32_in_place(&mut gu_buf[..i_moe]);
         }

@@ -553,6 +553,15 @@ fn scheduler_loop(
     cmd_rx: Receiver<SchedCmd>,
 ) {
     let vocab = model.config.lm_head_vocab_size;
+    let num_threads = std::env::var("RAYON_NUM_THREADS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(0);
+    let rayon_pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(num_threads)
+        .build()
+        .expect("failed to build droska-infer rayon thread pool");
     let mut slots: Vec<Option<Slot>> = (0..max_slots).map(|_| None).collect();
     let mut slot_max_tokens: Vec<usize> = vec![0; max_slots];
     let mut scratch: MultiSlotScratch = model.new_multi_slot_scratch(DEFAULT_MAX_BATCH_TOKENS);
@@ -628,12 +637,13 @@ fn scheduler_loop(
             MULTI_PREFILL_CHUNK
         };
 
-        // Stage 1: prepare one forward step per runnable slot.
+        // Stage 1 + Stage 2 execute inside the Rayon pool so this thread is a pool worker
+        // (eliminating external-thread Condvar park/wake on every parallel dispatch).
         let mut prepared: Vec<(usize, PreparedStep)> = Vec::with_capacity(runnable_count);
         let mut drop_ids: Vec<usize> = Vec::new();
         let mut used_tokens = 0usize;
-
-        for (slot_id, slot_opt) in slots.iter_mut().enumerate() {
+        rayon_pool.install(|| {
+            for (slot_id, slot_opt) in slots.iter_mut().enumerate() {
             let Some(slot) = slot_opt.as_mut() else {
                 continue;
             };
@@ -869,7 +879,7 @@ fn scheduler_loop(
             }
         }
         if prepared.is_empty() {
-            continue;
+            return;
         }
 
         // Stage 2: run ONE batched multi-slot forward pass across all prepared steps.
@@ -893,6 +903,10 @@ fn scheduler_loop(
                 })
                 .collect();
             model.forward_multi_slot_into(&mut items, &mut scratch, &mut out_logits);
+        }
+        });
+        if prepared.is_empty() {
+            continue;
         }
 
         // Stage 3: consume each slot's output logits and update slot states.
@@ -1002,7 +1016,7 @@ fn scheduler_loop(
                                 && should_abort_loop(&t.generated_ids)
                             {
                                 let im_end = model.gen_config.eos_token_ids[0];
-                                slot.cache.restore_checkpoint(&slot.checkpoint);
+                                slot.cache.restore_checkpoint_swap(&mut slot.checkpoint);
                                 let mut commit = Vec::with_capacity(j + 3);
                                 commit.push(next_id);
                                 commit.extend_from_slice(&drafts[..=j]);
@@ -1020,7 +1034,7 @@ fn scheduler_loop(
                         }
 
                         all_accepted = false;
-                        slot.cache.restore_checkpoint(&slot.checkpoint);
+                        slot.cache.restore_checkpoint_swap(&mut slot.checkpoint);
                         let mut commit = Vec::with_capacity(j + 3);
                         commit.push(next_id);
                         commit.extend_from_slice(&drafts[..j]);
