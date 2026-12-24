@@ -955,6 +955,396 @@ unsafe fn axpy_f16_f32_8q_avx512(
     }
 }
 
+/// Batch-score `m_q` consecutive 8-head GQA queries (`hd == 256`) against `sel` F16 key rows,
+/// converting each key row once per 16-KV block when `m_q >= 2`.
+/// Writes `scores[(m * 8 + g) * score_stride + idx]`.
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_dot_8q_block(
+    q_base: &[f32],
+    q_stride: usize,
+    m_q: usize,
+    k_cache: &[u16],
+    kv_out: usize,
+    kvh: usize,
+    sel: &[usize],
+    scale: f32,
+    scores: &mut [f32],
+    score_stride: usize,
+) {
+    const HD: usize = 256;
+    if m_q == 0 || sel.is_empty() {
+        return;
+    }
+    debug_assert!(q_base.len() >= (m_q - 1) * q_stride + 8 * HD);
+    debug_assert!(score_stride >= sel.len());
+    debug_assert!(scores.len() >= m_q * 8 * score_stride);
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("f16c")
+        {
+            if m_q == 1 {
+                let mut dots = [0.0_f32; 8];
+                let q_ptr = q_base.as_ptr();
+                let k_ptr = k_cache.as_ptr();
+                for (idx, &kt) in sel.iter().enumerate() {
+                    // SAFETY: AVX-512F + F16C checked above; caller guarantees valid `kt` and `q_base`.
+                    unsafe {
+                        dot_f16_f32_8q_avx512(
+                            q_ptr,
+                            HD,
+                            k_ptr.add(kt * kv_out + kvh * HD),
+                            &mut dots,
+                        );
+                    }
+                    for g in 0..8 {
+                        scores[g * score_stride + idx] = dots[g] * scale;
+                    }
+                }
+            } else {
+                // SAFETY: Runtime check above guarantees AVX-512F + F16C.
+                unsafe {
+                    qsa_dot_8q_block_avx512(
+                        q_base.as_ptr(),
+                        q_stride,
+                        m_q,
+                        k_cache.as_ptr(),
+                        kv_out,
+                        kvh,
+                        sel,
+                        scale,
+                        scores.as_mut_ptr(),
+                        score_stride,
+                    );
+                }
+            }
+            return;
+        }
+    }
+    for m in 0..m_q {
+        for (idx, &kt) in sel.iter().enumerate() {
+            let k_vec = &k_cache[kt * kv_out + kvh * HD..kt * kv_out + (kvh + 1) * HD];
+            for g in 0..8 {
+                let q_off = m * q_stride + g * HD;
+                let q_vec = &q_base[q_off..q_off + HD];
+                scores[(m * 8 + g) * score_stride + idx] = dot_f16_f32(q_vec, k_vec) * scale;
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,f16c")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn qsa_dot_8q_block_avx512(
+    q_base: *const f32,
+    q_stride: usize,
+    m_q: usize,
+    k_cache: *const u16,
+    kv_out: usize,
+    kvh: usize,
+    sel: &[usize],
+    scale: f32,
+    scores: *mut f32,
+    score_stride: usize,
+) {
+    use std::arch::x86_64::*;
+    use std::mem::MaybeUninit;
+
+    const HD: usize = 256;
+    const BLK: usize = 16;
+
+    let mut k_blk_uninit = MaybeUninit::<[[f32; HD]; BLK]>::uninit();
+    let k_blk_ptr = k_blk_uninit.as_mut_ptr() as *mut f32;
+    let sl = sel.len();
+    let mut b0 = 0usize;
+    while b0 < sl {
+        let b_len = (sl - b0).min(BLK);
+        for j in 0..b_len {
+            let kt = sel[b0 + j];
+            let k_src = unsafe { k_cache.add(kt * kv_out + kvh * HD) };
+            let k_dst = unsafe { k_blk_ptr.add(j * HD) };
+            let mut d = 0usize;
+            while d < HD {
+                unsafe {
+                    let kv = _mm512_cvtph_ps(_mm256_loadu_si256(k_src.add(d) as *const __m256i));
+                    _mm512_storeu_ps(k_dst.add(d), kv);
+                }
+                d += 16;
+            }
+        }
+        for m in 0..m_q {
+            let q_ptr = unsafe { q_base.add(m * q_stride) };
+            for j in 0..b_len {
+                let k_row = unsafe { k_blk_ptr.add(j * HD) };
+                let mut a0 = _mm512_setzero_ps();
+                let mut a1 = _mm512_setzero_ps();
+                let mut a2 = _mm512_setzero_ps();
+                let mut a3 = _mm512_setzero_ps();
+                let mut a4 = _mm512_setzero_ps();
+                let mut a5 = _mm512_setzero_ps();
+                let mut a6 = _mm512_setzero_ps();
+                let mut a7 = _mm512_setzero_ps();
+                let mut d = 0usize;
+                while d < HD {
+                    unsafe {
+                        let kv = _mm512_loadu_ps(k_row.add(d));
+                        a0 = _mm512_fmadd_ps(_mm512_loadu_ps(q_ptr.add(d)), kv, a0);
+                        a1 = _mm512_fmadd_ps(_mm512_loadu_ps(q_ptr.add(HD + d)), kv, a1);
+                        a2 = _mm512_fmadd_ps(_mm512_loadu_ps(q_ptr.add(2 * HD + d)), kv, a2);
+                        a3 = _mm512_fmadd_ps(_mm512_loadu_ps(q_ptr.add(3 * HD + d)), kv, a3);
+                        a4 = _mm512_fmadd_ps(_mm512_loadu_ps(q_ptr.add(4 * HD + d)), kv, a4);
+                        a5 = _mm512_fmadd_ps(_mm512_loadu_ps(q_ptr.add(5 * HD + d)), kv, a5);
+                        a6 = _mm512_fmadd_ps(_mm512_loadu_ps(q_ptr.add(6 * HD + d)), kv, a6);
+                        a7 = _mm512_fmadd_ps(_mm512_loadu_ps(q_ptr.add(7 * HD + d)), kv, a7);
+                    }
+                    d += 16;
+                }
+                let s_base = (m * 8) * score_stride + b0 + j;
+                unsafe {
+                    *scores.add(s_base) = _mm512_reduce_add_ps(a0) * scale;
+                    *scores.add(s_base + score_stride) = _mm512_reduce_add_ps(a1) * scale;
+                    *scores.add(s_base + 2 * score_stride) = _mm512_reduce_add_ps(a2) * scale;
+                    *scores.add(s_base + 3 * score_stride) = _mm512_reduce_add_ps(a3) * scale;
+                    *scores.add(s_base + 4 * score_stride) = _mm512_reduce_add_ps(a4) * scale;
+                    *scores.add(s_base + 5 * score_stride) = _mm512_reduce_add_ps(a5) * scale;
+                    *scores.add(s_base + 6 * score_stride) = _mm512_reduce_add_ps(a6) * scale;
+                    *scores.add(s_base + 7 * score_stride) = _mm512_reduce_add_ps(a7) * scale;
+                }
+            }
+        }
+        b0 += b_len;
+    }
+}
+
+/// Register-tiled 8-head GQA value accumulation (`hd == 256`) over `m_q` query tokens and `sel` F16 V rows.
+/// Processes 16 KV positions per block, skips exact-zero weight rows across all `(m, g)`, converts
+/// each non-zero V row once into a conflict-free `[8][16][32]` L1d tile, and holds 16 ZMM accumulators
+/// across the entire block (16× fewer L1d read-modify-writes and zero 4 KiB aliasing).
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_v_accum_8q_block(
+    out_base: &mut [f32],
+    out_stride: usize,
+    m_q: usize,
+    scores: &[f32],
+    score_stride: usize,
+    v_cache: &[u16],
+    kv_out: usize,
+    kvh: usize,
+    sel: &[usize],
+) {
+    const HD: usize = 256;
+    if m_q == 0 {
+        return;
+    }
+    debug_assert!(out_base.len() >= (m_q - 1) * out_stride + 8 * HD);
+    debug_assert!(score_stride >= sel.len());
+    debug_assert!(scores.len() >= m_q * 8 * score_stride);
+    for m in 0..m_q {
+        out_base[m * out_stride..m * out_stride + 8 * HD].fill(0.0);
+    }
+    if sel.is_empty() {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("f16c")
+        {
+            // SAFETY: Runtime check above guarantees AVX-512F + F16C.
+            unsafe {
+                qsa_v_accum_8q_block_avx512(
+                    out_base.as_mut_ptr(),
+                    out_stride,
+                    m_q,
+                    scores.as_ptr(),
+                    score_stride,
+                    v_cache.as_ptr(),
+                    kv_out,
+                    kvh,
+                    sel,
+                );
+            }
+            return;
+        }
+    }
+    for m in 0..m_q {
+        for (idx, &kt) in sel.iter().enumerate() {
+            let v_vec = &v_cache[kt * kv_out + kvh * HD..kt * kv_out + (kvh + 1) * HD];
+            for g in 0..8 {
+                let w = scores[(m * 8 + g) * score_stride + idx];
+                if w.to_bits() != 0 {
+                    let out_off = m * out_stride + g * HD;
+                    axpy_f16_f32(&mut out_base[out_off..out_off + HD], w, v_vec);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,f16c")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn qsa_v_accum_8q_block_avx512(
+    out_base: *mut f32,
+    out_stride: usize,
+    m_q: usize,
+    scores: *const f32,
+    score_stride: usize,
+    v_cache: *const u16,
+    kv_out: usize,
+    kvh: usize,
+    sel: &[usize],
+) {
+    use std::arch::x86_64::*;
+    use std::mem::MaybeUninit;
+
+    const HD: usize = 256;
+    const BLK: usize = 16;
+
+    // `[d_tile = 0..8][j_nz = 0..16][0..32]` = 16 KiB, contiguous per `d_tile`.
+    let mut v_tiled_uninit = MaybeUninit::<[[[f32; 32]; BLK]; 8]>::uninit();
+    let v_tiled_ptr = v_tiled_uninit.as_mut_ptr() as *mut f32;
+    let mut nz_js = [0usize; BLK];
+    let mut w_nz = [[0.0_f32; 8]; BLK];
+
+    let sl = sel.len();
+    let mut b0 = 0usize;
+    while b0 < sl {
+        let b_len = (sl - b0).min(BLK);
+        let mut n_nz = 0usize;
+        for j in 0..b_len {
+            let mut any_nz = false;
+            let col = b0 + j;
+            for m in 0..m_q {
+                let s_base = m * 8 * score_stride + col;
+                for g in 0..8 {
+                    if unsafe { (*scores.add(s_base + g * score_stride)).to_bits() } != 0 {
+                        any_nz = true;
+                        break;
+                    }
+                }
+                if any_nz {
+                    break;
+                }
+            }
+            if any_nz {
+                nz_js[n_nz] = j;
+                n_nz += 1;
+            }
+        }
+        if n_nz == 0 {
+            b0 += b_len;
+            continue;
+        }
+        for (j_nz, &j) in nz_js[..n_nz].iter().enumerate() {
+            let kt = sel[b0 + j];
+            let v_src = unsafe { v_cache.add(kt * kv_out + kvh * HD) };
+            for dt in 0..8 {
+                let d0 = dt * 32;
+                let dst = unsafe { v_tiled_ptr.add((dt * BLK + j_nz) * 32) };
+                unsafe {
+                    let v0 = _mm512_cvtph_ps(_mm256_loadu_si256(v_src.add(d0) as *const __m256i));
+                    let v1 =
+                        _mm512_cvtph_ps(_mm256_loadu_si256(v_src.add(d0 + 16) as *const __m256i));
+                    _mm512_storeu_ps(dst, v0);
+                    _mm512_storeu_ps(dst.add(16), v1);
+                }
+            }
+        }
+        for m in 0..m_q {
+            let mut m_nz = false;
+            for (j_nz, &j) in nz_js[..n_nz].iter().enumerate() {
+                let s_base = m * 8 * score_stride + b0 + j;
+                let mut row_w = [0.0_f32; 8];
+                for (g, rw) in row_w.iter_mut().enumerate() {
+                    let w = unsafe { *scores.add(s_base + g * score_stride) };
+                    *rw = w;
+                    if w.to_bits() != 0 {
+                        m_nz = true;
+                    }
+                }
+                w_nz[j_nz] = row_w;
+            }
+            if !m_nz {
+                continue;
+            }
+            let out_m = unsafe { out_base.add(m * out_stride) };
+            for dt in 0..8 {
+                let d0 = dt * 32;
+                let tile_base = unsafe { v_tiled_ptr.add(dt * BLK * 32) };
+                let (mut a00, mut a01, mut a10, mut a11, mut a20, mut a21, mut a30, mut a31);
+                let (mut a40, mut a41, mut a50, mut a51, mut a60, mut a61, mut a70, mut a71);
+                unsafe {
+                    a00 = _mm512_loadu_ps(out_m.add(d0));
+                    a01 = _mm512_loadu_ps(out_m.add(d0 + 16));
+                    a10 = _mm512_loadu_ps(out_m.add(HD + d0));
+                    a11 = _mm512_loadu_ps(out_m.add(HD + d0 + 16));
+                    a20 = _mm512_loadu_ps(out_m.add(2 * HD + d0));
+                    a21 = _mm512_loadu_ps(out_m.add(2 * HD + d0 + 16));
+                    a30 = _mm512_loadu_ps(out_m.add(3 * HD + d0));
+                    a31 = _mm512_loadu_ps(out_m.add(3 * HD + d0 + 16));
+                    a40 = _mm512_loadu_ps(out_m.add(4 * HD + d0));
+                    a41 = _mm512_loadu_ps(out_m.add(4 * HD + d0 + 16));
+                    a50 = _mm512_loadu_ps(out_m.add(5 * HD + d0));
+                    a51 = _mm512_loadu_ps(out_m.add(5 * HD + d0 + 16));
+                    a60 = _mm512_loadu_ps(out_m.add(6 * HD + d0));
+                    a61 = _mm512_loadu_ps(out_m.add(6 * HD + d0 + 16));
+                    a70 = _mm512_loadu_ps(out_m.add(7 * HD + d0));
+                    a71 = _mm512_loadu_ps(out_m.add(7 * HD + d0 + 16));
+                }
+                for (j_nz, rw) in w_nz[..n_nz].iter().enumerate() {
+                    let vp = unsafe { tile_base.add(j_nz * 32) };
+                    let (v0, v1) = unsafe { (_mm512_loadu_ps(vp), _mm512_loadu_ps(vp.add(16))) };
+                    let w0 = _mm512_set1_ps(rw[0]);
+                    a00 = _mm512_fmadd_ps(w0, v0, a00);
+                    a01 = _mm512_fmadd_ps(w0, v1, a01);
+                    let w1 = _mm512_set1_ps(rw[1]);
+                    a10 = _mm512_fmadd_ps(w1, v0, a10);
+                    a11 = _mm512_fmadd_ps(w1, v1, a11);
+                    let w2 = _mm512_set1_ps(rw[2]);
+                    a20 = _mm512_fmadd_ps(w2, v0, a20);
+                    a21 = _mm512_fmadd_ps(w2, v1, a21);
+                    let w3 = _mm512_set1_ps(rw[3]);
+                    a30 = _mm512_fmadd_ps(w3, v0, a30);
+                    a31 = _mm512_fmadd_ps(w3, v1, a31);
+                    let w4 = _mm512_set1_ps(rw[4]);
+                    a40 = _mm512_fmadd_ps(w4, v0, a40);
+                    a41 = _mm512_fmadd_ps(w4, v1, a41);
+                    let w5 = _mm512_set1_ps(rw[5]);
+                    a50 = _mm512_fmadd_ps(w5, v0, a50);
+                    a51 = _mm512_fmadd_ps(w5, v1, a51);
+                    let w6 = _mm512_set1_ps(rw[6]);
+                    a60 = _mm512_fmadd_ps(w6, v0, a60);
+                    a61 = _mm512_fmadd_ps(w6, v1, a61);
+                    let w7 = _mm512_set1_ps(rw[7]);
+                    a70 = _mm512_fmadd_ps(w7, v0, a70);
+                    a71 = _mm512_fmadd_ps(w7, v1, a71);
+                }
+                unsafe {
+                    _mm512_storeu_ps(out_m.add(d0), a00);
+                    _mm512_storeu_ps(out_m.add(d0 + 16), a01);
+                    _mm512_storeu_ps(out_m.add(HD + d0), a10);
+                    _mm512_storeu_ps(out_m.add(HD + d0 + 16), a11);
+                    _mm512_storeu_ps(out_m.add(2 * HD + d0), a20);
+                    _mm512_storeu_ps(out_m.add(2 * HD + d0 + 16), a21);
+                    _mm512_storeu_ps(out_m.add(3 * HD + d0), a30);
+                    _mm512_storeu_ps(out_m.add(3 * HD + d0 + 16), a31);
+                    _mm512_storeu_ps(out_m.add(4 * HD + d0), a40);
+                    _mm512_storeu_ps(out_m.add(4 * HD + d0 + 16), a41);
+                    _mm512_storeu_ps(out_m.add(5 * HD + d0), a50);
+                    _mm512_storeu_ps(out_m.add(5 * HD + d0 + 16), a51);
+                    _mm512_storeu_ps(out_m.add(6 * HD + d0), a60);
+                    _mm512_storeu_ps(out_m.add(6 * HD + d0 + 16), a61);
+                    _mm512_storeu_ps(out_m.add(7 * HD + d0), a70);
+                    _mm512_storeu_ps(out_m.add(7 * HD + d0 + 16), a71);
+                }
+            }
+        }
+        b0 += b_len;
+    }
+}
+
 /// Vectorized `dst[i] += weight * src[i]`.
 #[inline]
 pub fn axpy_f32(dst: &mut [f32], weight: f32, src: &[f32]) {
@@ -2132,6 +2522,107 @@ mod tests {
         for i in 0..67 {
             let exp = (1.0 - 0.5 * w[i] + gate[i] * w[i]) + 2.0 * w[i];
             assert!((out_sc[i] - exp).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn qsa_block_8q_kernels_match_scalar() {
+        const HD: usize = 256;
+        const N_KV: usize = 2;
+        const KV_OUT: usize = N_KV * HD;
+        const T_KV: usize = 37;
+        let sel: Vec<usize> = (0..T_KV).filter(|i| i % 2 == 0 || *i > 20).collect();
+        let sl = sel.len();
+        let mut k_cache = vec![0u16; T_KV * KV_OUT];
+        let mut v_cache = vec![0u16; T_KV * KV_OUT];
+        for (i, (kc, vc)) in k_cache.iter_mut().zip(v_cache.iter_mut()).enumerate() {
+            *kc = f32_to_f16(((i % 29) as f32 - 14.0) * 0.05);
+            *vc = f32_to_f16(((i % 31) as f32 - 15.0) * 0.04);
+        }
+        for &m_q in &[1usize, 4, 8] {
+            let q_stride = 16 * HD;
+            let mut q_buf = vec![0.0_f32; m_q * q_stride];
+            for (i, v) in q_buf.iter_mut().enumerate() {
+                *v = ((i % 23) as f32 - 11.0) * 0.07;
+            }
+            let scale = (HD as f32).sqrt().recip();
+            let kvh = 1usize;
+            let mut scores_got = vec![0.0_f32; m_q * 8 * sl];
+            qsa_dot_8q_block(
+                &q_buf[kvh * 8 * HD..],
+                q_stride,
+                m_q,
+                &k_cache,
+                KV_OUT,
+                kvh,
+                &sel,
+                scale,
+                &mut scores_got,
+                sl,
+            );
+            for m in 0..m_q {
+                for g in 0..8 {
+                    let q_off = m * q_stride + (kvh * 8 + g) * HD;
+                    let q_vec = &q_buf[q_off..q_off + HD];
+                    for (idx, &kt) in sel.iter().enumerate() {
+                        let k_vec = &k_cache[kt * KV_OUT + kvh * HD..kt * KV_OUT + (kvh + 1) * HD];
+                        let exp = dot_f16_f32(q_vec, k_vec) * scale;
+                        let got = scores_got[(m * 8 + g) * sl + idx];
+                        assert!((got - exp).abs() < 1e-4, "dot m_q={m_q} m={m} g={g} idx={idx}: {got} vs {exp}");
+                    }
+                }
+            }
+
+            // Force exact-zero weights across an entire block and individual heads.
+            let mut w_buf = scores_got.clone();
+            for m in 0..m_q {
+                for g in 0..8 {
+                    for (idx, val) in w_buf[(m * 8 + g) * sl..(m * 8 + g + 1) * sl]
+                        .iter_mut()
+                        .enumerate()
+                    {
+                        if idx < 16 || idx % 5 == 0 {
+                            *val = 0.0;
+                        }
+                    }
+                    softmax_in_place(&mut w_buf[(m * 8 + g) * sl..(m * 8 + g + 1) * sl]);
+                    for (idx, val) in w_buf[(m * 8 + g) * sl..(m * 8 + g + 1) * sl]
+                        .iter_mut()
+                        .enumerate()
+                    {
+                        if idx < 16 {
+                            *val = 0.0;
+                        }
+                    }
+                }
+            }
+            let out_stride = 16 * HD;
+            let mut out_got = vec![123.0_f32; m_q * out_stride];
+            qsa_v_accum_8q_block(
+                &mut out_got[kvh * 8 * HD..],
+                out_stride,
+                m_q,
+                &w_buf,
+                sl,
+                &v_cache,
+                KV_OUT,
+                kvh,
+                &sel,
+            );
+            for m in 0..m_q {
+                for g in 0..8 {
+                    let mut exp_h = vec![0.0_f32; HD];
+                    for (idx, &kt) in sel.iter().enumerate() {
+                        let w = w_buf[(m * 8 + g) * sl + idx];
+                        let v_vec = &v_cache[kt * KV_OUT + kvh * HD..kt * KV_OUT + (kvh + 1) * HD];
+                        axpy_f16_f32(&mut exp_h, w, v_vec);
+                    }
+                    let got_h = &out_got[m * out_stride + (kvh * 8 + g) * HD..][..HD];
+                    for (d, (&g_v, &e_v)) in got_h.iter().zip(&exp_h).enumerate() {
+                        assert!((g_v - e_v).abs() < 1e-4, "v_accum m_q={m_q} m={m} g={g} d={d}: {g_v} vs {e_v}");
+                    }
+                }
+            }
         }
     }
 }
