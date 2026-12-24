@@ -4,15 +4,17 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import os
 import shutil
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, List, Set, Tuple
 
 import torch
+from safetensors import safe_open
 from safetensors.torch import save_file
 
 VIRVEL_PIPELINE = Path("/home/neppord/virvel/scripts/reap64_pipeline")
@@ -44,6 +46,8 @@ W4_BLOCK_BYTES = 34
 W8_GROUP = 64
 W8_BLOCK_BYTES = 66
 CHUNK_VECS = 262144
+HF_OUTPUT_SHARD_BYTES = 2 * 1024 ** 3
+PACK_CHUNK_ELEMS = 64 * 1024 * 1024
 
 PRESETS: Dict[str, Dict[str, str]] = {
     "optB": {
@@ -313,6 +317,10 @@ def run_self_test() -> None:
     wn3, sc3 = _normalize_q4k(_fwht_last_dim(w3), sub_group=32, sub_bits=6)
     assert wn3.shape == d3.shape and sc3.shape[-2] == 8
 
+    # Verify _pack_chunked matches unchunked pack_w8_g64 bit-for-bit
+    p_chunked = _pack_chunked(w, "w8_g64", cb_fp32, cb_n2, chunk_elems=5 * 512)
+    assert torch.equal(p_chunked, packed_w8), "chunked w8_g64 mismatch"
+
     # Verify resolve_kept_ids handles legacy fallback, 32K, 48K, full vocab, and length mismatch
     import tempfile
 
@@ -344,7 +352,128 @@ def run_self_test() -> None:
         except AssertionError:
             pass
 
-    print(f"[self-test] PASS reg_d4_max_diff={diff_reg:.2e} w4_max_diff={diff_w4:.2e}")
+        # Verify shard-streaming --from-hf export on a synthetic 2-shard Qwen4 snapshot
+        hf_dir = td / "hf_snap"
+        out_dir = td / "hf_out_w8"
+        hf_dir.mkdir()
+        h, i_moe, i_sh, vocab, num_exp = 64, 64, 64, 16, 2
+        lm_head_orig = torch.randn((vocab, h), dtype=torch.bfloat16)
+        embed_orig = torch.randn((vocab, h), dtype=torch.bfloat16)
+        l0_gu_orig = torch.randn((num_exp, 2 * i_moe, h), dtype=torch.bfloat16)
+        l0_dn_orig = torch.randn((num_exp, h, i_moe), dtype=torch.bfloat16)
+        l1_gu_orig = torch.randn((num_exp, 2 * i_moe, h), dtype=torch.bfloat16)
+        l1_dn_orig = torch.randn((num_exp, h, i_moe), dtype=torch.bfloat16)
+
+        shard1 = {
+            "lm_head.weight": lm_head_orig,
+            "model.language_model.embed_tokens.weight": embed_orig,
+            "model.language_model.hyper_connection_mixer.hc_norm.weight": torch.ones(h, dtype=torch.bfloat16),
+            "model.language_model.layers.0.mlp.experts.gate_up_proj": l0_gu_orig,
+            "model.language_model.layers.0.mlp.experts.down_proj": l0_dn_orig,
+            "model.language_model.layers.0.linear_attn.in_proj_qkv.weight": torch.randn((h, h), dtype=torch.bfloat16),
+            "model.visual.dummy.weight": torch.randn((8, 8), dtype=torch.bfloat16),
+            "mtp.dummy.weight": torch.randn((8, 8), dtype=torch.bfloat16),
+        }
+        shard2 = {
+            "model.language_model.layers.1.mlp.experts.gate_up_proj": l1_gu_orig,
+            "model.language_model.layers.1.mlp.experts.down_proj": l1_dn_orig,
+            "model.language_model.layers.1.self_attn.q_proj.weight": torch.randn((h, h), dtype=torch.bfloat16),
+            "model.language_model.layers.1.mlp.shared_expert.gate_proj.weight": torch.randn((i_sh, h), dtype=torch.bfloat16),
+            "model.language_model.layers.1.ple.ple_embedding.layer_multipliers": torch.tensor([1, 2, 3], dtype=torch.int64),
+            "model.language_model.layers.1.ple.ple_embedding.ngram_heads_offsets": torch.tensor([0, 4], dtype=torch.int64),
+            "model.language_model.layers.1.ple.ple_embedding.ngram_heads_vocab_sizes": torch.tensor([4, 4], dtype=torch.int64),
+            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight": torch.randn((8, 8), dtype=torch.bfloat16),
+        }
+        save_file(shard1, str(hf_dir / "model-00001-of-00002.safetensors"))
+        save_file(shard2, str(hf_dir / "model-00002-of-00002.safetensors"))
+        wmap = {k: "model-00001-of-00002.safetensors" for k in shard1}
+        wmap.update({k: "model-00002-of-00002.safetensors" for k in shard2})
+        (hf_dir / "model.safetensors.index.json").write_text(
+            json.dumps({"metadata": {"total_size": 0}, "weight_map": wmap}),
+            encoding="utf-8",
+        )
+        (hf_dir / "config.json").write_text(
+            json.dumps({
+                "text_config": {
+                    "vocab_size": vocab,
+                    "hidden_size": h,
+                    "num_hidden_layers": 2,
+                    "ple_layer_ids": [2],
+                    "dropped_attn_layers": [1],
+                }
+            }),
+            encoding="utf-8",
+        )
+        for fname in ("generation_config.json", "tiktoken.model", "tokenizer_config.json"):
+            (hf_dir / fname).write_text("{}", encoding="utf-8")
+
+        global HF_OUTPUT_SHARD_BYTES
+        prev_shard_bytes = HF_OUTPUT_SHARD_BYTES
+        HF_OUTPUT_SHARD_BYTES = 16 * 1024  # force multi-shard flush in self-test
+        try:
+            export_from_hf(
+                argparse.Namespace(
+                    from_hf=str(hf_dir),
+                    out_dir=str(out_dir),
+                    preset="w8",
+                    codebooks=str(DEFAULT_CODEBOOKS),
+                    threads=4,
+                )
+            )
+        finally:
+            HF_OUTPUT_SHARD_BYTES = prev_shard_bytes
+
+        out_idx = json.loads((out_dir / "model.safetensors.index.json").read_text(encoding="utf-8"))
+        out_wmap = out_idx["weight_map"]
+        assert len(set(out_wmap.values())) >= 2, f"expected >=2 output shards, got {out_wmap}"
+        for shard_file in set(out_wmap.values()):
+            assert (out_dir / shard_file).is_file(), f"missing output shard {shard_file}"
+        for skipped in (
+            "model.visual.dummy.weight",
+            "mtp.dummy.weight",
+            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight",
+        ):
+            assert skipped not in out_wmap, f"unexpected skipped tensor {skipped}"
+        for expected in (
+            "lm_head.weight.w8_g64",
+            "model.language_model.embed_tokens.weight",
+            "model.language_model.hyper_connection_mixer.hc_norm.weight",
+            "model.language_model.layers.0.mlp.experts.gate_up_proj.w8_g64",
+            "model.language_model.layers.0.mlp.experts.down_proj.w8_g64",
+            "model.language_model.layers.0.linear_attn.in_proj_qkv.weight.w8_g64",
+            "model.language_model.layers.1.mlp.experts.gate_up_proj.w8_g64",
+            "model.language_model.layers.1.mlp.experts.down_proj.w8_g64",
+            "model.language_model.layers.1.self_attn.q_proj.weight.w8_g64",
+            "model.language_model.layers.1.mlp.shared_expert.gate_proj.weight.w8_g64",
+            "model.language_model.layers.1.ple.ple_embedding.layer_multipliers",
+            "model.language_model.layers.1.ple.ple_embedding.ngram_heads_offsets",
+            "model.language_model.layers.1.ple.ple_embedding.ngram_heads_vocab_sizes",
+        ):
+            assert expected in out_wmap, f"missing expected tensor {expected}"
+
+        def load_out_tensor(key: str) -> torch.Tensor:
+            with safe_open(str(out_dir / out_wmap[key]), framework="pt", device="cpu") as f:
+                return f.get_tensor(key)
+
+        lm_q = load_out_tensor("lm_head.weight.w8_g64")
+        assert lm_q.dtype == torch.uint8 and lm_q.shape == (vocab, W8_BLOCK_BYTES)
+        assert float((dequant_w8_g64(lm_q) - lm_head_orig.float()).abs().max().item()) < 0.05
+        gu0_q = load_out_tensor("model.language_model.layers.0.mlp.experts.gate_up_proj.w8_g64")
+        assert gu0_q.dtype == torch.uint8 and gu0_q.shape == (num_exp, 2 * i_moe, W8_BLOCK_BYTES)
+        assert float((dequant_w8_g64(gu0_q) - l0_gu_orig.float()).abs().max().item()) < 0.05
+        assert load_out_tensor("model.language_model.embed_tokens.weight").dtype == torch.bfloat16
+        assert load_out_tensor("model.language_model.layers.1.ple.ple_embedding.layer_multipliers").dtype == torch.int64
+
+        out_cfg = json.loads((out_dir / "config.json").read_text(encoding="utf-8"))["text_config"]
+        assert out_cfg["quantization"] == {"preset": "w8"}
+        assert out_cfg["ple_base_snapshot"] == str(hf_dir.resolve())
+        assert out_cfg["lm_head_vocab_size"] == vocab
+        assert out_cfg["layer_num_experts"] == [num_exp, num_exp]
+        assert "dropped_attn_layers" not in out_cfg
+        for fname in ("generation_config.json", "tiktoken.model", "tokenizer_config.json"):
+            assert (out_dir / fname).is_file()
+
+    print(f"[self-test] PASS reg_d4_max_diff={diff_reg:.2e} w4_max_diff={diff_w4:.2e} from_hf_shards={len(set(out_wmap.values()))}")
 
 
 def map_to_hf_key(name: str, split_layer: int) -> str:
@@ -361,6 +490,39 @@ def map_to_hf_key(name: str, split_layer: int) -> str:
     return name
 
 
+def _pack_single(
+    mode: str,
+    tensor: torch.Tensor,
+    cb_fp32: torch.Tensor,
+    cb_n2: torch.Tensor,
+) -> Tuple[str, torch.Tensor]:
+    if mode == "fwht_reg_d4_g32":
+        return ".fwht_reg_d4_g32", pack_fwht_reg_d4_g32(tensor.float(), cb_fp32, cb_n2)
+    if mode == "fwht_w4_g64":
+        return ".fwht_w4_g64", pack_fwht_w4_g64(tensor.float())
+    if mode == "w8_g64":
+        return ".w8_g64", pack_w8_g64(tensor.float())
+    raise ValueError(f"Unsupported mode: {mode}")
+
+
+def _pack_chunked(
+    tensor: torch.Tensor,
+    mode: str,
+    cb_fp32: torch.Tensor,
+    cb_n2: torch.Tensor,
+    chunk_elems: int,
+) -> torch.Tensor:
+    dim0 = int(tensor.shape[0])
+    elems_per_slice = tensor.numel() // dim0
+    rows_per_chunk = max(1, chunk_elems // elems_per_slice)
+    chunks = []
+    for start in range(0, dim0, rows_per_chunk):
+        end = min(start + rows_per_chunk, dim0)
+        _, packed = _pack_single(mode, tensor[start:end], cb_fp32, cb_n2)
+        chunks.append(packed)
+    return torch.cat(chunks, dim=0).contiguous()
+
+
 def pack_tensor(
     mode: str,
     tensor: torch.Tensor,
@@ -369,13 +531,140 @@ def pack_tensor(
 ) -> Tuple[str, torch.Tensor]:
     if mode == "bf16":
         return "", tensor.to(dtype=torch.bfloat16).contiguous()
-    if mode == "fwht_reg_d4_g32":
-        return ".fwht_reg_d4_g32", pack_fwht_reg_d4_g32(tensor.float(), cb_fp32, cb_n2)
-    if mode == "fwht_w4_g64":
-        return ".fwht_w4_g64", pack_fwht_w4_g64(tensor.float())
-    if mode == "w8_g64":
-        return ".w8_g64", pack_w8_g64(tensor.float())
-    raise ValueError(f"Unsupported mode: {mode}")
+    if mode not in ("fwht_reg_d4_g32", "fwht_w4_g64", "w8_g64"):
+        raise ValueError(f"Unsupported mode: {mode}")
+    if tensor.ndim >= 2 and tensor.numel() > PACK_CHUNK_ELEMS:
+        suffix = f".{mode}"
+        return suffix, _pack_chunked(tensor, mode, cb_fp32, cb_n2, PACK_CHUNK_ELEMS)
+    return _pack_single(mode, tensor, cb_fp32, cb_n2)
+
+
+def _load_codebooks(
+    preset_name: str,
+    codebooks_path: str,
+) -> Tuple[torch.Tensor, float, torch.Tensor, torch.Tensor]:
+    if preset_name not in ("bf16", "w8"):
+        cb_bundle = torch.load(codebooks_path, map_location="cpu", weights_only=False)
+        cb_entry = cb_bundle["fwht_reg_d4_k256"]
+        c_i8 = cb_entry["c_i8"].to(dtype=torch.int8).contiguous()
+        cb_scale = float(cb_entry["scale"])
+        cb_fp32 = c_i8.float() * cb_scale
+        cb_n2 = cb_fp32.pow(2).sum(dim=-1)
+        return c_i8, cb_scale, cb_fp32, cb_n2
+    return (
+        torch.empty((0, 4), dtype=torch.int8),
+        0.0,
+        torch.empty((0, 4), dtype=torch.float32),
+        torch.empty((0,), dtype=torch.float32),
+    )
+
+
+def _should_skip_hf_key(hf_key: str, dropped_set: Set[int]) -> bool:
+    if (
+        hf_key.startswith("model.visual.")
+        or hf_key.startswith("mtp.")
+        or "ngram_embedding.shard_" in hf_key
+        or hf_key.startswith("rotary_emb")
+    ):
+        return True
+    if hf_key.startswith("model.language_model.layers."):
+        parts = hf_key.split(".")
+        layer_idx = int(parts[3])
+        rel = ".".join(parts[4:])
+        if layer_idx in dropped_set and (
+            rel.startswith("self_attn.")
+            or rel.startswith("linear_attn.")
+            or rel.startswith("attn_hyper_connection.")
+        ):
+            return True
+    return False
+
+
+def _classify_and_pack_hf_key(
+    hf_key: str,
+    tensor: torch.Tensor,
+    preset: Dict[str, str],
+    dense_suffix_set: Set[str],
+    cb_fp32: torch.Tensor,
+    cb_n2: torch.Tensor,
+    layer_num_experts: Dict[int, int],
+) -> Tuple[str, torch.Tensor, str]:
+    if hf_key == "lm_head.weight":
+        suffix, packed = pack_tensor(preset["lm_head"], tensor, cb_fp32, cb_n2)
+        return hf_key + suffix, packed, "lm_head"
+    if hf_key.startswith("model.language_model.layers."):
+        parts = hf_key.split(".")
+        layer_idx = int(parts[3])
+        rel = ".".join(parts[4:])
+        if rel == "mlp.experts.gate_up_proj":
+            layer_num_experts[layer_idx] = int(tensor.shape[0])
+            suffix, packed = pack_tensor(preset["exp"], tensor, cb_fp32, cb_n2)
+            return hf_key + suffix, packed, "exp"
+        if rel == "mlp.experts.down_proj":
+            suffix, packed = pack_tensor(preset["exp"], tensor, cb_fp32, cb_n2)
+            return hf_key + suffix, packed, "exp"
+        if rel in dense_suffix_set:
+            group = DENSE_SUFFIX_GROUP[rel]
+            suffix, packed = pack_tensor(preset[group], tensor, cb_fp32, cb_n2)
+            return hf_key + suffix, packed, group
+    if hf_key == "model.language_model.embed_tokens.weight":
+        return hf_key, tensor.to(dtype=torch.bfloat16).contiguous(), "embed_tokens"
+    if any(hf_key.endswith(suf) for suf in PLE_I64_SUFFIXES):
+        return hf_key, tensor.to(dtype=torch.int64).contiguous(), "other"
+    return hf_key, tensor.to(dtype=torch.bfloat16).contiguous(), "other"
+
+
+def _apply_quantization_config(
+    text_cfg: Dict[str, Any],
+    preset_name: str,
+    cb_scale: float,
+) -> None:
+    if preset_name == "w8":
+        text_cfg["quantization"] = {"preset": "w8"}
+    elif preset_name != "bf16":
+        text_cfg["quantization"] = {
+            "preset": preset_name,
+            "codebook_scale": cb_scale,
+        }
+    else:
+        text_cfg.pop("quantization", None)
+
+
+def _new_bytes_by_group() -> Dict[str, int]:
+    return {
+        "exp": 0,
+        "gdn": 0,
+        "fa": 0,
+        "hc": 0,
+        "shmlp": 0,
+        "embed_tokens": 0,
+        "lm_head": 0,
+        "other": 0,
+    }
+
+
+def _copy_tokenizer_files(src_dir: Path, out_dir: Path) -> None:
+    for fname in ("generation_config.json", "tiktoken.model", "tokenizer_config.json"):
+        src = src_dir / fname
+        assert src.is_file(), f"Missing required tokenizer/config file: {src}"
+        shutil.copyfile(src, out_dir / fname)
+
+
+def _print_export_summary(
+    preset_name: str,
+    elapsed_s: float,
+    bytes_by_group: Dict[str, int],
+    disk_bytes: int,
+    extra: str = "",
+) -> None:
+    total_bytes = sum(bytes_by_group.values())
+    l0_39_bytes = total_bytes - bytes_by_group["embed_tokens"] - bytes_by_group["lm_head"]
+    suffix = f" {extra}" if extra else ""
+    print(f"[export] preset={preset_name} elapsed={elapsed_s:.1f}s{suffix}")
+    for k, v in bytes_by_group.items():
+        print(f"  {k:14s}: {v / (1024.0 ** 2):9.2f} MiB")
+    print(f"  {'L0-39 total':14s}: {l0_39_bytes / (1024.0 ** 3):9.3f} GiB")
+    print(f"  {'safetensors':14s}: {disk_bytes / (1024.0 ** 3):9.3f} GiB")
 
 
 def export_model(args: argparse.Namespace) -> None:
@@ -386,18 +675,7 @@ def export_model(args: argparse.Namespace) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     t0 = time.perf_counter()
-    if args.preset not in ("bf16", "w8"):
-        cb_bundle = torch.load(args.codebooks, map_location="cpu", weights_only=False)
-        cb_entry = cb_bundle["fwht_reg_d4_k256"]
-        c_i8 = cb_entry["c_i8"].to(dtype=torch.int8).contiguous()
-        cb_scale = float(cb_entry["scale"])
-        cb_fp32 = c_i8.float() * cb_scale
-        cb_n2 = cb_fp32.pow(2).sum(dim=-1)
-    else:
-        c_i8 = torch.empty((0, 4), dtype=torch.int8)
-        cb_scale = 0.0
-        cb_fp32 = torch.empty((0, 4), dtype=torch.float32)
-        cb_n2 = torch.empty((0,), dtype=torch.float32)
+    c_i8, cb_scale, cb_fp32, cb_n2 = _load_codebooks(args.preset, args.codebooks)
 
     base_cfg_raw = json.loads((base_snap / "config.json").read_text(encoding="utf-8"))
     text_cfg = base_cfg_raw.get("text_config", base_cfg_raw)
@@ -410,16 +688,7 @@ def export_model(args: argparse.Namespace) -> None:
     split_layer = int(model.split_layer)
 
     out_tensors: Dict[str, torch.Tensor] = {}
-    bytes_by_group: Dict[str, int] = {
-        "exp": 0,
-        "gdn": 0,
-        "fa": 0,
-        "hc": 0,
-        "shmlp": 0,
-        "embed_tokens": 0,
-        "lm_head": 0,
-        "other": 0,
-    }
+    bytes_by_group = _new_bytes_by_group()
 
     def record(key: str, tensor: torch.Tensor, group: str) -> None:
         t = tensor.contiguous()
@@ -443,41 +712,18 @@ def export_model(args: argparse.Namespace) -> None:
         if "ngram_embedding" in raw_name or raw_name.startswith("rotary_emb"):
             return
         hf_key = map_to_hf_key(raw_name, split_layer)
-        if hf_key.startswith("model.language_model.layers."):
-            parts = hf_key.split(".")
-            layer_idx = int(parts[3])
-            rel = ".".join(parts[4:])
-            if layer_idx in dropped_set and (
-                rel.startswith("self_attn.")
-                or rel.startswith("linear_attn.")
-                or rel.startswith("attn_hyper_connection.")
-            ):
-                return
-            if rel == "mlp.experts.gate_up_proj":
-                layer_num_experts[layer_idx] = int(tensor.shape[0])
-                suffix, packed = pack_tensor(preset["exp"], tensor, cb_fp32, cb_n2)
-                record(hf_key + suffix, packed, "exp")
-                return
-            if rel == "mlp.experts.down_proj":
-                suffix, packed = pack_tensor(preset["exp"], tensor, cb_fp32, cb_n2)
-                record(hf_key + suffix, packed, "exp")
-                return
-            if rel in dense_suffix_set:
-                group = DENSE_SUFFIX_GROUP[rel]
-                suffix, packed = pack_tensor(preset[group], tensor, cb_fp32, cb_n2)
-                record(hf_key + suffix, packed, group)
-                return
-
-        if hf_key == "model.language_model.embed_tokens.weight":
-            record(hf_key, tensor.to(dtype=torch.bfloat16), "embed_tokens")
+        if _should_skip_hf_key(hf_key, dropped_set):
             return
-        if any(hf_key.endswith(suf) for suf in PLE_I64_SUFFIXES):
-            record(hf_key, tensor.to(dtype=torch.int64), "other")
-            return
-        if any(hf_key.endswith(suf) for suf in BF16_CAST_SUFFIXES):
-            record(hf_key, tensor.to(dtype=torch.bfloat16), "other")
-            return
-        record(hf_key, tensor.to(dtype=torch.bfloat16), "other")
+        out_key, packed, group = _classify_and_pack_hf_key(
+            hf_key,
+            tensor,
+            preset,
+            dense_suffix_set,
+            cb_fp32,
+            cb_n2,
+            layer_num_experts,
+        )
+        record(out_key, packed, group)
 
     seen: set[str] = set()
     for name, param in model.named_parameters():
@@ -502,35 +748,177 @@ def export_model(args: argparse.Namespace) -> None:
     text_cfg["layer_num_experts"] = layer_E
     text_cfg["lm_head_vocab_size"] = lm_head_vocab
     text_cfg["ple_base_snapshot"] = str(base_snap)
-    if args.preset == "w8":
-        text_cfg["quantization"] = {"preset": "w8"}
-    elif args.preset != "bf16":
-        text_cfg["quantization"] = {
-            "preset": args.preset,
-            "codebook_scale": cb_scale,
-        }
-    else:
-        text_cfg.pop("quantization", None)
+    _apply_quantization_config(text_cfg, args.preset, cb_scale)
 
     out_cfg_path = out_dir / "config.json"
     out_cfg_path.write_text(json.dumps(base_cfg_raw, indent=2) + "\n", encoding="utf-8")
-
-    for fname in ("generation_config.json", "tiktoken.model", "tokenizer_config.json"):
-        src = base_snap / fname
-        assert src.is_file(), f"Missing required tokenizer/config file: {src}"
-        shutil.copyfile(src, out_dir / fname)
+    _copy_tokenizer_files(base_snap, out_dir)
 
     out_st = out_dir / "model.safetensors"
     print(f"[export] writing {len(out_tensors)} tensors to {out_st} ...", flush=True)
     save_file(out_tensors, str(out_st))
+    _print_export_summary(
+        args.preset,
+        time.perf_counter() - t0,
+        bytes_by_group,
+        os.path.getsize(out_st),
+    )
+
+
+def export_from_hf(args: argparse.Namespace) -> None:
+    torch.set_num_threads(args.threads)
+    preset = PRESETS[args.preset]
+    hf_dir = Path(args.from_hf).resolve()
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    t0 = time.perf_counter()
+    c_i8, cb_scale, cb_fp32, cb_n2 = _load_codebooks(args.preset, args.codebooks)
+
+    base_cfg_raw = json.loads((hf_dir / "config.json").read_text(encoding="utf-8"))
+    text_cfg = base_cfg_raw.get("text_config", base_cfg_raw)
+    full_vocab = int(text_cfg["vocab_size"])
+    expected_layers = int(text_cfg["num_hidden_layers"])
+
+    index_path = hf_dir / "model.safetensors.index.json"
+    if index_path.is_file():
+        index_raw = json.loads(index_path.read_text(encoding="utf-8"))
+        shard_to_keys: Dict[str, List[str]] = {}
+        for key, shard_name in index_raw["weight_map"].items():
+            shard_to_keys.setdefault(shard_name, []).append(key)
+        input_shards = [(s, sorted(ks)) for s, ks in sorted(shard_to_keys.items())]
+    else:
+        single_path = hf_dir / "model.safetensors"
+        assert single_path.is_file(), (
+            f"neither model.safetensors.index.json nor model.safetensors found in {hf_dir}"
+        )
+        with safe_open(str(single_path), framework="pt", device="cpu") as f:
+            input_shards = [("model.safetensors", sorted(f.keys()))]
+
+    dropped_set: Set[int] = set()
+    dense_suffix_set = set(DENSE_QUANT_SUFFIXES)
+    layer_num_experts: Dict[int, int] = {}
+    bytes_by_group = _new_bytes_by_group()
+    exported_keys: Set[str] = set()
+    lm_head_vocab: int | None = None
+
+    shard_buf: Dict[str, torch.Tensor] = {}
+    shard_buf_bytes = 0
+    flushed_shards: List[Tuple[Path, List[str]]] = []
+
+    def buffer_tensor(key: str, tensor: torch.Tensor, group: str) -> None:
+        nonlocal shard_buf_bytes
+        t = tensor.contiguous()
+        nbytes = t.numel() * t.element_size()
+        shard_buf[key] = t
+        shard_buf_bytes += nbytes
+        bytes_by_group[group] += nbytes
+        exported_keys.add(key)
+
+    def flush_shard() -> None:
+        nonlocal shard_buf_bytes
+        if not shard_buf:
+            return
+        tmp_path = out_dir / f".tmp-shard-{len(flushed_shards) + 1:05d}.safetensors"
+        keys = sorted(shard_buf.keys())
+        print(
+            f"[export-hf] flushing shard {len(flushed_shards) + 1} "
+            f"({len(keys)} tensors, {shard_buf_bytes / (1024.0 ** 2):.1f} MiB) -> {tmp_path.name}",
+            flush=True,
+        )
+        save_file(shard_buf, str(tmp_path))
+        flushed_shards.append((tmp_path, keys))
+        shard_buf.clear()
+        shard_buf_bytes = 0
+        gc.collect()
+
+    if args.preset not in ("bf16", "w8"):
+        buffer_tensor("quant.fwht_reg_d4_k256.c_i8", c_i8, "other")
+
+    for shard_idx, (shard_name, keys) in enumerate(input_shards, 1):
+        keep_keys = [k for k in keys if not _should_skip_hf_key(k, dropped_set)]
+        if not keep_keys:
+            continue
+        shard_path = hf_dir / shard_name
+        print(
+            f"[export-hf] reading input shard {shard_idx}/{len(input_shards)}: "
+            f"{shard_name} ({len(keep_keys)}/{len(keys)} tensors)",
+            flush=True,
+        )
+        with safe_open(str(shard_path), framework="pt", device="cpu") as f:
+            for key in keep_keys:
+                raw_t = f.get_tensor(key)
+                if key == "lm_head.weight":
+                    lm_head_vocab = int(raw_t.shape[0])
+                out_key, packed, group = _classify_and_pack_hf_key(
+                    key,
+                    raw_t,
+                    preset,
+                    dense_suffix_set,
+                    cb_fp32,
+                    cb_n2,
+                    layer_num_experts,
+                )
+                del raw_t
+                buffer_tensor(out_key, packed, group)
+                del packed
+                if shard_buf_bytes >= HF_OUTPUT_SHARD_BYTES:
+                    flush_shard()
+
+    flush_shard()
+
+    assert lm_head_vocab == full_vocab, (
+        f"lm_head_vocab={lm_head_vocab} does not match vocab_size={full_vocab}"
+    )
+    assert set(layer_num_experts.keys()) == set(range(expected_layers)), (
+        f"expected experts for layers 0..{expected_layers - 1}, got {sorted(layer_num_experts.keys())}"
+    )
+    for ple_lid in text_cfg.get("ple_layer_ids", []):
+        l_idx = int(ple_lid) - 1
+        for suf in PLE_I64_SUFFIXES:
+            key = f"model.language_model.layers.{l_idx}{suf}"
+            assert key in exported_keys, f"Missing PLE metadata tensor: {key}"
+
+    total_shards = len(flushed_shards)
+    assert total_shards > 0, "no tensors were exported"
+    weight_map: Dict[str, str] = {}
+    disk_bytes = 0
+    for idx, (tmp_path, keys) in enumerate(flushed_shards, 1):
+        final_name = f"model-{idx:05d}-of-{total_shards:05d}.safetensors"
+        final_path = out_dir / final_name
+        os.replace(tmp_path, final_path)
+        disk_bytes += os.path.getsize(final_path)
+        for key in keys:
+            weight_map[key] = final_name
 
     total_bytes = sum(bytes_by_group.values())
-    l0_39_bytes = total_bytes - bytes_by_group["embed_tokens"] - bytes_by_group["lm_head"]
-    print(f"[export] preset={args.preset} elapsed={time.perf_counter() - t0:.1f}s")
-    for k, v in bytes_by_group.items():
-        print(f"  {k:14s}: {v / (1024.0 ** 2):9.2f} MiB")
-    print(f"  {'L0-39 total':14s}: {l0_39_bytes / (1024.0 ** 3):9.3f} GiB")
-    print(f"  {'safetensors':14s}: {os.path.getsize(out_st) / (1024.0 ** 3):9.3f} GiB")
+    (out_dir / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "metadata": {"total_size": total_bytes},
+                "weight_map": weight_map,
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    text_cfg.pop("dropped_attn_layers", None)
+    text_cfg["layer_num_experts"] = [layer_num_experts[i] for i in range(expected_layers)]
+    text_cfg["lm_head_vocab_size"] = full_vocab
+    text_cfg["ple_base_snapshot"] = str(hf_dir)
+    _apply_quantization_config(text_cfg, args.preset, cb_scale)
+    (out_dir / "config.json").write_text(json.dumps(base_cfg_raw, indent=2) + "\n", encoding="utf-8")
+    _copy_tokenizer_files(hf_dir, out_dir)
+
+    _print_export_summary(
+        args.preset,
+        time.perf_counter() - t0,
+        bytes_by_group,
+        disk_bytes,
+        extra=f"shards={total_shards}",
+    )
 
 
 def main() -> None:
@@ -539,6 +927,11 @@ def main() -> None:
     parser.add_argument("--ckpt", default=str(DEFAULT_CKPT))
     parser.add_argument("--codebooks", default=str(DEFAULT_CODEBOOKS))
     parser.add_argument("--base-snap", default=str(DEFAULT_BASE_SNAP))
+    parser.add_argument(
+        "--from-hf",
+        default="",
+        help="Stream and pack directly from a HuggingFace Qwen4 safetensors snapshot directory instead of --ckpt",
+    )
     parser.add_argument("--out-dir", default="")
     parser.add_argument("--threads", type=int, default=16)
     parser.add_argument("--self-test", action="store_true")
@@ -549,7 +942,10 @@ def main() -> None:
         return
     if not args.out_dir:
         parser.error("--out-dir is required unless --self-test is passed")
-    export_model(args)
+    if args.from_hf:
+        export_from_hf(args)
+    else:
+        export_model(args)
 
 
 if __name__ == "__main__":
