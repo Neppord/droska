@@ -520,9 +520,7 @@ fn invoke_review_tool(
                 "status": "err",
                 "error": error,
             });
-            if error.code == ToolErrorCode::NotFound {
-                val["hint"] = serde_json::Value::String(unknown_tool_hint(&call.name, schemas));
-            } else if error.code == ToolErrorCode::InvalidInput {
+            if error.code == ToolErrorCode::InvalidInput {
                 let prefix_notes =
                     format_missing_param_prefix_lines(&call.name, &call.arguments, schemas);
                 if !prefix_notes.is_empty()
@@ -1991,6 +1989,21 @@ mod tests {
         assert_eq!(blocked["status"], "err");
         assert_eq!(blocked["error"]["code"], "not_found");
         assert!(blocked["hint"].as_str().unwrap().contains("bash"));
+
+        let missing_dir = dir.join("does_not_exist");
+        let missing_call = droska_infer::tokenizer::ToolCall {
+            id: None,
+            name: "list_dir".to_owned(),
+            arguments: serde_json::json!({ "path": missing_dir.to_string_lossy() }),
+        };
+        let fs_err =
+            invoke_review_tool(&reg, &dir.to_string_lossy(), &allowed, &schemas, &missing_call);
+        assert_eq!(fs_err["status"], "err");
+        assert_eq!(fs_err["error"]["code"], "not_found");
+        assert!(
+            fs_err.get("hint").is_none(),
+            "filesystem NotFound must not carry unknown-tool hint: {fs_err}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

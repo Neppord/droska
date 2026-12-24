@@ -577,9 +577,7 @@ fn invoke_requester_read_tool(
                 "status": "err",
                 "error": error,
             });
-            if error.code == ToolErrorCode::NotFound {
-                val["hint"] = serde_json::Value::String(unknown_tool_hint(&call.name, schemas));
-            } else if error.code == ToolErrorCode::InvalidInput {
+            if error.code == ToolErrorCode::InvalidInput {
                 let prefix_notes =
                     format_missing_param_prefix_lines(&call.name, &call.arguments, schemas);
                 if !prefix_notes.is_empty()
@@ -753,12 +751,22 @@ fn run_terminal_requester_turns<T>(
                 tool_names.join(", ")
             );
             for call in read_calls {
-                let val = turn_budget_exhausted_result(
-                    &call.name,
-                    format!(
-                        "Read-only inspection budget exhausted (turn {turn}/{DEFAULT_REQUESTER_MAX_TURNS}). Do NOT call read tools again; emit `{terminal_label}` immediately."
-                    ),
-                );
+                let val = if !allowed_tools.iter().any(|t| t == &call.name) {
+                    invoke_requester_read_tool(
+                        registry,
+                        repo_root,
+                        &allowed_tools,
+                        spec.schemas,
+                        call,
+                    )
+                } else {
+                    turn_budget_exhausted_result(
+                        &call.name,
+                        format!(
+                            "Read-only inspection budget exhausted (turn {turn}/{DEFAULT_REQUESTER_MAX_TURNS}). Do NOT call read tools again; emit `{terminal_label}` immediately."
+                        ),
+                    )
+                };
                 log_tool_result("requester", &call.name, &val);
                 let content = truncate_with_marker(
                     serde_json::to_string_pretty(&val)?,
@@ -2762,6 +2770,88 @@ mod tests {
         assert_eq!(reloaded_ticket.status, TicketStatus::Reverted);
         let graph = load_requester_goal_and_node(&root, &goal.goal_id).unwrap();
         assert_eq!(graph.nodes.len(), 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn requester_filesystem_not_found_omits_unknown_tool_hint_and_post_budget_unknown_tool_gets_hint() {
+        let dir = temp_git_repo("requester-not-found");
+        let root = dir.to_string_lossy().into_owned();
+        let goal = match mikado::dispatch(
+            Role::Human,
+            &MikadoAction::CreateGoal(MikadoCreateGoalArgs {
+                root: root.clone(),
+                description: "Create AGENTS.md".to_owned(),
+            }),
+        )
+        .unwrap()
+        {
+            MikadoOutput::CreateGoal(g) => g,
+            other => panic!("expected CreateGoal, got {other:?}"),
+        };
+
+        let reg = ToolRegistry::with_builtin_tools(None);
+        let schemas = requester_tool_schemas(&reg);
+        let allowed = schema_tool_names(&schemas);
+        let missing_dir = dir.join("does_not_exist");
+        let fs_val = invoke_requester_read_tool(
+            &reg,
+            &dir,
+            &allowed,
+            &schemas,
+            &InferToolCall {
+                id: None,
+                name: "list_dir".to_owned(),
+                arguments: serde_json::json!({ "path": missing_dir.to_string_lossy() }),
+            },
+        );
+        assert_eq!(fs_val["status"], "err");
+        assert_eq!(fs_val["error"]["code"], "not_found");
+        assert!(
+            fs_val.get("hint").is_none(),
+            "filesystem NotFound must not carry unknown-tool hint: {fs_val}"
+        );
+
+        let mut turns = vec![
+            resp_call(
+                "list_dir",
+                serde_json::json!({ "path": root.clone() }),
+            );
+            REQUESTER_MAX_INSPECTION_TURNS
+        ];
+        turns.push(resp_call("write_tool_call", serde_json::json!({})));
+        turns.push(resp_call(
+            "ticket__touch_file",
+            serde_json::json!({
+                "ticket_subject": "Create AGENTS.md",
+                "ticket_rationale": "Finish after unknown-tool hint.",
+                "ticket_predicted_outcome": "AGENTS.md exists.",
+                "path": "AGENTS.md"
+            }),
+        ));
+        let mut backend = ScriptedRequesterBackend::new(turns);
+        let _ = run_requester_with_backend(
+            &reg,
+            &dir,
+            &goal.goal_id,
+            &goal.goal_id,
+            &mut backend,
+            &mut |_| {},
+        )
+        .unwrap();
+        let post_budget_result = &backend.seen_tool_outputs[REQUESTER_MAX_INSPECTION_TURNS];
+        let parsed_val: serde_json::Value =
+            serde_json::from_str(post_budget_result).unwrap();
+        assert_eq!(parsed_val["error"]["code"], "not_found");
+        assert!(parsed_val["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("unknown tool: write_tool_call"));
+        assert!(parsed_val["hint"]
+            .as_str()
+            .unwrap()
+            .contains("Unknown tool was not executed"));
 
         let _ = fs::remove_dir_all(&dir);
     }
