@@ -1,4 +1,4 @@
-use rayon::prelude::*;
+use crate::pool;
 
 use crate::config::GateActivation;
 use crate::safetensors::Bf16Tensor;
@@ -732,11 +732,9 @@ pub fn matvec_bf16_bytes(w_bytes: &[u8], rows: usize, cols: usize, x: &[f32], ou
 
     let row_bytes = cols * 2;
     if rows * cols >= 65_536 && rows >= 32 {
-        let n_threads = rayon::current_num_threads().max(1);
+        let n_threads = pool::num_threads();
         let chunk_rows = (rows.div_ceil(n_threads * 2).div_ceil(4) * 4).clamp(16, 512);
-        out.par_chunks_mut(chunk_rows)
-            .enumerate()
-            .for_each(|(chunk_idx, out_chunk)| {
+        pool::par_chunks_mut(out, chunk_rows, |chunk_idx, out_chunk| {
                 let start_row = chunk_idx * chunk_rows;
                 let w_start = start_row * row_bytes;
                 let n = out_chunk.len();

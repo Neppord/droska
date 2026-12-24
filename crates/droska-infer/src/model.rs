@@ -1,9 +1,16 @@
+use std::cell::RefCell;
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 
 use rayon::prelude::*;
+
+use crate::pool;
+
+thread_local! {
+    static QSA_SCORES_TLS: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+}
 
 use crate::config::{GenerationConfig, LayerType, Qwen4Config};
 use crate::error::InferError;
@@ -542,10 +549,11 @@ impl DecodeCache {
 
         out.attn_states
             .resize_with(self.attn_states.len(), || AttnCheckpoint::None);
-        out.attn_states
-            .par_iter_mut()
-            .zip(self.attn_states.par_iter())
-            .for_each(|(dst, src)| match src {
+        let src_states = &self.attn_states;
+        pool::par_chunks_mut(&mut out.attn_states, 1, |i, dst_slice| {
+            let dst = &mut dst_slice[0];
+            let src = &src_states[i];
+            match src {
                 AttnState::Linear {
                     conv_state,
                     recurrent_state,
@@ -599,7 +607,8 @@ impl DecodeCache {
                     }
                 }
                 AttnState::None => *dst = AttnCheckpoint::None,
-            });
+            }
+        });
     }
 
     /// Restore sequence state from a [`DecodeCacheCheckpoint`] previously captured from this cache.
@@ -615,10 +624,11 @@ impl DecodeCache {
             }
         }
         assert_eq!(self.attn_states.len(), ckpt.attn_states.len());
-        self.attn_states
-            .par_iter_mut()
-            .zip(ckpt.attn_states.par_iter())
-            .for_each(|(dst, src)| match (dst, src) {
+        let src_states = &ckpt.attn_states;
+        pool::par_chunks_mut(&mut self.attn_states, 1, |i, dst_slice| {
+            let dst = &mut dst_slice[0];
+            let src = &src_states[i];
+            match (dst, src) {
                 (
                     AttnState::Linear {
                         conv_state,
@@ -659,7 +669,8 @@ impl DecodeCache {
                 }
                 (AttnState::None, AttnCheckpoint::None) => {}
                 _ => unreachable!("checkpoint layer type mismatch"),
-            });
+            }
+        });
     }
 
     /// Restore sequence state in O(1) by swapping state buffers with `ckpt` (consuming the checkpoint snapshot).
@@ -2546,20 +2557,19 @@ fn step_gdn_multi(
         }
     };
     if slot_work.len() >= 2 {
-        slot_work.par_iter_mut().for_each(conv_and_norm);
+        pool::par_chunks_mut(&mut slot_work, 1, |_, s| conv_and_norm(&mut s[0]));
     } else {
         for item in &mut slot_work {
             conv_and_norm(item);
         }
     }
 
-    let mut head_tasks: Vec<(usize, usize, usize, &mut [f32])> =
-        Vec::with_capacity(slot_work.len() * nv);
-    for (start, end, _, _, recurrent_state) in slot_work {
-        for (vh, s_mat) in recurrent_state.chunks_mut(k_head_dim * v_head_dim).enumerate() {
-            head_tasks.push((start, end, vh, s_mat));
-        }
-    }
+    let n_slots_w = slot_work.len();
+    let head_stride = k_head_dim * v_head_dim;
+    let slot_meta: Vec<(usize, usize, SendMutPtr)> = slot_work
+        .into_iter()
+        .map(|(start, end, _, _, rec)| (start, end, SendMutPtr(rec.as_mut_ptr())))
+        .collect();
 
     let v_per_k = nv / n_kh;
     let eps = cfg.rms_norm_eps;
@@ -2570,9 +2580,15 @@ fn step_gdn_multi(
     let a_ro = &*a_all;
     let heads_out_ptr = SendMutPtr(b.gdn_heads_out_all.as_mut_ptr());
 
-    head_tasks
-        .into_par_iter()
-        .for_each(|(start, end, vh, s_mat)| {
+    pool::parallel_for_dynamic(n_slots_w * nv, |task_idx| {
+        let si = task_idx / nv;
+        let vh = task_idx % nv;
+        let (start, end, rec_ptr) = slot_meta[si];
+        // SAFETY: Each `(si, vh)` owns a disjoint `k_head_dim * v_head_dim` head slice.
+        let s_mat = unsafe {
+            std::slice::from_raw_parts_mut({ rec_ptr }.0.add(vh * head_stride), head_stride)
+        };
+        {
             let kh = vh / v_per_k;
             let len = end - start;
             let mut kv_mem = [0.0_f32; 256];
@@ -2631,7 +2647,8 @@ fn step_gdn_multi(
                     gate_act,
                 );
             }
-        });
+        }
+    });
 
     let heads_out_all = &b.gdn_heads_out_all[..t_total * val_dim];
     let out_in = if gdn.out_proj.is_fwht() {
@@ -2866,7 +2883,10 @@ fn step_qsa_multi(
         };
 
         if slot_jobs.len() >= 2 {
-            slot_jobs.into_par_iter().for_each(prep_slot);
+            let mut slot_jobs_opt: Vec<Option<_>> = slot_jobs.into_iter().map(Some).collect();
+            pool::par_chunks_mut(&mut slot_jobs_opt, 1, |_, item| {
+                prep_slot(item[0].take().unwrap());
+            });
         } else {
             for job in slot_jobs {
                 prep_slot(job);
@@ -2888,13 +2908,12 @@ fn step_qsa_multi(
     let gate_ro = &b.qsa_gate_all[..t_total * o_in];
     let sel_ro = &b.qsa_sel_all[..t_total];
     let attn_out_all = &mut b.qsa_attn_out_all[..t_total * o_in];
-    let n_threads = rayon::current_num_threads().max(1);
+    let n_threads = pool::num_threads();
 
     if t_total * n_kv >= n_threads {
-        attn_out_all
-            .par_chunks_mut(kv_groups * hd)
-            .enumerate()
-            .for_each_init(Vec::new, |scores_buf, (tk, out_group)| {
+        pool::par_chunks_mut(attn_out_all, kv_groups * hd, |tk, out_group| {
+            QSA_SCORES_TLS.with(|cell| {
+                let mut scores_buf = cell.borrow_mut();
                 let t = tk / n_kv;
                 let kvh = tk % n_kv;
                 let slot_idx = ranges.iter().position(|&(s, e)| t >= s && t < e).unwrap();
@@ -2941,11 +2960,11 @@ fn step_qsa_multi(
                     }
                 }
             });
+        });
     } else {
-        attn_out_all
-            .par_chunks_mut(hd)
-            .enumerate()
-            .for_each_init(Vec::new, |scores_buf, (tq, out_h)| {
+        pool::par_chunks_mut(attn_out_all, hd, |tq, out_h| {
+            QSA_SCORES_TLS.with(|cell| {
+                let mut scores_buf = cell.borrow_mut();
                 let t = tq / n_q;
                 let qh = tq % n_q;
                 let kvh = qh / kv_groups;
@@ -2959,7 +2978,7 @@ fn step_qsa_multi(
                     let k_vec = &k_cache[kt * kv_out + kvh * hd..kt * kv_out + (kvh + 1) * hd];
                     scores_buf[idx] = dot_f16_f32(q_vec, k_vec) * scale;
                 }
-                softmax_in_place(scores_buf);
+                softmax_in_place(&mut scores_buf);
                 out_h.fill(0.0);
                 for (&w, &kt) in scores_buf.iter().zip(sel.iter()) {
                     let v_vec = &v_cache[kt * kv_out + kvh * hd..kt * kv_out + (kvh + 1) * hd];
@@ -2978,6 +2997,7 @@ fn step_qsa_multi(
                     }
                 }
             });
+        });
     }
 
     let out_in = if qsa.o_proj.is_fwht() {
@@ -3131,18 +3151,15 @@ fn hc_mix_batch(
     let norm_all = &mut b.hc_norm_all[..t_len * hc_hidden];
     let h_ro = &b.h_buf[..t_len * hc_hidden];
     if t_len >= 2 {
-        norm_all
-            .par_chunks_mut(hc_hidden)
-            .enumerate()
-            .for_each(|(t, out_t)| {
-                rmsnorm_one_centered(
-                    &h_ro[t * hc_hidden..(t + 1) * hc_hidden],
-                    &hc.hc_norm,
-                    Some(hidden),
-                    cfg.rms_norm_eps,
-                    out_t,
-                );
-            });
+        pool::par_chunks_mut(norm_all, hc_hidden, |t, out_t| {
+            rmsnorm_one_centered(
+                &h_ro[t * hc_hidden..(t + 1) * hc_hidden],
+                &hc.hc_norm,
+                Some(hidden),
+                cfg.rms_norm_eps,
+                out_t,
+            );
+        });
     } else {
         rmsnorm_one_centered(h_ro, &hc.hc_norm, Some(hidden), cfg.rms_norm_eps, norm_all);
     }
@@ -3171,24 +3188,25 @@ fn hc_mix_batch(
 
     let mixed_all = &mut b.mixed_all[..t_len * hidden];
     if t_len >= 2 {
-        up_all
-            .par_chunks_mut(hc_hidden)
-            .zip(mixed_all.par_chunks_mut(hidden))
-            .enumerate()
-            .for_each(|(t, (u_t, m))| {
-                sigmoid_slice_in_place(u_t);
-                m.fill(0.0);
-                let x_t = &norm_all[t * hc_hidden..(t + 1) * hc_hidden];
-                for c in 0..hc_count {
-                    let off = c * hidden;
-                    for d in 0..hidden {
-                        m[d] += u_t[off + d] * x_t[off + d];
-                    }
+        let up_ptr = SendMutPtr(up_all.as_mut_ptr());
+        pool::par_chunks_mut(mixed_all, hidden, |t, m| {
+            // SAFETY: Each `t` owns disjoint `up_all[t * hc_hidden..(t + 1) * hc_hidden]`.
+            let u_t = unsafe {
+                std::slice::from_raw_parts_mut({ up_ptr }.0.add(t * hc_hidden), hc_hidden)
+            };
+            sigmoid_slice_in_place(u_t);
+            m.fill(0.0);
+            let x_t = &norm_all[t * hc_hidden..(t + 1) * hc_hidden];
+            for c in 0..hc_count {
+                let off = c * hidden;
+                for d in 0..hidden {
+                    m[d] += u_t[off + d] * x_t[off + d];
                 }
-                for v in m.iter_mut() {
-                    *v *= inv_hc;
-                }
-            });
+            }
+            for v in m.iter_mut() {
+                *v *= inv_hc;
+            }
+        });
     } else {
         sigmoid_slice_in_place(up_all);
         mixed_all.fill(0.0);
@@ -3223,18 +3241,15 @@ fn hc_inject_batch(cfg: &Qwen4Config, t_len: usize, b: &mut BatchScratch) {
         let h_ro = &b.h_buf[..t_len * hc_hidden];
         let sub_ro = &b.sub_out_all[..t_len * hidden];
         let inj_ro = &b.hc_inject_all[..t_len * cfg.hc_count];
-        b.h_next_buf[..t_len * hc_hidden]
-            .par_chunks_mut(hc_hidden)
-            .enumerate()
-            .for_each(|(t, out_t)| {
-                hc_inject(
-                    &h_ro[t * hc_hidden..(t + 1) * hc_hidden],
-                    &sub_ro[t * hidden..(t + 1) * hidden],
-                    &inj_ro[t * cfg.hc_count..(t + 1) * cfg.hc_count],
-                    out_t,
-                    cfg,
-                );
-            });
+        pool::par_chunks_mut(&mut b.h_next_buf[..t_len * hc_hidden], hc_hidden, |t, out_t| {
+            hc_inject(
+                &h_ro[t * hc_hidden..(t + 1) * hc_hidden],
+                &sub_ro[t * hidden..(t + 1) * hidden],
+                &inj_ro[t * cfg.hc_count..(t + 1) * cfg.hc_count],
+                out_t,
+                cfg,
+            );
+        });
     } else {
         hc_inject(
             &b.h_buf[..hc_hidden],
@@ -3448,77 +3463,74 @@ fn step_gdn_batch(
     let b_ro = &*b_all;
     let a_ro = &*a_all;
 
-    let head_outs: Vec<Vec<f32>> = recurrent_state
-        .par_chunks_mut(k_head_dim * v_head_dim)
-        .enumerate()
-        .map(|(vh, s_mat)| {
-            let kh = vh / v_per_k;
-            let mut out_vh = vec![0.0_f32; t_len * v_head_dim];
-            let mut kv_mem = [0.0_f32; 256];
-            let mut delta = [0.0_f32; 256];
-            for t in 0..t_len {
-                let qkv_t = &qkv_ro[t * conv_dim..(t + 1) * conv_dim];
-                let q_vec = &qkv_t[kh * k_head_dim..(kh + 1) * k_head_dim];
-                let k_vec = &qkv_t[key_dim + kh * k_head_dim..key_dim + (kh + 1) * k_head_dim];
-                let v_vec =
-                    &qkv_t[key_dim * 2 + vh * v_head_dim..key_dim * 2 + (vh + 1) * v_head_dim];
-
-                let beta = sigmoid(b_ro[t * nv + vh]);
-                let decay =
-                    (-gdn.a_log[vh].exp() * softplus(a_ro[t * nv + vh] + gdn.dt_bias[vh])).exp();
-
-                let kv_s = &mut kv_mem[..v_head_dim];
-                kv_s.fill(0.0);
-                for k_i in 0..k_head_dim {
-                    let row = &mut s_mat[k_i * v_head_dim..(k_i + 1) * v_head_dim];
-                    let k_val = k_vec[k_i];
-                    for v_j in 0..v_head_dim {
-                        let decayed = row[v_j] * decay;
-                        row[v_j] = decayed;
-                        kv_s[v_j] += decayed * k_val;
-                    }
-                }
-                let d_s = &mut delta[..v_head_dim];
-                for v_j in 0..v_head_dim {
-                    d_s[v_j] = (v_vec[v_j] - kv_s[v_j]) * beta;
-                }
-                let out_head = &mut out_vh[t * v_head_dim..(t + 1) * v_head_dim];
-                for k_i in 0..k_head_dim {
-                    let row = &mut s_mat[k_i * v_head_dim..(k_i + 1) * v_head_dim];
-                    let k_val = k_vec[k_i];
-                    let q_val = q_vec[k_i];
-                    for v_j in 0..v_head_dim {
-                        let updated = row[v_j] + k_val * d_s[v_j];
-                        row[v_j] = updated;
-                        out_head[v_j] += updated * q_val;
-                    }
-                }
-                rmsnorm_gated_in_place(
-                    out_head,
-                    &z_ro[t * val_dim + vh * v_head_dim..t * val_dim + (vh + 1) * v_head_dim],
-                    &gdn.norm,
-                    eps,
-                    gate_act,
-                );
-            }
-            out_vh
-        })
-        .collect();
-
-    let heads_out_all = &mut b.gdn_heads_out_all[..t_len * val_dim];
-    for (vh, out_vh) in head_outs.into_iter().enumerate() {
+    let heads_out_ptr = SendMutPtr(b.gdn_heads_out_all.as_mut_ptr());
+    pool::par_chunks_mut(recurrent_state, k_head_dim * v_head_dim, |vh, s_mat| {
+        let kh = vh / v_per_k;
+        let mut kv_mem = [0.0_f32; 256];
+        let mut delta = [0.0_f32; 256];
+        let out_p = heads_out_ptr;
         for t in 0..t_len {
-            heads_out_all[t * val_dim + vh * v_head_dim..t * val_dim + (vh + 1) * v_head_dim]
-                .copy_from_slice(&out_vh[t * v_head_dim..(t + 1) * v_head_dim]);
+            let qkv_t = &qkv_ro[t * conv_dim..(t + 1) * conv_dim];
+            let q_vec = &qkv_t[kh * k_head_dim..(kh + 1) * k_head_dim];
+            let k_vec = &qkv_t[key_dim + kh * k_head_dim..key_dim + (kh + 1) * k_head_dim];
+            let v_vec =
+                &qkv_t[key_dim * 2 + vh * v_head_dim..key_dim * 2 + (vh + 1) * v_head_dim];
+
+            let beta = sigmoid(b_ro[t * nv + vh]);
+            let decay =
+                (-gdn.a_log[vh].exp() * softplus(a_ro[t * nv + vh] + gdn.dt_bias[vh])).exp();
+
+            let kv_s = &mut kv_mem[..v_head_dim];
+            kv_s.fill(0.0);
+            for k_i in 0..k_head_dim {
+                let row = &mut s_mat[k_i * v_head_dim..(k_i + 1) * v_head_dim];
+                let k_val = k_vec[k_i];
+                for v_j in 0..v_head_dim {
+                    let decayed = row[v_j] * decay;
+                    row[v_j] = decayed;
+                    kv_s[v_j] += decayed * k_val;
+                }
+            }
+            let d_s = &mut delta[..v_head_dim];
+            for v_j in 0..v_head_dim {
+                d_s[v_j] = (v_vec[v_j] - kv_s[v_j]) * beta;
+            }
+            // SAFETY: Each `vh` owns disjoint `[t * val_dim + vh * v_head_dim .. + v_head_dim]`.
+            let out_head = unsafe {
+                std::slice::from_raw_parts_mut(
+                    { out_p }.0.add(t * val_dim + vh * v_head_dim),
+                    v_head_dim,
+                )
+            };
+            out_head.fill(0.0);
+            for k_i in 0..k_head_dim {
+                let row = &mut s_mat[k_i * v_head_dim..(k_i + 1) * v_head_dim];
+                let k_val = k_vec[k_i];
+                let q_val = q_vec[k_i];
+                for v_j in 0..v_head_dim {
+                    let updated = row[v_j] + k_val * d_s[v_j];
+                    row[v_j] = updated;
+                    out_head[v_j] += updated * q_val;
+                }
+            }
+            rmsnorm_gated_in_place(
+                out_head,
+                &z_ro[t * val_dim + vh * v_head_dim..t * val_dim + (vh + 1) * v_head_dim],
+                &gdn.norm,
+                eps,
+                gate_act,
+            );
         }
-    }
+    });
+
+    let heads_out_all = &b.gdn_heads_out_all[..t_len * val_dim];
 
     let out_in = if gdn.out_proj.is_fwht() {
         let rot = &mut b.gdn_out_rot_all[..t_len * val_dim];
         fwht_f32_batch(heads_out_all, val_dim, t_len, rot);
         &*rot
     } else {
-        &*heads_out_all
+        heads_out_all
     };
     gdn.out_proj
         .matmat(out_in, t_len, &mut b.sub_out_all[..t_len * h]);
@@ -3697,31 +3709,28 @@ fn step_qsa_batch(
         if sel.len() >= 16 && n_q >= 4 {
             let q_all_ref = &s.qsa_q_buf;
             let g_all_ref = &s.qsa_gate_buf;
-            out_t
-                .par_chunks_mut(hd)
-                .enumerate()
-                .for_each_init(
-                    || Vec::with_capacity(sel.len()),
-                    |scores, (qh, out_h)| {
-                        let kvh = qh / kv_groups;
-                        let q_vec = &q_all_ref[qh * hd..(qh + 1) * hd];
-                        let g_vec = &g_all_ref[qh * hd..(qh + 1) * hd];
-                        scores.resize(sel.len(), 0.0);
-                        for (idx, &kt) in sel.iter().enumerate() {
-                            let k_vec = &k_cache[kt * kv_out + kvh * hd..kt * kv_out + (kvh + 1) * hd];
-                            scores[idx] = dot_f16_f32(q_vec, k_vec) * scale;
-                        }
-                        softmax_in_place(scores);
-                        out_h.fill(0.0);
-                        for (&w, &kt) in scores.iter().zip(sel.iter()) {
-                            let v_vec = &v_cache[kt * kv_out + kvh * hd..kt * kv_out + (kvh + 1) * hd];
-                            axpy_f16_f32(out_h, w, v_vec);
-                        }
-                        for d in 0..hd {
-                            out_h[d] *= sigmoid(g_vec[d]);
-                        }
-                    },
-                );
+            pool::par_chunks_mut(out_t, hd, |qh, out_h| {
+                QSA_SCORES_TLS.with(|cell| {
+                    let mut scores = cell.borrow_mut();
+                    let kvh = qh / kv_groups;
+                    let q_vec = &q_all_ref[qh * hd..(qh + 1) * hd];
+                    let g_vec = &g_all_ref[qh * hd..(qh + 1) * hd];
+                    scores.resize(sel.len(), 0.0);
+                    for (idx, &kt) in sel.iter().enumerate() {
+                        let k_vec = &k_cache[kt * kv_out + kvh * hd..kt * kv_out + (kvh + 1) * hd];
+                        scores[idx] = dot_f16_f32(q_vec, k_vec) * scale;
+                    }
+                    softmax_in_place(&mut scores);
+                    out_h.fill(0.0);
+                    for (&w, &kt) in scores.iter().zip(sel.iter()) {
+                        let v_vec = &v_cache[kt * kv_out + kvh * hd..kt * kv_out + (kvh + 1) * hd];
+                        axpy_f16_f32(out_h, w, v_vec);
+                    }
+                    for d in 0..hd {
+                        out_h[d] *= sigmoid(g_vec[d]);
+                    }
+                });
+            });
         } else {
             s.qsa_attn_scores_buf.resize(sel.len(), 0.0);
             for qh in 0..n_q {
@@ -3904,16 +3913,13 @@ fn step_moe_batch(
     }
     let gu_ro = &b.moe_exp_gu_all[..total_pairs * 2 * i_moe];
     if total_pairs >= 4 {
-        b.moe_exp_dn_in_all[..total_pairs * i_moe]
-            .par_chunks_mut(i_moe)
-            .enumerate()
-            .for_each(|(p, d_p)| {
-                let gu_p = &gu_ro[p * 2 * i_moe..(p + 1) * 2 * i_moe];
-                swiglu_slice(&gu_p[..i_moe], &gu_p[i_moe..], d_p);
-                if dn_fwht {
-                    fwht_f32_in_place(d_p);
-                }
-            });
+        pool::par_chunks_mut(&mut b.moe_exp_dn_in_all[..total_pairs * i_moe], i_moe, |p, d_p| {
+            let gu_p = &gu_ro[p * 2 * i_moe..(p + 1) * 2 * i_moe];
+            swiglu_slice(&gu_p[..i_moe], &gu_p[i_moe..], d_p);
+            if dn_fwht {
+                fwht_f32_in_place(d_p);
+            }
+        });
     } else {
         for p in 0..total_pairs {
             let gu_p = &gu_ro[p * 2 * i_moe..(p + 1) * 2 * i_moe];
@@ -3935,18 +3941,15 @@ fn step_moe_batch(
     let tok_pairs_ro = &b.moe_tok_pairs[..t_len * k_exp];
     let tok_counts_ro = &b.moe_tok_counts[..t_len];
     if t_len >= 2 {
-        b.sub_out_all[..t_len * h]
-            .par_chunks_mut(h)
-            .enumerate()
-            .for_each(|(t, dst)| {
-                let cnt = tok_counts_ro[t];
-                for &(p, weight) in &tok_pairs_ro[t * k_exp..t * k_exp + cnt] {
-                    let src = &exp_out_ro[p * h..(p + 1) * h];
-                    for d in 0..h {
-                        dst[d] += weight * src[d];
-                    }
+        pool::par_chunks_mut(&mut b.sub_out_all[..t_len * h], h, |t, dst| {
+            let cnt = tok_counts_ro[t];
+            for &(p, weight) in &tok_pairs_ro[t * k_exp..t * k_exp + cnt] {
+                let src = &exp_out_ro[p * h..(p + 1) * h];
+                for d in 0..h {
+                    dst[d] += weight * src[d];
                 }
-            });
+            }
+        });
     } else {
         let dst = &mut b.sub_out_all[..h];
         let cnt = tok_counts_ro[0];
@@ -4223,12 +4226,13 @@ fn step_gdn(
     let eps = cfg.rms_norm_eps;
     let gate_act = cfg.output_gate_act;
 
-    recurrent_state
-        .par_chunks_mut(k_head_dim * v_head_dim)
-        .zip(s.gdn_heads_out_buf.par_chunks_mut(v_head_dim))
-        .enumerate()
-        .for_each(|(vh, (s_mat, out_head))| {
-            let kh = vh / v_per_k;
+    let heads_out_ptr = SendMutPtr(s.gdn_heads_out_buf.as_mut_ptr());
+    pool::par_chunks_mut(recurrent_state, k_head_dim * v_head_dim, |vh, s_mat| {
+        // SAFETY: Each `vh` owns disjoint `[vh * v_head_dim..(vh + 1) * v_head_dim)`.
+        let out_head = unsafe {
+            std::slice::from_raw_parts_mut({ heads_out_ptr }.0.add(vh * v_head_dim), v_head_dim)
+        };
+        let kh = vh / v_per_k;
             let q_vec = &q_all[kh * k_head_dim..(kh + 1) * k_head_dim];
             let k_vec = &k_all[kh * k_head_dim..(kh + 1) * k_head_dim];
             let v_vec = &v_all[vh * v_head_dim..(vh + 1) * v_head_dim];
@@ -4430,34 +4434,29 @@ fn step_qsa(
     let g_all = &s.qsa_gate_buf;
 
     if sel.len() >= 16 && n_q >= 4 {
-        s.qsa_attn_out_buf
-            .par_chunks_mut(hd)
-            .enumerate()
-            .for_each_init(
-                || Vec::with_capacity(sel.len()),
-                |scores, (qh, out_h)| {
-                    let kvh = qh / kv_groups;
-                    let q_vec = &q_all[qh * hd..(qh + 1) * hd];
-                    let g_vec = &g_all[qh * hd..(qh + 1) * hd];
-                    scores.resize(sel.len(), 0.0);
-                    for (idx, &t) in sel.iter().enumerate() {
-                        let k_vec =
-                            &k_cache[t * k_stride + kvh * hd..t * k_stride + (kvh + 1) * hd];
-                        scores[idx] = dot_f16_f32(q_vec, k_vec) * scale;
-                    }
-                    softmax_in_place(scores);
+        pool::par_chunks_mut(&mut s.qsa_attn_out_buf, hd, |qh, out_h| {
+            QSA_SCORES_TLS.with(|cell| {
+                let mut scores = cell.borrow_mut();
+                let kvh = qh / kv_groups;
+                let q_vec = &q_all[qh * hd..(qh + 1) * hd];
+                let g_vec = &g_all[qh * hd..(qh + 1) * hd];
+                scores.resize(sel.len(), 0.0);
+                for (idx, &t) in sel.iter().enumerate() {
+                    let k_vec = &k_cache[t * k_stride + kvh * hd..t * k_stride + (kvh + 1) * hd];
+                    scores[idx] = dot_f16_f32(q_vec, k_vec) * scale;
+                }
+                softmax_in_place(&mut scores);
 
-                    out_h.fill(0.0);
-                    for (&w, &t) in scores.iter().zip(sel.iter()) {
-                        let v_vec =
-                            &v_cache[t * k_stride + kvh * hd..t * k_stride + (kvh + 1) * hd];
-                        axpy_f16_f32(out_h, w, v_vec);
-                    }
-                    for d in 0..hd {
-                        out_h[d] *= sigmoid(g_vec[d]);
-                    }
-                },
-            );
+                out_h.fill(0.0);
+                for (&w, &t) in scores.iter().zip(sel.iter()) {
+                    let v_vec = &v_cache[t * k_stride + kvh * hd..t * k_stride + (kvh + 1) * hd];
+                    axpy_f16_f32(out_h, w, v_vec);
+                }
+                for d in 0..hd {
+                    out_h[d] *= sigmoid(g_vec[d]);
+                }
+            });
+        });
     } else {
         s.qsa_attn_scores_buf.resize(sel.len(), 0.0);
         for qh in 0..n_q {

@@ -180,7 +180,6 @@ enum SlotPhase {
         turn: ActiveTurn,
     },
     ReadyToSample {
-        logits: Vec<f32>,
         turn: ActiveTurn,
     },
     ReplayCommit {
@@ -211,6 +210,7 @@ struct Slot {
     checkpoint: DecodeCacheCheckpoint,
     cands: Vec<(u32, f32)>,
     draft_buf: Vec<u32>,
+    logits_buf: Vec<f32>,
     phase: SlotPhase,
 }
 
@@ -422,6 +422,7 @@ fn handle_cmd(
                     checkpoint: DecodeCacheCheckpoint::default(),
                     cands: Vec::new(),
                     draft_buf: Vec::new(),
+                    logits_buf: Vec::new(),
                     phase: SlotPhase::Prefill {
                         tokens: prompt_ids,
                         offset: 0,
@@ -553,15 +554,7 @@ fn scheduler_loop(
     cmd_rx: Receiver<SchedCmd>,
 ) {
     let vocab = model.config.lm_head_vocab_size;
-    let num_threads = std::env::var("RAYON_NUM_THREADS")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(0);
-    let rayon_pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(num_threads)
-        .build()
-        .expect("failed to build droska-infer rayon thread pool");
+    crate::pool::pin_current_to_core0();
     let mut slots: Vec<Option<Slot>> = (0..max_slots).map(|_| None).collect();
     let mut slot_max_tokens: Vec<usize> = vec![0; max_slots];
     let mut scratch: MultiSlotScratch = model.new_multi_slot_scratch(DEFAULT_MAX_BATCH_TOKENS);
@@ -637,12 +630,11 @@ fn scheduler_loop(
             MULTI_PREFILL_CHUNK
         };
 
-        // Stage 1 + Stage 2 execute inside the Rayon pool so this thread is a pool worker
-        // (eliminating external-thread Condvar park/wake on every parallel dispatch).
+        // Stage 1 + Stage 2 execute on the pinned scheduler thread (`tid = 0` of `crate::pool`).
         let mut prepared: Vec<(usize, PreparedStep)> = Vec::with_capacity(runnable_count);
         let mut drop_ids: Vec<usize> = Vec::new();
         let mut used_tokens = 0usize;
-        rayon_pool.install(|| {
+        {
             for (slot_id, slot_opt) in slots.iter_mut().enumerate() {
             let Some(slot) = slot_opt.as_mut() else {
                 continue;
@@ -716,7 +708,7 @@ fn scheduler_loop(
                         },
                     ));
                 }
-                SlotPhase::ReadyToSample { logits, mut turn } => {
+                SlotPhase::ReadyToSample { mut turn } => {
                     if turn.decode_start.is_none() {
                         turn.decode_start = Some(Instant::now());
                         turn.last_progress = Instant::now();
@@ -734,7 +726,7 @@ fn scheduler_loop(
                     }
                     let use_presence = !turn.seen_local.is_empty();
                     let local_id = sample_next_token_inner(
-                        &logits,
+                        &slot.logits_buf,
                         &slot.sampling,
                         &turn.seen_local,
                         &mut slot.rng_state,
@@ -904,7 +896,7 @@ fn scheduler_loop(
                 .collect();
             model.forward_multi_slot_into(&mut items, &mut scratch, &mut out_logits);
         }
-        });
+        }
         if prepared.is_empty() {
             continue;
         }
@@ -929,10 +921,9 @@ fn scheduler_loop(
                 } => {
                     if is_final {
                         turn.pp_ms = turn.pp_start.elapsed().as_secs_f64() * 1000.0;
-                        slot.phase = SlotPhase::ReadyToSample {
-                            logits: slot_logits.to_vec(),
-                            turn,
-                        };
+                        slot.logits_buf.resize(slot_logits.len(), 0.0);
+                        slot.logits_buf.copy_from_slice(slot_logits);
+                        slot.phase = SlotPhase::ReadyToSample { turn };
                     } else {
                         maybe_send_progress(&mut turn, true, offset);
                         slot.phase = SlotPhase::Prefill {
@@ -944,17 +935,15 @@ fn scheduler_loop(
                 }
                 PreparedStep::DecodeSingle { mut turn, .. } => {
                     maybe_send_progress(&mut turn, false, 0);
-                    slot.phase = SlotPhase::ReadyToSample {
-                        logits: slot_logits.to_vec(),
-                        turn,
-                    };
+                    slot.logits_buf.resize(slot_logits.len(), 0.0);
+                    slot.logits_buf.copy_from_slice(slot_logits);
+                    slot.phase = SlotPhase::ReadyToSample { turn };
                 }
                 PreparedStep::ReplayCommit { mut turn, .. } => {
                     maybe_send_progress(&mut turn, false, 0);
-                    slot.phase = SlotPhase::ReadyToSample {
-                        logits: slot_logits.to_vec(),
-                        turn,
-                    };
+                    slot.logits_buf.resize(slot_logits.len(), 0.0);
+                    slot.logits_buf.copy_from_slice(slot_logits);
+                    slot.phase = SlotPhase::ReadyToSample { turn };
                 }
                 PreparedStep::StopForward {
                     stop_token,
@@ -1094,11 +1083,10 @@ fn scheduler_loop(
                         && let Some(mut turn) = turn_opt
                     {
                         maybe_send_progress(&mut turn, false, 0);
-                        let bonus = slot_logits[draft_len * vocab..(draft_len + 1) * vocab].to_vec();
-                        slot.phase = SlotPhase::ReadyToSample {
-                            logits: bonus,
-                            turn,
-                        };
+                        let bonus = &slot_logits[draft_len * vocab..(draft_len + 1) * vocab];
+                        slot.logits_buf.resize(bonus.len(), 0.0);
+                        slot.logits_buf.copy_from_slice(bonus);
+                        slot.phase = SlotPhase::ReadyToSample { turn };
                     }
                 }
             }

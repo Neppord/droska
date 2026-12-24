@@ -5,6 +5,7 @@ pub mod hebbian;
 pub mod lora;
 pub mod model;
 pub mod ops;
+pub mod pool;
 pub mod quant;
 pub mod safetensors;
 pub mod serve;

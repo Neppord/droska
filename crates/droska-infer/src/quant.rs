@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::sync::Arc;
 
 use memmap2::{Advice, Mmap, MmapOptions};
-use rayon::prelude::*;
+use crate::pool;
 
 use crate::error::InferError;
 use crate::ops::{bf16_to_f32, matvec_bf16};
@@ -29,7 +29,7 @@ const PAR_WORK_THRESHOLD: usize = 65_536;
 
 #[inline]
 fn par_chunk_rows(rows: usize) -> usize {
-    let target = rayon::current_num_threads().max(1) * 2;
+    let target = pool::num_threads() * 2;
     let raw = rows.div_ceil(target);
     (raw.div_ceil(4) * 4).clamp(4, 64)
 }
@@ -421,7 +421,7 @@ pub fn matvec_fwht_reg_d4_g32(
     }
     let kernel = select_reg_d4_kernel();
     let chunk_rows = par_chunk_rows(rows);
-    out.par_chunks_mut(chunk_rows).enumerate().for_each(|(ci, chunk)| {
+    pool::par_chunks_mut(out, chunk_rows, |ci, chunk| {
         let row_start = ci * chunk_rows;
         for (i, o) in chunk.iter_mut().enumerate() {
             let r = row_start + i;
@@ -755,7 +755,7 @@ pub fn matvec_fwht_w4_g64(
     }
     let kernel = select_w4_kernel();
     let chunk_rows = par_chunk_rows(rows);
-    out.par_chunks_mut(chunk_rows).enumerate().for_each(|(ci, chunk)| {
+    pool::par_chunks_mut(out, chunk_rows, |ci, chunk| {
         matvec_fwht_w4_g64_rows(kernel, data, rb, ci * chunk_rows, x_rot, chunk);
     });
 }
@@ -857,7 +857,7 @@ impl QuantAct16 {
             let q_ptr = SendI8MutPtr(self.q.as_mut_ptr());
             let d_ptr = SendMutPtr(self.d.as_mut_ptr());
             let s_ptr = SendI32MutPtr(self.sum128.as_mut_ptr());
-            (0..batch).into_par_iter().for_each(|t| {
+            pool::parallel_for_dynamic(batch, |t| {
                 let x_row = &x_batch[t * cols..(t + 1) * cols];
                 // SAFETY: Each `t` writes disjoint `[t * cols..]` / `[t * n16..]` slices.
                 let (qt, dt, st) = unsafe {
@@ -1059,9 +1059,15 @@ impl ActScratch {
     }
 }
 
+type ExpertTask = (usize, usize, usize, usize, usize, usize);
+
 thread_local! {
     static ACT_SCRATCH_0: RefCell<ActScratch> = RefCell::new(ActScratch::new());
     static ACT_SCRATCH_1: RefCell<ActScratch> = RefCell::new(ActScratch::new());
+    static W_TILE_TLS: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+    static EXPERT_TASKS_TLS: RefCell<Vec<ExpertTask>> = const { RefCell::new(Vec::new()) };
+    static FUSED_TASKS_TLS: RefCell<Vec<(usize, usize, usize)>> =
+        const { RefCell::new(Vec::new()) };
 }
 
 struct ActScratchGuard {
@@ -1269,7 +1275,7 @@ impl W8R16Buf {
         };
 
         if total_groups >= 16 && byte_len >= 131_072 {
-            (0..total_groups).into_par_iter().for_each(pack_group);
+            pool::parallel_for_dynamic(total_groups, pack_group);
         } else {
             for gi in 0..total_groups {
                 pack_group(gi);
@@ -2142,7 +2148,7 @@ pub fn matvec_w8_g64(data: &[u8], rows: usize, cols: usize, x: &[f32], out: &mut
     }
     let kernel = select_w4_kernel();
     let chunk_rows = par_chunk_rows(rows);
-    out.par_chunks_mut(chunk_rows).enumerate().for_each(|(ci, chunk)| {
+    pool::par_chunks_mut(out, chunk_rows, |ci, chunk| {
         matvec_w8_g64_rows(kernel, data, rb, ci * chunk_rows, x, chunk);
     });
 }
@@ -2767,9 +2773,13 @@ fn matmat_rows_par(
     let chunk_rows = par_chunk_rows(rows);
     let n_chunks = rows.div_ceil(chunk_rows);
     let out_ptr = SendMutPtr(out_batch.as_mut_ptr());
-    (0..n_chunks).into_par_iter().for_each_init(
-        || vec![0.0_f32; 4 * cols],
-        |w_tile, ci| {
+    pool::parallel_for_dynamic(n_chunks, |ci| {
+        W_TILE_TLS.with(|cell| {
+            let mut w_tile = cell.borrow_mut();
+            let need = 4 * cols;
+            if w_tile.len() < need {
+                w_tile.resize(need, 0.0);
+            }
             let r_start = ci * chunk_rows;
             let r_end = (r_start + chunk_rows).min(rows);
             let mut r = r_start;
@@ -2783,11 +2793,11 @@ fn matmat_rows_par(
                         &mut w_tile[ri * cols..(ri + 1) * cols],
                     );
                 }
-                gemm_rows_f32(w_tile, n_r, cols, x_batch, batch, out_ptr, r, rows);
+                gemm_rows_f32(&w_tile[..need], n_r, cols, x_batch, batch, out_ptr, r, rows);
                 r += n_r;
             }
-        },
-    );
+        });
+    });
 }
 
 /// Batched matrix-matrix multiply `out_batch = x_batch @ W^T` for BF16 byte weights.
@@ -2848,7 +2858,7 @@ pub enum LinearWeight {
 
 #[inline]
 fn par_chunk_rows_r16(rows: usize) -> usize {
-    let target = rayon::current_num_threads().max(1) * 2;
+    let target = pool::num_threads() * 2;
     let raw = rows.div_ceil(target);
     if raw <= 16 {
         16
@@ -2925,7 +2935,7 @@ impl LinearWeight {
                         let chunk_rows = par_chunk_rows_r16(*rows);
                         let n_chunks = rows.div_ceil(chunk_rows);
                         let act_ref = &guard.act;
-                        (0..n_chunks).into_par_iter().for_each(|ci| {
+                        pool::parallel_for_dynamic(n_chunks, |ci| {
                             let r_start = ci * chunk_rows;
                             let n_r = (*rows - r_start).min(chunk_rows);
                             w8r16_1tok_row_range_avx512(
@@ -2982,7 +2992,7 @@ impl LinearWeight {
                     } else {
                         let chunk_rows = par_chunk_rows_r16(*rows);
                         let n_chunks = rows.div_ceil(chunk_rows);
-                        (0..n_chunks).into_par_iter().for_each(|ci| {
+                        pool::parallel_for_dynamic(n_chunks, |ci| {
                             let r_start = ci * chunk_rows;
                             let n_r = (*rows - r_start).min(chunk_rows);
                             w8r16_panels_row_range_avx512(
@@ -3013,7 +3023,7 @@ impl LinearWeight {
                     } else {
                         let chunk_rows = par_chunk_rows(*rows);
                         let n_chunks = rows.div_ceil(chunk_rows);
-                        (0..n_chunks).into_par_iter().for_each(|ci| {
+                        pool::parallel_for_dynamic(n_chunks, |ci| {
                             let r_start = ci * chunk_rows;
                             let n_r = (*rows - r_start).min(chunk_rows);
                             matmat_w8_g64_row_range_avx512(
@@ -3243,7 +3253,8 @@ pub fn matvec_fused_par(items: &mut [(&LinearWeight, &[f32], &mut [f32])]) {
             }
             return;
         }
-        let mut tasks: Vec<(usize, usize, usize)> = Vec::new();
+        let mut tasks = FUSED_TASKS_TLS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+        tasks.clear();
         for (idx, (_, _, _, rows, _)) in meta.iter().enumerate() {
             let mut r = 0usize;
             while r < *rows {
@@ -3253,7 +3264,9 @@ pub fn matvec_fused_par(items: &mut [(&LinearWeight, &[f32], &mut [f32])]) {
             }
         }
         let guards_ref = &guards;
-        tasks.into_par_iter().for_each(|(idx, row_start, n_rows)| {
+        let tasks_ref = tasks.as_slice();
+        pool::parallel_for_dynamic(tasks_ref.len(), |ti| {
+            let (idx, row_start, n_rows) = tasks_ref[ti];
             let (w, x, out_ptr, _rows, gi) = meta[idx];
             #[cfg(target_arch = "x86_64")]
             if let LinearWeight::W8G64 {
@@ -3279,6 +3292,7 @@ pub fn matvec_fused_par(items: &mut [(&LinearWeight, &[f32], &mut [f32])]) {
             let dst = unsafe { std::slice::from_raw_parts_mut({ out_ptr }.0.add(row_start), n_rows) };
             w.matvec_row_range(x, row_start, dst);
         });
+        FUSED_TASKS_TLS.with(|c| *c.borrow_mut() = tasks);
         return;
     }
     if total_work < PAR_WORK_THRESHOLD {
@@ -3289,19 +3303,33 @@ pub fn matvec_fused_par(items: &mut [(&LinearWeight, &[f32], &mut [f32])]) {
     }
     let total_rows: usize = items.iter().map(|(w, _, _)| w.rows()).sum();
     let chunk_rows = par_chunk_rows(total_rows);
-    let mut tasks: Vec<(&LinearWeight, &[f32], usize, &mut [f32])> = Vec::new();
-    for (w, x, out) in items.iter_mut() {
-        assert_eq!(out.len(), w.rows());
-        let mut row_start = 0usize;
-        for chunk in out.chunks_mut(chunk_rows) {
-            let len = chunk.len();
-            tasks.push((*w, *x, row_start, chunk));
-            row_start += len;
+    let meta: Vec<(&LinearWeight, &[f32], SendMutPtr, usize)> = items
+        .iter_mut()
+        .map(|(w, x, out)| {
+            let rows = w.rows();
+            assert_eq!(out.len(), rows);
+            (*w, *x, SendMutPtr(out.as_mut_ptr()), rows)
+        })
+        .collect();
+    let mut tasks = FUSED_TASKS_TLS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    tasks.clear();
+    for (idx, (_, _, _, rows)) in meta.iter().enumerate() {
+        let mut r = 0usize;
+        while r < *rows {
+            let n_r = (*rows - r).min(chunk_rows);
+            tasks.push((idx, r, n_r));
+            r += n_r;
         }
     }
-    tasks.into_par_iter().for_each(|(w, x, row_start, chunk)| {
-        w.matvec_row_range(x, row_start, chunk);
+    let tasks_ref = tasks.as_slice();
+    pool::parallel_for_dynamic(tasks_ref.len(), |ti| {
+        let (idx, row_start, n_rows) = tasks_ref[ti];
+        let (w, x, out_ptr, _) = meta[idx];
+        // SAFETY: Each task owns disjoint `[row_start..row_start + n_rows)`.
+        let dst = unsafe { std::slice::from_raw_parts_mut({ out_ptr }.0.add(row_start), n_rows) };
+        w.matvec_row_range(x, row_start, dst);
     });
+    FUSED_TASKS_TLS.with(|c| *c.borrow_mut() = tasks);
 }
 
 /// Execute multiple sibling linear `matmat` projections in a single Rayon dispatch.
@@ -3403,7 +3431,8 @@ pub fn matmat_fused_par(items: &mut [(&LinearWeight, &[f32], &mut [f32])], batch
         }
         let total_rows: usize = meta.iter().map(|(_, _, _, rows, _)| *rows).sum();
         let chunk_rows = par_chunk_rows_r16(total_rows);
-        let mut tasks: Vec<(usize, usize, usize)> = Vec::new();
+        let mut tasks = FUSED_TASKS_TLS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+        tasks.clear();
         for (idx, (_, _, _, rows, _)) in meta.iter().enumerate() {
             let mut r = 0usize;
             while r < *rows {
@@ -3413,10 +3442,16 @@ pub fn matmat_fused_par(items: &mut [(&LinearWeight, &[f32], &mut [f32])], batch
             }
         }
         let guards_ref = &guards;
+        let tasks_ref = tasks.as_slice();
         if need_tile {
-            tasks.into_par_iter().for_each_init(
-                || vec![0.0_f32; 4 * max_cols],
-                |w_tile, (idx, row_start, n_rows)| {
+            pool::parallel_for_dynamic(tasks_ref.len(), |ti| {
+                W_TILE_TLS.with(|cell| {
+                    let mut w_tile = cell.borrow_mut();
+                    let need = 4 * max_cols;
+                    if w_tile.len() < need {
+                        w_tile.resize(need, 0.0);
+                    }
+                    let (idx, row_start, n_rows) = tasks_ref[ti];
                     let (w, x, out_ptr, rows, gi) = meta[idx];
                     #[cfg(target_arch = "x86_64")]
                     if let LinearWeight::W8G64 {
@@ -3438,11 +3473,12 @@ pub fn matmat_fused_par(items: &mut [(&LinearWeight, &[f32], &mut [f32])], batch
                         return;
                     }
                     let _ = gi;
-                    w.matmat_row_range(x, batch, row_start, n_rows, out_ptr, rows, w_tile);
-                },
-            );
+                    w.matmat_row_range(x, batch, row_start, n_rows, out_ptr, rows, &mut w_tile[..need]);
+                });
+            });
         } else {
-            tasks.into_par_iter().for_each(|(idx, row_start, n_rows)| {
+            pool::parallel_for_dynamic(tasks_ref.len(), |ti| {
+                let (idx, row_start, n_rows) = tasks_ref[ti];
                 let (w, _x, out_ptr, rows, gi) = meta[idx];
                 #[cfg(target_arch = "x86_64")]
                 if let LinearWeight::W8G64 {
@@ -3464,6 +3500,7 @@ pub fn matmat_fused_par(items: &mut [(&LinearWeight, &[f32], &mut [f32])], batch
                 }
             });
         }
+        FUSED_TASKS_TLS.with(|c| *c.borrow_mut() = tasks);
         return;
     }
     let need_tile = !(has_avx512f() && items.iter().all(|(w, _, _)| matches!(w, LinearWeight::W8G64 { .. })));
@@ -3500,7 +3537,8 @@ pub fn matmat_fused_par(items: &mut [(&LinearWeight, &[f32], &mut [f32])], batch
             (*w, *x, SendMutPtr(out.as_mut_ptr()), rows)
         })
         .collect();
-    let mut tasks: Vec<(usize, usize, usize)> = Vec::new();
+    let mut tasks = FUSED_TASKS_TLS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    tasks.clear();
     for (idx, (_, _, _, rows)) in meta.iter().enumerate() {
         let mut r = 0usize;
         while r < *rows {
@@ -3509,20 +3547,28 @@ pub fn matmat_fused_par(items: &mut [(&LinearWeight, &[f32], &mut [f32])], batch
             r += n_r;
         }
     }
+    let tasks_ref = tasks.as_slice();
     if need_tile {
-        tasks.into_par_iter().for_each_init(
-            || vec![0.0_f32; 4 * max_cols],
-            |w_tile, (idx, row_start, n_rows)| {
+        pool::parallel_for_dynamic(tasks_ref.len(), |ti| {
+            W_TILE_TLS.with(|cell| {
+                let mut w_tile = cell.borrow_mut();
+                let need = 4 * max_cols;
+                if w_tile.len() < need {
+                    w_tile.resize(need, 0.0);
+                }
+                let (idx, row_start, n_rows) = tasks_ref[ti];
                 let (w, x, out_ptr, rows) = meta[idx];
-                w.matmat_row_range(x, batch, row_start, n_rows, out_ptr, rows, w_tile);
-            },
-        );
+                w.matmat_row_range(x, batch, row_start, n_rows, out_ptr, rows, &mut w_tile[..need]);
+            });
+        });
     } else {
-        tasks.into_par_iter().for_each(|(idx, row_start, n_rows)| {
+        pool::parallel_for_dynamic(tasks_ref.len(), |ti| {
+            let (idx, row_start, n_rows) = tasks_ref[ti];
             let (w, x, out_ptr, rows) = meta[idx];
             w.matmat_row_range(x, batch, row_start, n_rows, out_ptr, rows, &mut []);
         });
     }
+    FUSED_TASKS_TLS.with(|c| *c.borrow_mut() = tasks);
 }
 
 /// Fused MoE expert projection weight stored as BF16, unrotated W8, or FWHT-rotated quantized bytes.
@@ -4005,7 +4051,7 @@ pub fn matvec_experts_par(weight: &ExpertWeight, jobs: &mut [(usize, &[f32], &mu
                 );
             }
         }
-        let target = rayon::current_num_threads().max(1) * 2;
+        let target = pool::num_threads() * 2;
         let n_splits = target.div_ceil(jobs.len()).max(1);
         let raw_chunk = rows.div_ceil(n_splits);
         let chunk_rows = if raw_chunk <= 16 {
@@ -4013,53 +4059,72 @@ pub fn matvec_experts_par(weight: &ExpertWeight, jobs: &mut [(usize, &[f32], &mu
         } else {
             (raw_chunk.div_ceil(32) * 32).clamp(32, 256)
         };
-        let mut tasks: Vec<(usize, usize, usize, usize, SendMutPtr)> =
-            Vec::with_capacity(jobs.len() * n_splits);
-        for (ji, (exp_idx, _, out)) in jobs.iter_mut().enumerate() {
-            assert!(*exp_idx < *num_experts);
-            assert_eq!(out.len(), *rows);
-            let out_ptr = SendMutPtr(out.as_mut_ptr());
-            let mut r = 0usize;
-            while r < *rows {
-                let n_r = (*rows - r).min(chunk_rows);
-                tasks.push((*exp_idx, if share_x { 0 } else { ji }, r, n_r, out_ptr));
-                r += n_r;
-            }
-        }
+        let mut tasks = EXPERT_TASKS_TLS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+        tasks.clear();
+        let job_ptrs: Vec<SendMutPtr> = jobs
+            .iter_mut()
+            .enumerate()
+            .map(|(ji, (exp_idx, _, out))| {
+                assert!(*exp_idx < *num_experts);
+                assert_eq!(out.len(), *rows);
+                let out_ptr = SendMutPtr(out.as_mut_ptr());
+                let mut r = 0usize;
+                while r < *rows {
+                    let n_r = (*rows - r).min(chunk_rows);
+                    tasks.push((ji, *exp_idx, if share_x { 0 } else { ji }, r, n_r, 0));
+                    r += n_r;
+                }
+                out_ptr
+            })
+            .collect();
         let act_ref = &guard.act;
-        tasks
-            .into_par_iter()
-            .for_each(|(exp_idx, tok_idx, r, n_r, out_ptr)| {
-                w8r16_1tok_row_range_avx512(
-                    r16_buf,
-                    exp_idx,
-                    *cols,
-                    act_ref,
-                    tok_idx,
-                    r,
-                    n_r,
-                    out_ptr,
-                );
-            });
+        let tasks_ref = tasks.as_slice();
+        pool::parallel_for_dynamic(tasks_ref.len(), |ti| {
+            let (ji, exp_idx, tok_idx, r, n_r, _) = tasks_ref[ti];
+            w8r16_1tok_row_range_avx512(
+                r16_buf,
+                exp_idx,
+                *cols,
+                act_ref,
+                tok_idx,
+                r,
+                n_r,
+                job_ptrs[ji],
+            );
+        });
+        EXPERT_TASKS_TLS.with(|c| *c.borrow_mut() = tasks);
         return;
     }
     let rows = weight.rows();
-    let target = rayon::current_num_threads().max(1) * 2;
+    let target = pool::num_threads() * 2;
     let n_splits = target.div_ceil(jobs.len()).max(1);
     let chunk_rows = (rows.div_ceil(n_splits).div_ceil(4) * 4).clamp(4, 256);
-    let mut tasks: Vec<(usize, &[f32], usize, &mut [f32])> = Vec::with_capacity(jobs.len() * n_splits);
-    for (exp_idx, x, out) in jobs.iter_mut() {
-        assert_eq!(out.len(), rows);
+    let meta: Vec<(usize, &[f32], SendMutPtr)> = jobs
+        .iter_mut()
+        .map(|(exp_idx, x, out)| {
+            assert_eq!(out.len(), rows);
+            (*exp_idx, *x, SendMutPtr(out.as_mut_ptr()))
+        })
+        .collect();
+    let mut tasks = FUSED_TASKS_TLS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    tasks.clear();
+    for (ji, _) in meta.iter().enumerate() {
         let mut r = 0usize;
-        for chunk in out.chunks_mut(chunk_rows) {
-            let len = chunk.len();
-            tasks.push((*exp_idx, *x, r, chunk));
-            r += len;
+        while r < rows {
+            let n_r = (rows - r).min(chunk_rows);
+            tasks.push((ji, r, n_r));
+            r += n_r;
         }
     }
-    tasks.into_par_iter().for_each(|(exp_idx, x, r, chunk)| {
+    let tasks_ref = tasks.as_slice();
+    pool::parallel_for_dynamic(tasks_ref.len(), |ti| {
+        let (ji, r, n_r) = tasks_ref[ti];
+        let (exp_idx, x, out_ptr) = meta[ji];
+        // SAFETY: Each task owns disjoint `[r..r + n_r)`.
+        let chunk = unsafe { std::slice::from_raw_parts_mut({ out_ptr }.0.add(r), n_r) };
         weight.matvec_expert_row_range(exp_idx, x, r, chunk);
     });
+    FUSED_TASKS_TLS.with(|c| *c.borrow_mut() = tasks);
 }
 
 /// Run batched projections across active MoE experts in one load-balanced Rayon dispatch,
@@ -4088,8 +4153,9 @@ pub fn matmat_experts_indexed_par(
         guard.act.quantize(x_all, x_count, *cols);
         guard.panels.pack_specs_indexed(&guard.act, specs, tok_indices);
         let total_toks: usize = specs.iter().map(|&(_, _, n)| n).sum();
-        let target = rayon::current_num_threads().max(1) * 2;
-        let mut tasks: Vec<(usize, usize, usize, usize, usize, usize)> = Vec::new();
+        let target = pool::num_threads() * 2;
+        let mut tasks = EXPERT_TASKS_TLS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+        tasks.clear();
         for (si, &(exp_idx, tok_off, n_tok)) in specs.iter().enumerate() {
             assert!(exp_idx < *num_experts);
             let n_splits = (target * n_tok).div_ceil(total_toks.max(1)).max(1);
@@ -4109,35 +4175,36 @@ pub fn matmat_experts_indexed_par(
         let act_ref = &guard.act;
         let panels_ref = &guard.panels;
         let out_ptr = SendMutPtr(out_all.as_mut_ptr());
-        tasks
-            .into_par_iter()
-            .for_each(|(si, exp_idx, tok_off, n_tok, row_start, n_rows)| {
-                let sub_out_ptr = SendMutPtr(unsafe { { out_ptr }.0.add(tok_off * *rows) });
-                if n_tok == 1 {
-                    w8r16_1tok_row_range_avx512(
-                        r16_buf,
-                        exp_idx,
-                        *cols,
-                        act_ref,
-                        tok_indices[tok_off],
-                        row_start,
-                        n_rows,
-                        sub_out_ptr,
-                    );
-                } else {
-                    let (p_start, p_len) = panels_ref.spec_ranges[si];
-                    w8r16_panels_row_range_avx512(
-                        r16_buf,
-                        exp_idx,
-                        *rows,
-                        &panels_ref.bytes,
-                        &panels_ref.descs[p_start..p_start + p_len],
-                        row_start,
-                        n_rows,
-                        sub_out_ptr,
-                    );
-                }
-            });
+        let tasks_ref = tasks.as_slice();
+        pool::parallel_for_dynamic(tasks_ref.len(), |ti| {
+            let (si, exp_idx, tok_off, n_tok, row_start, n_rows) = tasks_ref[ti];
+            let sub_out_ptr = SendMutPtr(unsafe { { out_ptr }.0.add(tok_off * *rows) });
+            if n_tok == 1 {
+                w8r16_1tok_row_range_avx512(
+                    r16_buf,
+                    exp_idx,
+                    *cols,
+                    act_ref,
+                    tok_indices[tok_off],
+                    row_start,
+                    n_rows,
+                    sub_out_ptr,
+                );
+            } else {
+                let (p_start, p_len) = panels_ref.spec_ranges[si];
+                w8r16_panels_row_range_avx512(
+                    r16_buf,
+                    exp_idx,
+                    *rows,
+                    &panels_ref.bytes,
+                    &panels_ref.descs[p_start..p_start + p_len],
+                    row_start,
+                    n_rows,
+                    sub_out_ptr,
+                );
+            }
+        });
+        EXPERT_TASKS_TLS.with(|c| *c.borrow_mut() = tasks);
         return;
     }
     let _ = (x_all, x_count, tok_indices, out_all);
@@ -4169,8 +4236,9 @@ pub fn matmat_experts_par(
         guard.act.quantize(x_all, total_pairs, *cols);
         guard.panels.pack_specs_contiguous(&guard.act, specs);
         let total_toks: usize = specs.iter().map(|&(_, _, n)| n).sum();
-        let target = rayon::current_num_threads().max(1) * 2;
-        let mut tasks: Vec<(usize, usize, usize, usize, usize, usize)> = Vec::new();
+        let target = pool::num_threads() * 2;
+        let mut tasks = EXPERT_TASKS_TLS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+        tasks.clear();
         for (si, &(exp_idx, tok_off, n_tok)) in specs.iter().enumerate() {
             assert!(exp_idx < *num_experts);
             let n_splits = (target * n_tok).div_ceil(total_toks.max(1)).max(1);
@@ -4190,58 +4258,66 @@ pub fn matmat_experts_par(
         let act_ref = &guard.act;
         let panels_ref = &guard.panels;
         let out_ptr = SendMutPtr(out_all.as_mut_ptr());
-        tasks
-            .into_par_iter()
-            .for_each(|(si, exp_idx, tok_off, n_tok, row_start, n_rows)| {
-                let sub_out_ptr = SendMutPtr(unsafe { { out_ptr }.0.add(tok_off * *rows) });
-                if n_tok == 1 {
-                    w8r16_1tok_row_range_avx512(
-                        r16_buf,
-                        exp_idx,
-                        *cols,
-                        act_ref,
-                        tok_off,
-                        row_start,
-                        n_rows,
-                        sub_out_ptr,
-                    );
-                } else {
-                    let (p_start, p_len) = panels_ref.spec_ranges[si];
-                    w8r16_panels_row_range_avx512(
-                        r16_buf,
-                        exp_idx,
-                        *rows,
-                        &panels_ref.bytes,
-                        &panels_ref.descs[p_start..p_start + p_len],
-                        row_start,
-                        n_rows,
-                        sub_out_ptr,
-                    );
-                }
-            });
+        let tasks_ref = tasks.as_slice();
+        pool::parallel_for_dynamic(tasks_ref.len(), |ti| {
+            let (si, exp_idx, tok_off, n_tok, row_start, n_rows) = tasks_ref[ti];
+            let sub_out_ptr = SendMutPtr(unsafe { { out_ptr }.0.add(tok_off * *rows) });
+            if n_tok == 1 {
+                w8r16_1tok_row_range_avx512(
+                    r16_buf,
+                    exp_idx,
+                    *cols,
+                    act_ref,
+                    tok_off,
+                    row_start,
+                    n_rows,
+                    sub_out_ptr,
+                );
+            } else {
+                let (p_start, p_len) = panels_ref.spec_ranges[si];
+                w8r16_panels_row_range_avx512(
+                    r16_buf,
+                    exp_idx,
+                    *rows,
+                    &panels_ref.bytes,
+                    &panels_ref.descs[p_start..p_start + p_len],
+                    row_start,
+                    n_rows,
+                    sub_out_ptr,
+                );
+            }
+        });
+        EXPERT_TASKS_TLS.with(|c| *c.borrow_mut() = tasks);
         return;
     }
     let rows = weight.rows();
     let cols = weight.cols();
     let total_toks: usize = specs.iter().map(|&(_, _, n)| n).sum();
-    let target = rayon::current_num_threads().max(1) * 2;
-    let mut tasks: Vec<(usize, usize, usize, usize, usize)> = Vec::new();
+    let target = pool::num_threads() * 2;
+    let mut tasks = EXPERT_TASKS_TLS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    tasks.clear();
     for &(exp_idx, tok_off, n_tok) in specs {
         let n_splits = (target * n_tok).div_ceil(total_toks.max(1)).max(1);
         let chunk_rows = (rows.div_ceil(n_splits).div_ceil(4) * 4).clamp(4, 256);
         let mut r = 0usize;
         while r < rows {
             let n_r = (rows - r).min(chunk_rows);
-            tasks.push((exp_idx, tok_off, n_tok, r, n_r));
+            tasks.push((0, exp_idx, tok_off, n_tok, r, n_r));
             r += n_r;
         }
     }
     let out_ptr = SendMutPtr(out_all.as_mut_ptr());
     let need_tile = !(has_avx512f() && matches!(weight, ExpertWeight::W8G64 { .. }));
+    let tasks_ref = tasks.as_slice();
     if need_tile {
-        tasks.into_par_iter().for_each_init(
-            || vec![0.0_f32; 4 * cols],
-            |w_tile, (exp_idx, tok_off, n_tok, row_start, n_rows)| {
+        pool::parallel_for_dynamic(tasks_ref.len(), |ti| {
+            W_TILE_TLS.with(|cell| {
+                let mut w_tile = cell.borrow_mut();
+                let need = 4 * cols;
+                if w_tile.len() < need {
+                    w_tile.resize(need, 0.0);
+                }
+                let (_, exp_idx, tok_off, n_tok, row_start, n_rows) = tasks_ref[ti];
                 let x_slice = &x_all[tok_off * cols..(tok_off + n_tok) * cols];
                 let p = out_ptr;
                 if n_tok == 1 {
@@ -4260,13 +4336,14 @@ pub fn matmat_experts_par(
                         n_rows,
                         sub_out_ptr,
                         rows,
-                        w_tile,
+                        &mut w_tile[..need],
                     );
                 }
-            },
-        );
+            });
+        });
     } else {
-        tasks.into_par_iter().for_each(|(exp_idx, tok_off, n_tok, row_start, n_rows)| {
+        pool::parallel_for_dynamic(tasks_ref.len(), |ti| {
+            let (_, exp_idx, tok_off, n_tok, row_start, n_rows) = tasks_ref[ti];
             let x_slice = &x_all[tok_off * cols..(tok_off + n_tok) * cols];
             let p = out_ptr;
             if n_tok == 1 {
@@ -4290,6 +4367,7 @@ pub fn matmat_experts_par(
             }
         });
     }
+    EXPERT_TASKS_TLS.with(|c| *c.borrow_mut() = tasks);
 }
 
 #[inline]

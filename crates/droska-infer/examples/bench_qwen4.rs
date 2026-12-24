@@ -326,6 +326,7 @@ fn bench_mode(model: &Qwen4Model, prompt: &[u32], mode: &str) {
 }
 
 fn main() {
+    droska_infer::pool::pin_current_to_core0();
     let args: Vec<String> = env::args().collect();
     let model_dir = args.get(1).map(String::as_str).unwrap_or(DEFAULT_MODEL_DIR);
     let mode = args.get(2).map(String::as_str).unwrap_or("all");
