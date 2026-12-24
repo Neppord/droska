@@ -203,7 +203,7 @@ fn bench_mode(model: &Qwen4Model, prompt: &[u32], mode: &str) {
         model.prefill_tokens_into(&mut cache1, &prompt[..512], &mut h1);
         let dt_pp1 = t0.elapsed().as_secs_f64();
         let pp1_tps = 512.0 / dt_pp1;
-        let pp1_gbs = pp1_tps * 0.125;
+        let pp1_gbs = pp1_tps * (9.94 / 256.0);
         if run_all || mode == "pp1" {
             println!("  1-slot PP  (512 tok):     {dt_pp1:6.3} s | {pp1_tps:6.2} tok/s | ~{pp1_gbs:5.1} GB/s eff");
         }
@@ -225,14 +225,14 @@ fn bench_mode(model: &Qwen4Model, prompt: &[u32], mode: &str) {
 
     if run_all || mode == "pp4" || mode == "tg4" || mode == "pld" {
         let mut caches: Vec<_> = (0..4).map(|_| model.new_cache()).collect();
-        let mut scratch = model.new_multi_slot_scratch(128);
+        let mut scratch = model.new_multi_slot_scratch(256);
         let mut out_logits = vec![0.0_f32; 4 * vocab];
         let mut dummy_logits = Vec::new();
         let pp_steps = if mode == "pp4" { 512 } else { 256 };
         let t0 = Instant::now();
-        for off in (0..pp_steps).step_by(32) {
-            let is_final = off + 32 == pp_steps;
-            let ls = if is_final { 31 } else { 32 };
+        for off in (0..pp_steps).step_by(64) {
+            let is_final = off + 64 == pp_steps;
+            let ls = if is_final { 63 } else { 64 };
             let out_slice = if is_final {
                 &mut out_logits[..]
             } else {
@@ -245,17 +245,17 @@ fn bench_mode(model: &Qwen4Model, prompt: &[u32], mode: &str) {
             let c2 = s_iter.next().unwrap();
             let c3 = s_iter.next().unwrap();
             let mut items = [
-                SlotForwardItem { cache: c0, tokens: &prompt[p_off..p_off + 32], logits_start: ls },
-                SlotForwardItem { cache: c1, tokens: &prompt[p_off + 64..p_off + 96], logits_start: ls },
-                SlotForwardItem { cache: c2, tokens: &prompt[p_off + 128..p_off + 160], logits_start: ls },
-                SlotForwardItem { cache: c3, tokens: &prompt[p_off + 192..p_off + 224], logits_start: ls },
+                SlotForwardItem { cache: c0, tokens: &prompt[p_off..p_off + 64], logits_start: ls },
+                SlotForwardItem { cache: c1, tokens: &prompt[p_off + 64..p_off + 128], logits_start: ls },
+                SlotForwardItem { cache: c2, tokens: &prompt[p_off + 128..p_off + 192], logits_start: ls },
+                SlotForwardItem { cache: c3, tokens: &prompt[p_off + 192..p_off + 256], logits_start: ls },
             ];
             model.forward_multi_slot_into(&mut items, &mut scratch, out_slice);
         }
         let dt_pp4 = t0.elapsed().as_secs_f64();
         let pp4_tot = (pp_steps * 4) as f64;
         let pp4_tps = pp4_tot / dt_pp4;
-        let pp4_gbs = pp4_tps * (9.94 / 128.0);
+        let pp4_gbs = pp4_tps * (9.94 / 256.0);
         if run_all || mode == "pp4" {
             println!("  4-slot PP  (4x{pp_steps}={:4}):  {dt_pp4:6.3} s | {pp4_tps:6.2} tok/s | ~{pp4_gbs:5.1} GB/s eff", pp_steps * 4);
         }

@@ -2011,7 +2011,7 @@ fn synthetic_qwen4_prefill_tail_skip_matches_single_token() {
     tb.write(&dir.join("model.safetensors"));
 
     let model = Qwen4Model::load(&dir).unwrap();
-    let prompt: Vec<u32> = (0..75).map(|i| (i * 7 + 3) % (vocab as u32)).collect();
+    let prompt: Vec<u32> = (0..275).map(|i| (i * 7 + 3) % (vocab as u32)).collect();
 
     let mut seq_cache = model.new_cache();
     let mut seq_hidden = vec![0.0_f32; hidden];
@@ -2025,7 +2025,7 @@ fn synthetic_qwen4_prefill_tail_skip_matches_single_token() {
     model.prefill_tokens_with_progress_into(&mut bat_cache, &prompt, &mut bat_hidden, |done| {
         progress_steps.push(done);
     });
-    assert_eq!(progress_steps, vec![64, 75]);
+    assert_eq!(progress_steps, vec![256, 275]);
 
     let hidden_diff = seq_hidden
         .iter()

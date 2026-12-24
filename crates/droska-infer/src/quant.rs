@@ -29,7 +29,7 @@ const PAR_WORK_THRESHOLD: usize = 65_536;
 
 #[inline]
 fn par_chunk_rows(rows: usize) -> usize {
-    let target = pool::num_threads() * 2;
+    let target = pool::num_threads() * 8;
     let raw = rows.div_ceil(target);
     (raw.div_ceil(4) * 4).clamp(4, 64)
 }
@@ -1321,6 +1321,75 @@ impl W8R16Buf {
     }
 }
 
+/// Direct single-token kernel for 32 output rows (2 adjacent row-groups) sharing every activation load.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn w8r16_2groups_1tok_avx512(
+    grp0_ptr: *const u8,
+    grp1_ptr: *const u8,
+    ng: usize,
+    q_ptr: *const i8,
+    d_ptr: *const f32,
+    s_ptr: *const i32,
+    out_raw: *mut f32,
+    row_start: usize,
+) {
+    use std::arch::x86_64::*;
+
+    let mut blk0 = grp0_ptr;
+    let mut blk1 = grp1_ptr;
+    let mut qp = q_ptr;
+    let mut dp = d_ptr;
+    let mut sp = s_ptr;
+    let mut acc0 = _mm512_setzero_ps();
+    let mut acc1 = _mm512_setzero_ps();
+    for _ in 0..ng {
+        let mut t0 = _mm512_setzero_ps();
+        let mut t1 = _mm512_setzero_ps();
+        for sub in 0..4 {
+            let mut p0 = _mm512_setzero_si512();
+            let mut p1 = _mm512_setzero_si512();
+            for qq in 0..4 {
+                let w_off = 64 + (sub * 4 + qq) * 64;
+                let wv0 = unsafe { _mm512_loadu_si512(blk0.add(w_off) as *const __m512i) };
+                let wv1 = unsafe { _mm512_loadu_si512(blk1.add(w_off) as *const __m512i) };
+                let x4 = _mm512_set1_epi32(unsafe {
+                    std::ptr::read_unaligned(qp.add(qq * 4) as *const i32)
+                });
+                p0 = _mm512_dpbusd_epi32(p0, wv0, x4);
+                p1 = _mm512_dpbusd_epi32(p1, wv1, x4);
+            }
+            let s_sub = unsafe { _mm512_set1_epi32(*sp) };
+            let d_sub = unsafe { _mm512_set1_ps(*dp) };
+            let diff0 = _mm512_cvtepi32_ps(_mm512_sub_epi32(p0, s_sub));
+            let diff1 = _mm512_cvtepi32_ps(_mm512_sub_epi32(p1, s_sub));
+            if sub == 0 {
+                t0 = _mm512_mul_ps(diff0, d_sub);
+                t1 = _mm512_mul_ps(diff1, d_sub);
+            } else {
+                t0 = _mm512_fmadd_ps(diff0, d_sub, t0);
+                t1 = _mm512_fmadd_ps(diff1, d_sub, t1);
+            }
+            qp = unsafe { qp.add(16) };
+            dp = unsafe { dp.add(1) };
+            sp = unsafe { sp.add(1) };
+        }
+        let sv0 = unsafe { _mm512_loadu_ps(blk0 as *const f32) };
+        let sv1 = unsafe { _mm512_loadu_ps(blk1 as *const f32) };
+        acc0 = _mm512_fmadd_ps(t0, sv0, acc0);
+        acc1 = _mm512_fmadd_ps(t1, sv1, acc1);
+        blk0 = unsafe { blk0.add(W8R16_BLOCK_BYTES) };
+        blk1 = unsafe { blk1.add(W8R16_BLOCK_BYTES) };
+    }
+    unsafe {
+        let dst = out_raw.add(row_start);
+        _mm512_storeu_ps(dst, acc0);
+        _mm512_storeu_ps(dst.add(16), acc1);
+    }
+}
+
 /// Direct single-token kernel for 16 output rows (`rg`) against one contiguous `QuantAct16` row.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
@@ -1519,7 +1588,7 @@ unsafe fn w8r16_1group_exec_panels_avx512(
     use std::arch::x86_64::*;
     use std::mem::MaybeUninit;
 
-    const MAX_B: usize = 128;
+    const MAX_B: usize = 256;
     const G_TILE: usize = 8;
 
     let base_pp = panels_bytes.as_ptr();
@@ -1647,6 +1716,15 @@ fn w8r16_1tok_row_range_avx512(
     let r_end = row_start + n_rows;
 
     let mut r = row_start;
+    while r + 32 <= r_end {
+        let rg = r / 16;
+        unsafe {
+            let g0 = base_ptr.add(rg * group_bytes);
+            let g1 = g0.add(group_bytes);
+            w8r16_2groups_1tok_avx512(g0, g1, ng, q_ptr, d_ptr, s_ptr, out_raw, r);
+        }
+        r += 32;
+    }
     while r < r_end {
         let valid = (r_end - r).min(16);
         let rg = r / 16;
@@ -2924,7 +3002,7 @@ pub enum LinearWeight {
 
 #[inline]
 fn par_chunk_rows_r16(rows: usize) -> usize {
-    let target = pool::num_threads() * 2;
+    let target = pool::num_threads() * 8;
     let raw = rows.div_ceil(target);
     if raw <= 16 {
         16
@@ -4117,7 +4195,7 @@ pub fn matvec_experts_par(weight: &ExpertWeight, jobs: &mut [(usize, &[f32], &mu
                 );
             }
         }
-        let target = pool::num_threads() * 2;
+        let target = pool::num_threads() * 8;
         let n_splits = target.div_ceil(jobs.len()).max(1);
         let raw_chunk = rows.div_ceil(n_splits);
         let chunk_rows = if raw_chunk <= 16 {
@@ -4162,7 +4240,7 @@ pub fn matvec_experts_par(weight: &ExpertWeight, jobs: &mut [(usize, &[f32], &mu
         return;
     }
     let rows = weight.rows();
-    let target = pool::num_threads() * 2;
+    let target = pool::num_threads() * 8;
     let n_splits = target.div_ceil(jobs.len()).max(1);
     let chunk_rows = (rows.div_ceil(n_splits).div_ceil(4) * 4).clamp(4, 256);
     let meta: Vec<(usize, &[f32], SendMutPtr)> = jobs
@@ -4219,7 +4297,7 @@ pub fn matmat_experts_indexed_par(
         guard.act.quantize(x_all, x_count, *cols);
         guard.panels.pack_specs_indexed(&guard.act, specs, tok_indices);
         let total_toks: usize = specs.iter().map(|&(_, _, n)| n).sum();
-        let target = pool::num_threads() * 2;
+        let target = pool::num_threads() * 8;
         let mut tasks = EXPERT_TASKS_TLS.with(|c| std::mem::take(&mut *c.borrow_mut()));
         tasks.clear();
         for (si, &(exp_idx, tok_off, n_tok)) in specs.iter().enumerate() {
@@ -4302,7 +4380,7 @@ pub fn matmat_experts_par(
         guard.act.quantize(x_all, total_pairs, *cols);
         guard.panels.pack_specs_contiguous(&guard.act, specs);
         let total_toks: usize = specs.iter().map(|&(_, _, n)| n).sum();
-        let target = pool::num_threads() * 2;
+        let target = pool::num_threads() * 8;
         let mut tasks = EXPERT_TASKS_TLS.with(|c| std::mem::take(&mut *c.borrow_mut()));
         tasks.clear();
         for (si, &(exp_idx, tok_off, n_tok)) in specs.iter().enumerate() {
@@ -4359,7 +4437,7 @@ pub fn matmat_experts_par(
     let rows = weight.rows();
     let cols = weight.cols();
     let total_toks: usize = specs.iter().map(|&(_, _, n)| n).sum();
-    let target = pool::num_threads() * 2;
+    let target = pool::num_threads() * 8;
     let mut tasks = EXPERT_TASKS_TLS.with(|c| std::mem::take(&mut *c.borrow_mut()));
     tasks.clear();
     for &(exp_idx, tok_off, n_tok) in specs {

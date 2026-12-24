@@ -17,9 +17,9 @@ use crate::generate::{
 use crate::model::{DecodeCache, DecodeCacheCheckpoint, MultiSlotScratch, Qwen4Model, SlotForwardItem};
 use crate::tokenizer::{ChatMessage, ParsedAssistantResponse, Qwen4Tokenizer, ReasoningEffort};
 
-const DEFAULT_MAX_BATCH_TOKENS: usize = 128;
-const SOLO_PREFILL_CHUNK: usize = 64;
-const MULTI_PREFILL_CHUNK: usize = 32;
+const DEFAULT_MAX_BATCH_TOKENS: usize = 256;
+const SOLO_PREFILL_CHUNK: usize = 256;
+const MULTI_PREFILL_CHUNK: usize = 64;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(1000);
 
 /// Newline-delimited JSON request sent by a client to `droska-infer serve`.

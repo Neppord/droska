@@ -2014,7 +2014,7 @@ impl Qwen4Model {
         out_last_hidden: &mut [f32],
         mut on_chunk_done: impl FnMut(usize),
     ) {
-        const PREFILL_CHUNK: usize = 64;
+        const PREFILL_CHUNK: usize = 256;
         assert!(
             !token_ids.is_empty(),
             "prefill_tokens_into requires at least one token"
@@ -2097,7 +2097,7 @@ impl Qwen4Model {
         token_ids: &[u32],
         out_logits_batch: &mut [f32],
     ) {
-        const PREFILL_CHUNK: usize = 64;
+        const PREFILL_CHUNK: usize = 256;
         assert!(
             !token_ids.is_empty(),
             "forward_logits_batch_into requires at least one token"
@@ -2669,27 +2669,52 @@ fn step_gdn_multi(
             let ci = task % ch_chunks;
             let (len, qkv_p, st_p) = conv_meta[si];
             let ch0 = ci * 64;
-            let ch1 = (ch0 + 64).min(conv_dim);
-            for ch in ch0..ch1 {
+            let n_ch = (conv_dim - ch0).min(64);
+            let mut s0 = [0.0_f32; 64];
+            let mut s1 = [0.0_f32; 64];
+            let mut s2 = [0.0_f32; 64];
+            let mut w0 = [0.0_f32; 64];
+            let mut w1 = [0.0_f32; 64];
+            let mut w2 = [0.0_f32; 64];
+            let mut w3 = [0.0_f32; 64];
+            for k in 0..n_ch {
+                let ch = ch0 + k;
                 let w = &gdn.conv1d[ch * 4..(ch + 1) * 4];
-                let (w0, w1, w2, w3) = (w[0], w[1], w[2], w[3]);
-                // SAFETY: Each `(si, ch)` owns disjoint `conv_state[ch*3..+3]` and `qkv_slot[lt*conv_dim+ch]`.
+                w0[k] = w[0];
+                w1[k] = w[1];
+                w2[k] = w[2];
+                w3[k] = w[3];
+                // SAFETY: Each `(si, ch)` owns disjoint `conv_state[ch * 3..+3]`.
                 unsafe {
                     let st = st_p.0.add(ch * 3);
-                    let (mut s0, mut s1, mut s2) = (*st, *st.add(1), *st.add(2));
-                    let qp = qkv_p.0.add(ch);
-                    for lt in 0..len {
-                        let p = qp.add(lt * conv_dim);
-                        let x_cur = *p;
-                        let acc = w0 * s0 + w1 * s1 + w2 * s2 + w3 * x_cur;
-                        s0 = s1;
-                        s1 = s2;
-                        s2 = x_cur;
-                        *p = acc;
-                    }
-                    *st = s0;
-                    *st.add(1) = s1;
-                    *st.add(2) = s2;
+                    s0[k] = *st;
+                    s1[k] = *st.add(1);
+                    s2[k] = *st.add(2);
+                }
+            }
+            // Iterate `lt` outer and contiguous `k = 0..n_ch` inner to eliminate 32 KiB L1d stride conflicts.
+            for lt in 0..len {
+                // SAFETY: Each `(si, ch0..ch0+n_ch)` owns disjoint contiguous slice within row `lt`.
+                let row = unsafe {
+                    std::slice::from_raw_parts_mut(qkv_p.0.add(lt * conv_dim + ch0), n_ch)
+                };
+                for k in 0..n_ch {
+                    let x_cur = row[k];
+                    let acc = w0[k] * s0[k] + w1[k] * s1[k] + w2[k] * s2[k] + w3[k] * x_cur;
+                    s0[k] = s1[k];
+                    s1[k] = s2[k];
+                    s2[k] = x_cur;
+                    row[k] = acc;
+                }
+            }
+            for k in 0..n_ch {
+                let ch = ch0 + k;
+                // SAFETY: Each `(si, ch)` owns disjoint `conv_state[ch * 3..+3]`.
+                unsafe {
+                    let st = st_p.0.add(ch * 3);
+                    *st = s0[k];
+                    *st.add(1) = s1[k];
+                    *st.add(2) = s2[k];
                 }
             }
         });
@@ -3224,7 +3249,6 @@ fn step_qsa_multi(
 struct BatchScratch {
     max_t: usize,
     h_buf: Vec<f32>,
-    h_next_buf: Vec<f32>,
     hc_norm_all: Vec<f32>,
     hc_norm_rot_all: Vec<f32>,
     hc_down_all: Vec<f32>,
@@ -3286,7 +3310,6 @@ impl BatchScratch {
         Self {
             max_t,
             h_buf: vec![0.0; max_t * hc_hidden],
-            h_next_buf: vec![0.0; max_t * hc_hidden],
             hc_norm_all: vec![0.0; max_t * hc_hidden],
             hc_norm_rot_all: vec![0.0; max_t * hc_hidden],
             hc_down_all: vec![0.0; max_t * cfg.hc_lowrank],
@@ -3443,29 +3466,24 @@ fn hc_mix_batch(
 fn hc_inject_batch(cfg: &Qwen4Config, t_len: usize, b: &mut BatchScratch) {
     let hc_hidden = cfg.hc_count * cfg.hidden_size;
     let hidden = cfg.hidden_size;
+    let sub_ro = &b.sub_out_all[..t_len * hidden];
+    let inj_ro = &b.hc_inject_all[..t_len * cfg.hc_count];
     if t_len >= 2 {
-        let h_ro = &b.h_buf[..t_len * hc_hidden];
-        let sub_ro = &b.sub_out_all[..t_len * hidden];
-        let inj_ro = &b.hc_inject_all[..t_len * cfg.hc_count];
-        pool::par_chunks_mut(&mut b.h_next_buf[..t_len * hc_hidden], hc_hidden, |t, out_t| {
-            hc_inject(
-                &h_ro[t * hc_hidden..(t + 1) * hc_hidden],
-                &sub_ro[t * hidden..(t + 1) * hidden],
-                &inj_ro[t * cfg.hc_count..(t + 1) * cfg.hc_count],
-                out_t,
-                cfg,
-            );
+        pool::par_chunks_mut(&mut b.h_buf[..t_len * hc_hidden], hc_hidden, |t, h_t| {
+            let sub_t = &sub_ro[t * hidden..(t + 1) * hidden];
+            let inj_t = &inj_ro[t * cfg.hc_count..(t + 1) * cfg.hc_count];
+            for (c, &w) in inj_t.iter().enumerate().take(cfg.hc_count) {
+                let off = c * hidden;
+                axpy_f32(&mut h_t[off..off + hidden], w, sub_t);
+            }
         });
     } else {
-        hc_inject(
-            &b.h_buf[..hc_hidden],
-            &b.sub_out_all[..hidden],
-            &b.hc_inject_all[..cfg.hc_count],
-            &mut b.h_next_buf[..hc_hidden],
-            cfg,
-        );
+        let h_t = &mut b.h_buf[..hc_hidden];
+        for (c, &w) in inj_ro.iter().enumerate().take(cfg.hc_count) {
+            let off = c * hidden;
+            axpy_f32(&mut h_t[off..off + hidden], w, sub_ro);
+        }
     }
-    std::mem::swap(&mut b.h_buf, &mut b.h_next_buf);
 }
 
 fn step_moe_batch(
