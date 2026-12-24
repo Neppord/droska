@@ -1233,23 +1233,7 @@ async fn main() {
     }
 }
 
-fn run_list(root: PathBuf) -> Result<(), String> {
-    let root_str = root.to_string_lossy().into_owned();
-    let list = match mikado::dispatch(
-        Role::Human,
-        &MikadoAction::List(MikadoListArgs {
-            root: root_str,
-        }),
-    )
-    .map_err(|err| err.message)?
-    {
-        MikadoOutput::List(l) => l,
-        other => unreachable!("unexpected Mikado List output: {other:?}"),
-    };
-    println!("{}", format_mikado_goal_list(&list.goals));
-    Ok(())
-}
-
+#[allow(dead_code)]
 fn format_mikado_goal_list(goals: &[droska_protocol::MikadoGoalSummary]) -> String {
     if goals.is_empty() {
         return "No Mikado goals found.".to_owned();
