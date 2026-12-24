@@ -939,16 +939,13 @@ impl QuantAct16Panels {
             });
             cur_off += ng * 96 * width;
         };
-        if n_tok <= 8 {
+        if n_tok <= 4 {
             push_desc(0, n_tok);
-        } else if n_tok == 12 {
-            push_desc(0, 6);
-            push_desc(6, 6);
         } else {
             let mut s0 = 0usize;
-            while s0 + 8 <= n_tok {
-                push_desc(s0, 8);
-                s0 += 8;
+            while s0 + 4 <= n_tok {
+                push_desc(s0, 4);
+                s0 += 4;
             }
             let rem = n_tok - s0;
             if rem > 0 {
@@ -1493,28 +1490,25 @@ unsafe fn w8r16_1group_panel_gslice_avx512<const P: usize>(
     }
 }
 
-/// Process 32 output rows (2 adjacent row-groups) against one packed `P`-wide panel (`P <= 4`),
-/// sharing every activation load/broadcast across both row-groups.
+/// Process 32 output rows (2 adjacent row-groups) against one packed `P`-wide panel (`P <= 4`)
+/// for `g_count` blocks, sharing every activation broadcast across both row-groups.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
 #[inline]
-unsafe fn w8r16_2groups_panel_avx512<const P: usize>(
+unsafe fn w8r16_2groups_panel_gslice_avx512<const P: usize>(
     grp0_ptr: *const u8,
     grp1_ptr: *const u8,
     panel_ptr: *const u8,
-    ng: usize,
-    out_raw: *mut f32,
-    row_start: usize,
-    total_rows: usize,
+    g_count: usize,
+    acc0_inout: &mut [std::arch::x86_64::__m512; P],
+    acc1_inout: &mut [std::arch::x86_64::__m512; P],
 ) {
     use std::arch::x86_64::*;
 
     let mut blk0 = grp0_ptr;
     let mut blk1 = grp1_ptr;
     let mut pp = panel_ptr;
-    let mut acc0 = [_mm512_setzero_ps(); P];
-    let mut acc1 = [_mm512_setzero_ps(); P];
-    for _ in 0..ng {
+    for _ in 0..g_count {
         let mut t0 = [_mm512_setzero_ps(); P];
         let mut t1 = [_mm512_setzero_ps(); P];
         for sub in 0..4 {
@@ -1557,18 +1551,121 @@ unsafe fn w8r16_2groups_panel_avx512<const P: usize>(
         let sv0 = unsafe { _mm512_loadu_ps(blk0 as *const f32) };
         let sv1 = unsafe { _mm512_loadu_ps(blk1 as *const f32) };
         for s in 0..P {
-            acc0[s] = _mm512_fmadd_ps(t0[s], sv0, acc0[s]);
-            acc1[s] = _mm512_fmadd_ps(t1[s], sv1, acc1[s]);
+            acc0_inout[s] = _mm512_fmadd_ps(t0[s], sv0, acc0_inout[s]);
+            acc1_inout[s] = _mm512_fmadd_ps(t1[s], sv1, acc1_inout[s]);
         }
         blk0 = unsafe { blk0.add(W8R16_BLOCK_BYTES) };
         blk1 = unsafe { blk1.add(W8R16_BLOCK_BYTES) };
     }
-    for s in 0..P {
-        unsafe {
-            let dst = out_raw.add(s * total_rows + row_start);
-            _mm512_storeu_ps(dst, acc0[s]);
-            _mm512_storeu_ps(dst.add(16), acc1[s]);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn w8r16_2groups_exec_panels_avx512(
+    grp0_ptr: *const u8,
+    grp1_ptr: *const u8,
+    ng: usize,
+    panels_bytes: &[u8],
+    descs: &[PanelDesc],
+    out_raw: *mut f32,
+    row_start: usize,
+    total_rows: usize,
+) {
+    use std::arch::x86_64::*;
+    use std::mem::MaybeUninit;
+
+    const MAX_B: usize = 128;
+    const G_TILE: usize = 8;
+
+    let base_pp = panels_bytes.as_ptr();
+    macro_rules! run_2g_panel {
+        ($p:expr, $b0:expr, $b1:expr, $pp:expr, $g_count:expr, $acc0_buf:expr, $acc1_buf:expr, $first:expr, $last:expr, $out_base:expr) => {{
+            let mut acc0 = [_mm512_setzero_ps(); $p];
+            let mut acc1 = [_mm512_setzero_ps(); $p];
+            if !$first {
+                for s in 0..$p {
+                    acc0[s] = unsafe { _mm512_loadu_ps($acc0_buf[s].as_ptr()) };
+                    acc1[s] = unsafe { _mm512_loadu_ps($acc1_buf[s].as_ptr()) };
+                }
+            }
+            unsafe { w8r16_2groups_panel_gslice_avx512::<$p>($b0, $b1, $pp, $g_count, &mut acc0, &mut acc1) };
+            if $last {
+                for s in 0..$p {
+                    unsafe {
+                        let dst = $out_base.add(s * total_rows);
+                        _mm512_storeu_ps(dst, acc0[s]);
+                        _mm512_storeu_ps(dst.add(16), acc1[s]);
+                    }
+                }
+            } else {
+                for s in 0..$p {
+                    unsafe {
+                        _mm512_storeu_ps($acc0_buf[s].as_mut_ptr(), acc0[s]);
+                        _mm512_storeu_ps($acc1_buf[s].as_mut_ptr(), acc1[s]);
+                    }
+                }
+            }
+        }};
+    }
+
+    if descs.len() == 1 {
+        let pd = descs[0];
+        let pp = unsafe { base_pp.add(pd.byte_off) };
+        let out_base = unsafe { out_raw.add(row_start) };
+        let dummy: &mut [[f32; 16]] = &mut [];
+        match pd.width {
+            1 => run_2g_panel!(1, grp0_ptr, grp1_ptr, pp, ng, dummy, dummy, true, true, out_base),
+            2 => run_2g_panel!(2, grp0_ptr, grp1_ptr, pp, ng, dummy, dummy, true, true, out_base),
+            3 => run_2g_panel!(3, grp0_ptr, grp1_ptr, pp, ng, dummy, dummy, true, true, out_base),
+            4 => run_2g_panel!(4, grp0_ptr, grp1_ptr, pp, ng, dummy, dummy, true, true, out_base),
+            _ => unreachable!(),
         }
+        return;
+    }
+
+    let mut acc0_uninit = [MaybeUninit::<[f32; 16]>::uninit(); MAX_B];
+    let mut acc1_uninit = [MaybeUninit::<[f32; 16]>::uninit(); MAX_B];
+    let acc0_buf = unsafe {
+        std::slice::from_raw_parts_mut(acc0_uninit.as_mut_ptr() as *mut [f32; 16], MAX_B)
+    };
+    let acc1_buf = unsafe {
+        std::slice::from_raw_parts_mut(acc1_uninit.as_mut_ptr() as *mut [f32; 16], MAX_B)
+    };
+    let mut b0 = 0usize;
+    let mut d0 = 0usize;
+    while d0 < descs.len() {
+        let mut d_end = d0;
+        let mut nb = 0usize;
+        while d_end < descs.len() && nb + descs[d_end].width <= MAX_B {
+            nb += descs[d_end].width;
+            d_end += 1;
+        }
+        let mut g0 = 0usize;
+        while g0 < ng {
+            let g_count = (ng - g0).min(G_TILE);
+            let first = g0 == 0;
+            let last = g0 + g_count == ng;
+            let blk0 = unsafe { grp0_ptr.add(g0 * W8R16_BLOCK_BYTES) };
+            let blk1 = unsafe { grp1_ptr.add(g0 * W8R16_BLOCK_BYTES) };
+            let mut s0 = 0usize;
+            for pd in &descs[d0..d_end] {
+                let p = pd.width;
+                let pp = unsafe { base_pp.add(pd.byte_off + g0 * 96 * p) };
+                let out_base = unsafe { out_raw.add((b0 + s0) * total_rows + row_start) };
+                match p {
+                    1 => run_2g_panel!(1, blk0, blk1, pp, g_count, &mut acc0_buf[s0..s0 + 1], &mut acc1_buf[s0..s0 + 1], first, last, out_base),
+                    2 => run_2g_panel!(2, blk0, blk1, pp, g_count, &mut acc0_buf[s0..s0 + 2], &mut acc1_buf[s0..s0 + 2], first, last, out_base),
+                    3 => run_2g_panel!(3, blk0, blk1, pp, g_count, &mut acc0_buf[s0..s0 + 3], &mut acc1_buf[s0..s0 + 3], first, last, out_base),
+                    4 => run_2g_panel!(4, blk0, blk1, pp, g_count, &mut acc0_buf[s0..s0 + 4], &mut acc1_buf[s0..s0 + 4], first, last, out_base),
+                    _ => unreachable!(),
+                }
+                s0 += p;
+            }
+            g0 += g_count;
+        }
+        b0 += nb;
+        d0 = d_end;
     }
 }
 
@@ -1763,23 +1860,23 @@ fn w8r16_panels_row_range_avx512(
     let r_end = row_start + n_rows;
     let mut r = row_start;
 
-    if descs.len() == 1 && descs[0].width <= 4 {
-        let pd = descs[0];
-        let pp = unsafe { panels_bytes.as_ptr().add(pd.byte_off) };
-        while r + 32 <= r_end {
-            let rg = r / 16;
-            unsafe {
-                let g0 = base_ptr.add(rg * group_bytes);
-                let g1 = g0.add(group_bytes);
-                match pd.width {
-                    2 => w8r16_2groups_panel_avx512::<2>(g0, g1, pp, ng, out_raw, r, total_rows),
-                    3 => w8r16_2groups_panel_avx512::<3>(g0, g1, pp, ng, out_raw, r, total_rows),
-                    4 => w8r16_2groups_panel_avx512::<4>(g0, g1, pp, ng, out_raw, r, total_rows),
-                    _ => unreachable!(),
-                }
-            }
-            r += 32;
+    while r + 32 <= r_end {
+        let rg = r / 16;
+        unsafe {
+            let g0 = base_ptr.add(rg * group_bytes);
+            let g1 = g0.add(group_bytes);
+            w8r16_2groups_exec_panels_avx512(
+                g0,
+                g1,
+                ng,
+                panels_bytes,
+                descs,
+                out_raw,
+                r,
+                total_rows,
+            );
         }
+        r += 32;
     }
 
     while r < r_end {
@@ -4316,6 +4413,7 @@ pub fn matmat_experts_indexed_par(
                 r += n_r;
             }
         }
+        tasks.sort_unstable_by_key(|t| std::cmp::Reverse(t.3 * t.5));
         let act_ref = &guard.act;
         let panels_ref = &guard.panels;
         let out_ptr = SendMutPtr(out_all.as_mut_ptr());
@@ -4399,6 +4497,7 @@ pub fn matmat_experts_par(
                 r += n_r;
             }
         }
+        tasks.sort_unstable_by_key(|t| std::cmp::Reverse(t.3 * t.5));
         let act_ref = &guard.act;
         let panels_ref = &guard.panels;
         let out_ptr = SendMutPtr(out_all.as_mut_ptr());
