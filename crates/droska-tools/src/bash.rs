@@ -12,11 +12,24 @@ pub const DEFAULT_BASH_TIMEOUT_MS: u64 = 30_000;
 pub const MAX_BASH_TIMEOUT_MS: u64 = 600_000;
 pub const MAX_BASH_STREAM_BYTES: usize = 64 * 1024;
 
+#[cfg(unix)]
+unsafe extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
 fn kill_child_tree(child: &mut Child) {
     #[cfg(unix)]
     {
-        let pgid = format!("-{}", child.id());
-        let _ = Command::new("kill").args(["-KILL", &pgid]).status();
+        const SIGKILL: i32 = 9;
+        if let Ok(pid) = i32::try_from(child.id())
+            && pid > 0
+        {
+            // SAFETY: `child` was spawned in its own process group (`process_group(0)`),
+            // so `-pid` signals only that process group and `kill` has no memory-safety preconditions.
+            unsafe {
+                kill(-pid, SIGKILL);
+            }
+        }
     }
     let _ = child.kill();
     let _ = child.wait();
@@ -304,5 +317,21 @@ mod tests {
         .unwrap();
         assert!(out.timed_out);
         assert_eq!(out.exit_code, -1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kills_child_process_tree_without_external_kill_binary() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c").arg("/bin/sleep 30").env("PATH", "");
+        let started = Instant::now();
+        let run = run_command_with_timeout(&mut cmd, 100, "sh-sleep").unwrap();
+        let elapsed = started.elapsed();
+        assert!(run.timed_out);
+        assert_eq!(run.exit_code, -1);
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "expected grandchild holding stdio pipes to be killed promptly, took {elapsed:?}"
+        );
     }
 }
