@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
@@ -18,8 +19,7 @@ use crate::model::{DecodeCache, DecodeCacheCheckpoint, MultiSlotScratch, Qwen4Mo
 use crate::tokenizer::{ChatMessage, ParsedAssistantResponse, Qwen4Tokenizer, ReasoningEffort};
 
 const DEFAULT_MAX_BATCH_TOKENS: usize = 256;
-const SOLO_PREFILL_CHUNK: usize = 256;
-const MULTI_PREFILL_CHUNK: usize = 64;
+const PREFILL_CHUNK: usize = 256;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(1000);
 
 /// Newline-delimited JSON request sent by a client to `droska-infer serve`.
@@ -60,6 +60,8 @@ pub struct TurnStats {
     pub pp_ms: f64,
     pub tg_tokens: usize,
     pub tg_ms: f64,
+    #[serde(default)]
+    pub queue_ms: f64,
     pub draft_steps: usize,
     pub draft_proposed: usize,
     pub draft_accepted: usize,
@@ -80,6 +82,8 @@ pub enum ServerEvent {
         pp_ms: f64,
         tg_tokens: usize,
         tg_ms: f64,
+        #[serde(default)]
+        queue_ms: f64,
         draft_steps: usize,
         draft_proposed: usize,
         draft_accepted: usize,
@@ -137,16 +141,19 @@ enum SchedCmd {
         effort: String,
         max_tokens: usize,
         temperature: Option<f32>,
+        enqueued_at: Instant,
         reply: Sender<ServerEvent>,
     },
     ContinueToolResults {
         slot_id: usize,
         outputs: Vec<String>,
+        enqueued_at: Instant,
         reply: Sender<ServerEvent>,
     },
     ContinueUser {
         slot_id: usize,
         message: String,
+        enqueued_at: Instant,
         reply: Sender<ServerEvent>,
     },
     DropSlot {
@@ -164,8 +171,8 @@ struct ActiveTurn {
     full_text: String,
     pp_tokens: usize,
     pp_ms: f64,
-    pp_start: Instant,
-    decode_start: Option<Instant>,
+    tg_ms: f64,
+    queue_ms: f64,
     last_progress: Instant,
     draft_steps: usize,
     draft_proposed: usize,
@@ -278,14 +285,12 @@ fn finish_turn(
     turn: ActiveTurn,
 ) {
     let tg_tokens = turn.generated_ids.len() + usize::from(stop_token.is_some());
-    let tg_ms = turn
-        .decode_start
-        .map_or(0.0, |st| st.elapsed().as_secs_f64() * 1000.0);
     let stats = TurnStats {
         pp_tokens: turn.pp_tokens,
         pp_ms: turn.pp_ms,
         tg_tokens,
-        tg_ms,
+        tg_ms: turn.tg_ms,
+        queue_ms: turn.queue_ms,
         draft_steps: turn.draft_steps,
         draft_proposed: turn.draft_proposed,
         draft_accepted: turn.draft_accepted,
@@ -341,31 +346,18 @@ fn emit_chunk(
     Ok(())
 }
 
-fn maybe_send_progress(turn: &mut ActiveTurn, is_prefill: bool, prefill_done: usize) {
-    if turn.last_progress.elapsed() < PROGRESS_INTERVAL {
-        return;
-    }
-    let (pp_tokens, pp_ms, tg_tokens, tg_ms) = if is_prefill {
-        (
-            prefill_done,
-            turn.pp_start.elapsed().as_secs_f64() * 1000.0,
-            0,
-            0.0,
-        )
+fn send_progress(turn: &mut ActiveTurn, is_prefill: bool, prefill_done: usize) {
+    let pp_tokens = if is_prefill {
+        prefill_done
     } else {
-        (
-            0,
-            0.0,
-            turn.generated_ids.len(),
-            turn.decode_start
-                .map_or(0.0, |st| st.elapsed().as_secs_f64() * 1000.0),
-        )
+        turn.pp_tokens
     };
     let _ = turn.reply.send(ServerEvent::Progress {
         pp_tokens,
-        pp_ms,
-        tg_tokens,
-        tg_ms,
+        pp_ms: turn.pp_ms,
+        tg_tokens: turn.generated_ids.len(),
+        tg_ms: turn.tg_ms,
+        queue_ms: turn.queue_ms,
         draft_steps: turn.draft_steps,
         draft_proposed: turn.draft_proposed,
         draft_accepted: turn.draft_accepted,
@@ -373,17 +365,32 @@ fn maybe_send_progress(turn: &mut ActiveTurn, is_prefill: bool, prefill_done: us
     turn.last_progress = Instant::now();
 }
 
+fn maybe_send_progress(turn: &mut ActiveTurn, is_prefill: bool, prefill_done: usize) {
+    if turn.last_progress.elapsed() < PROGRESS_INTERVAL {
+        return;
+    }
+    send_progress(turn, is_prefill, prefill_done);
+}
+
+fn enqueue_pp(pp_queue: &mut VecDeque<usize>, slot_id: usize) {
+    if !pp_queue.contains(&slot_id) {
+        pp_queue.push_back(slot_id);
+    }
+}
+
 fn handle_cmd(
     cmd: SchedCmd,
     model: &Qwen4Model,
     tokenizer: &Qwen4Tokenizer,
     slots: &mut [Option<Slot>],
+    pp_queue: &mut VecDeque<usize>,
     pool: &SlotPool,
 ) -> bool {
     let vocab = model.config.lm_head_vocab_size;
     match cmd {
         SchedCmd::Shutdown => return false,
         SchedCmd::DropSlot { slot_id } => {
+            pp_queue.retain(|&id| id != slot_id);
             if slots[slot_id].take().is_some() {
                 pool.release(slot_id);
             }
@@ -396,6 +403,7 @@ fn handle_cmd(
             effort,
             max_tokens,
             temperature,
+            enqueued_at,
             reply,
         } => {
             let init = (|| -> Result<Slot, InferError> {
@@ -410,6 +418,7 @@ fn handle_cmd(
                 let use_presence =
                     sampling.presence_penalty.is_finite() && sampling.presence_penalty != 0.0;
                 let now = Instant::now();
+                let queue_ms = enqueued_at.elapsed().as_secs_f64() * 1000.0;
                 let pp_tokens = prompt_ids.len();
                 let lookup = PromptLookupIndex::from_tokens(&prompt_ids);
                 Ok(Slot {
@@ -435,8 +444,8 @@ fn handle_cmd(
                             full_text: String::new(),
                             pp_tokens,
                             pp_ms: 0.0,
-                            pp_start: now,
-                            decode_start: None,
+                            tg_ms: 0.0,
+                            queue_ms,
                             last_progress: now,
                             draft_steps: 0,
                             draft_proposed: 0,
@@ -448,6 +457,7 @@ fn handle_cmd(
             match init {
                 Ok(slot) => {
                     slots[slot_id] = Some(slot);
+                    enqueue_pp(pp_queue, slot_id);
                 }
                 Err(err) => {
                     let _ = reply.send(ServerEvent::Error {
@@ -459,6 +469,7 @@ fn handle_cmd(
         SchedCmd::ContinueToolResults {
             slot_id,
             outputs,
+            enqueued_at,
             reply,
         } => {
             let Some(slot) = slots[slot_id].as_mut() else {
@@ -469,7 +480,11 @@ fn handle_cmd(
             };
             let refs: Vec<&str> = outputs.iter().map(String::as_str).collect();
             match tokenizer.encode_tool_turns_suffix(&refs, slot.effort) {
-                Ok(suffix) => start_continuation_turn(slot, suffix, vocab, reply),
+                Ok(suffix) => {
+                    if start_continuation_turn(slot, suffix, vocab, enqueued_at, reply) {
+                        enqueue_pp(pp_queue, slot_id);
+                    }
+                }
                 Err(err) => {
                     let _ = reply.send(ServerEvent::Error {
                         message: err.to_string(),
@@ -480,6 +495,7 @@ fn handle_cmd(
         SchedCmd::ContinueUser {
             slot_id,
             message,
+            enqueued_at,
             reply,
         } => {
             let Some(slot) = slots[slot_id].as_mut() else {
@@ -489,7 +505,11 @@ fn handle_cmd(
                 return true;
             };
             match tokenizer.encode_user_turn_suffix(&message, slot.effort) {
-                Ok(suffix) => start_continuation_turn(slot, suffix, vocab, reply),
+                Ok(suffix) => {
+                    if start_continuation_turn(slot, suffix, vocab, enqueued_at, reply) {
+                        enqueue_pp(pp_queue, slot_id);
+                    }
+                }
                 Err(err) => {
                     let _ = reply.send(ServerEvent::Error {
                         message: err.to_string(),
@@ -505,18 +525,20 @@ fn start_continuation_turn(
     slot: &mut Slot,
     suffix: Vec<u32>,
     vocab: usize,
+    enqueued_at: Instant,
     reply: Sender<ServerEvent>,
-) {
+) -> bool {
     if suffix.is_empty() {
         let _ = reply.send(ServerEvent::Error {
             message: "empty continuation suffix".into(),
         });
-        return;
+        return false;
     }
     slot.lookup.push_slice(&suffix);
     let use_presence =
         slot.sampling.presence_penalty.is_finite() && slot.sampling.presence_penalty != 0.0;
     let now = Instant::now();
+    let queue_ms = enqueued_at.elapsed().as_secs_f64() * 1000.0;
     let pp_tokens = suffix.len();
     slot.phase = SlotPhase::Prefill {
         tokens: suffix,
@@ -536,14 +558,15 @@ fn start_continuation_turn(
             full_text: String::new(),
             pp_tokens,
             pp_ms: 0.0,
-            pp_start: now,
-            decode_start: None,
+            tg_ms: 0.0,
+            queue_ms,
             last_progress: now,
             draft_steps: 0,
             draft_proposed: 0,
             draft_accepted: 0,
         },
     };
+    true
 }
 
 fn scheduler_loop(
@@ -556,6 +579,7 @@ fn scheduler_loop(
     let vocab = model.config.lm_head_vocab_size;
     crate::pool::pin_current_to_core0();
     let mut slots: Vec<Option<Slot>> = (0..max_slots).map(|_| None).collect();
+    let mut pp_queue: VecDeque<usize> = VecDeque::new();
     let mut slot_max_tokens: Vec<usize> = vec![0; max_slots];
     let mut scratch: MultiSlotScratch = model.new_multi_slot_scratch(DEFAULT_MAX_BATCH_TOKENS);
     let mut out_logits: Vec<f32> = Vec::new();
@@ -572,7 +596,7 @@ fn scheduler_loop(
                         SchedCmd::StartTurn { slot_id, max_tokens, .. } => Some((*slot_id, *max_tokens)),
                         _ => None,
                     };
-                    if !handle_cmd(cmd, &model, &tokenizer, &mut slots, &pool) {
+                    if !handle_cmd(cmd, &model, &tokenizer, &mut slots, &mut pp_queue, &pool) {
                         break;
                     }
                     if let Some((sid, mt)) = slot_meta {
@@ -599,7 +623,7 @@ fn scheduler_loop(
                         | SchedCmd::ContinueUser { slot_id, .. } => Some(*slot_id),
                         _ => None,
                     };
-                    if !handle_cmd(cmd, &model, &tokenizer, &mut slots, &pool) {
+                    if !handle_cmd(cmd, &model, &tokenizer, &mut slots, &mut pp_queue, &pool) {
                         return;
                     }
                     if let Some((sid, mt)) = slot_meta {
@@ -617,6 +641,16 @@ fn scheduler_loop(
             }
         }
 
+        while let Some(&front) = pp_queue.front() {
+            let is_pp = slots[front]
+                .as_ref()
+                .is_some_and(|sl| matches!(sl.phase, SlotPhase::Prefill { .. }));
+            if is_pp {
+                break;
+            }
+            pp_queue.pop_front();
+        }
+
         let runnable_count = slots
             .iter()
             .filter(|s| s.as_ref().is_some_and(|sl| sl.phase.is_runnable()))
@@ -624,257 +658,255 @@ fn scheduler_loop(
         if runnable_count == 0 {
             continue;
         }
-        let prefill_cap = if runnable_count == 1 {
-            SOLO_PREFILL_CHUNK
-        } else {
-            MULTI_PREFILL_CHUNK
-        };
 
-        // Stage 1 + Stage 2 execute on the pinned scheduler thread (`tid = 0` of `crate::pool`).
+        // Strict PP-first policy: if any prefill is queued, run ONLY the head PP slot;
+        // otherwise batch all runnable TG slots together.
+        let step_t0 = Instant::now();
         let mut prepared: Vec<(usize, PreparedStep)> = Vec::with_capacity(runnable_count);
         let mut drop_ids: Vec<usize> = Vec::new();
         let mut used_tokens = 0usize;
-        {
-            for (slot_id, slot_opt) in slots.iter_mut().enumerate() {
-            let Some(slot) = slot_opt.as_mut() else {
-                continue;
-            };
+
+        if let Some(&pp_sid) = pp_queue.front() {
+            let slot = slots[pp_sid].as_mut().expect("front pp_queue slot exists");
             let phase = std::mem::replace(&mut slot.phase, SlotPhase::Idle);
-            match phase {
-                SlotPhase::Idle => {}
-                SlotPhase::Prefill {
-                    tokens,
-                    offset,
+            let SlotPhase::Prefill {
+                tokens,
+                offset,
+                turn,
+            } = phase
+            else {
+                unreachable!("front pp_queue slot validated as Prefill");
+            };
+            let rem = tokens.len() - offset;
+            let chunk_len = rem.min(PREFILL_CHUNK);
+            let is_final = offset + chunk_len == tokens.len();
+            let sub = tokens[offset..offset + chunk_len].to_vec();
+            let logits_start = if is_final { chunk_len - 1 } else { chunk_len };
+            prepared.push((
+                pp_sid,
+                PreparedStep::Prefill {
+                    tokens: sub,
+                    logits_start,
+                    is_final,
+                    offset: offset + chunk_len,
+                    full_tokens: tokens,
                     turn,
-                } => {
-                    let rem = tokens.len() - offset;
-                    let budget = DEFAULT_MAX_BATCH_TOKENS.saturating_sub(used_tokens);
-                    let chunk_len = rem.min(prefill_cap).min(budget);
-                    if chunk_len == 0 {
-                        slot.phase = SlotPhase::Prefill {
-                            tokens,
-                            offset,
-                            turn,
-                        };
-                        continue;
+                },
+            ));
+        } else {
+            for (slot_id, slot_opt) in slots.iter_mut().enumerate() {
+                let Some(slot) = slot_opt.as_mut() else {
+                    continue;
+                };
+                let phase = std::mem::replace(&mut slot.phase, SlotPhase::Idle);
+                match phase {
+                    SlotPhase::Idle => {}
+                    SlotPhase::Prefill { .. } => unreachable!("pp_queue empty when scheduling TG"),
+                    SlotPhase::ReplayCommit { tokens, turn } => {
+                        if used_tokens + tokens.len() > DEFAULT_MAX_BATCH_TOKENS {
+                            slot.phase = SlotPhase::ReplayCommit { tokens, turn };
+                            continue;
+                        }
+                        used_tokens += tokens.len();
+                        prepared.push((slot_id, PreparedStep::ReplayCommit { tokens, turn }));
                     }
-                    let is_final = offset + chunk_len == tokens.len();
-                    let sub = tokens[offset..offset + chunk_len].to_vec();
-                    let logits_start = if is_final { chunk_len - 1 } else { chunk_len };
-                    used_tokens += chunk_len;
-                    prepared.push((
-                        slot_id,
-                        PreparedStep::Prefill {
-                            tokens: sub,
-                            logits_start,
-                            is_final,
-                            offset: offset + chunk_len,
-                            full_tokens: tokens,
-                            turn,
-                        },
-                    ));
-                }
-                SlotPhase::ReplayCommit { tokens, turn } => {
-                    if used_tokens + tokens.len() > DEFAULT_MAX_BATCH_TOKENS {
-                        slot.phase = SlotPhase::ReplayCommit { tokens, turn };
-                        continue;
-                    }
-                    used_tokens += tokens.len();
-                    prepared.push((slot_id, PreparedStep::ReplayCommit { tokens, turn }));
-                }
-                SlotPhase::StopForward {
-                    tokens,
-                    stop_token,
-                    aborted_loop,
-                    turn,
-                } => {
-                    if used_tokens + tokens.len() > DEFAULT_MAX_BATCH_TOKENS {
-                        slot.phase = SlotPhase::StopForward {
-                            tokens,
-                            stop_token,
-                            aborted_loop,
-                            turn,
-                        };
-                        continue;
-                    }
-                    used_tokens += tokens.len();
-                    prepared.push((
-                        slot_id,
-                        PreparedStep::StopForward {
-                            tokens,
-                            stop_token,
-                            aborted_loop,
-                            turn,
-                        },
-                    ));
-                }
-                SlotPhase::ReadyToSample { mut turn } => {
-                    if turn.decode_start.is_none() {
-                        turn.decode_start = Some(Instant::now());
-                        turn.last_progress = Instant::now();
-                    }
-                    if turn.generated_ids.len() >= turn.max_new_tokens {
-                        finish_turn(
-                            &tokenizer,
-                            &slot.tools,
-                            slot.effort,
-                            None,
-                            false,
-                            turn,
-                        );
-                        continue;
-                    }
-                    let use_presence = !turn.seen_local.is_empty();
-                    let local_id = sample_next_token_inner(
-                        &slot.logits_buf,
-                        &slot.sampling,
-                        &turn.seen_local,
-                        &mut slot.rng_state,
-                        &mut slot.cands,
-                    );
-                    let next_id = model.map_local_to_global(local_id);
-                    if model.gen_config.eos_token_ids.contains(&next_id) {
-                        slot.lookup.push(next_id);
-                        if used_tokens + 1 > DEFAULT_MAX_BATCH_TOKENS {
+                    SlotPhase::StopForward {
+                        tokens,
+                        stop_token,
+                        aborted_loop,
+                        turn,
+                    } => {
+                        if used_tokens + tokens.len() > DEFAULT_MAX_BATCH_TOKENS {
                             slot.phase = SlotPhase::StopForward {
-                                tokens: vec![next_id],
-                                stop_token: Some(next_id),
-                                aborted_loop: false,
+                                tokens,
+                                stop_token,
+                                aborted_loop,
                                 turn,
                             };
-                        } else {
-                            used_tokens += 1;
-                            prepared.push((
-                                slot_id,
-                                PreparedStep::StopForward {
+                            continue;
+                        }
+                        used_tokens += tokens.len();
+                        prepared.push((
+                            slot_id,
+                            PreparedStep::StopForward {
+                                tokens,
+                                stop_token,
+                                aborted_loop,
+                                turn,
+                            },
+                        ));
+                    }
+                    SlotPhase::ReadyToSample { mut turn } => {
+                        if turn.generated_ids.len() >= turn.max_new_tokens {
+                            finish_turn(
+                                &tokenizer,
+                                &slot.tools,
+                                slot.effort,
+                                None,
+                                false,
+                                turn,
+                            );
+                            continue;
+                        }
+                        let use_presence = !turn.seen_local.is_empty();
+                        let local_id = sample_next_token_inner(
+                            &slot.logits_buf,
+                            &slot.sampling,
+                            &turn.seen_local,
+                            &mut slot.rng_state,
+                            &mut slot.cands,
+                        );
+                        let next_id = model.map_local_to_global(local_id);
+                        if model.gen_config.eos_token_ids.contains(&next_id) {
+                            slot.lookup.push(next_id);
+                            if used_tokens + 1 > DEFAULT_MAX_BATCH_TOKENS {
+                                slot.phase = SlotPhase::StopForward {
                                     tokens: vec![next_id],
                                     stop_token: Some(next_id),
                                     aborted_loop: false,
                                     turn,
-                                },
-                            ));
+                                };
+                            } else {
+                                used_tokens += 1;
+                                prepared.push((
+                                    slot_id,
+                                    PreparedStep::StopForward {
+                                        tokens: vec![next_id],
+                                        stop_token: Some(next_id),
+                                        aborted_loop: false,
+                                        turn,
+                                    },
+                                ));
+                            }
+                            continue;
                         }
-                        continue;
-                    }
-                    if use_presence {
-                        turn.seen_local[local_id as usize] = true;
-                    }
-                    turn.generated_ids.push(next_id);
-                    if emit_chunk(&tokenizer, next_id, &mut turn).is_err() {
-                        drop_ids.push(slot_id);
-                        continue;
-                    }
-                    if slot.sampling.abort_on_loop
-                        && turn.generated_ids.len() >= 128
-                        && turn.generated_ids.len().is_multiple_of(64)
-                        && should_abort_loop(&turn.generated_ids)
-                    {
-                        let im_end = model.gen_config.eos_token_ids[0];
-                        slot.lookup.push(next_id);
-                        slot.lookup.push(im_end);
-                        let toks = vec![next_id, im_end];
-                        if used_tokens + toks.len() > DEFAULT_MAX_BATCH_TOKENS {
-                            slot.phase = SlotPhase::StopForward {
-                                tokens: toks,
-                                stop_token: None,
-                                aborted_loop: true,
-                                turn,
-                            };
-                        } else {
-                            used_tokens += toks.len();
-                            prepared.push((
-                                slot_id,
-                                PreparedStep::StopForward {
+                        if use_presence {
+                            turn.seen_local[local_id as usize] = true;
+                        }
+                        turn.generated_ids.push(next_id);
+                        if emit_chunk(&tokenizer, next_id, &mut turn).is_err() {
+                            drop_ids.push(slot_id);
+                            continue;
+                        }
+                        if slot.sampling.abort_on_loop
+                            && turn.generated_ids.len() >= 128
+                            && turn.generated_ids.len().is_multiple_of(64)
+                            && should_abort_loop(&turn.generated_ids)
+                        {
+                            let im_end = model.gen_config.eos_token_ids[0];
+                            slot.lookup.push(next_id);
+                            slot.lookup.push(im_end);
+                            let toks = vec![next_id, im_end];
+                            if used_tokens + toks.len() > DEFAULT_MAX_BATCH_TOKENS {
+                                slot.phase = SlotPhase::StopForward {
                                     tokens: toks,
                                     stop_token: None,
                                     aborted_loop: true,
                                     turn,
-                                },
-                            ));
+                                };
+                            } else {
+                                used_tokens += toks.len();
+                                prepared.push((
+                                    slot_id,
+                                    PreparedStep::StopForward {
+                                        tokens: toks,
+                                        stop_token: None,
+                                        aborted_loop: true,
+                                        turn,
+                                    },
+                                ));
+                            }
+                            continue;
                         }
-                        continue;
-                    }
-                    let remaining = turn.max_new_tokens - turn.generated_ids.len();
-                    let max_draft = if remaining >= 2 {
-                        slot.sampling.prompt_lookup_draft.min(remaining - 1)
-                    } else {
-                        0
-                    };
-                    slot.lookup
-                        .push_and_draft(next_id, max_draft, &model, &mut slot.draft_buf);
-                    if remaining == 0 {
-                        if used_tokens + 1 > DEFAULT_MAX_BATCH_TOKENS {
-                            slot.phase = SlotPhase::StopForward {
-                                tokens: vec![next_id],
-                                stop_token: None,
-                                aborted_loop: false,
-                                turn,
-                            };
+                        let remaining = turn.max_new_tokens - turn.generated_ids.len();
+                        let max_draft = if remaining >= 2 {
+                            slot.sampling.prompt_lookup_draft.min(remaining - 1)
                         } else {
-                            used_tokens += 1;
-                            prepared.push((
-                                slot_id,
-                                PreparedStep::StopForward {
+                            0
+                        };
+                        slot.lookup
+                            .push_and_draft(next_id, max_draft, &model, &mut slot.draft_buf);
+                        if remaining == 0 {
+                            if used_tokens + 1 > DEFAULT_MAX_BATCH_TOKENS {
+                                slot.phase = SlotPhase::StopForward {
                                     tokens: vec![next_id],
                                     stop_token: None,
                                     aborted_loop: false,
                                     turn,
+                                };
+                            } else {
+                                used_tokens += 1;
+                                prepared.push((
+                                    slot_id,
+                                    PreparedStep::StopForward {
+                                        tokens: vec![next_id],
+                                        stop_token: None,
+                                        aborted_loop: false,
+                                        turn,
+                                    },
+                                ));
+                            }
+                            continue;
+                        }
+                        if slot.draft_buf.is_empty() {
+                            if used_tokens + 1 > DEFAULT_MAX_BATCH_TOKENS {
+                                // Requeue ready state on the rare overflow tick.
+                                slot.phase = SlotPhase::ReplayCommit {
+                                    tokens: vec![next_id],
+                                    turn,
+                                };
+                                continue;
+                            }
+                            used_tokens += 1;
+                            prepared.push((
+                                slot_id,
+                                PreparedStep::DecodeSingle {
+                                    token: next_id,
+                                    turn,
+                                },
+                            ));
+                        } else {
+                            let draft_len = slot.draft_buf.len();
+                            let need = 1 + draft_len;
+                            if used_tokens + need > DEFAULT_MAX_BATCH_TOKENS {
+                                slot.phase = SlotPhase::ReplayCommit {
+                                    tokens: vec![next_id],
+                                    turn,
+                                };
+                                continue;
+                            }
+                            turn.draft_steps += 1;
+                            turn.draft_proposed += draft_len;
+                            slot.cache.save_checkpoint(&mut slot.checkpoint);
+                            let mut toks = Vec::with_capacity(need);
+                            toks.push(next_id);
+                            toks.extend_from_slice(&slot.draft_buf);
+                            used_tokens += need;
+                            prepared.push((
+                                slot_id,
+                                PreparedStep::DecodeDraft {
+                                    tokens: toks,
+                                    draft_len,
+                                    turn,
                                 },
                             ));
                         }
-                        continue;
-                    }
-                    if slot.draft_buf.is_empty() {
-                        if used_tokens + 1 > DEFAULT_MAX_BATCH_TOKENS {
-                            // Requeue ready state on the rare overflow tick.
-                            slot.phase = SlotPhase::ReplayCommit {
-                                tokens: vec![next_id],
-                                turn,
-                            };
-                            continue;
-                        }
-                        used_tokens += 1;
-                        prepared.push((slot_id, PreparedStep::DecodeSingle { token: next_id, turn }));
-                    } else {
-                        let draft_len = slot.draft_buf.len();
-                        let need = 1 + draft_len;
-                        if used_tokens + need > DEFAULT_MAX_BATCH_TOKENS {
-                            slot.phase = SlotPhase::ReplayCommit {
-                                tokens: vec![next_id],
-                                turn,
-                            };
-                            continue;
-                        }
-                        turn.draft_steps += 1;
-                        turn.draft_proposed += draft_len;
-                        slot.cache.save_checkpoint(&mut slot.checkpoint);
-                        let mut toks = Vec::with_capacity(need);
-                        toks.push(next_id);
-                        toks.extend_from_slice(&slot.draft_buf);
-                        used_tokens += need;
-                        prepared.push((
-                            slot_id,
-                            PreparedStep::DecodeDraft {
-                                tokens: toks,
-                                draft_len,
-                                turn,
-                            },
-                        ));
                     }
                 }
             }
         }
 
         for sid in drop_ids {
+            pp_queue.retain(|&id| id != sid);
             if slots[sid].take().is_some() {
                 pool.release(sid);
             }
         }
         if prepared.is_empty() {
-            return;
+            continue;
         }
 
-        // Stage 2: run ONE batched multi-slot forward pass across all prepared steps.
+        // Stage 2: run ONE batched multi-slot forward pass across prepared step(s).
         let total_out_rows: usize = prepared.iter().map(|(_, p)| p.out_rows()).sum();
         out_logits.resize(total_out_rows * vocab, 0.0);
         {
@@ -896,9 +928,23 @@ fn scheduler_loop(
                 .collect();
             model.forward_multi_slot_into(&mut items, &mut scratch, &mut out_logits);
         }
-        }
-        if prepared.is_empty() {
-            continue;
+        let step_ms = step_t0.elapsed().as_secs_f64() * 1000.0;
+
+        // Attribute wait time to every runnable slot paused/queued during this step.
+        for slot in slots.iter_mut().flatten() {
+            match &mut slot.phase {
+                SlotPhase::Idle => {}
+                SlotPhase::Prefill { offset, turn, .. } => {
+                    turn.queue_ms += step_ms;
+                    maybe_send_progress(turn, true, *offset);
+                }
+                SlotPhase::ReadyToSample { turn }
+                | SlotPhase::ReplayCommit { turn, .. }
+                | SlotPhase::StopForward { turn, .. } => {
+                    turn.queue_ms += step_ms;
+                    maybe_send_progress(turn, false, 0);
+                }
+            }
         }
 
         // Stage 3: consume each slot's output logits and update slot states.
@@ -919,8 +965,12 @@ fn scheduler_loop(
                     mut turn,
                     ..
                 } => {
+                    turn.pp_ms += step_ms;
                     if is_final {
-                        turn.pp_ms = turn.pp_start.elapsed().as_secs_f64() * 1000.0;
+                        if pp_queue.front() == Some(&slot_id) {
+                            pp_queue.pop_front();
+                        }
+                        send_progress(&mut turn, true, offset);
                         slot.logits_buf.resize(slot_logits.len(), 0.0);
                         slot.logits_buf.copy_from_slice(slot_logits);
                         slot.phase = SlotPhase::ReadyToSample { turn };
@@ -934,12 +984,14 @@ fn scheduler_loop(
                     }
                 }
                 PreparedStep::DecodeSingle { mut turn, .. } => {
+                    turn.tg_ms += step_ms;
                     maybe_send_progress(&mut turn, false, 0);
                     slot.logits_buf.resize(slot_logits.len(), 0.0);
                     slot.logits_buf.copy_from_slice(slot_logits);
                     slot.phase = SlotPhase::ReadyToSample { turn };
                 }
                 PreparedStep::ReplayCommit { mut turn, .. } => {
+                    turn.tg_ms += step_ms;
                     maybe_send_progress(&mut turn, false, 0);
                     slot.logits_buf.resize(slot_logits.len(), 0.0);
                     slot.logits_buf.copy_from_slice(slot_logits);
@@ -948,9 +1000,10 @@ fn scheduler_loop(
                 PreparedStep::StopForward {
                     stop_token,
                     aborted_loop,
-                    turn,
+                    mut turn,
                     ..
                 } => {
+                    turn.tg_ms += step_ms;
                     finish_turn(
                         &tokenizer,
                         &slot.tools,
@@ -964,8 +1017,9 @@ fn scheduler_loop(
                 PreparedStep::DecodeDraft {
                     tokens,
                     draft_len,
-                    turn,
+                    mut turn,
                 } => {
+                    turn.tg_ms += step_ms;
                     let next_id = tokens[0];
                     let drafts = &tokens[1..];
                     let mut turn_opt = Some(turn);
@@ -1092,6 +1146,7 @@ fn scheduler_loop(
             }
         }
         for sid in post_drop_ids {
+            pp_queue.retain(|&id| id != sid);
             if slots[sid].take().is_some() {
                 pool.release(sid);
             }
@@ -1159,6 +1214,7 @@ fn handle_client(
                 max_tokens,
                 temperature,
             } => {
+                let enqueued_at = Instant::now();
                 let slot_id = *acquired_slot.get_or_insert_with(|| pool.acquire());
                 let (ev_tx, ev_rx) = mpsc::channel();
                 if cmd_tx
@@ -1170,6 +1226,7 @@ fn handle_client(
                         effort,
                         max_tokens,
                         temperature,
+                        enqueued_at,
                         reply: ev_tx,
                     })
                     .is_err()
@@ -1191,10 +1248,12 @@ fn handle_client(
                     break;
                 };
                 let (ev_tx, ev_rx) = mpsc::channel();
+                let enqueued_at = Instant::now();
                 if cmd_tx
                     .send(SchedCmd::ContinueToolResults {
                         slot_id,
                         outputs,
+                        enqueued_at,
                         reply: ev_tx,
                     })
                     .is_err()
@@ -1216,10 +1275,12 @@ fn handle_client(
                     break;
                 };
                 let (ev_tx, ev_rx) = mpsc::channel();
+                let enqueued_at = Instant::now();
                 if cmd_tx
                     .send(SchedCmd::ContinueUser {
                         slot_id,
                         message,
+                        enqueued_at,
                         reply: ev_tx,
                     })
                     .is_err()

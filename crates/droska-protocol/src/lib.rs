@@ -1259,6 +1259,8 @@ pub struct EvalChallengeProgress {
     #[serde(default)]
     pub tg_tok_per_sec: Option<f64>,
     #[serde(default)]
+    pub queue_sec: f64,
+    #[serde(default)]
     pub prompt_tokens: usize,
     #[serde(default)]
     pub generated_tokens: usize,
@@ -1303,6 +1305,10 @@ pub struct EvalRunSummary {
     pub avg_draft_accept_len: Option<f64>,
     #[serde(default)]
     pub draft_accept_rate_pct: Option<f64>,
+    #[serde(default)]
+    pub total_queue_sec: f64,
+    #[serde(default)]
+    pub queue_pct: Option<f64>,
     pub jobs: usize,
     pub updated_at_unix: f64,
 }

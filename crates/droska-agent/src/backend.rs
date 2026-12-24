@@ -166,6 +166,7 @@ impl LiveStatsWriter {
         pp_ms: f64,
         tg_tokens: usize,
         tg_ms: f64,
+        queue_ms: f64,
         draft_steps: usize,
         draft_proposed: usize,
         draft_accepted: usize,
@@ -183,6 +184,7 @@ impl LiveStatsWriter {
             "pp_ms": pp_ms,
             "tg_tokens": tg_tokens,
             "tg_ms": tg_ms,
+            "queue_ms": queue_ms,
             "draft_steps": draft_steps,
             "draft_proposed": draft_proposed,
             "draft_accepted": draft_accepted,
@@ -268,6 +270,7 @@ impl<'a> Qwen4ChatBackend<'a> {
                             pp_ms,
                             p.tg_tokens,
                             p.tg_ms,
+                            0.0,
                             p.draft_steps,
                             p.draft_proposed,
                             p.draft_accepted,
@@ -317,6 +320,7 @@ impl<'a> Qwen4ChatBackend<'a> {
                         prior_ms + p.pp_ms,
                         0,
                         0.0,
+                        0.0,
                         0,
                         0,
                         0,
@@ -325,7 +329,7 @@ impl<'a> Qwen4ChatBackend<'a> {
                 **pending_toks += suffix.len();
                 **pending_ms += ms;
                 self.live_stats
-                    .write(**pending_toks, **pending_ms, 0, 0.0, 0, 0, 0);
+                    .write(**pending_toks, **pending_ms, 0, 0.0, 0.0, 0, 0, 0);
                 Ok(())
             },
             |ids| {
@@ -357,9 +361,10 @@ impl ChatBackend for Qwen4ChatBackend<'_> {
         let mut pp_tokens = prompt_ids.len();
         let mut pp_ms = session.append_tokens_with_progress(&prompt_ids, |p| {
             self.live_stats
-                .write(p.pp_tokens, p.pp_ms, 0, 0.0, 0, 0, 0);
+                .write(p.pp_tokens, p.pp_ms, 0, 0.0, 0.0, 0, 0, 0);
         })?;
-        self.live_stats.write(pp_tokens, pp_ms, 0, 0.0, 0, 0, 0);
+        self.live_stats
+            .write(pp_tokens, pp_ms, 0, 0.0, 0.0, 0, 0, 0);
         let parsed = self.finish_turn(&mut session, &mut pp_tokens, &mut pp_ms, on_chunk)?;
         self.session = Some(session);
         Ok(parsed)
@@ -383,10 +388,10 @@ impl ChatBackend for Qwen4ChatBackend<'_> {
             .and_then(|suffix_ids| {
                 let ms = session.append_tokens_with_progress(&suffix_ids, |p| {
                     self.live_stats
-                        .write(p.pp_tokens, p.pp_ms, 0, 0.0, 0, 0, 0);
+                        .write(p.pp_tokens, p.pp_ms, 0, 0.0, 0.0, 0, 0, 0);
                 })?;
                 self.live_stats
-                    .write(suffix_ids.len(), ms, 0, 0.0, 0, 0, 0);
+                    .write(suffix_ids.len(), ms, 0, 0.0, 0.0, 0, 0, 0);
                 Ok((suffix_ids.len(), ms))
             })
             .and_then(|(mut pp_tokens, mut pp_ms)| {
@@ -413,10 +418,10 @@ impl ChatBackend for Qwen4ChatBackend<'_> {
             .and_then(|suffix_ids| {
                 let ms = session.append_tokens_with_progress(&suffix_ids, |p| {
                     self.live_stats
-                        .write(p.pp_tokens, p.pp_ms, 0, 0.0, 0, 0, 0);
+                        .write(p.pp_tokens, p.pp_ms, 0, 0.0, 0.0, 0, 0, 0);
                 })?;
                 self.live_stats
-                    .write(suffix_ids.len(), ms, 0, 0.0, 0, 0, 0);
+                    .write(suffix_ids.len(), ms, 0, 0.0, 0.0, 0, 0, 0);
                 Ok((suffix_ids.len(), ms))
             })
             .and_then(|(mut pp_tokens, mut pp_ms)| {
@@ -427,11 +432,13 @@ impl ChatBackend for Qwen4ChatBackend<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn print_qwen4_turn_summary(
     pp_tokens: usize,
     pp_ms: f64,
     tg_tokens: usize,
     tg_ms: f64,
+    queue_ms: f64,
     draft_steps: usize,
     draft_proposed: usize,
     draft_accepted: usize,
@@ -446,6 +453,11 @@ fn print_qwen4_turn_summary(
     } else {
         0.0
     };
+    let queue_suffix = if queue_ms > 0.0 {
+        format!(" | q={queue_ms:.0}ms")
+    } else {
+        String::new()
+    };
     let pld_suffix = if draft_proposed > 0 {
         let mean_accept = if draft_steps > 0 {
             (draft_accepted as f64) / (draft_steps as f64)
@@ -459,7 +471,7 @@ fn print_qwen4_turn_summary(
         String::new()
     };
     eprintln!(
-        "\n[qwen4] pp={pp_tokens} tok ({pp_tps:.1} tok/s, {pp_ms:.0}ms) | tg={tg_tokens} tok ({tg_tps:.1} tok/s, {tg_ms:.0}ms){pld_suffix}"
+        "\n[qwen4] pp={pp_tokens} tok ({pp_tps:.1} tok/s, {pp_ms:.0}ms) | tg={tg_tokens} tok ({tg_tps:.1} tok/s, {tg_ms:.0}ms){queue_suffix}{pld_suffix}"
     );
 }
 
@@ -565,6 +577,7 @@ impl RemoteQwen4ChatBackend {
                             pp_ms,
                             tg_tokens,
                             tg_ms,
+                            queue_ms,
                             draft_steps,
                             draft_proposed,
                             draft_accepted,
@@ -574,6 +587,7 @@ impl RemoteQwen4ChatBackend {
                                 pp_ms,
                                 tg_tokens,
                                 tg_ms,
+                                queue_ms,
                                 draft_steps,
                                 draft_proposed,
                                 draft_accepted,
@@ -585,6 +599,7 @@ impl RemoteQwen4ChatBackend {
                                 stats.pp_ms,
                                 stats.tg_tokens,
                                 stats.tg_ms,
+                                stats.queue_ms,
                                 stats.draft_steps,
                                 stats.draft_proposed,
                                 stats.draft_accepted,
@@ -602,6 +617,7 @@ impl RemoteQwen4ChatBackend {
                                 stats.pp_ms,
                                 stats.tg_tokens,
                                 stats.tg_ms,
+                                stats.queue_ms,
                                 stats.draft_steps,
                                 stats.draft_proposed,
                                 stats.draft_accepted,

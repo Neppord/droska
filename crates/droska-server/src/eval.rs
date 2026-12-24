@@ -169,6 +169,7 @@ struct SpeedAccum {
     pp_ms: f64,
     tg_tokens: usize,
     tg_ms: f64,
+    queue_ms: f64,
     draft_steps: usize,
     draft_proposed: usize,
     draft_accepted: usize,
@@ -180,6 +181,7 @@ impl SpeedAccum {
         self.pp_ms += other.pp_ms;
         self.tg_tokens += other.tg_tokens;
         self.tg_ms += other.tg_ms;
+        self.queue_ms += other.queue_ms;
         self.draft_steps += other.draft_steps;
         self.draft_proposed += other.draft_proposed;
         self.draft_accepted += other.draft_accepted;
@@ -193,6 +195,11 @@ impl SpeedAccum {
     fn tg_tok_per_sec(&self) -> Option<f64> {
         (self.tg_tokens > 0 && self.tg_ms > 0.0)
             .then_some((self.tg_tokens as f64) * 1000.0 / self.tg_ms)
+    }
+
+    fn queue_pct(&self) -> Option<f64> {
+        let total = self.pp_ms + self.tg_ms + self.queue_ms;
+        (total > 0.0).then_some(self.queue_ms * 100.0 / total)
     }
 
     fn mean_draft_accept_len(&self) -> Option<f64> {
@@ -216,6 +223,8 @@ struct LiveStatsRecord {
     #[serde(default)]
     tg_ms: f64,
     #[serde(default)]
+    queue_ms: f64,
+    #[serde(default)]
     draft_steps: usize,
     #[serde(default)]
     draft_proposed: usize,
@@ -234,6 +243,7 @@ fn load_live_stats(run_dir: &Path, slug: &str) -> Option<(SpeedAccum, f64)> {
             pp_ms: rec.pp_ms,
             tg_tokens: rec.tg_tokens,
             tg_ms: rec.tg_ms,
+            queue_ms: rec.queue_ms,
             draft_steps: rec.draft_steps,
             draft_proposed: rec.draft_proposed,
             draft_accepted: rec.draft_accepted,
@@ -284,6 +294,12 @@ fn parse_qwen4_speed_stats(log_path: &Path) -> SpeedAccum {
             acc.pp_ms += pp_ms;
             acc.tg_tokens += tg_tok;
             acc.tg_ms += tg_ms;
+            if let Some((_, q_rest)) = tg_part.split_once(" | q=")
+                && let Some((ms_str, _)) = q_rest.split_once("ms")
+                && let Ok(q_ms) = ms_str.trim().parse::<f64>()
+            {
+                acc.queue_ms += q_ms;
+            }
             if let Some((_, pld_rest)) = tg_part.split_once(" | pld=")
                 && let Some((accepted, proposed, steps)) = parse_pld_stats(pld_rest)
             {
@@ -636,6 +652,7 @@ pub fn load_eval_run_detail(
                 transcripts: rec.transcripts,
                 pp_tok_per_sec: speed.pp_tok_per_sec(),
                 tg_tok_per_sec: speed.tg_tok_per_sec(),
+                queue_sec: speed.queue_ms / 1000.0,
                 prompt_tokens: speed.pp_tokens,
                 generated_tokens: speed.tg_tokens,
                 draft_accepted: speed.draft_accepted,
@@ -690,6 +707,7 @@ pub fn load_eval_run_detail(
                 transcripts,
                 pp_tok_per_sec: speed.pp_tok_per_sec(),
                 tg_tok_per_sec: speed.tg_tok_per_sec(),
+                queue_sec: speed.queue_ms / 1000.0,
                 prompt_tokens: speed.pp_tokens,
                 generated_tokens: speed.tg_tokens,
                 draft_accepted: speed.draft_accepted,
@@ -717,6 +735,7 @@ pub fn load_eval_run_detail(
                 transcripts: 0,
                 pp_tok_per_sec: None,
                 tg_tok_per_sec: None,
+                queue_sec: 0.0,
                 prompt_tokens: 0,
                 generated_tokens: 0,
                 draft_accepted: 0,
@@ -786,6 +805,8 @@ pub fn load_eval_run_detail(
         avg_tg_tok_per_sec: total_speed.tg_tok_per_sec(),
         avg_draft_accept_len: total_speed.mean_draft_accept_len(),
         draft_accept_rate_pct: total_speed.draft_accept_rate_pct(),
+        total_queue_sec: total_speed.queue_ms / 1000.0,
+        queue_pct: total_speed.queue_pct(),
         jobs,
         updated_at_unix,
     };
@@ -1310,7 +1331,7 @@ mod tests {
         fs::write(
             run_dir.join("logs").join("HumanEval_0.droska.log"),
             "some text[qwen4] pp=1000 tok (25.0 tok/s, 40000ms) | tg=100 tok (10.0 tok/s, 10000ms) | pld=12/20\n\
-             [qwen4] pp=500 tok (50.0 tok/s, 10000ms) | tg=200 tok (20.0 tok/s, 10000ms) | pld=30/71 (18 hits, avg 1.67)\n",
+             [qwen4] pp=500 tok (50.0 tok/s, 10000ms) | tg=200 tok (20.0 tok/s, 10000ms) | q=1500ms | pld=30/71 (18 hits, avg 1.67)\n",
         )
         .unwrap();
         fs::write(
@@ -1336,6 +1357,7 @@ mod tests {
                 "pp_ms": 50000.0,
                 "tg_tokens": 50,
                 "tg_ms": 10000.0,
+                "queue_ms": 500.0,
                 "draft_steps": 2,
                 "draft_proposed": 9,
                 "draft_accepted": 6
@@ -1349,22 +1371,26 @@ mod tests {
         assert_eq!(detail.summary.running_tasks, 1);
         assert!((detail.challenges[0].pp_tok_per_sec.unwrap() - 30.0).abs() < 1e-6);
         assert!((detail.challenges[0].tg_tok_per_sec.unwrap() - 15.0).abs() < 1e-6);
+        assert!((detail.challenges[0].queue_sec - 1.5).abs() < 1e-6);
         assert_eq!(detail.challenges[0].prompt_tokens, 1500);
         assert_eq!(detail.challenges[0].generated_tokens, 300);
         assert_eq!(detail.challenges[0].draft_accepted, 42);
         assert_eq!(detail.challenges[0].draft_proposed, 91);
         assert_eq!(detail.challenges[0].draft_steps, 18);
         assert!((detail.challenges[0].mean_draft_accept_len.unwrap() - (42.0 / 18.0)).abs() < 1e-6);
-        // HumanEval/1 merges completed log (500/50s pp, 100/20s tg) + live stats (500/50s pp, 50/10s tg, 6/9 in 2 hits)
+        // HumanEval/1 merges completed log (500/50s pp, 100/20s tg) + live stats (500/50s pp, 50/10s tg, 0.5s q, 6/9 in 2 hits)
         assert!((detail.challenges[1].pp_tok_per_sec.unwrap() - 10.0).abs() < 1e-6);
         assert!((detail.challenges[1].tg_tok_per_sec.unwrap() - 5.0).abs() < 1e-6);
+        assert!((detail.challenges[1].queue_sec - 0.5).abs() < 1e-6);
         assert_eq!(detail.challenges[1].draft_accepted, 6);
         assert_eq!(detail.challenges[1].draft_proposed, 9);
         assert_eq!(detail.challenges[1].draft_steps, 2);
         assert!((detail.challenges[1].mean_draft_accept_len.unwrap() - 3.0).abs() < 1e-6);
-        // Weighted summary: pp = 2500 / 150s, tg = 450 / 50s = 9.0 t/s, pld = 48/100 (20 hits => avg 2.40, 48%)
+        // Weighted summary: pp = 2500 / 150s, tg = 450 / 50s = 9.0 t/s, q = 2.0s / 202s, pld = 48/100 (20 hits => avg 2.40, 48%)
         assert!((detail.summary.avg_pp_tok_per_sec.unwrap() - (2500.0 / 150.0)).abs() < 1e-6);
         assert!((detail.summary.avg_tg_tok_per_sec.unwrap() - 9.0).abs() < 1e-6);
+        assert!((detail.summary.total_queue_sec - 2.0).abs() < 1e-6);
+        assert!((detail.summary.queue_pct.unwrap() - (2.0 * 100.0 / 202.0)).abs() < 1e-6);
         assert!((detail.summary.avg_draft_accept_len.unwrap() - 2.4).abs() < 1e-6);
         assert!((detail.summary.draft_accept_rate_pct.unwrap() - 48.0).abs() < 1e-6);
 

@@ -723,6 +723,25 @@ pub fn EvalView(on_open_raw_file: Callback<String>) -> impl IntoView {
                                     }}
                                 </div>
                             </div>
+                            <div class="eval-kpi-card">
+                                <div class="eval-kpi-label">"Queue"</div>
+                                <div class="eval-kpi-value">
+                                    {move || {
+                                        summary_memo.with(|s| {
+                                            match s.as_ref().and_then(|x| {
+                                                (x.total_queue_sec >= 0.05)
+                                                    .then_some(x.queue_pct.map(|p| (p, x.total_queue_sec)))
+                                                    .flatten()
+                                            }) {
+                                                Some((pct, sec)) => {
+                                                    format!("{pct:.1}% ({})", format_duration_sec(sec))
+                                                }
+                                                None => "—".to_owned(),
+                                            }
+                                        })
+                                    }}
+                                </div>
+                            </div>
                         </div>
 
                         <div class="eval-toolbar">
@@ -897,7 +916,7 @@ pub fn EvalView(on_open_raw_file: Callback<String>) -> impl IntoView {
                                                     <span class="eval-muted">
                                                         {move || row_data.with(|r| r.as_ref().map(|c| format!("sim:{} tr:{}", c.sim_tickets, c.transcripts)).unwrap_or_default())}
                                                     </span>
-                                                    <Show when=move || row_data.with(|r| r.as_ref().is_some_and(|c| c.pp_tok_per_sec.is_some() || c.tg_tok_per_sec.is_some() || c.mean_draft_accept_len.is_some() || c.draft_proposed > 0))>
+                                                    <Show when=move || row_data.with(|r| r.as_ref().is_some_and(|c| c.pp_tok_per_sec.is_some() || c.tg_tok_per_sec.is_some() || c.queue_sec >= 0.05 || c.mean_draft_accept_len.is_some() || c.draft_proposed > 0))>
                                                         <span class="eval-muted eval-mono">
                                                             {move || {
                                                                 row_data.with(|r| {
@@ -905,6 +924,11 @@ pub fn EvalView(on_open_raw_file: Callback<String>) -> impl IntoView {
                                                                         .map(|c| {
                                                                             let pp = c.pp_tok_per_sec.map(|v| format!("{v:.1}")).unwrap_or_else(|| "—".to_owned());
                                                                             let tg = c.tg_tok_per_sec.map(|v| format!("{v:.1}")).unwrap_or_else(|| "—".to_owned());
+                                                                            let q = if c.queue_sec >= 0.05 {
+                                                                                format!(" · q {}", format_duration_sec(c.queue_sec))
+                                                                            } else {
+                                                                                String::new()
+                                                                            };
                                                                             let pld = if let Some(mean) = c.mean_draft_accept_len {
                                                                                 format!(" · pld {mean:.2}")
                                                                             } else if c.draft_proposed > 0 {
@@ -912,7 +936,7 @@ pub fn EvalView(on_open_raw_file: Callback<String>) -> impl IntoView {
                                                                             } else {
                                                                                 String::new()
                                                                             };
-                                                                            format!("pp {pp} · tg {tg} t/s{pld}")
+                                                                            format!("pp {pp} · tg {tg} t/s{q}{pld}")
                                                                         })
                                                                         .unwrap_or_default()
                                                                 })

@@ -2598,3 +2598,98 @@ fn synthetic_qwen4_serve_four_concurrent_clients() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn synthetic_qwen4_serve_pp_priority_and_queue_accounting() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpStream;
+    use std::sync::Arc;
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64;
+    use droska_infer::serve::{ClientRequest, ServerEvent, start_server_with_model};
+
+    let dir = std::env::temp_dir().join(format!(
+        "droska-synthetic-serve-pp-queue-{}",
+        std::process::id()
+    ));
+    let (model, _vocab, _hidden) = build_multi_slot_test_model(&dir, 264);
+    let mut lines = Vec::new();
+    for b in 0..=255u8 {
+        lines.push(format!("{} {b}", BASE64.encode([b])));
+    }
+    fs::write(dir.join("tiktoken.model"), lines.join("\n")).unwrap();
+    fs::write(
+        dir.join("tokenizer_config.json"),
+        serde_json::json!({
+            "added_tokens_decoder": {
+                "256": { "content": "<|im_start|>" },
+                "257": { "content": "<|im_end|>" },
+                "258": { "content": "<tool_call>" },
+                "259": { "content": "</tool_call>" },
+                "260": { "content": "<think>" },
+                "261": { "content": "</think>" },
+                "262": { "content": "<|endoftext|>" },
+                "263": { "content": "<|pad|>" }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let tok = Qwen4Tokenizer::load(&dir).unwrap();
+    let (addr, _accept, _sched) =
+        start_server_with_model(Arc::new(model), Arc::new(tok), "127.0.0.1:0", 2).unwrap();
+
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let handles: Vec<_> = (0..2)
+        .map(|i| {
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                let mut stream = TcpStream::connect(addr).unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                // Long prompt (> 256 tokens) triggers multi-chunk PP; short prompt finishes PP faster
+                // or waits behind the long prompt's PP chunks.
+                let user = if i == 0 {
+                    "abcdefgh".repeat(60)
+                } else {
+                    "x".to_owned()
+                };
+                let req = ClientRequest::StartTurn {
+                    system: "sys".to_owned(),
+                    user,
+                    tools: Vec::new(),
+                    effort: "off".to_owned(),
+                    max_tokens: 4,
+                    temperature: Some(0.0),
+                };
+                let payload = serde_json::to_string(&req).unwrap() + "\n";
+                barrier.wait();
+                stream.write_all(payload.as_bytes()).unwrap();
+                stream.flush().unwrap();
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    let n = reader.read_line(&mut line).unwrap();
+                    assert!(n > 0, "server closed connection prematurely");
+                    let ev: ServerEvent = serde_json::from_str(line.trim()).unwrap();
+                    match ev {
+                        ServerEvent::Done { stats, .. }
+                        | ServerEvent::TurnError { stats, .. } => return stats,
+                        ServerEvent::Error { message } => panic!("unexpected error: {message}"),
+                        _ => {}
+                    }
+                }
+            })
+        })
+        .collect();
+    let stats: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    for (i, s) in stats.iter().enumerate() {
+        assert!(s.pp_ms > 0.0, "client {i} pp_ms should be > 0, got {s:?}");
+        assert!(s.tg_ms > 0.0, "client {i} tg_ms should be > 0, got {s:?}");
+    }
+    assert!(
+        stats.iter().any(|s| s.queue_ms > 0.0),
+        "expected at least one concurrent client to record queue_ms > 0: {stats:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
