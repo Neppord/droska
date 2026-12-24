@@ -44,7 +44,7 @@ Under `benchmarks/humaneval/runs/<run_name>/`:
 | `active/<slug>.json` | Live marker for running task (PID + start time). |
 | `active/<slug>.stats.d/stats.json` | Live atomic `pp`/`tg`/`queue`/`pld` stats mounted read-write into that task's container only. |
 | `logs/<slug>.droska.log` | Combined stdout/stderr from the solve container (`/workspace` paths). |
-| `repos/<slug>/` | Task git repo (`solution.py`, `.droska.yml`, `.mikado/`, `.tickets/`, `.droska/transcripts/`). |
+| `repos/<slug>/` | Task git repo (`solution.py`, `.droska.yml`, `.droska/mikado/`, `.droska/tickets/`, `.droska/transcripts/`). |
 | `infer_server.log` | Stderr from host `droska-infer serve` or `droska proxy`. |
 
 ## 4. Troubleshooting

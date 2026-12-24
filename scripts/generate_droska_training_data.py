@@ -1217,7 +1217,7 @@ def run_task(
             if error_lines:
                 error = error_lines[-1][:400]
 
-        tickets = count_files(task_dir / ".tickets", ".md")
+        tickets = count_files(task_dir / ".droska" / "tickets", ".md")
         transcripts = count_files(task_dir / ".droska" / "transcripts", ".json")
         status_proc = subprocess.run(
             ["git", "-C", str(task_dir), "status", "--porcelain"],
