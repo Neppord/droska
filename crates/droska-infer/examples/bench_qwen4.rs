@@ -414,6 +414,114 @@ fn bench32(model: &Qwen4Model, prompt: &[u32]) {
     println!("  32-slot PLD (B=96,1152 tok): {dt_pld32:6.3} s | {pld32_tps:6.2} tok/s ({:.2}/slot)", pld32_tps / N_SLOTS as f64);
 }
 
+fn read_rss_gib() -> f64 {
+    let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+        return 0.0;
+    };
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:")
+            && let Some(kb_str) = rest.split_whitespace().next()
+            && let Ok(kb) = kb_str.parse::<f64>()
+        {
+            return kb / (1024.0 * 1024.0);
+        }
+    }
+    0.0
+}
+
+fn bench_sweep(model: &Qwen4Model, prompt: &[u32]) {
+    const SLOT_COUNTS: &[usize] = &[1, 2, 4, 8, 16, 32, 48, 64];
+    const CTX_LEN: usize = 128;
+    const MAX_BATCH: usize = 256;
+
+    let vocab = model.config.lm_head_vocab_size;
+    let mut caches = Vec::with_capacity(64);
+    let mut last_toks = Vec::with_capacity(64);
+    let mut scratch = model.new_multi_slot_scratch(MAX_BATCH);
+    let mut out_logits = vec![0.0_f32; MAX_BATCH * vocab];
+
+    println!("  slots |   TG agg |  TG/slot | PLD3 agg | PLD3/slot |   VmRSS");
+    println!("  ------|----------|----------|----------|-----------|--------");
+
+    for &n_slots in SLOT_COUNTS {
+        while caches.len() < n_slots {
+            let si = caches.len();
+            let mut cache = model.new_cache();
+            let p_off = (si * 13) % (prompt.len() - CTX_LEN + 1);
+            let chunk = &prompt[p_off..p_off + CTX_LEN];
+            let mut items = [SlotForwardItem {
+                cache: &mut cache,
+                tokens: chunk,
+                logits_start: CTX_LEN - 1,
+            }];
+            model.forward_multi_slot_into(&mut items, &mut scratch, &mut out_logits[..vocab]);
+            let tok = model.map_local_to_global(argmax(&out_logits[..vocab]) as u32);
+            caches.push(cache);
+            last_toks.push(tok);
+        }
+
+        let tg_steps = if n_slots <= 4 { 16 } else { 8 };
+        let t0 = Instant::now();
+        for _ in 0..tg_steps {
+            let mut items: Vec<SlotForwardItem<'_>> = caches
+                .iter_mut()
+                .zip(last_toks.iter())
+                .map(|(cache, tok)| SlotForwardItem {
+                    cache,
+                    tokens: std::slice::from_ref(tok),
+                    logits_start: 0,
+                })
+                .collect();
+            model.forward_multi_slot_into(
+                &mut items,
+                &mut scratch,
+                &mut out_logits[..n_slots * vocab],
+            );
+            for (si, last_tok) in last_toks.iter_mut().enumerate() {
+                *last_tok = model.map_local_to_global(
+                    argmax(&out_logits[si * vocab..(si + 1) * vocab]) as u32,
+                );
+            }
+        }
+        let dt_tg = t0.elapsed().as_secs_f64();
+        let tg_tps = ((tg_steps * n_slots) as f64) / dt_tg;
+
+        let pld_steps = if n_slots <= 4 { 12 } else { 6 };
+        let tok_seqs: Vec<[u32; 3]> = (0..n_slots)
+            .map(|si| {
+                let p_idx = (si * 17) % (prompt.len() - 2);
+                [last_toks[si], prompt[p_idx], prompt[p_idx + 1]]
+            })
+            .collect();
+        let t0 = Instant::now();
+        for _ in 0..pld_steps {
+            let mut items: Vec<SlotForwardItem<'_>> = caches
+                .iter_mut()
+                .zip(tok_seqs.iter())
+                .map(|(cache, seq)| SlotForwardItem {
+                    cache,
+                    tokens: seq.as_slice(),
+                    logits_start: 0,
+                })
+                .collect();
+            model.forward_multi_slot_into(
+                &mut items,
+                &mut scratch,
+                &mut out_logits[..n_slots * 3 * vocab],
+            );
+        }
+        let dt_pld = t0.elapsed().as_secs_f64();
+        let pld_tps = ((pld_steps * n_slots * 3) as f64) / dt_pld;
+        let rss_gib = read_rss_gib();
+
+        println!(
+            "  {n_slots:5} | {tg_tps:8.2} | {:8.2} | {pld_tps:8.2} | {:9.2} | {rss_gib:5.1} G",
+            tg_tps / n_slots as f64,
+            pld_tps / n_slots as f64,
+        );
+    }
+}
+
 fn main() {
     droska_infer::pool::pin_current_to_core0();
     let args: Vec<String> = env::args().collect();
@@ -435,6 +543,10 @@ fn main() {
         "bench32" => {
             println!("=== BENCH RESULTS (bench32) ===");
             bench32(&model, &prompt);
+        }
+        "sweep" => {
+            println!("=== BENCH RESULTS (sweep) ===");
+            bench_sweep(&model, &prompt);
         }
         "dump_ref" => {
             let path = args.get(3).expect("dump_ref requires <path>");
