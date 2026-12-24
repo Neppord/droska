@@ -18,8 +18,8 @@ use crate::ops::{
 use crate::quant::{
     ExpertWeight, FWHT_REG_D4_SUPER_BLOCK, FWHT_W4_GROUP, FwhtRegD4Codebook, LinearWeight,
     W8_GROUP, decode_row_w8_g64, fwht_f32, fwht_f32_in_place, fwht_reg_d4_row_bytes,
-    fwht_w4_row_bytes, matmat_bf16, matmat_experts_par, matmat_fused_par, matvec_experts_par,
-    matvec_fused_par, w8_row_bytes,
+    fwht_w4_row_bytes, matmat_bf16, matmat_experts_indexed_par, matmat_experts_par,
+    matmat_fused_par, matvec_experts_par, matvec_fused_par, w8_row_bytes,
 };
 use crate::safetensors::{Bf16Tensor, SafetensorsStore};
 
@@ -757,7 +757,7 @@ fn load_linear_weight(
             )));
         }
         let data = store.u8_tensor(&w8_name, &[rows, w8_row_bytes(cols)])?;
-        return Ok(LinearWeight::W8G64 { data, rows, cols });
+        return Ok(LinearWeight::from_w8_g64(data, rows, cols));
     }
     let w4_name = format!("{name}.fwht_w4_g64");
     if store.contains(&w4_name) {
@@ -810,12 +810,7 @@ fn load_expert_weight(
             )));
         }
         let data = store.u8_tensor(&w8_name, &[num_experts, rows, w8_row_bytes(cols)])?;
-        return Ok(ExpertWeight::W8G64 {
-            data,
-            num_experts,
-            rows,
-            cols,
-        });
+        return Ok(ExpertWeight::from_w8_g64(data, num_experts, rows, cols));
     }
     let w4_name = format!("{name}.fwht_w4_g64");
     if store.contains(&w4_name) {
@@ -3039,6 +3034,7 @@ struct BatchScratch {
     moe_active_specs: Vec<(usize, usize, usize)>,
     moe_tok_pairs: Vec<(usize, f32)>,
     moe_tok_counts: Vec<usize>,
+    moe_tok_indices: Vec<usize>,
     moe_exp_x_all: Vec<f32>,
     moe_exp_gu_all: Vec<f32>,
     moe_exp_dn_in_all: Vec<f32>,
@@ -3100,6 +3096,7 @@ impl BatchScratch {
             moe_active_specs: Vec::with_capacity(max_exp),
             moe_tok_pairs: vec![(0, 0.0); max_pairs],
             moe_tok_counts: vec![0; max_t],
+            moe_tok_indices: vec![0; max_pairs],
             moe_exp_x_all: vec![0.0; max_pairs * h],
             moe_exp_gu_all: vec![0.0; max_pairs * 2 * cfg.moe_intermediate_size],
             moe_exp_dn_in_all: vec![0.0; max_pairs * cfg.moe_intermediate_size],
@@ -3862,6 +3859,7 @@ fn step_moe_batch(
     } else {
         x_all
     };
+    let use_indexed = moe.experts_gate_up.is_w8_r16();
     let specs = &mut b.moe_active_specs;
     specs.clear();
     let mut total_pairs = 0usize;
@@ -3873,8 +3871,12 @@ fn step_moe_batch(
         specs.push((exp_idx, total_pairs, n_tok));
         for (k, &(t, weight)) in entries.iter().enumerate() {
             let p = total_pairs + k;
-            b.moe_exp_x_all[p * h..(p + 1) * h]
-                .copy_from_slice(&x_exp_gu[t * h..(t + 1) * h]);
+            if use_indexed {
+                b.moe_tok_indices[p] = t;
+            } else {
+                b.moe_exp_x_all[p * h..(p + 1) * h]
+                    .copy_from_slice(&x_exp_gu[t * h..(t + 1) * h]);
+            }
             let slot_idx = b.moe_tok_counts[t];
             b.moe_tok_pairs[t * k_exp + slot_idx] = (p, weight);
             b.moe_tok_counts[t] = slot_idx + 1;
@@ -3883,12 +3885,23 @@ fn step_moe_batch(
     }
 
     let dn_fwht = moe.experts_down.is_fwht();
-    matmat_experts_par(
-        &moe.experts_gate_up,
-        specs,
-        &b.moe_exp_x_all[..total_pairs * h],
-        &mut b.moe_exp_gu_all[..total_pairs * 2 * i_moe],
-    );
+    if use_indexed {
+        matmat_experts_indexed_par(
+            &moe.experts_gate_up,
+            specs,
+            x_exp_gu,
+            t_len,
+            &b.moe_tok_indices[..total_pairs],
+            &mut b.moe_exp_gu_all[..total_pairs * 2 * i_moe],
+        );
+    } else {
+        matmat_experts_par(
+            &moe.experts_gate_up,
+            specs,
+            &b.moe_exp_x_all[..total_pairs * h],
+            &mut b.moe_exp_gu_all[..total_pairs * 2 * i_moe],
+        );
+    }
     let gu_ro = &b.moe_exp_gu_all[..total_pairs * 2 * i_moe];
     if total_pairs >= 4 {
         b.moe_exp_dn_in_all[..total_pairs * i_moe]

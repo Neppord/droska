@@ -121,6 +121,25 @@ impl RawBytesTensor {
         &self.bytes()[byte_offset..end]
     }
 
+    /// Hint to the OS that pages backing this tensor are no longer needed in the page cache.
+    #[cfg(target_os = "linux")]
+    #[inline]
+    pub fn advise_dont_need(&self) {
+        // SAFETY: `self.mmap` is a read-only file-backed mapping of immutable model weights;
+        // `MADV_DONTNEED` only evicts clean page-cache pages and future reads re-fault identically.
+        unsafe {
+            let _ = self.mmap.unchecked_advise_range(
+                memmap2::UncheckedAdvice::DontNeed,
+                self.byte_start,
+                self.byte_len,
+            );
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[inline]
+    pub fn advise_dont_need(&self) {}
+
     #[cfg(test)]
     pub(crate) fn from_bytes_for_test(bytes: Vec<u8>, shape: Vec<usize>) -> Self {
         let mut anon = MmapOptions::new().len(bytes.len()).map_anon().unwrap();
