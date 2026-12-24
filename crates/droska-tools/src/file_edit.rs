@@ -111,7 +111,7 @@ mod tests {
             std::process::id()
         ));
         fs::create_dir_all(root.join(".git")).unwrap();
-        fs::create_dir_all(root.join(".tickets")).unwrap();
+        fs::create_dir_all(root.join(".droska/tickets")).unwrap();
         fs::create_dir_all(&outside).unwrap();
 
         // Relative write resolves inside cwd.
@@ -154,7 +154,7 @@ mod tests {
         // .tickets writes rejected for non-Human roles.
         let ticket_err = write_file_in(
             &WriteFileArgs {
-                path: ".tickets/ticket.md".to_owned(),
+                path: ".droska/tickets/ticket.md".to_owned(),
                 content: "bad".to_owned(),
             },
             Role::ToolExecutor,

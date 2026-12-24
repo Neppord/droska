@@ -17,7 +17,7 @@ use crate::frontmatter::{
 use crate::ticket::{now_utc, require_non_blank, resolve_repo_root, trim_section_lines, write_rendered_atomic};
 use crate::{map_io_error, ticket, ticket_git};
 
-const MIKADO_DIR_NAME: &str = ".mikado";
+const MIKADO_DIR_NAME: &str = ".droska/mikado";
 const HEADING_DESCRIPTION: &str = "## Description";
 const MAX_ID_ATTEMPTS: usize = 8;
 
@@ -1462,7 +1462,7 @@ mod tests {
             "pub fn v() -> i32 { 1 }\n"
         );
         // `.mikado/<goal_id>.md` survived the ticket revert!
-        assert!(repo.path.join(format!(".mikado/{goal_id}.md")).is_file());
+        assert!(repo.path.join(format!(".droska/mikado/{goal_id}.md")).is_file());
 
         // sync_active_experiment transitions root node to DiscoveringPrerequisites
         let sync_rev = sync_active_experiment(&repo.path).unwrap().unwrap();

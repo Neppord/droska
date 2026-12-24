@@ -684,7 +684,7 @@ pub fn load_eval_run_detail(
             }
             total_speed.add(speed);
             let repo_dir = run_dir.join("repos").join(&slug);
-            let tickets = count_files_with_ext(&repo_dir.join(".tickets"), "md");
+            let tickets = count_files_with_ext(&repo_dir.join(".droska/tickets"), "md");
             let transcripts = count_files_with_ext(&repo_dir.join(".droska").join("transcripts"), "json");
             total_tickets += tickets;
             total_transcripts += transcripts;
@@ -920,7 +920,7 @@ mod tests {
         let run_dir = repo.join("benchmarks").join("humaneval").join("runs").join("demo");
         fs::create_dir_all(run_dir.join("active")).unwrap();
         fs::create_dir_all(run_dir.join("logs")).unwrap();
-        fs::create_dir_all(run_dir.join("repos").join("HumanEval_1").join(".tickets")).unwrap();
+        fs::create_dir_all(run_dir.join("repos").join("HumanEval_1").join(".droska/tickets")).unwrap();
         fs::create_dir_all(
             run_dir
                 .join("repos")
@@ -983,7 +983,7 @@ mod tests {
         )
         .unwrap();
         fs::write(
-            run_dir.join("repos").join("HumanEval_1").join(".tickets").join("t1.md"),
+            run_dir.join("repos").join("HumanEval_1").join(".droska/tickets").join("t1.md"),
             "ticket",
         )
         .unwrap();

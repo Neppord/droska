@@ -192,7 +192,7 @@ pub fn commit_open(
     subject: &str,
     rationale: &str,
 ) -> Result<String, ToolError> {
-    let rel_ticket_path = format!(".tickets/{ticket_id}.md");
+    let rel_ticket_path = format!(".droska/tickets/{ticket_id}.md");
     stage_path(repo_root, &rel_ticket_path)?;
 
     let first_line_subject = subject
@@ -219,7 +219,7 @@ pub fn find_open_commit(repo_root: &Path, ticket_id: &str) -> Result<String, Too
             message: format!("no opening commit found for ticket {ticket_id}"),
         });
     }
-    let rel_ticket_path = format!(".tickets/{ticket_id}.md");
+    let rel_ticket_path = format!(".droska/tickets/{ticket_id}.md");
     let raw = run_git(
         repo_root,
         &[
@@ -414,22 +414,14 @@ pub fn commit_action_since(
     let open_commit = find_open_commit(repo_root, ticket_id)?;
     let protected_dirty = run_git(
         repo_root,
-        &[
-            "status",
-            "--porcelain=v1",
-            "--untracked-files=all",
-            "--",
-            ".tickets",
-            ".mikado",
-            ".droska",
-        ],
+        &["status", "--porcelain=v1", "--untracked-files=all", "--", ".droska"],
         false,
     )?;
     if !protected_dirty.trim().is_empty() {
         return Err(ToolError {
             code: ToolErrorCode::Conflict,
             message: format!(
-                "action modified protected .tickets/, .mikado/, or .droska/ directory:\n{}",
+                "action modified protected .droska/ directory:\n{}",
                 protected_dirty.trim_end()
             ),
         });
@@ -437,15 +429,7 @@ pub fn commit_action_since(
 
     run_git(
         repo_root,
-        &[
-            "add",
-            "-A",
-            "--",
-            ".",
-            ":(exclude).tickets",
-            ":(exclude).mikado",
-            ":(exclude).droska",
-        ],
+        &["add", "-A", "--", ".", ":(exclude).droska"],
         false,
     )?;
     let fixup_arg = format!("--fixup={open_commit}");
@@ -636,7 +620,7 @@ mod tests {
             "droska-ticket-git-{prefix}-{}-{id}",
             std::process::id()
         ));
-        fs::create_dir_all(dir.join(".tickets")).unwrap();
+        fs::create_dir_all(dir.join(".droska/tickets")).unwrap();
         let run = |args: &[&str]| {
             let st = Command::new("git")
                 .arg("-C")
@@ -659,7 +643,7 @@ mod tests {
     fn trailer_parsing_ignores_spoofed_body_lines() {
         let dir = temp_git_repo("spoof");
         let ticket_id = "20261219T000000Z-aaaaaa";
-        fs::write(dir.join(".tickets").join(format!("{ticket_id}.md")), "body").unwrap();
+        fs::write(dir.join(".droska/tickets").join(format!("{ticket_id}.md")), "body").unwrap();
         let open_sha = commit_open(&dir, ticket_id, "Open", "open").unwrap();
 
         fs::write(dir.join("work.txt"), "x").unwrap();
@@ -688,7 +672,7 @@ mod tests {
     fn action_base_captures_and_reverts_wizard_commits() {
         let dir = temp_git_repo("wizard-commit");
         let ticket_id = "20261219T000000Z-bbbbbb";
-        fs::write(dir.join(".tickets").join(format!("{ticket_id}.md")), "body").unwrap();
+        fs::write(dir.join(".droska/tickets").join(format!("{ticket_id}.md")), "body").unwrap();
         let open_sha = commit_open(&dir, ticket_id, "Open", "open").unwrap();
 
         // Capture base before wizard action starts.
@@ -719,7 +703,7 @@ mod tests {
     fn reset_to_open_commit_preserves_mikado_and_transcript_commits_after_action() {
         let dir = temp_git_repo("preserve-mikado-after-action");
         let ticket_id = "20261219T000000Z-cccccc";
-        fs::write(dir.join(".tickets").join(format!("{ticket_id}.md")), "body").unwrap();
+        fs::write(dir.join(".droska/tickets").join(format!("{ticket_id}.md")), "body").unwrap();
         let open_sha = commit_open(&dir, ticket_id, "Open", "open").unwrap();
 
         let pre_action = head_sha(&dir).unwrap();
@@ -742,8 +726,8 @@ mod tests {
         .unwrap();
 
         // Simulate a Mikado prerequisite commit recorded after the action commit (before revert).
-        fs::create_dir_all(dir.join(".mikado")).unwrap();
-        fs::write(dir.join(".mikado/prereq.md"), "prereq\n").unwrap();
+        fs::create_dir_all(dir.join(".droska/mikado")).unwrap();
+        fs::write(dir.join(".droska/mikado/prereq.md"), "prereq\n").unwrap();
         commit_mikado(
             &dir,
             "goal-1",
@@ -751,14 +735,14 @@ mod tests {
             "add_prerequisites",
             "Mikado prereq",
             "Added prerequisite before revert",
-            &[".mikado/prereq.md"],
+            &[".droska/mikado/prereq.md"],
         )
         .unwrap();
 
         reset_to_open_commit(&dir, &open_sha, ticket_id).unwrap();
         assert!(!dir.join("broken.txt").exists());
         assert_eq!(
-            fs::read_to_string(dir.join(".mikado/prereq.md")).unwrap(),
+            fs::read_to_string(dir.join(".droska/mikado/prereq.md")).unwrap(),
             "prereq\n"
         );
         assert_eq!(

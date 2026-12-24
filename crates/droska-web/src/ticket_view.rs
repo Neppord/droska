@@ -641,7 +641,7 @@ pub fn TicketView(
                         .into_any(),
                         TicketListState::Error(message) => view! {
                             <div class="sidebar-error">
-                                <div class="error-title">"Cannot load .tickets/"</div>
+                                <div class="error-title">"Cannot load .droska/tickets/"</div>
                                 <div class="error-msg">{message}</div>
                             </div>
                         }
@@ -659,7 +659,7 @@ pub fn TicketView(
                                 view! {
                                     <div class="sidebar-status">
                                         {if total == 0 {
-                                            "No .tickets/ tickets yet"
+                                            "No .droska/tickets/ tickets yet"
                                         } else {
                                             "No tickets match current filters"
                                         }}

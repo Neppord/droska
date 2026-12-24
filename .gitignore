@@ -4,3 +4,4 @@
 /benchmarks
 *.swp
 .DS_Store
+.droska/models

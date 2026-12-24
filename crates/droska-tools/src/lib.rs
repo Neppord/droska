@@ -158,7 +158,7 @@ pub(crate) fn validate_write_target(
                     message: format!("refusing to modify .git path '{}'", normalized.display()),
                 });
             }
-            if role != Role::Human && (name == ".tickets" || name == ".mikado" || name == ".droska") {
+            if role != Role::Human && name == ".droska" {
                 return Err(ToolError {
                     code: ToolErrorCode::PermissionDenied,
                     message: format!(

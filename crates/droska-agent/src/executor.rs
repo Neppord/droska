@@ -1618,7 +1618,7 @@ mod tests {
         );
         assert!(!dir.join("added.txt").exists());
         assert_eq!(ticket::worktree_status(&dir).unwrap(), "");
-        assert!(dir.join(".tickets").join(format!("{}.md", ticket.id)).is_file());
+        assert!(dir.join(".droska/tickets").join(format!("{}.md", ticket.id)).is_file());
 
         let _ = fs::remove_dir_all(&dir);
     }

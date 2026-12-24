@@ -847,12 +847,12 @@ pub fn MikadoView(
                         <div class="mikado-goals-list">
                             {move || match list_state.get() {
                                 MikadoListState::Loading => view! {
-                                    <div class="sidebar-status">"Loading .mikado/…"</div>
+                                    <div class="sidebar-status">"Loading .droska/mikado/…"</div>
                                 }
                                 .into_any(),
                                 MikadoListState::Error(msg) => view! {
                                     <div class="sidebar-error">
-                                        <div class="error-title">"Cannot load .mikado/"</div>
+                                        <div class="error-title">"Cannot load .droska/mikado/"</div>
                                         <div class="error-msg">{msg}</div>
                                     </div>
                                 }
@@ -1294,7 +1294,7 @@ pub fn MikadoView(
                                                 class="nav-btn"
                                                 on:click=move |_| on_open_raw_file.run(node_file.clone())
                                             >
-                                                "Open .mikado file"
+                                                "Open .droska/mikado file"
                                             </button>
                                         </div>
                                     </div>
@@ -1703,7 +1703,7 @@ mod tests {
             last_reverted_ticket: None,
             tickets: vec![],
             is_ready_leaf: children.is_empty(),
-            file_path: format!("/repo/.mikado/{id}.md"),
+            file_path: format!("/repo/.droska/mikado/{id}.md"),
             created_at: "2026-12-15T18:30:00Z".to_owned(),
             updated_at: "2026-12-15T18:30:00Z".to_owned(),
             completed_at: None,

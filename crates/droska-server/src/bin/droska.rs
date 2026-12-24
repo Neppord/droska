@@ -1,5 +1,6 @@
 use std::env;
-use std::path::PathBuf;
+use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::Arc;
 
@@ -16,8 +17,11 @@ use droska_tools::{mikado, ticket, transcript};
 const DEFAULT_PROXY_LISTEN_ADDR: &str = "127.0.0.1:8090";
 const DEFAULT_PROXY_MAX_SLOTS: usize = 4;
 
+const DEFAULT_WEB_PORT: u16 = 3000;
 const USAGE: &str = "\
-usage: droska <command> [options]
+usage: droska [command] [options]
+
+Running `droska` with no command starts the web server in the current directory.
 
 Commands:
   goal  [--root PATH] [--] <DESCRIPTION...>                               Add a Mikado goal
@@ -54,6 +58,7 @@ struct LogOptions {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DroskaCommand {
     Help,
+    Serve,
     Goal {
         root: Option<PathBuf>,
         description: String,
@@ -92,7 +97,7 @@ fn parse_root_flag(
 
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<DroskaCommand, String> {
     let Some(subcmd) = args.next() else {
-        return Err(USAGE.to_owned());
+        return Ok(DroskaCommand::Serve);
     };
 
     match subcmd.as_str() {
@@ -950,6 +955,121 @@ fn run_goal(root: Option<PathBuf>, description: String) -> Result<MikadoGoalGrap
     Ok(graph)
 }
 
+fn list_model_dirs(models_root: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(models_root) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .collect();
+    dirs.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    dirs
+}
+
+fn find_model_candidates(cwd: &Path, home_dir: Option<&Path>) -> Vec<PathBuf> {
+    let local = list_model_dirs(&cwd.join(".droska").join("models"));
+    if !local.is_empty() {
+        return local;
+    }
+    if let Some(home) = home_dir {
+        return list_model_dirs(&home.join(".droska").join("models"));
+    }
+    Vec::new()
+}
+
+fn select_model_from_candidates(
+    candidates: &[PathBuf],
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+) -> Result<PathBuf, String> {
+    match candidates {
+        [] => Err(
+            "no model directories found in .droska/models or ~/.droska/models; \
+             place (or symlink) a model directory there or pass --model-dir PATH"
+                .to_owned(),
+        ),
+        [only] => Ok(only.clone()),
+        many => {
+            writeln!(output, "Multiple models found. Select one:")
+                .map_err(|err| format!("failed to write model menu: {err}"))?;
+            for (idx, path) in many.iter().enumerate() {
+                let name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("<unknown>");
+                writeln!(output, "  {}) {name}", idx + 1)
+                    .map_err(|err| format!("failed to write model menu: {err}"))?;
+            }
+            loop {
+                write!(output, "Enter number [1-{}]: ", many.len())
+                    .map_err(|err| format!("failed to write prompt: {err}"))?;
+                output
+                    .flush()
+                    .map_err(|err| format!("failed to flush prompt: {err}"))?;
+                let mut line = String::new();
+                let bytes = input
+                    .read_line(&mut line)
+                    .map_err(|err| format!("failed to read selection: {err}"))?;
+                if bytes == 0 {
+                    return Err("aborted model selection (EOF)".to_owned());
+                }
+                if let Ok(choice) = line.trim().parse::<usize>()
+                    && (1..=many.len()).contains(&choice)
+                {
+                    return Ok(many[choice - 1].clone());
+                }
+                writeln!(output, "Invalid selection '{}'.", line.trim())
+                    .map_err(|err| format!("failed to write prompt: {err}"))?;
+            }
+        }
+    }
+}
+
+fn resolve_default_model_dir(cwd: &Path, home_dir: Option<&Path>) -> Result<PathBuf, String> {
+    let candidates = find_model_candidates(cwd, home_dir);
+    let stdin = io::stdin();
+    let mut reader = stdin.lock();
+    let mut stderr = io::stderr();
+    select_model_from_candidates(&candidates, &mut reader, &mut stderr)
+}
+
+async fn run_web_server() -> Result<(), String> {
+    let initial_dir =
+        env::current_dir().map_err(|err| format!("failed to get current directory: {err}"))?;
+    let home_dir = env::var_os("HOME").map(PathBuf::from);
+    let model_dir = resolve_default_model_dir(&initial_dir, home_dir.as_deref())?;
+    let dist_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../droska-web/dist");
+
+    let runtime = droska_server::build_local_qwen4_runtime(initial_dir.clone(), Some(model_dir.clone()));
+    let (app, loop_handle) = droska_server::router_with_event_loop(
+        dist_dir,
+        initial_dir,
+        home_dir,
+        runtime.registry,
+        Some(runtime.verifier),
+        Some(runtime.requester),
+    );
+    let (listener, addr) = droska_server::bind_loopback_from(DEFAULT_WEB_PORT)
+        .await
+        .map_err(|err| format!("failed to bind loopback port: {err}"))?;
+
+    println!(
+        "droska listening on http://{addr} (model: {})",
+        model_dir.display()
+    );
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await
+        .map_err(|err| format!("HTTP server error: {err}"))?;
+    loop_handle.abort();
+    Ok(())
+}
+
 async fn run_headless(
     root: Option<PathBuf>,
     model_dir: Option<PathBuf>,
@@ -986,13 +1106,17 @@ async fn run_headless(
             droska_server::build_remote_qwen4_runtime(repo_root.clone(), addr),
         )
     } else {
-        let desc = match &model_dir {
-            Some(dir) => format!("using local Qwen4 ({})", dir.display()),
-            None => "using local Qwen4".to_owned(),
+        let resolved_model_dir = match model_dir {
+            Some(dir) => dir,
+            None => {
+                let home_dir = env::var_os("HOME").map(PathBuf::from);
+                resolve_default_model_dir(&repo_root, home_dir.as_deref())?
+            }
         };
+        let desc = format!("using local Qwen4 ({})", resolved_model_dir.display());
         (
             desc,
-            droska_server::build_local_qwen4_runtime(repo_root.clone(), model_dir),
+            droska_server::build_local_qwen4_runtime(repo_root.clone(), Some(resolved_model_dir)),
         )
     };
     let event_loop = Arc::new(DroskaEventLoop::new(
@@ -1038,6 +1162,7 @@ async fn main() {
             println!("{USAGE}");
             Ok(())
         }
+        DroskaCommand::Serve => run_web_server().await,
         DroskaCommand::Goal { root, description } => run_goal(root, description).map(|_| ()),
         DroskaCommand::Run {
             root,
@@ -1365,7 +1490,7 @@ mod tests {
         assert!(parse_vec(&["run", "--model"]).is_err());
         assert!(parse_vec(&["run", "--api-key"]).is_err());
         assert!(parse_vec(&["run", "extra"]).is_err());
-        assert!(parse_vec(&[]).is_err());
+        assert_eq!(parse_vec(&[]).unwrap(), DroskaCommand::Serve);
         assert!(parse_vec(&["bogus"]).is_err());
 
         assert_eq!(
@@ -1441,7 +1566,7 @@ mod tests {
         assert_eq!(graph.nodes.len(), 1);
         assert_eq!(graph.nodes[0].description, "Add AGENTS.md to repo root");
 
-        let goal_file = dir.join(format!(".mikado/{}.md", graph.goal_id));
+        let goal_file = dir.join(format!(".droska/mikado/{}.md", graph.goal_id));
         let markdown = fs::read_to_string(&goal_file).unwrap();
         assert!(markdown.contains("## Description\n\nAdd AGENTS.md to repo root\n"));
         assert!(!markdown.contains("Acceptance Criteria"));
@@ -1752,7 +1877,7 @@ mod tests {
         };
         let make_ticket = |status| droska_protocol::Ticket {
             id: "ticket-1".to_owned(),
-            file_path: ".tickets/ticket-1.md".to_owned(),
+            file_path: ".droska/tickets/ticket-1.md".to_owned(),
             parents: Vec::new(),
             children: Vec::new(),
             is_tip: true,
@@ -2130,5 +2255,47 @@ mod tests {
         assert!(wrapped.lines().all(|l| display_width(l) <= 40));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn model_discovery_prefers_project_then_home_and_prompts_when_multiple() {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("droska-model-discovery-{}-{id}", process::id()));
+        let project = root.join("proj");
+        let home = root.join("home");
+        fs::create_dir_all(project.join(".droska/models")).unwrap();
+        fs::create_dir_all(home.join(".droska/models/home-a")).unwrap();
+
+        // Empty project .droska/models falls back to home.
+        let candidates = find_model_candidates(&project, Some(&home));
+        assert_eq!(candidates, vec![home.join(".droska/models/home-a")]);
+
+        // Project models override home.
+        let proj_a = project.join(".droska/models/proj-a");
+        let proj_b = project.join(".droska/models/proj-b");
+        fs::create_dir_all(&proj_a).unwrap();
+        fs::create_dir_all(&proj_b).unwrap();
+        let candidates = find_model_candidates(&project, Some(&home));
+        assert_eq!(candidates, vec![proj_a.clone(), proj_b.clone()]);
+
+        // Single candidate auto-selects without reading stdin.
+        let mut empty_in = io::Cursor::new(b"");
+        let mut out = Vec::new();
+        let picked = select_model_from_candidates(&[proj_a.clone()], &mut empty_in, &mut out).unwrap();
+        assert_eq!(picked, proj_a);
+        assert!(out.is_empty());
+
+        // Multiple candidates retry invalid input and return chosen entry.
+        let mut input = io::Cursor::new(b"nope\n2\n");
+        let mut out = Vec::new();
+        let picked = select_model_from_candidates(&candidates, &mut input, &mut out).unwrap();
+        assert_eq!(picked, proj_b);
+
+        // No candidates errors clearly.
+        let mut empty_in = io::Cursor::new(b"");
+        let mut out = Vec::new();
+        assert!(select_model_from_candidates(&[], &mut empty_in, &mut out).is_err());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

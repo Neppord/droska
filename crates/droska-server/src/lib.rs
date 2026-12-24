@@ -138,6 +138,31 @@ pub fn build_agent_runtime(initial_dir: PathBuf, openai: Option<OpenAiConfig>) -
     }
 }
 
+/// Bind `127.0.0.1` starting at `start_port`, advancing past ports already in use.
+pub async fn bind_loopback_from(
+    start_port: u16,
+) -> std::io::Result<(tokio::net::TcpListener, std::net::SocketAddr)> {
+    let mut port = start_port;
+    loop {
+        match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+            Ok(listener) => {
+                let addr = listener.local_addr()?;
+                return Ok((listener, addr));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
+                if let Some(next) = port.checked_add(1) {
+                    port = next;
+                } else {
+                    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+                    let addr = listener.local_addr()?;
+                    return Ok((listener, addr));
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 /// Builds the Axum router with built-in Rust tools serving the API and compiled WASM frontend.
 pub fn router(dist_dir: PathBuf, initial_dir: PathBuf, home_dir: Option<PathBuf>) -> Router {
     let registry = Arc::new(ToolRegistry::with_builtin_tools(None));
@@ -835,7 +860,7 @@ mod tests {
             TicketResult::Err { error } => assert_eq!(error.code, ToolErrorCode::Conflict),
             other => panic!("expected Conflict for dirty ticket open: {other:?}"),
         }
-        assert!(!dir.path.join(".tickets").exists());
+        assert!(!dir.path.join(".droska/tickets").exists());
         fs::remove_file(&stray).unwrap();
 
         // ToolExecutor cannot open a ticket
@@ -4114,5 +4139,15 @@ mod tests {
         assert_eq!(detail_json.challenges[0].task_id, "HumanEval/0");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bind_loopback_from_skips_occupied_port() {
+        let busy = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let busy_port = busy.local_addr().unwrap().port();
+        let (_listener, addr) = bind_loopback_from(busy_port).await.unwrap();
+        assert_ne!(addr.port(), busy_port);
     }
 }

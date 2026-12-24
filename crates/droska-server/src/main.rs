@@ -3,9 +3,8 @@ use std::path::PathBuf;
 use std::process;
 
 use droska_agent::openai::{OpenAiCliFlags, OpenAiConfig};
-use tokio::net::TcpListener;
 
-const BIND_ADDR: &str = "127.0.0.1:3000";
+const DEFAULT_PORT: u16 = 3000;
 const USAGE: &str = "\
 usage: droska-server [options]
 
@@ -90,11 +89,11 @@ async fn main() {
         );
         (router, Some(handle), desc)
     };
-    let listener = TcpListener::bind(BIND_ADDR)
+    let (listener, addr) = droska_server::bind_loopback_from(DEFAULT_PORT)
         .await
         .expect("failed to bind TCP listener");
 
-    println!("droska listening on http://{BIND_ADDR} ({backend_desc})");
+    println!("droska listening on http://{addr} ({backend_desc})");
 
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())

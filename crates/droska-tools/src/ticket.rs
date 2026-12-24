@@ -25,7 +25,7 @@ pub use crate::ticket_git::{
     reset_to_commit, reset_worktree, resolve_git_root, uncommitted_diff, worktree_status,
 };
 
-const TICKETS_DIR_NAME: &str = ".tickets";
+const TICKETS_DIR_NAME: &str = ".droska/tickets";
 const HEADING_RATIONALE: &str = "## Rationale";
 const LEGACY_HEADING_PLANNED: &str = "## Planned Edit & Rationale";
 const HEADING_TOOL_CALL: &str = "## Tool Call";
@@ -465,7 +465,7 @@ pub fn ticket_mark_gate_failed(
     loaded.ticket.last_gate_failure = Some(gate_failure);
 
     write_ticket_atomic(&loaded.tickets_dir, &loaded.ticket)?;
-    let rel_ticket_path = format!(".tickets/{id}.md");
+    let rel_ticket_path = format!("{TICKETS_DIR_NAME}/{id}.md");
     ticket_git::stage_path(&loaded.repo_root, &rel_ticket_path)?;
     ticket_git::commit_fixup(&loaded.repo_root, &open_commit, &id, "gate_failed", false, &[])?;
     Ok(loaded.ticket.to_ticket(&loaded.children_map))
@@ -502,7 +502,7 @@ pub fn ticket_revise(_actor: Actor, args: &TicketReviseArgs) -> Result<Ticket, T
     loaded.ticket.last_gate_failure = None;
 
     write_ticket_atomic(&loaded.tickets_dir, &loaded.ticket)?;
-    let rel_ticket_path = format!(".tickets/{id}.md");
+    let rel_ticket_path = format!("{TICKETS_DIR_NAME}/{id}.md");
     ticket_git::stage_path(&loaded.repo_root, &rel_ticket_path)?;
     ticket_git::commit_fixup(&loaded.repo_root, &open_commit, &id, "revised", false, &[])?;
     Ok(loaded.ticket.to_ticket(&loaded.children_map))
@@ -545,7 +545,7 @@ pub fn ticket_escalate_gate_failure(
         Some("Worktree already clean after review gate failure.".to_owned());
 
     write_ticket_atomic(&loaded.tickets_dir, &loaded.ticket)?;
-    let rel_ticket_path = format!(".tickets/{id}.md");
+    let rel_ticket_path = format!("{TICKETS_DIR_NAME}/{id}.md");
     ticket_git::stage_path(&loaded.repo_root, &rel_ticket_path)?;
     ticket_git::commit_fixup(&loaded.repo_root, &open_commit, &id, "reverted", false, &[])?;
     Ok(loaded.ticket.to_ticket(&loaded.children_map))
@@ -578,7 +578,7 @@ pub fn ticket_mark_executed(actor: Actor, args: &TicketMarkExecutedArgs) -> Resu
     loaded.ticket.execution_summary = Some(summary);
 
     write_ticket_atomic(&loaded.tickets_dir, &loaded.ticket)?;
-    let rel_ticket_path = format!(".tickets/{id}.md");
+    let rel_ticket_path = format!("{TICKETS_DIR_NAME}/{id}.md");
     ticket_git::stage_path(&loaded.repo_root, &rel_ticket_path)?;
     ticket_git::commit_fixup(&loaded.repo_root, &open_commit, &id, "executed", false, &[])?;
     Ok(loaded.ticket.to_ticket(&loaded.children_map))
@@ -607,7 +607,7 @@ pub fn ticket_keep(actor: Actor, args: &TicketKeepArgs) -> Result<Ticket, ToolEr
     loaded.ticket.observed_outcome = Some(observed_outcome);
 
     write_ticket_atomic(&loaded.tickets_dir, &loaded.ticket)?;
-    let rel_ticket_path = format!(".tickets/{id}.md");
+    let rel_ticket_path = format!("{TICKETS_DIR_NAME}/{id}.md");
     ticket_git::stage_path(&loaded.repo_root, &rel_ticket_path)?;
     ticket_git::commit_fixup(&loaded.repo_root, &open_commit, &id, "kept", false, &[])?;
     Ok(loaded.ticket.to_ticket(&loaded.children_map))
@@ -641,7 +641,7 @@ pub fn ticket_request_revert(
     loaded.ticket.failure_hypothesis = Some(failure_hypothesis);
 
     write_ticket_atomic(&loaded.tickets_dir, &loaded.ticket)?;
-    let rel_ticket_path = format!(".tickets/{id}.md");
+    let rel_ticket_path = format!("{TICKETS_DIR_NAME}/{id}.md");
     ticket_git::stage_path(&loaded.repo_root, &rel_ticket_path)?;
     ticket_git::commit_fixup(
         &loaded.repo_root,
@@ -680,7 +680,7 @@ pub fn ticket_mark_reverted(actor: Actor, args: &TicketMarkRevertedArgs) -> Resu
     ticket_git::reset_to_open_commit(&loaded.repo_root, &open_commit, &id)?;
     write_rendered_atomic(&loaded.tickets_dir, &id, &loaded.ticket.file_path, &rendered)?;
 
-    let rel_ticket_path = format!(".tickets/{id}.md");
+    let rel_ticket_path = format!("{TICKETS_DIR_NAME}/{id}.md");
     ticket_git::stage_path(&loaded.repo_root, &rel_ticket_path)?;
     ticket_git::commit_fixup(&loaded.repo_root, &open_commit, &id, "reverted", false, &[])?;
     Ok(loaded.ticket.to_ticket(&loaded.children_map))
@@ -1883,7 +1883,7 @@ mod tests {
     #[test]
     fn parses_legacy_pre_woot_tickets_and_tool_call_roundtrip() {
         let dir = TempDir::new("legacy");
-        let tickets_dir = dir.path.join(".tickets");
+        let tickets_dir = dir.path.join(".droska/tickets");
         fs::create_dir_all(&tickets_dir).unwrap();
 
         fs::write(
@@ -2147,7 +2147,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(missing.code, ToolErrorCode::NotFound);
 
-        let tickets_dir = dir.path.join(".tickets");
+        let tickets_dir = dir.path.join(".droska/tickets");
         fs::create_dir_all(&tickets_dir).unwrap();
         fs::write(tickets_dir.join("20261214T000000Z-bad000.md"), "not frontmatter").unwrap();
         let corrupt = ticket_list(&TicketListArgs {
@@ -2353,7 +2353,7 @@ _(empty)_"
             ticket_open(Actor::Human, &args).unwrap_err().code,
             ToolErrorCode::Conflict
         );
-        assert!(!dir.path.join(".tickets").exists());
+        assert!(!dir.path.join(".droska/tickets").exists());
 
         // 2. Staged file
         assert!(
@@ -2369,7 +2369,7 @@ _(empty)_"
             ticket_open(Actor::Human, &args).unwrap_err().code,
             ToolErrorCode::Conflict
         );
-        assert!(!dir.path.join(".tickets").exists());
+        assert!(!dir.path.join(".droska/tickets").exists());
 
         // 3. Stash uncommitted changes -> now clean, ticket_open succeeds
         assert!(
@@ -2391,7 +2391,7 @@ _(empty)_"
             ToolErrorCode::Conflict
         );
         assert_eq!(
-            fs::read_dir(dir.path.join(".tickets")).unwrap().count(),
+            fs::read_dir(dir.path.join(".droska/tickets")).unwrap().count(),
             1
         );
     }
