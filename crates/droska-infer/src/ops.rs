@@ -809,6 +809,439 @@ pub fn matvec_bf16(w: &Bf16Tensor, x: &[f32], out: &mut [f32]) {
     matvec_bf16_bytes(w.bytes(), w.shape[0], w.shape[1], x, out);
 }
 
+/// Dot product of a single FP16 key vector with 8 FP32 query vectors (`kv_groups == 8`).
+/// Loads and converts `k_f16` once instead of 8 times.
+#[inline]
+pub fn dot_f16_f32_8q(q_base: &[f32], hd: usize, k_f16: &[u16], out: &mut [f32; 8]) {
+    debug_assert_eq!(q_base.len(), 8 * hd);
+    debug_assert_eq!(k_f16.len(), hd);
+    #[cfg(target_arch = "x86_64")]
+    {
+        if hd >= 16
+            && std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("f16c")
+        {
+            // SAFETY: Runtime check above guarantees AVX-512F + F16C.
+            unsafe { dot_f16_f32_8q_avx512(q_base.as_ptr(), hd, k_f16.as_ptr(), out) };
+            return;
+        }
+    }
+    for (g, o) in out.iter_mut().enumerate() {
+        *o = dot_f16_f32(&q_base[g * hd..(g + 1) * hd], k_f16);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,f16c")]
+unsafe fn dot_f16_f32_8q_avx512(
+    q_ptr: *const f32,
+    hd: usize,
+    k_ptr: *const u16,
+    out: &mut [f32; 8],
+) {
+    use std::arch::x86_64::*;
+
+    let mut a0 = _mm512_setzero_ps();
+    let mut a1 = _mm512_setzero_ps();
+    let mut a2 = _mm512_setzero_ps();
+    let mut a3 = _mm512_setzero_ps();
+    let mut a4 = _mm512_setzero_ps();
+    let mut a5 = _mm512_setzero_ps();
+    let mut a6 = _mm512_setzero_ps();
+    let mut a7 = _mm512_setzero_ps();
+    let mut i = 0usize;
+    while i + 16 <= hd {
+        unsafe {
+            let kv = _mm512_cvtph_ps(_mm256_loadu_si256(k_ptr.add(i) as *const __m256i));
+            a0 = _mm512_fmadd_ps(_mm512_loadu_ps(q_ptr.add(i)), kv, a0);
+            a1 = _mm512_fmadd_ps(_mm512_loadu_ps(q_ptr.add(hd + i)), kv, a1);
+            a2 = _mm512_fmadd_ps(_mm512_loadu_ps(q_ptr.add(2 * hd + i)), kv, a2);
+            a3 = _mm512_fmadd_ps(_mm512_loadu_ps(q_ptr.add(3 * hd + i)), kv, a3);
+            a4 = _mm512_fmadd_ps(_mm512_loadu_ps(q_ptr.add(4 * hd + i)), kv, a4);
+            a5 = _mm512_fmadd_ps(_mm512_loadu_ps(q_ptr.add(5 * hd + i)), kv, a5);
+            a6 = _mm512_fmadd_ps(_mm512_loadu_ps(q_ptr.add(6 * hd + i)), kv, a6);
+            a7 = _mm512_fmadd_ps(_mm512_loadu_ps(q_ptr.add(7 * hd + i)), kv, a7);
+        }
+        i += 16;
+    }
+    let mut sums = [
+        _mm512_reduce_add_ps(a0),
+        _mm512_reduce_add_ps(a1),
+        _mm512_reduce_add_ps(a2),
+        _mm512_reduce_add_ps(a3),
+        _mm512_reduce_add_ps(a4),
+        _mm512_reduce_add_ps(a5),
+        _mm512_reduce_add_ps(a6),
+        _mm512_reduce_add_ps(a7),
+    ];
+    while i < hd {
+        let kv = f16_to_f32(unsafe { *k_ptr.add(i) });
+        for (g, s) in sums.iter_mut().enumerate() {
+            *s = unsafe { *q_ptr.add(g * hd + i) }.mul_add(kv, *s);
+        }
+        i += 1;
+    }
+    *out = sums;
+}
+
+/// Fused 8-head `out[g * hd + d] += weights[g] * f16_to_f32(v_f16[d])` loading `v_f16` once.
+#[inline]
+pub fn axpy_f16_f32_8q(out_base: &mut [f32], hd: usize, weights: &[f32; 8], v_f16: &[u16]) {
+    debug_assert_eq!(out_base.len(), 8 * hd);
+    debug_assert_eq!(v_f16.len(), hd);
+    #[cfg(target_arch = "x86_64")]
+    {
+        if hd >= 16
+            && std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("f16c")
+        {
+            // SAFETY: Runtime check above guarantees AVX-512F + F16C.
+            unsafe { axpy_f16_f32_8q_avx512(out_base.as_mut_ptr(), hd, weights, v_f16.as_ptr()) };
+            return;
+        }
+    }
+    for (g, &w) in weights.iter().enumerate() {
+        axpy_f16_f32(&mut out_base[g * hd..(g + 1) * hd], w, v_f16);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,f16c")]
+unsafe fn axpy_f16_f32_8q_avx512(
+    out_ptr: *mut f32,
+    hd: usize,
+    weights: &[f32; 8],
+    v_ptr: *const u16,
+) {
+    use std::arch::x86_64::*;
+
+    let w0 = _mm512_set1_ps(weights[0]);
+    let w1 = _mm512_set1_ps(weights[1]);
+    let w2 = _mm512_set1_ps(weights[2]);
+    let w3 = _mm512_set1_ps(weights[3]);
+    let w4 = _mm512_set1_ps(weights[4]);
+    let w5 = _mm512_set1_ps(weights[5]);
+    let w6 = _mm512_set1_ps(weights[6]);
+    let w7 = _mm512_set1_ps(weights[7]);
+    let mut i = 0usize;
+    while i + 16 <= hd {
+        unsafe {
+            let vv = _mm512_cvtph_ps(_mm256_loadu_si256(v_ptr.add(i) as *const __m256i));
+            let p0 = out_ptr.add(i);
+            let p1 = out_ptr.add(hd + i);
+            let p2 = out_ptr.add(2 * hd + i);
+            let p3 = out_ptr.add(3 * hd + i);
+            let p4 = out_ptr.add(4 * hd + i);
+            let p5 = out_ptr.add(5 * hd + i);
+            let p6 = out_ptr.add(6 * hd + i);
+            let p7 = out_ptr.add(7 * hd + i);
+            _mm512_storeu_ps(p0, _mm512_fmadd_ps(w0, vv, _mm512_loadu_ps(p0)));
+            _mm512_storeu_ps(p1, _mm512_fmadd_ps(w1, vv, _mm512_loadu_ps(p1)));
+            _mm512_storeu_ps(p2, _mm512_fmadd_ps(w2, vv, _mm512_loadu_ps(p2)));
+            _mm512_storeu_ps(p3, _mm512_fmadd_ps(w3, vv, _mm512_loadu_ps(p3)));
+            _mm512_storeu_ps(p4, _mm512_fmadd_ps(w4, vv, _mm512_loadu_ps(p4)));
+            _mm512_storeu_ps(p5, _mm512_fmadd_ps(w5, vv, _mm512_loadu_ps(p5)));
+            _mm512_storeu_ps(p6, _mm512_fmadd_ps(w6, vv, _mm512_loadu_ps(p6)));
+            _mm512_storeu_ps(p7, _mm512_fmadd_ps(w7, vv, _mm512_loadu_ps(p7)));
+        }
+        i += 16;
+    }
+    while i < hd {
+        let vv = f16_to_f32(unsafe { *v_ptr.add(i) });
+        for (g, &w) in weights.iter().enumerate() {
+            unsafe { *out_ptr.add(g * hd + i) = w.mul_add(vv, *out_ptr.add(g * hd + i)) };
+        }
+        i += 1;
+    }
+}
+
+/// Vectorized `dst[i] += weight * src[i]`.
+#[inline]
+pub fn axpy_f32(dst: &mut [f32], weight: f32, src: &[f32]) {
+    debug_assert_eq!(dst.len(), src.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        if dst.len() >= 16 && std::arch::is_x86_feature_detected!("avx512f") {
+            // SAFETY: Runtime check above guarantees AVX-512F.
+            unsafe { axpy_f32_avx512(dst, weight, src) };
+            return;
+        }
+    }
+    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        *d += weight * s;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn axpy_f32_avx512(dst: &mut [f32], weight: f32, src: &[f32]) {
+    use std::arch::x86_64::*;
+    let len = dst.len();
+    let dp = dst.as_mut_ptr();
+    let sp = src.as_ptr();
+    let wv = _mm512_set1_ps(weight);
+    let mut i = 0usize;
+    while i + 32 <= len {
+        unsafe {
+            _mm512_storeu_ps(
+                dp.add(i),
+                _mm512_fmadd_ps(wv, _mm512_loadu_ps(sp.add(i)), _mm512_loadu_ps(dp.add(i))),
+            );
+            _mm512_storeu_ps(
+                dp.add(i + 16),
+                _mm512_fmadd_ps(
+                    wv,
+                    _mm512_loadu_ps(sp.add(i + 16)),
+                    _mm512_loadu_ps(dp.add(i + 16)),
+                ),
+            );
+        }
+        i += 32;
+    }
+    if i + 16 <= len {
+        unsafe {
+            _mm512_storeu_ps(
+                dp.add(i),
+                _mm512_fmadd_ps(wv, _mm512_loadu_ps(sp.add(i)), _mm512_loadu_ps(dp.add(i))),
+            );
+        }
+        i += 16;
+    }
+    while i < len {
+        unsafe { *dp.add(i) = weight.mul_add(*sp.add(i), *dp.add(i)) };
+        i += 1;
+    }
+}
+
+/// Vectorized `out[i] = base[i] + sub[i] * w`.
+#[inline]
+pub fn add_scaled_f32(out: &mut [f32], base: &[f32], sub: &[f32], w: f32) {
+    debug_assert_eq!(out.len(), base.len());
+    debug_assert_eq!(out.len(), sub.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        if out.len() >= 16 && std::arch::is_x86_feature_detected!("avx512f") {
+            // SAFETY: Runtime check above guarantees AVX-512F.
+            unsafe { add_scaled_f32_avx512(out, base, sub, w) };
+            return;
+        }
+    }
+    for ((o, &b), &s) in out.iter_mut().zip(base.iter()).zip(sub.iter()) {
+        *o = b + s * w;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn add_scaled_f32_avx512(out: &mut [f32], base: &[f32], sub: &[f32], w: f32) {
+    use std::arch::x86_64::*;
+    let len = out.len();
+    let op = out.as_mut_ptr();
+    let bp = base.as_ptr();
+    let sp = sub.as_ptr();
+    let wv = _mm512_set1_ps(w);
+    let mut i = 0usize;
+    while i + 32 <= len {
+        unsafe {
+            _mm512_storeu_ps(
+                op.add(i),
+                _mm512_fmadd_ps(wv, _mm512_loadu_ps(sp.add(i)), _mm512_loadu_ps(bp.add(i))),
+            );
+            _mm512_storeu_ps(
+                op.add(i + 16),
+                _mm512_fmadd_ps(
+                    wv,
+                    _mm512_loadu_ps(sp.add(i + 16)),
+                    _mm512_loadu_ps(bp.add(i + 16)),
+                ),
+            );
+        }
+        i += 32;
+    }
+    if i + 16 <= len {
+        unsafe {
+            _mm512_storeu_ps(
+                op.add(i),
+                _mm512_fmadd_ps(wv, _mm512_loadu_ps(sp.add(i)), _mm512_loadu_ps(bp.add(i))),
+            );
+        }
+        i += 16;
+    }
+    while i < len {
+        unsafe { *op.add(i) = w.mul_add(*sp.add(i), *bp.add(i)) };
+        i += 1;
+    }
+}
+
+/// Fused element-wise `dst[i] += a[i] * b[i]`.
+#[inline]
+pub fn mul_add_vec_f32(dst: &mut [f32], a: &[f32], b: &[f32]) {
+    debug_assert_eq!(dst.len(), a.len());
+    debug_assert_eq!(dst.len(), b.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        if dst.len() >= 16 && std::arch::is_x86_feature_detected!("avx512f") {
+            // SAFETY: Runtime check above guarantees AVX-512F.
+            unsafe { mul_add_vec_f32_avx512(dst, a, b) };
+            return;
+        }
+    }
+    for ((d, &av), &bv) in dst.iter_mut().zip(a.iter()).zip(b.iter()) {
+        *d += av * bv;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn mul_add_vec_f32_avx512(dst: &mut [f32], a: &[f32], b: &[f32]) {
+    use std::arch::x86_64::*;
+    let len = dst.len();
+    let dp = dst.as_mut_ptr();
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    let mut i = 0usize;
+    while i + 32 <= len {
+        unsafe {
+            _mm512_storeu_ps(
+                dp.add(i),
+                _mm512_fmadd_ps(
+                    _mm512_loadu_ps(ap.add(i)),
+                    _mm512_loadu_ps(bp.add(i)),
+                    _mm512_loadu_ps(dp.add(i)),
+                ),
+            );
+            _mm512_storeu_ps(
+                dp.add(i + 16),
+                _mm512_fmadd_ps(
+                    _mm512_loadu_ps(ap.add(i + 16)),
+                    _mm512_loadu_ps(bp.add(i + 16)),
+                    _mm512_loadu_ps(dp.add(i + 16)),
+                ),
+            );
+        }
+        i += 32;
+    }
+    if i + 16 <= len {
+        unsafe {
+            _mm512_storeu_ps(
+                dp.add(i),
+                _mm512_fmadd_ps(
+                    _mm512_loadu_ps(ap.add(i)),
+                    _mm512_loadu_ps(bp.add(i)),
+                    _mm512_loadu_ps(dp.add(i)),
+                ),
+            );
+        }
+        i += 16;
+    }
+    while i < len {
+        unsafe { *dp.add(i) = (*ap.add(i)).mul_add(*bp.add(i), *dp.add(i)) };
+        i += 1;
+    }
+}
+
+/// Sum of `max(0.0, dot(q[h], k))` over 4 indexer query heads.
+#[inline]
+pub fn indexer_score_4q(q_base: &[f32], hd: usize, k: &[f32]) -> f32 {
+    debug_assert_eq!(q_base.len(), 4 * hd);
+    debug_assert_eq!(k.len(), hd);
+    #[cfg(target_arch = "x86_64")]
+    {
+        if hd >= 16 && std::arch::is_x86_feature_detected!("avx512f") {
+            // SAFETY: Runtime check above guarantees AVX-512F.
+            return unsafe { indexer_score_4q_avx512(q_base.as_ptr(), hd, k.as_ptr()) };
+        }
+    }
+    let mut sum = 0.0_f32;
+    for h in 0..4 {
+        let dot: f32 = q_base[h * hd..(h + 1) * hd]
+            .iter()
+            .zip(k.iter())
+            .map(|(&qv, &kv)| qv * kv)
+            .sum();
+        sum += dot.max(0.0);
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn indexer_score_4q_avx512(q_ptr: *const f32, hd: usize, k_ptr: *const f32) -> f32 {
+    use std::arch::x86_64::*;
+    let mut a0 = _mm512_setzero_ps();
+    let mut a1 = _mm512_setzero_ps();
+    let mut a2 = _mm512_setzero_ps();
+    let mut a3 = _mm512_setzero_ps();
+    let mut i = 0usize;
+    while i + 16 <= hd {
+        unsafe {
+            let kv = _mm512_loadu_ps(k_ptr.add(i));
+            a0 = _mm512_fmadd_ps(_mm512_loadu_ps(q_ptr.add(i)), kv, a0);
+            a1 = _mm512_fmadd_ps(_mm512_loadu_ps(q_ptr.add(hd + i)), kv, a1);
+            a2 = _mm512_fmadd_ps(_mm512_loadu_ps(q_ptr.add(2 * hd + i)), kv, a2);
+            a3 = _mm512_fmadd_ps(_mm512_loadu_ps(q_ptr.add(3 * hd + i)), kv, a3);
+        }
+        i += 16;
+    }
+    let mut s0 = _mm512_reduce_add_ps(a0);
+    let mut s1 = _mm512_reduce_add_ps(a1);
+    let mut s2 = _mm512_reduce_add_ps(a2);
+    let mut s3 = _mm512_reduce_add_ps(a3);
+    while i < hd {
+        let kv = unsafe { *k_ptr.add(i) };
+        unsafe {
+            s0 = (*q_ptr.add(i)).mul_add(kv, s0);
+            s1 = (*q_ptr.add(hd + i)).mul_add(kv, s1);
+            s2 = (*q_ptr.add(2 * hd + i)).mul_add(kv, s2);
+            s3 = (*q_ptr.add(3 * hd + i)).mul_add(kv, s3);
+        }
+        i += 1;
+    }
+    s0.max(0.0) + s1.max(0.0) + s2.max(0.0) + s3.max(0.0)
+}
+
+/// Apply `out[d] *= sigmoid(gate[d])` in place without temporary buffers.
+#[inline]
+pub fn mul_sigmoid_in_place(out: &mut [f32], gate: &[f32]) {
+    debug_assert_eq!(out.len(), gate.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        if out.len() >= 16 && std::arch::is_x86_feature_detected!("avx512f") {
+            // SAFETY: Runtime check above guarantees AVX-512F.
+            unsafe { mul_sigmoid_in_place_avx512(out, gate) };
+            return;
+        }
+    }
+    for (o, &g) in out.iter_mut().zip(gate.iter()) {
+        *o *= sigmoid(g);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn mul_sigmoid_in_place_avx512(out: &mut [f32], gate: &[f32]) {
+    use std::arch::x86_64::*;
+    let len = out.len();
+    let op = out.as_mut_ptr();
+    let gp = gate.as_ptr();
+    let one = _mm512_set1_ps(1.0);
+    let neg_zero = _mm512_set1_ps(-0.0);
+    let mut i = 0usize;
+    while i + 16 <= len {
+        unsafe {
+            let g = _mm512_loadu_ps(gp.add(i));
+            let e = exp_f32x16_avx512(_mm512_xor_ps(g, neg_zero));
+            let s = _mm512_div_ps(one, _mm512_add_ps(one, e));
+            _mm512_storeu_ps(op.add(i), _mm512_mul_ps(_mm512_loadu_ps(op.add(i)), s));
+        }
+        i += 16;
+    }
+    while i < len {
+        unsafe { *op.add(i) *= sigmoid(*gp.add(i)) };
+        i += 1;
+    }
+}
+
 /// Qwen4 1-centered RMSNorm: `out = norm(x) * (1.0 + weight)`, optionally grouped.
 pub fn rmsnorm_one_centered(
     x: &[f32],
@@ -821,6 +1254,13 @@ pub fn rmsnorm_one_centered(
     assert_eq!(x.len(), out.len());
     let g = group_size.unwrap_or(x.len());
     assert!(g > 0 && x.len().is_multiple_of(g));
+
+    #[cfg(target_arch = "x86_64")]
+    if g >= 16 && std::arch::is_x86_feature_detected!("avx512f") {
+        // SAFETY: Runtime check above guarantees AVX-512F.
+        unsafe { rmsnorm_one_centered_avx512(x, weight, g, eps, out) };
+        return;
+    }
 
     for ((xc, wc), oc) in x
         .chunks_exact(g)
@@ -835,6 +1275,91 @@ pub fn rmsnorm_one_centered(
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn rmsnorm_one_centered_avx512(
+    x: &[f32],
+    weight: &[f32],
+    g: usize,
+    eps: f32,
+    out: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+    let one = _mm512_set1_ps(1.0);
+    let inv_g = (g as f32).recip();
+    for ((xc, wc), oc) in x
+        .chunks_exact(g)
+        .zip(weight.chunks_exact(g))
+        .zip(out.chunks_exact_mut(g))
+    {
+        let xp = xc.as_ptr();
+        let wp = wc.as_ptr();
+        let op = oc.as_mut_ptr();
+        let mut s0 = _mm512_setzero_ps();
+        let mut s1 = _mm512_setzero_ps();
+        let mut i = 0usize;
+        while i + 32 <= g {
+            unsafe {
+                let v0 = _mm512_loadu_ps(xp.add(i));
+                let v1 = _mm512_loadu_ps(xp.add(i + 16));
+                s0 = _mm512_fmadd_ps(v0, v0, s0);
+                s1 = _mm512_fmadd_ps(v1, v1, s1);
+            }
+            i += 32;
+        }
+        if i + 16 <= g {
+            unsafe {
+                let v0 = _mm512_loadu_ps(xp.add(i));
+                s0 = _mm512_fmadd_ps(v0, v0, s0);
+            }
+            i += 16;
+        }
+        let mut sum_sq = _mm512_reduce_add_ps(_mm512_add_ps(s0, s1));
+        while i < g {
+            let v = unsafe { *xp.add(i) };
+            sum_sq = v.mul_add(v, sum_sq);
+            i += 1;
+        }
+        let inv_rms = (sum_sq * inv_g + eps).sqrt().recip();
+        let inv_v = _mm512_set1_ps(inv_rms);
+        let mut i = 0usize;
+        while i + 32 <= g {
+            unsafe {
+                let x0 = _mm512_loadu_ps(xp.add(i));
+                let w0 = _mm512_loadu_ps(wp.add(i));
+                _mm512_storeu_ps(
+                    op.add(i),
+                    _mm512_mul_ps(_mm512_mul_ps(x0, inv_v), _mm512_add_ps(one, w0)),
+                );
+                let x1 = _mm512_loadu_ps(xp.add(i + 16));
+                let w1 = _mm512_loadu_ps(wp.add(i + 16));
+                _mm512_storeu_ps(
+                    op.add(i + 16),
+                    _mm512_mul_ps(_mm512_mul_ps(x1, inv_v), _mm512_add_ps(one, w1)),
+                );
+            }
+            i += 32;
+        }
+        if i + 16 <= g {
+            unsafe {
+                let x0 = _mm512_loadu_ps(xp.add(i));
+                let w0 = _mm512_loadu_ps(wp.add(i));
+                _mm512_storeu_ps(
+                    op.add(i),
+                    _mm512_mul_ps(_mm512_mul_ps(x0, inv_v), _mm512_add_ps(one, w0)),
+                );
+            }
+            i += 16;
+        }
+        while i < g {
+            unsafe {
+                *op.add(i) = (*xp.add(i) * inv_rms) * (1.0 + *wp.add(i));
+            }
+            i += 1;
+        }
+    }
+}
+
 /// Qwen4 gated RMSNorm used by Gated DeltaNet: `x = norm(x) * weight * act(gate)` (not 1-centered).
 pub fn rmsnorm_gated_in_place(
     x: &mut [f32],
@@ -845,6 +1370,12 @@ pub fn rmsnorm_gated_in_place(
 ) {
     assert_eq!(x.len(), gate.len());
     assert_eq!(x.len(), weight.len());
+    #[cfg(target_arch = "x86_64")]
+    if x.len() >= 16 && std::arch::is_x86_feature_detected!("avx512f") {
+        // SAFETY: Runtime check above guarantees AVX-512F.
+        unsafe { rmsnorm_gated_in_place_avx512(x, gate, weight, eps, act) };
+        return;
+    }
     let mean_sq = x.iter().map(|&v| v * v).sum::<f32>() / (x.len() as f32);
     let inv_rms = (mean_sq + eps).sqrt().recip();
     for i in 0..x.len() {
@@ -856,13 +1387,133 @@ pub fn rmsnorm_gated_in_place(
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn rmsnorm_gated_in_place_avx512(
+    x: &mut [f32],
+    gate: &[f32],
+    weight: &[f32],
+    eps: f32,
+    act: GateActivation,
+) {
+    use std::arch::x86_64::*;
+    let len = x.len();
+    let xp = x.as_mut_ptr();
+    let gp = gate.as_ptr();
+    let wp = weight.as_ptr();
+    let mut s0 = _mm512_setzero_ps();
+    let mut s1 = _mm512_setzero_ps();
+    let mut i = 0usize;
+    while i + 32 <= len {
+        unsafe {
+            let v0 = _mm512_loadu_ps(xp.add(i));
+            let v1 = _mm512_loadu_ps(xp.add(i + 16));
+            s0 = _mm512_fmadd_ps(v0, v0, s0);
+            s1 = _mm512_fmadd_ps(v1, v1, s1);
+        }
+        i += 32;
+    }
+    if i + 16 <= len {
+        unsafe {
+            let v0 = _mm512_loadu_ps(xp.add(i));
+            s0 = _mm512_fmadd_ps(v0, v0, s0);
+        }
+        i += 16;
+    }
+    let mut sum_sq = _mm512_reduce_add_ps(_mm512_add_ps(s0, s1));
+    while i < len {
+        let v = unsafe { *xp.add(i) };
+        sum_sq = v.mul_add(v, sum_sq);
+        i += 1;
+    }
+    let inv_rms = (sum_sq / (len as f32) + eps).sqrt().recip();
+    let inv_v = _mm512_set1_ps(inv_rms);
+    let one = _mm512_set1_ps(1.0);
+    let neg_zero = _mm512_set1_ps(-0.0);
+    let is_silu = matches!(act, GateActivation::Silu);
+    let mut i = 0usize;
+    while i + 16 <= len {
+        unsafe {
+            let xv = _mm512_loadu_ps(xp.add(i));
+            let wv = _mm512_loadu_ps(wp.add(i));
+            let gv = _mm512_loadu_ps(gp.add(i));
+            let e = exp_f32x16_avx512(_mm512_xor_ps(gv, neg_zero));
+            let num = if is_silu { gv } else { one };
+            let g_act = _mm512_div_ps(num, _mm512_add_ps(one, e));
+            let res = _mm512_mul_ps(_mm512_mul_ps(_mm512_mul_ps(xv, inv_v), wv), g_act);
+            _mm512_storeu_ps(xp.add(i), res);
+        }
+        i += 16;
+    }
+    while i < len {
+        unsafe {
+            let gv = *gp.add(i);
+            let g_act = if is_silu { silu(gv) } else { sigmoid(gv) };
+            *xp.add(i) = (*xp.add(i) * inv_rms) * *wp.add(i) * g_act;
+        }
+        i += 1;
+    }
+}
+
 /// L2 normalization in place: `x /= sqrt(sum(x^2) + eps)`.
 #[inline]
 pub fn l2norm_in_place(x: &mut [f32], eps: f32) {
+    #[cfg(target_arch = "x86_64")]
+    if x.len() >= 16 && std::arch::is_x86_feature_detected!("avx512f") {
+        // SAFETY: Runtime check above guarantees AVX-512F.
+        unsafe { l2norm_in_place_avx512(x, eps) };
+        return;
+    }
     let sum_sq = x.iter().map(|&v| v * v).sum::<f32>();
     let inv = (sum_sq + eps).sqrt().recip();
     for v in x.iter_mut() {
         *v *= inv;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn l2norm_in_place_avx512(x: &mut [f32], eps: f32) {
+    use std::arch::x86_64::*;
+    let len = x.len();
+    let xp = x.as_mut_ptr();
+    let mut s0 = _mm512_setzero_ps();
+    let mut s1 = _mm512_setzero_ps();
+    let mut i = 0usize;
+    while i + 32 <= len {
+        unsafe {
+            let v0 = _mm512_loadu_ps(xp.add(i));
+            let v1 = _mm512_loadu_ps(xp.add(i + 16));
+            s0 = _mm512_fmadd_ps(v0, v0, s0);
+            s1 = _mm512_fmadd_ps(v1, v1, s1);
+        }
+        i += 32;
+    }
+    if i + 16 <= len {
+        unsafe {
+            let v0 = _mm512_loadu_ps(xp.add(i));
+            s0 = _mm512_fmadd_ps(v0, v0, s0);
+        }
+        i += 16;
+    }
+    let mut sum_sq = _mm512_reduce_add_ps(_mm512_add_ps(s0, s1));
+    while i < len {
+        let v = unsafe { *xp.add(i) };
+        sum_sq = v.mul_add(v, sum_sq);
+        i += 1;
+    }
+    let inv = (sum_sq + eps).sqrt().recip();
+    let inv_v = _mm512_set1_ps(inv);
+    let mut i = 0usize;
+    while i + 16 <= len {
+        unsafe {
+            _mm512_storeu_ps(xp.add(i), _mm512_mul_ps(_mm512_loadu_ps(xp.add(i)), inv_v));
+        }
+        i += 16;
+    }
+    while i < len {
+        unsafe { *xp.add(i) *= inv };
+        i += 1;
     }
 }
 
@@ -1098,6 +1749,12 @@ pub fn softplus(x: f32) -> f32 {
 }
 
 pub fn softmax_in_place(x: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if x.len() >= 16 && std::arch::is_x86_feature_detected!("avx512f") {
+        // SAFETY: Runtime check above guarantees AVX-512F.
+        unsafe { softmax_in_place_avx512(x) };
+        return;
+    }
     let max_val = x.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let mut sum = 0.0_f32;
     for v in x.iter_mut() {
@@ -1107,6 +1764,56 @@ pub fn softmax_in_place(x: &mut [f32]) {
     let inv = sum.recip();
     for v in x.iter_mut() {
         *v *= inv;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn softmax_in_place_avx512(x: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let len = x.len();
+    let ptr = x.as_mut_ptr();
+    let mut mv = _mm512_set1_ps(f32::NEG_INFINITY);
+    let mut i = 0usize;
+    while i + 16 <= len {
+        unsafe { mv = _mm512_max_ps(mv, _mm512_loadu_ps(ptr.add(i))) };
+        i += 16;
+    }
+    let mut max_val = _mm512_reduce_max_ps(mv);
+    while i < len {
+        max_val = max_val.max(unsafe { *ptr.add(i) });
+        i += 1;
+    }
+    let max_v = _mm512_set1_ps(max_val);
+    let mut sum_v = _mm512_setzero_ps();
+    let mut i = 0usize;
+    while i + 16 <= len {
+        unsafe {
+            let e = exp_f32x16_avx512(_mm512_sub_ps(_mm512_loadu_ps(ptr.add(i)), max_v));
+            _mm512_storeu_ps(ptr.add(i), e);
+            sum_v = _mm512_add_ps(sum_v, e);
+        }
+        i += 16;
+    }
+    let mut sum = _mm512_reduce_add_ps(sum_v);
+    while i < len {
+        unsafe {
+            let e = (*ptr.add(i) - max_val).exp();
+            *ptr.add(i) = e;
+            sum += e;
+        }
+        i += 1;
+    }
+    let inv = sum.recip();
+    let inv_v = _mm512_set1_ps(inv);
+    let mut i = 0usize;
+    while i + 16 <= len {
+        unsafe { _mm512_storeu_ps(ptr.add(i), _mm512_mul_ps(_mm512_loadu_ps(ptr.add(i)), inv_v)) };
+        i += 16;
+    }
+    while i < len {
+        unsafe { *ptr.add(i) *= inv };
+        i += 1;
     }
 }
 
@@ -1341,5 +2048,90 @@ mod tests {
         let mut got_sw_ip = input.clone();
         swiglu_in_place(&mut got_sw_ip, &up);
         assert_eq!(got_sw_ip, got_sw);
+    }
+
+    #[test]
+    fn wave_c_simd_helpers_match_scalar() {
+        let hd = 35usize;
+        let q: Vec<f32> = (0..8 * hd).map(|i| ((i % 29) as f32 - 14.0) * 0.05).collect();
+        let k_f16: Vec<u16> = (0..hd).map(|i| f32_to_f16(((i % 17) as f32 - 8.0) * 0.1)).collect();
+        let mut got_dots = [0.0_f32; 8];
+        dot_f16_f32_8q(&q, hd, &k_f16, &mut got_dots);
+        for (g, &got) in got_dots.iter().enumerate() {
+            let exp = dot_f16_f32(&q[g * hd..(g + 1) * hd], &k_f16);
+            assert!((got - exp).abs() < 1e-4, "g={g}: {got} != {exp}");
+        }
+
+        let weights = [0.1, -0.2, 0.3, -0.4, 0.5, -0.6, 0.7, -0.8];
+        let mut got_out = q.clone();
+        let mut exp_out = q.clone();
+        axpy_f16_f32_8q(&mut got_out, hd, &weights, &k_f16);
+        for (g, &w) in weights.iter().enumerate() {
+            axpy_f16_f32(&mut exp_out[g * hd..(g + 1) * hd], w, &k_f16);
+        }
+        for (i, (&g, &e)) in got_out.iter().zip(&exp_out).enumerate() {
+            assert!((g - e).abs() < 1e-5, "axpy8 i={i}: {g} != {e}");
+        }
+
+        let mut x = q[..67].to_vec();
+        let w: Vec<f32> = (0..67).map(|i| ((i % 11) as f32 - 5.0) * 0.1).collect();
+        let gate: Vec<f32> = (0..67).map(|i| ((i % 13) as f32 - 6.0) * 0.3).collect();
+        let mut norm_out = vec![0.0_f32; 67];
+        rmsnorm_one_centered(&x, &w, None, 1e-6, &mut norm_out);
+        let msq: f32 = x.iter().map(|v| v * v).sum::<f32>() / 67.0;
+        let inv = (msq + 1e-6).sqrt().recip();
+        for i in 0..67 {
+            let exp = (x[i] * inv) * (1.0 + w[i]);
+            assert!((norm_out[i] - exp).abs() < 1e-5);
+        }
+
+        let mut gx = x.clone();
+        rmsnorm_gated_in_place(&mut gx, &gate, &w, 1e-6, GateActivation::Silu);
+        for i in 0..67 {
+            let exp = (x[i] * inv) * w[i] * silu(gate[i]);
+            assert!((gx[i] - exp).abs() < 1e-5);
+        }
+
+        let mut sm = gate.clone();
+        softmax_in_place(&mut sm);
+        let max_v = gate.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let exps: Vec<f32> = gate.iter().map(|v| (v - max_v).exp()).collect();
+        let s: f32 = exps.iter().sum();
+        for i in 0..67 {
+            assert!((sm[i] - exps[i] / s).abs() < 1e-5);
+        }
+
+        l2norm_in_place(&mut x, 1e-6);
+        let ssq: f32 = q[..67].iter().map(|v| v * v).sum();
+        let linv = (ssq + 1e-6).sqrt().recip();
+        assert!((x[10] - q[10] * linv).abs() < 1e-5);
+
+        let iq_score = indexer_score_4q(&q[..4 * hd], hd, &q[4 * hd..5 * hd]);
+        let mut exp_iq = 0.0_f32;
+        for h in 0..4 {
+            let d: f32 = q[h * hd..(h + 1) * hd]
+                .iter()
+                .zip(&q[4 * hd..5 * hd])
+                .map(|(&a, &b)| a * b)
+                .sum();
+            exp_iq += d.max(0.0);
+        }
+        assert!((iq_score - exp_iq).abs() < 1e-4);
+
+        let mut ms = gate.clone();
+        mul_sigmoid_in_place(&mut ms, &w);
+        for i in 0..67 {
+            assert!((ms[i] - gate[i] * sigmoid(w[i])).abs() < 1e-5);
+        }
+
+        let mut dst = vec![1.0_f32; 67];
+        axpy_f32(&mut dst, -0.5, &w);
+        mul_add_vec_f32(&mut dst, &gate, &w);
+        let mut out_sc = vec![0.0_f32; 67];
+        add_scaled_f32(&mut out_sc, &dst, &w, 2.0);
+        for i in 0..67 {
+            let exp = (1.0 - 0.5 * w[i] + gate[i] * w[i]) + 2.0 * w[i];
+            assert!((out_sc[i] - exp).abs() < 1e-5);
+        }
     }
 }

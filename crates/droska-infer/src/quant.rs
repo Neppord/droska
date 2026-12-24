@@ -901,6 +901,8 @@ unsafe impl Sync for SendU8MutPtr {}
 struct PanelDesc {
     byte_off: usize,
     width: usize,
+    tok_off: usize,
+    indexed: bool,
 }
 
 /// Packed token micro-panels (`width <= 8`) with sequential `[qq=0..4][s=0..P]`, `sum128[P]`, `d[P]` layout.
@@ -924,30 +926,70 @@ impl QuantAct16Panels {
         self.spec_ranges.clear();
     }
 
-    fn push_tokens(
-        &mut self,
-        src: &QuantAct16,
-        n_tok: usize,
-        mut tok_fn: impl FnMut(usize) -> usize,
-    ) -> (usize, usize) {
+    fn plan_tokens(&mut self, ng: usize, tok_off: usize, n_tok: usize, indexed: bool) -> (usize, usize) {
         debug_assert!(n_tok >= 2);
         let start = self.descs.len();
+        let mut cur_off = self.descs.last().map_or(0, |d| d.byte_off + ng * 96 * d.width);
+        let mut push_desc = |local_s: usize, width: usize| {
+            self.descs.push(PanelDesc {
+                byte_off: cur_off,
+                width,
+                tok_off: tok_off + local_s,
+                indexed,
+            });
+            cur_off += ng * 96 * width;
+        };
+        if n_tok <= 8 {
+            push_desc(0, n_tok);
+        } else if n_tok == 12 {
+            push_desc(0, 6);
+            push_desc(6, 6);
+        } else {
+            let mut s0 = 0usize;
+            while s0 + 8 <= n_tok {
+                push_desc(s0, 8);
+                s0 += 8;
+            }
+            let rem = n_tok - s0;
+            if rem > 0 {
+                push_desc(s0, rem);
+            }
+        }
+        (start, self.descs.len() - start)
+    }
+
+    fn fill_planned(&mut self, src: &QuantAct16, tok_indices: &[usize]) {
         let ng = src.cols / W8_GROUP;
+        let total_bytes = self.descs.last().map_or(0, |d| d.byte_off + ng * 96 * d.width);
+        if total_bytes == 0 {
+            return;
+        }
+        self.bytes.reserve(total_bytes);
+        let dst_base = SendU8MutPtr(self.bytes.spare_capacity_mut().as_mut_ptr() as *mut u8);
         let n16 = ng * 4;
         let cols = src.cols;
-        let q_src = src.q.as_ptr();
-        let d_src = src.d.as_ptr();
-        let s_src = src.sum128.as_ptr();
+        let q_src = src.q.as_ptr() as usize;
+        let d_src = src.d.as_ptr() as usize;
+        let s_src = src.sum128.as_ptr() as usize;
+        let descs = self.descs.as_slice();
 
-        let mut push_one = |s0: usize, p: usize| {
+        let write_panel = |di: usize| {
+            let pd = descs[di];
+            let p = pd.width;
             let mut toks = [0usize; 8];
-            for (s, slot) in toks[..p].iter_mut().enumerate() {
-                *slot = tok_fn(s0 + s);
+            if pd.indexed {
+                for (s, slot) in toks[..p].iter_mut().enumerate() {
+                    *slot = tok_indices[pd.tok_off + s];
+                }
+            } else {
+                for (s, slot) in toks[..p].iter_mut().enumerate() {
+                    *slot = pd.tok_off + s;
+                }
             }
-            let byte_off = self.bytes.len();
-            let panel_bytes = ng * 96 * p;
-            self.bytes.reserve(panel_bytes);
-            let mut dst = self.bytes.spare_capacity_mut().as_mut_ptr() as *mut u8;
+            let qp = q_src as *const i8;
+            let dp = d_src as *const f32;
+            let sp = s_src as *const i32;
+            let mut dst = unsafe { { dst_base }.0.add(pd.byte_off) };
             for g in 0..ng {
                 let g4 = g * 4;
                 let k_base = g * W8_GROUP;
@@ -959,70 +1001,58 @@ impl QuantAct16Panels {
                             let x_off = sub_k + qq * 4;
                             for &tok in &toks[..p] {
                                 let x4 = std::ptr::read_unaligned(
-                                    q_src.add(tok * cols + x_off) as *const i32,
+                                    qp.add(tok * cols + x_off) as *const i32,
                                 );
                                 std::ptr::write_unaligned(dst as *mut i32, x4);
                                 dst = dst.add(4);
                             }
                         }
                         for &tok in &toks[..p] {
-                            let s128 = *s_src.add(tok * n16 + sub_idx);
+                            let s128 = *sp.add(tok * n16 + sub_idx);
                             std::ptr::write_unaligned(dst as *mut i32, s128);
                             dst = dst.add(4);
                         }
                         for &tok in &toks[..p] {
-                            let dv = *d_src.add(tok * n16 + sub_idx);
+                            let dv = *dp.add(tok * n16 + sub_idx);
                             std::ptr::write_unaligned(dst as *mut f32, dv);
                             dst = dst.add(4);
                         }
                     }
                 }
             }
-            // SAFETY: The loop above initialized all `panel_bytes` in the spare capacity.
-            unsafe { self.bytes.set_len(byte_off + panel_bytes) };
-            self.descs.push(PanelDesc { byte_off, width: p });
         };
 
-        if n_tok <= 8 {
-            push_one(0, n_tok);
-        } else if n_tok == 12 {
-            push_one(0, 6);
-            push_one(6, 6);
+        if total_bytes >= 65_536 && descs.len() >= 4 {
+            pool::parallel_for_dynamic(descs.len(), write_panel);
         } else {
-            let mut s0 = 0usize;
-            while s0 + 8 <= n_tok {
-                push_one(s0, 8);
-                s0 += 8;
-            }
-            let rem = n_tok - s0;
-            if rem > 0 {
-                push_one(s0, rem);
+            for di in 0..descs.len() {
+                write_panel(di);
             }
         }
-        (start, self.descs.len() - start)
+        // SAFETY: Every byte in `[0..total_bytes)` across all planned panels was initialized above.
+        unsafe { self.bytes.set_len(total_bytes) };
     }
 
     fn pack_contiguous(&mut self, src: &QuantAct16, t_start: usize, n_tok: usize) {
         self.clear();
         let ng = src.cols / W8_GROUP;
-        self.bytes.reserve(n_tok * ng * 96);
-        let _ = self.push_tokens(src, n_tok, |s| t_start + s);
+        let _ = self.plan_tokens(ng, t_start, n_tok, false);
+        self.fill_planned(src, &[]);
     }
 
     fn pack_specs_contiguous(&mut self, src: &QuantAct16, specs: &[(usize, usize, usize)]) {
         self.clear();
         let ng = src.cols / W8_GROUP;
-        let total_tok: usize = specs.iter().map(|&(_, _, n)| n).filter(|&n| n >= 2).sum();
-        self.bytes.reserve(total_tok * ng * 96);
         self.spec_ranges.reserve(specs.len());
         for &(_, tok_off, n_tok) in specs {
             if n_tok >= 2 {
-                let r = self.push_tokens(src, n_tok, |s| tok_off + s);
+                let r = self.plan_tokens(ng, tok_off, n_tok, false);
                 self.spec_ranges.push(r);
             } else {
                 self.spec_ranges.push((0, 0));
             }
         }
+        self.fill_planned(src, &[]);
     }
 
     fn pack_specs_indexed(
@@ -1033,17 +1063,16 @@ impl QuantAct16Panels {
     ) {
         self.clear();
         let ng = src.cols / W8_GROUP;
-        let total_tok: usize = specs.iter().map(|&(_, _, n)| n).filter(|&n| n >= 2).sum();
-        self.bytes.reserve(total_tok * ng * 96);
         self.spec_ranges.reserve(specs.len());
         for &(_, tok_off, n_tok) in specs {
             if n_tok >= 2 {
-                let r = self.push_tokens(src, n_tok, |s| tok_indices[tok_off + s]);
+                let r = self.plan_tokens(ng, tok_off, n_tok, true);
                 self.spec_ranges.push(r);
             } else {
                 self.spec_ranges.push((0, 0));
             }
         }
+        self.fill_planned(src, tok_indices);
     }
 }
 
@@ -2811,6 +2840,43 @@ pub fn matmat_bf16_bytes(
 ) {
     if batch == 1 {
         crate::ops::matvec_bf16_bytes(w_bytes, rows, cols, x_batch, out_batch);
+        return;
+    }
+    if rows < 16 && rows * cols * batch >= 262_144 && batch >= 8 {
+        let row_bytes = cols * 2;
+        let mut w_dec = vec![0.0_f32; rows * cols];
+        for r in 0..rows {
+            decode_row_bf16(
+                &w_bytes[r * row_bytes..(r + 1) * row_bytes],
+                cols,
+                &mut w_dec[r * cols..(r + 1) * cols],
+            );
+        }
+        let chunk_t = (batch.div_ceil(pool::num_threads() * 2).div_ceil(4) * 4).clamp(4, 16);
+        let n_chunks = batch.div_ceil(chunk_t);
+        let out_ptr = SendMutPtr(out_batch.as_mut_ptr());
+        let w_ref = w_dec.as_slice();
+        pool::parallel_for_dynamic(n_chunks, |ci| {
+            let t0 = ci * chunk_t;
+            let nb = (batch - t0).min(chunk_t);
+            let sub_out = SendMutPtr(unsafe { { out_ptr }.0.add(t0 * rows) });
+            let sub_x = &x_batch[t0 * cols..(t0 + nb) * cols];
+            let mut r = 0usize;
+            while r < rows {
+                let n_r = (rows - r).min(4);
+                gemm_rows_f32(
+                    &w_ref[r * cols..(r + n_r) * cols],
+                    n_r,
+                    cols,
+                    sub_x,
+                    nb,
+                    sub_out,
+                    r,
+                    rows,
+                );
+                r += n_r;
+            }
+        });
         return;
     }
     matmat_rows_par(
