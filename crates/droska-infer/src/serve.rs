@@ -215,6 +215,7 @@ struct Slot {
     effort: ReasoningEffort,
     sampling: SamplingConfig,
     tools: Vec<Value>,
+    max_tokens: usize,
     rng_state: u64,
     checkpoint: DecodeCacheCheckpoint,
     cands: Vec<(u32, f32)>,
@@ -429,6 +430,7 @@ fn handle_cmd(
                     effort: parsed_effort,
                     sampling,
                     tools,
+                    max_tokens,
                     rng_state,
                     checkpoint: DecodeCacheCheckpoint::default(),
                     cands: Vec::new(),
@@ -547,13 +549,7 @@ fn start_continuation_turn(
         offset: 0,
         turn: ActiveTurn {
             reply,
-            max_new_tokens: match &slot.phase {
-                SlotPhase::Idle => 0,
-                SlotPhase::Prefill { turn, .. }
-                | SlotPhase::ReadyToSample { turn, .. }
-                | SlotPhase::ReplayCommit { turn, .. }
-                | SlotPhase::StopForward { turn, .. } => turn.max_new_tokens,
-            },
+            max_new_tokens: slot.max_tokens,
             generated_ids: Vec::new(),
             seen_local: if use_presence { vec![false; vocab] } else { Vec::new() },
             pending_bytes: Vec::new(),
@@ -582,7 +578,6 @@ fn scheduler_loop(
     crate::pool::pin_current_to_core0();
     let mut slots: Vec<Option<Slot>> = (0..max_slots).map(|_| None).collect();
     let mut pp_queue: VecDeque<usize> = VecDeque::new();
-    let mut slot_max_tokens: Vec<usize> = vec![0; max_slots];
     let mut scratch: MultiSlotScratch = model.new_multi_slot_scratch(DEFAULT_MAX_BATCH_TOKENS);
     let mut out_logits: Vec<f32> = Vec::new();
 
@@ -594,20 +589,8 @@ fn scheduler_loop(
         if !any_runnable {
             match cmd_rx.recv() {
                 Ok(cmd) => {
-                    let slot_meta = match &cmd {
-                        SchedCmd::StartTurn { slot_id, max_tokens, .. } => Some((*slot_id, *max_tokens)),
-                        _ => None,
-                    };
                     if !handle_cmd(cmd, &model, &tokenizer, &mut slots, &mut pp_queue, &pool) {
                         break;
-                    }
-                    if let Some((sid, mt)) = slot_meta {
-                        slot_max_tokens[sid] = mt;
-                        if let Some(slot) = slots[sid].as_mut()
-                            && let SlotPhase::Prefill { turn, .. } = &mut slot.phase
-                        {
-                            turn.max_new_tokens = mt;
-                        }
                     }
                 }
                 Err(_) => break,
@@ -616,26 +599,8 @@ fn scheduler_loop(
         loop {
             match cmd_rx.try_recv() {
                 Ok(cmd) => {
-                    let slot_meta = match &cmd {
-                        SchedCmd::StartTurn { slot_id, max_tokens, .. } => Some((*slot_id, *max_tokens)),
-                        _ => None,
-                    };
-                    let restore_max = match &cmd {
-                        SchedCmd::ContinueToolResults { slot_id, .. }
-                        | SchedCmd::ContinueUser { slot_id, .. } => Some(*slot_id),
-                        _ => None,
-                    };
                     if !handle_cmd(cmd, &model, &tokenizer, &mut slots, &mut pp_queue, &pool) {
                         return;
-                    }
-                    if let Some((sid, mt)) = slot_meta {
-                        slot_max_tokens[sid] = mt;
-                    }
-                    if let Some(sid) = restore_max
-                        && let Some(slot) = slots[sid].as_mut()
-                        && let SlotPhase::Prefill { turn, .. } = &mut slot.phase
-                    {
-                        turn.max_new_tokens = slot_max_tokens[sid];
                     }
                 }
                 Err(TryRecvError::Empty) => break,

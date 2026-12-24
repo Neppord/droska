@@ -2794,3 +2794,130 @@ fn synthetic_qwen4_serve_unix_socket_roundtrip() {
     let _ = fs::remove_file(&sock_path);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn synthetic_qwen4_serve_idle_continuation_preserves_max_tokens() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64;
+    use droska_infer::serve::{ClientRequest, ServerEvent, start_server_with_model_on_unix};
+
+    let dir = std::env::temp_dir().join(format!(
+        "droska-syn-idle-cont-{}",
+        std::process::id()
+    ));
+    let sock_path = dir.join("infer.sock");
+    let (model, _vocab, _hidden) = build_multi_slot_test_model(&dir, 264);
+    let mut lines = Vec::new();
+    for b in 0..=255u8 {
+        lines.push(format!("{} {b}", BASE64.encode([b])));
+    }
+    fs::write(dir.join("tiktoken.model"), lines.join("\n")).unwrap();
+    fs::write(
+        dir.join("tokenizer_config.json"),
+        serde_json::json!({
+            "added_tokens_decoder": {
+                "256": { "content": "<|im_start|>" },
+                "257": { "content": "<|im_end|>" },
+                "258": { "content": "<tool_call>" },
+                "259": { "content": "</tool_call>" },
+                "260": { "content": "<think>" },
+                "261": { "content": "</think>" },
+                "262": { "content": "<|endoftext|>" },
+                "263": { "content": "<|pad|>" }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let tok = Qwen4Tokenizer::load(&dir).unwrap();
+    let (_bound_path, _accept, _sched) =
+        start_server_with_model_on_unix(Arc::new(model), Arc::new(tok), &sock_path, 1).unwrap();
+
+    let send_recv = |stream: &mut UnixStream, reader: &mut BufReader<UnixStream>, req: &ClientRequest| -> ServerEvent {
+        let s = serde_json::to_string(req).unwrap();
+        stream.write_all(s.as_bytes()).unwrap();
+        stream.write_all(b"\n").unwrap();
+        stream.flush().unwrap();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).unwrap();
+            assert!(n > 0, "server closed unix connection prematurely");
+            let ev: ServerEvent = serde_json::from_str(line.trim()).unwrap();
+            if matches!(
+                ev,
+                ServerEvent::Pong { .. }
+                    | ServerEvent::Done { .. }
+                    | ServerEvent::TurnError { .. }
+                    | ServerEvent::Error { .. }
+            ) {
+                return ev;
+            }
+        }
+    };
+
+    let assert_generated = |label: &str, ev: ServerEvent| match ev {
+        ServerEvent::Done { stats, .. } | ServerEvent::TurnError { stats, .. } => {
+            assert!(
+                stats.tg_tokens > 0,
+                "{label}: expected tg_tokens > 0, got stats={stats:?}"
+            );
+        }
+        other => panic!("{label}: expected Done/TurnError, got {other:?}"),
+    };
+
+    let mut stream = UnixStream::connect(&sock_path).unwrap();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+
+    assert_generated(
+        "StartTurn",
+        send_recv(
+            &mut stream,
+            &mut reader,
+            &ClientRequest::StartTurn {
+                system: "sys".to_owned(),
+                user: "hello".to_owned(),
+                tools: Vec::new(),
+                effort: "off".to_owned(),
+                max_tokens: 4,
+                temperature: Some(0.0),
+            },
+        ),
+    );
+    assert_generated(
+        "ContinueToolResults",
+        send_recv(
+            &mut stream,
+            &mut reader,
+            &ClientRequest::ContinueToolResults {
+                outputs: vec!["{\"ok\":true}".to_owned()],
+                call_ids: Vec::new(),
+            },
+        ),
+    );
+    assert_generated(
+        "ContinueUser",
+        send_recv(
+            &mut stream,
+            &mut reader,
+            &ClientRequest::ContinueUser {
+                message: "retry".to_owned(),
+            },
+        ),
+    );
+
+    let close_s = serde_json::to_string(&ClientRequest::Close).unwrap();
+    stream.write_all(close_s.as_bytes()).unwrap();
+    stream.write_all(b"\n").unwrap();
+    stream.flush().unwrap();
+
+    let _ = fs::remove_file(&sock_path);
+    let _ = fs::remove_dir_all(&dir);
+}
