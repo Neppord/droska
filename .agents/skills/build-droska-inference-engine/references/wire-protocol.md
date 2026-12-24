@@ -1,26 +1,26 @@
 # Wire Protocol and Scheduling Contract
 
-Any external backend (Track B) or alternate in-tree engine (Track A) plugs into `droska` and `scripts/eval_humaneval.py` via the newline-delimited JSON (NDJSON) TCP server implemented in [serve.rs](../../../../crates/droska-infer/src/serve.rs).
+Any external backend (Track B) or alternate in-tree engine (Track A) plugs into `droska` and `scripts/eval_humaneval.py` via the newline-delimited JSON (NDJSON) TCP or Unix-socket server implemented in [serve.rs](../../../../crates/droska-infer/src/serve.rs).
 
 ## 1. CLI and Startup Handshake
 
-`scripts/eval_humaneval.py` launches the binary placed next to `droska` as:
+`scripts/eval_humaneval.py` launches the binary placed next to `droska` over a host-side Unix domain socket (so task containers run with `--network=none`):
 
 ```bash
 <bin_dir>/droska-infer serve \
   --model-dir <PATH> \
-  --listen 127.0.0.1:0 \
+  --listen unix:<SOCKET_PATH> \
   --max-slots <N>
 ```
 
-- Bind the requested TCP address (`127.0.0.1:0` allocates an ephemeral port).
+- Support both `HOST:PORT` (TCP; `127.0.0.1:0` allocates an ephemeral port) and `unix:PATH` (Unix domain socket; create parent dirs and unlink any stale file before binding).
 - Once weights are loaded and the listener is bound, print **exactly one line** to stdout and flush immediately:
   ```text
-  READY listen=<HOST:PORT> max_slots=<N>
+  READY listen=<HOST:PORT|unix:PATH> max_slots=<N>
   ```
 - Send human-readable startup/load diagnostics to **stderr** (redirected to `infer_server.log`).
-- Set `TCP_NODELAY` on client sockets.
-- Each TCP connection holds at most one stateful slot (acquired on first `start_turn`, released on `close` or TCP EOF/disconnect).
+- Set `TCP_NODELAY` on TCP client sockets.
+- Each connection holds at most one stateful slot (acquired on first `start_turn`, released on `close` or EOF/disconnect).
 
 ## 2. Client Requests (`ClientRequest`, NDJSON)
 
@@ -30,7 +30,7 @@ Tagged with `"type"` in `snake_case`:
 |---|---|---|
 | `"ping"` | *(none)* | Reply `{"type":"pong","max_slots":<N>}`. |
 | `"start_turn"` | `system: string`, `user: string`, `tools: JSON[]`, `effort: "off"\|"low"\|"high"\|"xhigh"`, `max_tokens: usize`, `temperature: float\|null` | Reset slot cache, encode chat prompt + tool schemas, prefill, stream generation until stop/limit/error. |
-| `"continue_tool_results"` | `outputs: string[]` | Encode tool-result continuation suffix against existing slot KV/GDN/PLE state, prefill suffix, generate next turn. |
+| `"continue_tool_results"` | `outputs: string[]`, optional `call_ids?: (string\|null)[]` | Encode tool-result continuation suffix against existing slot KV/GDN/PLE state, prefill suffix, generate next turn. (`call_ids` is optional and used by `droska proxy` to preserve OpenAI `tool_call_id`s.) |
 | `"continue_user"` | `message: string` | Encode user continuation suffix (e.g., parse/loop retry hint) against existing slot state, prefill suffix, generate next turn. |
 | `"close"` | *(none)* | Release slot and close connection. |
 

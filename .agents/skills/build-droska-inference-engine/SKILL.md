@@ -23,7 +23,7 @@ Before writing kernels, capture exact machine limits so every optimization targe
 ### 2. Choose the Integration Track
 Pick one of two clean integration paths:
 - **Track A — In-tree Rust backend (`crates/droska-infer`):** feature-gate any platform or SDK dependency in [Cargo.toml](../../../crates/droska-infer/Cargo.toml) (following `vulkan = ["dep:ash"]`). Reuses `Qwen4Tokenizer`, XML tool parsing, Qwen4 sampling, 4-gram Prompt Lookup Decoding (PLD), and the strict 1-PP-at-a-time scheduler in [serve.rs](../../../crates/droska-infer/src/serve.rs). Best for new CPU ISAs (AVX2, NEON/SVE, AMX) or Rust-wrapped GPU backends (CUDA, Metal, Vulkan, ROCm, SYCL).
-- **Track B — Standalone external server (`droska run --infer-addr HOST:PORT`):** implement the newline-delimited JSON TCP server in any language (C/C++, CUDA, Metal/MLX, Zig, Python) without modifying Rust crates. Wire directly into `droska` and `scripts/eval_humaneval.py`.
+- **Track B — Standalone external server (`droska run --infer-addr HOST:PORT|unix:PATH`):** implement the newline-delimited JSON TCP or Unix-socket server in any language (C/C++, CUDA, Metal/MLX, Zig, Python) without modifying Rust crates. Wire directly into `droska` and `scripts/eval_humaneval.py`.
 
 ### 3. Implement Model Architecture and Weight Formats
 Read [architecture-and-formats.md](./references/architecture-and-formats.md) for the exact non-standard Qwen4-MoE architecture (dropped tail attention, 4-stream hyper-connections, GDN + QSA dims, variable per-layer expert counts, disk-backed PLE n-gram table, asymmetric vocab) and all 4 weight formats (`Bf16`, `W8G64`/`W8R16`, `FwhtW4G64`, `FwhtRegD4G32`).
