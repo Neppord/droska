@@ -13,8 +13,8 @@ use droska_tools::{DEFAULT_BASH_TIMEOUT_MS, ToolRegistry};
 
 use crate::backend::{
     AgentWizardExecutor, BackendProvider, ChatBackend, Qwen4ChatBackend, ToolResultMessage,
-    log_tool_result, require_non_blank_str, schema_tool_names, tool_descriptor_to_schema,
-    truncate_utf8, truncate_with_marker, unknown_tool_hint,
+    format_tool_schema_correction_hint, log_tool_result, require_non_blank_str, schema_tool_names,
+    tool_descriptor_to_schema, truncate_utf8, truncate_with_marker, unknown_tool_hint,
 };
 use crate::error::AgentError;
 use crate::openai::{OpenAiChatBackend, OpenAiClient, OpenAiConfig};
@@ -466,6 +466,7 @@ fn invoke_review_tool(
     registry: &ToolRegistry,
     root_str: &str,
     allowed_tools: &[String],
+    schemas: &[serde_json::Value],
     call: &droska_infer::tokenizer::ToolCall,
 ) -> serde_json::Value {
     let mut args = call.arguments.clone();
@@ -496,7 +497,7 @@ fn invoke_review_tool(
                 "code": ToolErrorCode::NotFound,
                 "message": format!("unknown tool: {}", call.name),
             },
-            "hint": unknown_tool_hint(&call.name, allowed_tools),
+            "hint": unknown_tool_hint(&call.name, schemas),
         });
     }
     match registry.invoke_json_in(Role::Verifier, &call.name, args, Some(Path::new(root_str))) {
@@ -512,7 +513,10 @@ fn invoke_review_tool(
                 "error": error,
             });
             if error.code == ToolErrorCode::NotFound {
-                val["hint"] = serde_json::Value::String(unknown_tool_hint(&call.name, allowed_tools));
+                val["hint"] = serde_json::Value::String(unknown_tool_hint(&call.name, schemas));
+            } else if error.code == ToolErrorCode::InvalidInput {
+                val["hint"] =
+                    serde_json::Value::String(format_tool_schema_correction_hint(&call.name, schemas));
             }
             val
         }
@@ -584,11 +588,12 @@ fn run_verifier_turns(
                     if turn == DEFAULT_VERIFIER_MAX_TURNS {
                         return (Err(err), turn);
                     }
+                    let err_msg = err.to_string();
                     let err_val = serde_json::json!({
                         "tool": call.name,
                         "status": "err",
-                        "error": err.to_string(),
-                        "hint": "Fix the verdict tool arguments and emit strictly one valid `keep` or `revert` call."
+                        "error": err_msg,
+                        "hint": format_tool_schema_correction_hint(&call.name, &tools),
                     });
                     log_tool_result("review", &call.name, &err_val);
                     let content = err_val.to_string();
@@ -673,7 +678,8 @@ fn run_verifier_turns(
         } else {
             eprintln!("[review] executing tool(s): {}", tool_names.join(", "));
             for call in tool_calls {
-                let mut val = invoke_review_tool(registry, root_str, &allowed_tools, call);
+                let mut val =
+                    invoke_review_tool(registry, root_str, &allowed_tools, &tools, call);
                 if turn == VERIFIER_MAX_TOOL_TURNS {
                     attach_final_turn_warning(
                         &mut val,
@@ -1949,13 +1955,15 @@ mod tests {
             ]
         );
 
-        let allowed = schema_tool_names(&verifier_tool_schemas(&reg));
+        let schemas = verifier_tool_schemas(&reg);
+        let allowed = schema_tool_names(&schemas);
         let hidden_call = droska_infer::tokenizer::ToolCall {
             id: None,
             name: "rust__diagnostics".to_owned(),
             arguments: serde_json::json!({ "root": dir.to_string_lossy() }),
         };
-        let blocked = invoke_review_tool(&reg, &dir.to_string_lossy(), &allowed, &hidden_call);
+        let blocked =
+            invoke_review_tool(&reg, &dir.to_string_lossy(), &allowed, &schemas, &hidden_call);
         assert_eq!(blocked["status"], "err");
         assert_eq!(blocked["error"]["code"], "not_found");
         assert!(blocked["hint"].as_str().unwrap().contains("bash"));

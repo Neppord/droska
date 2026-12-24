@@ -10,8 +10,9 @@ use droska_protocol::{
 use droska_tools::{ToolRegistry, mikado, sim};
 
 use crate::backend::{
-    ChatBackend, ToolResultMessage, log_tool_result, require_non_blank_str, schema_tool_names,
-    tool_descriptor_to_schema, truncate_with_marker, unknown_tool_hint,
+    ChatBackend, ToolResultMessage, format_tool_schema_correction_hint, log_tool_result,
+    require_non_blank_str, schema_tool_names, tool_descriptor_to_schema, truncate_with_marker,
+    unknown_tool_hint,
 };
 use crate::error::AgentError;
 use crate::verifier::{attach_final_turn_warning, turn_budget_exhausted_result};
@@ -537,6 +538,7 @@ fn invoke_requester_read_tool(
     registry: &ToolRegistry,
     repo_root: &Path,
     allowed_tools: &[String],
+    schemas: &[serde_json::Value],
     call: &droska_infer::tokenizer::ToolCall,
 ) -> serde_json::Value {
     if !allowed_tools.iter().any(|t| t == &call.name) {
@@ -547,7 +549,7 @@ fn invoke_requester_read_tool(
                 "code": ToolErrorCode::NotFound,
                 "message": format!("unknown tool: {}", call.name),
             },
-            "hint": unknown_tool_hint(&call.name, allowed_tools),
+            "hint": unknown_tool_hint(&call.name, schemas),
         });
     }
     match registry.invoke_json_in(
@@ -568,7 +570,10 @@ fn invoke_requester_read_tool(
                 "error": error,
             });
             if error.code == ToolErrorCode::NotFound {
-                val["hint"] = serde_json::Value::String(unknown_tool_hint(&call.name, allowed_tools));
+                val["hint"] = serde_json::Value::String(unknown_tool_hint(&call.name, schemas));
+            } else if error.code == ToolErrorCode::InvalidInput {
+                val["hint"] =
+                    serde_json::Value::String(format_tool_schema_correction_hint(&call.name, schemas));
             }
             val
         }
@@ -674,7 +679,8 @@ fn run_terminal_requester_turns<T>(
                             "error": {
                                 "code": "invalid_input",
                                 "message": msg,
-                            }
+                            },
+                            "hint": format_tool_schema_correction_hint(&call.name, spec.schemas),
                         });
                         if turn + 1 == DEFAULT_REQUESTER_MAX_TURNS {
                             attach_final_turn_warning(
@@ -738,7 +744,13 @@ fn run_terminal_requester_turns<T>(
         } else {
             eprintln!("[requester] executing read tool(s): {}", tool_names.join(", "));
             for call in read_calls {
-                let mut val = invoke_requester_read_tool(registry, repo_root, &allowed_tools, call);
+                let mut val = invoke_requester_read_tool(
+                    registry,
+                    repo_root,
+                    &allowed_tools,
+                    spec.schemas,
+                    call,
+                );
                 if turn == REQUESTER_MAX_INSPECTION_TURNS {
                     attach_final_turn_warning(
                         &mut val,
@@ -2300,7 +2312,10 @@ mod tests {
 
         assert_eq!(out.ticket.status, SimStatus::Open);
         assert!(backend.seen_tool_outputs[0].contains("sim__touch_file"));
-        assert!(backend.seen_tool_outputs[0].contains("<parameter=KEY>"));
+        assert!(backend.seen_tool_outputs[0].contains("<function=sim__edit_file>"));
+        assert!(backend.seen_tool_outputs[0].contains("<parameter=sim_subject>"));
+        assert!(backend.seen_tool_outputs[0].contains("<parameter=old_text>"));
+        assert!(backend.seen_tool_outputs[0].contains("</parameter>"));
 
         let _ = fs::remove_dir_all(&dir);
     }

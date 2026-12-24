@@ -46,16 +46,289 @@ pub(crate) fn schema_tool_names(schemas: &[Value]) -> Vec<String> {
         .collect()
 }
 
-pub(crate) fn unknown_tool_hint(tool_name: &str, allowed_tools: &[String]) -> String {
-    format!(
-        "Unknown tool '{tool_name}'. Allowed tools: {}. Use `<function=NAME>` with `<parameter=KEY>\\nVALUE\\n</parameter>` tags.",
-        allowed_tools.join(", ")
-    )
+struct SchemaToolInfo<'a> {
+    name: &'a str,
+    required: Vec<String>,
+    optional: Vec<String>,
+    props: Option<&'a Map<String, Value>>,
+}
+
+fn schema_tool_info(schema: &Value) -> Option<SchemaToolInfo<'_>> {
+    let func = schema.get("function").unwrap_or(schema);
+    let name = func.get("name").and_then(Value::as_str)?;
+    let params = func.get("parameters");
+    let props = params
+        .and_then(|p| p.get("properties"))
+        .and_then(Value::as_object);
+    let required: Vec<String> = params
+        .and_then(|p| p.get("required"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut optional: Vec<String> = props
+        .into_iter()
+        .flat_map(|m| m.keys())
+        .filter(|k| !required.contains(k))
+        .cloned()
+        .collect();
+    optional.sort();
+    Some(SchemaToolInfo {
+        name,
+        required,
+        optional,
+        props,
+    })
+}
+
+fn sanitize_parse_error_for_model(err: &str, schemas: &[Value]) -> String {
+    let prefix = err.split_once(": \"").map_or(err, |(head, _)| head);
+    if let Some(rest) = prefix.strip_prefix("unclosed <parameter=")
+        && let Some((key, _)) = rest.split_once('>')
+    {
+        let is_known = schemas.iter().any(|s| {
+            schema_tool_info(s)
+                .and_then(|info| info.props)
+                .is_some_and(|props| props.contains_key(key))
+        });
+        if !is_known {
+            return "unclosed <parameter=...> in tool call".to_owned();
+        }
+    }
+    prefix.to_owned()
+}
+
+fn render_tool_valid_params_block(schema: &Value) -> Option<String> {
+    let info = schema_tool_info(schema)?;
+    let req_str = if info.required.is_empty() {
+        "(none)".to_owned()
+    } else {
+        info.required
+            .iter()
+            .map(|p| format!("`{p}`"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let tag_keys: Vec<&String> = if !info.required.is_empty() {
+        info.required.iter().collect()
+    } else {
+        info.optional.iter().take(3).collect()
+    };
+    let mut lines = vec![
+        format!("Valid parameters for `<function={}>`:", info.name),
+        format!("- Required: {req_str}"),
+    ];
+    if !info.optional.is_empty() {
+        let opt_str = info
+            .optional
+            .iter()
+            .map(|p| format!("`{p}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(format!("- Optional: {opt_str}"));
+    }
+    if !tag_keys.is_empty() {
+        let tags_str = tag_keys
+            .iter()
+            .map(|p| format!("`<parameter={p}>...</parameter>`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(format!("- Exact parameter tags: {tags_str}"));
+    }
+    Some(lines.join("\n"))
+}
+
+fn format_valid_params_blocks(selected: &[&Value]) -> String {
+    selected
+        .iter()
+        .take(2)
+        .filter_map(|s| render_tool_valid_params_block(s))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+fn select_example_schemas<'a>(hint_text: &str, schemas: &'a [Value]) -> Vec<&'a Value> {
+    let mut matched: Vec<(&str, &'a Value)> = schemas
+        .iter()
+        .filter_map(|s| {
+            let info = schema_tool_info(s)?;
+            (!info.name.is_empty() && hint_text.contains(info.name)).then_some((info.name, s))
+        })
+        .collect();
+    if !matched.is_empty() {
+        matched.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
+        return matched.into_iter().take(2).map(|(_, s)| s).collect();
+    }
+
+    let find_by_name = |target: &str| {
+        schemas
+            .iter()
+            .find(|s| schema_tool_info(s).is_some_and(|info| info.name == target))
+    };
+
+    let mut picked = Vec::new();
+    for preferred in ["sim__edit_file", "sim__write_file"] {
+        if let Some(s) = find_by_name(preferred) {
+            picked.push(s);
+        }
+    }
+    if !picked.is_empty() {
+        return picked;
+    }
+
+    let sim_tools: Vec<&Value> = schemas
+        .iter()
+        .filter(|s| schema_tool_info(s).is_some_and(|info| info.name.starts_with("sim__")))
+        .take(2)
+        .collect();
+    if !sim_tools.is_empty() {
+        return sim_tools;
+    }
+
+    for preferred in ["keep", "revert"] {
+        if let Some(s) = find_by_name(preferred) {
+            picked.push(s);
+        }
+    }
+    if !picked.is_empty() {
+        return picked;
+    }
+
+    if let Some(s) = find_by_name("add_prerequisite") {
+        return vec![s];
+    }
+
+    schemas.iter().take(2).collect()
+}
+
+fn render_tool_signature_line(schema: &Value) -> Option<String> {
+    let info = schema_tool_info(schema)?;
+    let name = info.name;
+    let required = info.required;
+    let optional = info.optional;
+    let req_str = if required.is_empty() {
+        "(none)".to_owned()
+    } else {
+        required
+            .iter()
+            .map(|p| format!("`{p}`"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    if optional.is_empty() {
+        Some(format!("- `{name}` — required: {req_str}"))
+    } else {
+        let opt_str = optional
+            .iter()
+            .map(|p| format!("`{p}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Some(format!("- `{name}` — required: {req_str}; optional: {opt_str}"))
+    }
+}
+
+fn format_allowed_tools_block(schemas: &[Value]) -> String {
+    schemas
+        .iter()
+        .filter_map(render_tool_signature_line)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn format_malformed_xml_retry_message(err: &str, schemas: &[Value]) -> String {
+    let clean_err = sanitize_parse_error_for_model(err, schemas);
+    let mut msg = format!(
+        "STOP — INVALID TOOL CALL XML. YOUR PREVIOUS RESPONSE WAS REJECTED AND NO TOOL WAS EXECUTED.\n\
+         Parse error: {clean_err}\n\n\
+         Format rules:\n\
+         1. Open with `<function=TOOL_NAME>` (closing `>` immediately after the name).\n\
+         2. Pass each argument as `<parameter=PARAM_NAME>` followed by a newline, its value, and `</parameter>`.\n\
+         3. Close with `</function>`."
+    );
+    if !schemas.is_empty() {
+        let allowed = format_allowed_tools_block(schemas);
+        if !allowed.is_empty() {
+            msg.push_str(&format!("\n\nAllowed tools and valid parameter names:\n{allowed}"));
+        }
+        let selected = select_example_schemas(err, schemas);
+        let params_block = format_valid_params_blocks(&selected);
+        if !params_block.is_empty() {
+            msg.push_str(&format!("\n\n{params_block}"));
+        }
+    }
+    msg
+}
+
+fn format_repetition_loop_retry_message(schemas: &[Value]) -> String {
+    let mut msg = "STOP — REPETITION LOOP ABORTED. Your previous response entered a repetition loop and was discarded; NO tool was executed.\n\
+        Emit ONE concise, valid tool call using ONLY the exact tool and parameter names below."
+        .to_owned();
+    if !schemas.is_empty() {
+        let allowed = format_allowed_tools_block(schemas);
+        if !allowed.is_empty() {
+            msg.push_str(&format!("\n\nAllowed tools and valid parameter names:\n{allowed}"));
+        }
+        let selected = select_example_schemas("", schemas);
+        let params_block = format_valid_params_blocks(&selected);
+        if !params_block.is_empty() {
+            msg.push_str(&format!("\n\n{params_block}"));
+        }
+    }
+    msg
+}
+
+pub(crate) fn format_tool_schema_correction_hint(tool_name: &str, schemas: &[Value]) -> String {
+    let matched = schemas
+        .iter()
+        .find(|s| schema_tool_info(s).is_some_and(|info| info.name == tool_name));
+    if let Some(schema) = matched {
+        let mut msg = format!(
+            "REJECTED — `{tool_name}` was not executed. Supply every required parameter using ONLY these exact valid parameter names:"
+        );
+        if let Some(params_block) = render_tool_valid_params_block(schema) {
+            msg.push_str(&format!("\n\n{params_block}"));
+        }
+        msg
+    } else {
+        let mut msg = "REJECTED — Tool call was not executed. Use ONLY an allowed tool and its exact valid parameter names:".to_owned();
+        if !schemas.is_empty() {
+            let allowed = format_allowed_tools_block(schemas);
+            if !allowed.is_empty() {
+                msg.push_str(&format!("\n\nAllowed tools and valid parameter names:\n{allowed}"));
+            }
+            let selected = select_example_schemas(tool_name, schemas);
+            let params_block = format_valid_params_blocks(&selected);
+            if !params_block.is_empty() {
+                msg.push_str(&format!("\n\n{params_block}"));
+            }
+        }
+        msg
+    }
+}
+
+pub(crate) fn unknown_tool_hint(tool_name: &str, schemas: &[Value]) -> String {
+    let mut msg = "REJECTED — Unknown tool was not executed. Pick ONLY from these valid tools and their exact parameter names:".to_owned();
+    if !schemas.is_empty() {
+        let allowed = format_allowed_tools_block(schemas);
+        if !allowed.is_empty() {
+            msg.push_str(&format!("\n\nAllowed tools and valid parameter names:\n{allowed}"));
+        }
+        let selected = select_example_schemas(tool_name, schemas);
+        let params_block = format_valid_params_blocks(&selected);
+        if !params_block.is_empty() {
+            msg.push_str(&format!("\n\n{params_block}"));
+        }
+    }
+    msg
 }
 
 fn finish_turn_with_retry<S, G, A, P>(
     state: &mut S,
-    allowed_tools: &[String],
+    tools: &[Value],
     mut generate: G,
     mut append_correction: A,
     mut parse: P,
@@ -74,13 +347,7 @@ where
                     turn.generated_ids.len(),
                     attempt + 1
                 );
-                let mut msg = "Your previous response entered a repetition loop and was aborted. \
-                    Stop repeating and emit a single concise, valid response or tool call using:\n\
-                    <tool_call>\n<function=TOOL_NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n</function>\n</tool_call>"
-                    .to_owned();
-                if !allowed_tools.is_empty() {
-                    msg.push_str(&format!("\nAllowed tools: {}", allowed_tools.join(", ")));
-                }
+                let msg = format_repetition_loop_retry_message(tools);
                 append_correction(state, &msg)?;
                 continue;
             }
@@ -100,14 +367,7 @@ where
                     "\n[qwen4] malformed response ({err}); requesting retry {}/{MAX_PARSE_RETRIES}",
                     attempt + 1
                 );
-                let mut msg = format!(
-                    "Your previous response had a formatting error ({err}). \
-                     Re-emit your response using valid tool-call XML:\n\
-                     <tool_call>\n<function=TOOL_NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n</function>\n</tool_call>"
-                );
-                if !allowed_tools.is_empty() {
-                    msg.push_str(&format!("\nAllowed tools: {}", allowed_tools.join(", ")));
-                }
+                let msg = format_malformed_xml_retry_message(&err, tools);
                 append_correction(state, &msg)?;
             }
             Err(err) => return Err(err.into()),
@@ -214,7 +474,6 @@ pub struct Qwen4ChatBackend<'a> {
     max_tokens: usize,
     sampling: SamplingConfig,
     tools: Vec<Value>,
-    allowed_tool_names: Vec<String>,
     live_stats: LiveStatsWriter,
 }
 
@@ -241,7 +500,6 @@ impl<'a> Qwen4ChatBackend<'a> {
             max_tokens,
             sampling,
             tools: Vec::new(),
-            allowed_tool_names: Vec::new(),
             live_stats: LiveStatsWriter::from_env(),
         }
     }
@@ -256,7 +514,7 @@ impl<'a> Qwen4ChatBackend<'a> {
         let mut state = (session, pp_tokens, pp_elapsed_ms);
         finish_turn_with_retry(
             &mut state,
-            &self.allowed_tool_names,
+            &self.tools,
             |(s, pending_toks, pending_ms)| {
                 let pp_toks = **pending_toks;
                 let pp_ms = **pending_ms;
@@ -349,7 +607,6 @@ impl ChatBackend for Qwen4ChatBackend<'_> {
         on_chunk: &mut dyn FnMut(&str),
     ) -> Result<ParsedAssistantResponse, AgentError> {
         self.tools = tools.to_vec();
-        self.allowed_tool_names = schema_tool_names(tools);
         let mut session = ChatSession::new(self.model, self.tokenizer, None)?;
         let msgs = [
             ChatMessage::system(system_prompt),
@@ -556,7 +813,6 @@ pub struct RemoteQwen4ChatBackend {
     max_tokens: usize,
     temperature: Option<f32>,
     tools: Vec<Value>,
-    allowed_tool_names: Vec<String>,
     live_stats: LiveStatsWriter,
 }
 
@@ -574,7 +830,6 @@ impl RemoteQwen4ChatBackend {
             max_tokens,
             temperature,
             tools: Vec::new(),
-            allowed_tool_names: Vec::new(),
             live_stats: LiveStatsWriter::from_env(),
         }
     }
@@ -716,18 +971,8 @@ impl RemoteQwen4ChatBackend {
                         "\n[qwen4] aborted repetition loop; requesting retry {}/{MAX_PARSE_RETRIES}",
                         attempt + 1
                     );
-                    let mut correction =
-                        "Your previous response entered a repetition loop and was aborted. \
-                         Stop repeating and emit a single concise, valid response or tool call using:\n\
-                         <tool_call>\n<function=TOOL_NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n</function>\n</tool_call>"
-                            .to_owned();
-                    if !self.allowed_tool_names.is_empty() {
-                        correction.push_str(&format!(
-                            "\nAllowed tools: {}",
-                            self.allowed_tool_names.join(", ")
-                        ));
-                    }
                     let _ = msg;
+                    let correction = format_repetition_loop_retry_message(&self.tools);
                     next_req = ClientRequest::ContinueUser {
                         message: correction,
                     };
@@ -737,17 +982,7 @@ impl RemoteQwen4ChatBackend {
                         "\n[qwen4] malformed response ({err}); requesting retry {}/{MAX_PARSE_RETRIES}",
                         attempt + 1
                     );
-                    let mut correction = format!(
-                        "Your previous response had a formatting error ({err}). \
-                         Re-emit your response using valid tool-call XML:\n\
-                         <tool_call>\n<function=TOOL_NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n</function>\n</tool_call>"
-                    );
-                    if !self.allowed_tool_names.is_empty() {
-                        correction.push_str(&format!(
-                            "\nAllowed tools: {}",
-                            self.allowed_tool_names.join(", ")
-                        ));
-                    }
+                    let correction = format_malformed_xml_retry_message(&err, &self.tools);
                     next_req = ClientRequest::ContinueUser {
                         message: correction,
                     };
@@ -777,7 +1012,6 @@ impl ChatBackend for RemoteQwen4ChatBackend {
         on_chunk: &mut dyn FnMut(&str),
     ) -> Result<ParsedAssistantResponse, AgentError> {
         self.tools = tools.to_vec();
-        self.allowed_tool_names = schema_tool_names(tools);
         let req = ClientRequest::StartTurn {
             system: system_prompt.to_owned(),
             user: user_prompt.to_owned(),
@@ -1356,10 +1590,48 @@ mod tests {
         let mut calls = 0usize;
         let mut corrections = Vec::new();
         let mut state = 0usize;
-        let allowed = vec!["list_dir".to_owned(), "sim__edit_file".to_owned()];
+        let tools = vec![
+            serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "list_dir",
+                    "parameters": {
+                        "type": "object",
+                        "properties": { "path": { "type": "string" } },
+                        "required": ["path"]
+                    }
+                }
+            }),
+            serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "sim__edit_file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "sim_subject": { "type": "string" },
+                            "sim_rationale": { "type": "string" },
+                            "sim_predicted_outcome": { "type": "string" },
+                            "path": { "type": "string" },
+                            "old_text": { "type": "string" },
+                            "new_text": { "type": "string" },
+                            "replace_all": { "type": "boolean" }
+                        },
+                        "required": [
+                            "sim_subject",
+                            "sim_rationale",
+                            "sim_predicted_outcome",
+                            "path",
+                            "old_text",
+                            "new_text"
+                        ]
+                    }
+                }
+            }),
+        ];
         let resp = finish_turn_with_retry(
             &mut state,
-            &allowed,
+            &tools,
             |s| {
                 let id = *s as u32;
                 *s += 1;
@@ -1385,9 +1657,105 @@ mod tests {
         .unwrap();
         assert_eq!(calls, 2);
         assert_eq!(corrections.len(), 1);
+        assert!(corrections[0].contains("STOP — INVALID TOOL CALL XML"));
         assert!(corrections[0].contains("bad xml"));
         assert!(corrections[0].contains("sim__edit_file"));
+        assert!(!corrections[0].contains("<tool_call>"));
+        assert!(!corrections[0].contains("</tool_call>"));
+        assert!(corrections[0].contains("<function=sim__edit_file>"));
+        for param in [
+            "sim_subject",
+            "sim_rationale",
+            "sim_predicted_outcome",
+            "path",
+            "old_text",
+            "new_text",
+        ] {
+            assert!(
+                corrections[0].contains(&format!("<parameter={param}>...</parameter>")),
+                "missing parameter tag {param} in:\n{}",
+                corrections[0]
+            );
+        }
         assert_eq!(resp.content.as_deref(), Some("ok"));
+    }
+
+    #[test]
+    fn loud_hints_include_all_required_sim_edit_params_on_hallucinated_patch_tag() {
+        let tools = vec![serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "sim__edit_file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "sim_subject": { "type": "string" },
+                        "sim_rationale": { "type": "string" },
+                        "sim_predicted_outcome": { "type": "string" },
+                        "path": { "type": "string" },
+                        "old_text": { "type": "string" },
+                        "new_text": { "type": "string" },
+                        "replace_all": { "type": "boolean" }
+                    },
+                    "required": [
+                        "sim_subject",
+                        "sim_rationale",
+                        "sim_predicted_outcome",
+                        "path",
+                        "old_text",
+                        "new_text"
+                    ]
+                }
+            }
+        })];
+        let xml_msg = format_malformed_xml_retry_message(
+            "invalid parameter name in <parameter=...>: \"sim_patch=@@ -5,6 +5,6 @@\"",
+            &tools,
+        );
+        let schema_msg = format_tool_schema_correction_hint("sim__edit_file", &tools);
+        let unknown_msg = unknown_tool_hint("sim__patch_file", &tools);
+
+        for msg in [&xml_msg, &schema_msg, &unknown_msg] {
+            assert!(
+                msg.contains("WAS EXECUTED") || msg.contains("was not executed"),
+                "missing rejection header: {msg}"
+            );
+            assert!(
+                !msg.contains("<tool_call>") && !msg.contains("</tool_call>"),
+                "must not embed <tool_call> blocks in:\n{msg}"
+            );
+            for bad in ["sim_patch", "sim_hunk", "sim_diff_text", "sim__patch_file"] {
+                assert!(
+                    !msg.contains(bad),
+                    "bad token {bad} must not appear in:\n{msg}"
+                );
+            }
+            assert!(
+                msg.contains("<function=sim__edit_file>"),
+                "expected <function=sim__edit_file> tag in:\n{msg}"
+            );
+            for param in [
+                "sim_subject",
+                "sim_rationale",
+                "sim_predicted_outcome",
+                "path",
+                "old_text",
+                "new_text",
+            ] {
+                assert!(
+                    msg.contains(&format!("<parameter={param}>...</parameter>")),
+                    "expected <parameter={param}>...</parameter> tag in:\n{msg}"
+                );
+                assert!(
+                    msg.matches(param).count() >= 2,
+                    "expected >=2 occurrences of {param} in:\n{msg}"
+                );
+            }
+        }
+        assert!(xml_msg.contains("invalid parameter name in <parameter=...>"));
+        assert!(xml_msg.contains("Optional: `replace_all`"));
+        assert!(schema_msg.contains("REJECTED — `sim__edit_file` was not executed"));
+        assert!(unknown_msg.contains("Unknown tool was not executed"));
     }
 
     #[test]
@@ -1453,10 +1821,23 @@ mod tests {
         let mut calls = 0usize;
         let mut corrections = Vec::new();
         let mut state = 0usize;
-        let allowed = vec!["sim__edit_file".to_owned()];
+        let tools = vec![serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "sim__edit_file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "sim_subject": { "type": "string" },
+                        "path": { "type": "string" }
+                    },
+                    "required": ["sim_subject", "path"]
+                }
+            }
+        })];
         let resp = finish_turn_with_retry(
             &mut state,
-            &allowed,
+            &tools,
             |s| {
                 let idx = *s;
                 *s += 1;
@@ -1492,8 +1873,12 @@ mod tests {
         .unwrap();
         assert_eq!(calls, 2);
         assert_eq!(corrections.len(), 1);
+        assert!(corrections[0].contains("STOP — REPETITION LOOP ABORTED"));
         assert!(corrections[0].contains("repetition loop"));
         assert!(corrections[0].contains("sim__edit_file"));
+        assert!(!corrections[0].contains("<tool_call>"));
+        assert!(!corrections[0].contains("</tool_call>"));
+        assert!(corrections[0].contains("<function=sim__edit_file>"));
         assert_eq!(resp.content.as_deref(), Some("recovered"));
     }
 
