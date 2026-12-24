@@ -154,6 +154,7 @@ def run_task(
     droska_bin: str,
     model: str,
     model_dir: str | None,
+    infer_addr: str | None,
     max_ticks: int,
     task_timeout: int,
     env: dict[str, str],
@@ -214,7 +215,9 @@ def run_task(
                         "--max-ticks",
                         str(max_ticks),
                     ]
-                    if model_dir is not None:
+                    if infer_addr is not None:
+                        cmd.extend(["--infer-addr", infer_addr])
+                    elif model_dir is not None:
                         cmd.extend(["--model-dir", model_dir])
                     else:
                         cmd.extend(["--pi", "--pi-model", model])
@@ -334,6 +337,68 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def start_infer_server(
+    droska_bin: str,
+    model_dir: str,
+    max_slots: int,
+    run_dir: Path,
+    env: dict[str, str],
+) -> tuple[subprocess.Popen[str], str]:
+    infer_bin = Path(droska_bin).resolve().parent / "droska-infer"
+    if not infer_bin.is_file():
+        raise FileNotFoundError(f"Expected droska-infer binary next to {droska_bin}: {infer_bin}")
+    stderr_log = run_dir / "infer_server.log"
+    err_fh = stderr_log.open("a", encoding="utf-8")
+    proc = subprocess.Popen(
+        [
+            str(infer_bin),
+            "serve",
+            "--model-dir",
+            model_dir,
+            "--listen",
+            "127.0.0.1:0",
+            "--max-slots",
+            str(max_slots),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=err_fh,
+        text=True,
+        env=env,
+    )
+    err_fh.close()
+    assert proc.stdout is not None
+    deadline = time.monotonic() + 180.0
+    line = ""
+    while time.monotonic() < deadline:
+        ready_line = proc.stdout.readline()
+        if ready_line:
+            line = ready_line.strip()
+            break
+        if proc.poll() is not None:
+            break
+        time.sleep(0.05)
+    if not line.startswith("READY listen="):
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        stderr_tail = (
+            stderr_log.read_text(encoding="utf-8", errors="replace")[-1000:]
+            if stderr_log.is_file()
+            else ""
+        )
+        raise RuntimeError(
+            f"droska-infer serve failed to start (stdout={line!r}, rc={proc.returncode}): {stderr_tail}"
+        )
+    parts = dict(tok.split("=", 1) for tok in line[len("READY ") :].split() if "=" in tok)
+    addr = parts["listen"]
+    print(f"Started shared droska-infer server at {addr} (max_slots={max_slots}, pid={proc.pid})", flush=True)
+    return proc, addr
+
+
 def main() -> None:
     args = parse_args()
     tasks = ensure_dataset()
@@ -383,23 +448,43 @@ def main() -> None:
             print_result(rec)
 
     if pending:
-        with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
-            futures = [
-                pool.submit(
-                    run_task,
-                    problem,
-                    run_dir,
+        infer_proc: subprocess.Popen[str] | None = None
+        infer_addr: str | None = None
+        try:
+            if args.model_dir is not None and args.jobs > 1:
+                infer_proc, infer_addr = start_infer_server(
                     args.droska_bin,
-                    args.model,
                     args.model_dir,
-                    args.max_ticks,
-                    args.task_timeout,
+                    args.jobs,
+                    run_dir,
                     env,
                 )
-                for problem in pending
-            ]
-            for fut in as_completed(futures):
-                handle_record(fut.result())
+            with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
+                futures = [
+                    pool.submit(
+                        run_task,
+                        problem,
+                        run_dir,
+                        args.droska_bin,
+                        args.model,
+                        args.model_dir,
+                        infer_addr,
+                        args.max_ticks,
+                        args.task_timeout,
+                        env,
+                    )
+                    for problem in pending
+                ]
+                for fut in as_completed(futures):
+                    handle_record(fut.result())
+        finally:
+            if infer_proc is not None and infer_proc.poll() is None:
+                infer_proc.terminate()
+                try:
+                    infer_proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    infer_proc.kill()
+                    infer_proc.wait()
 
     print_summary(selected, records)
 

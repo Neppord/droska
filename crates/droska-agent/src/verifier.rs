@@ -989,6 +989,9 @@ pub fn run_verifier(
             drive_review_with_prepared(&registry, &prepared, &mut backend, on_chunk, true)
         }
         BackendProvider::Pi(_) => unreachable!("VerifierConfig never constructs BackendProvider::Pi"),
+        BackendProvider::Qwen4Remote { .. } => {
+            unreachable!("VerifierConfig never constructs BackendProvider::Qwen4Remote")
+        }
     }
 }
 

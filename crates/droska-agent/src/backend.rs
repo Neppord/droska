@@ -1,10 +1,12 @@
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use droska_infer::error::InferError;
 use droska_infer::generate::{ChatSession, SamplingConfig, TurnOutput};
 use droska_infer::model::Qwen4Model;
+use droska_infer::serve::{ClientRequest, ServerEvent, TurnErrorKind, TurnStats};
 use droska_infer::tokenizer::{
     ChatMessage, ParsedAssistantResponse, Qwen4Tokenizer, ReasoningEffort,
 };
@@ -425,11 +427,325 @@ impl ChatBackend for Qwen4ChatBackend<'_> {
     }
 }
 
+fn print_qwen4_turn_summary(
+    pp_tokens: usize,
+    pp_ms: f64,
+    tg_tokens: usize,
+    tg_ms: f64,
+    draft_steps: usize,
+    draft_proposed: usize,
+    draft_accepted: usize,
+) {
+    let pp_tps = if pp_ms > 0.0 {
+        (pp_tokens as f64) * 1000.0 / pp_ms
+    } else {
+        0.0
+    };
+    let tg_tps = if tg_ms > 0.0 {
+        (tg_tokens as f64) * 1000.0 / tg_ms
+    } else {
+        0.0
+    };
+    let pld_suffix = if draft_proposed > 0 {
+        let mean_accept = if draft_steps > 0 {
+            (draft_accepted as f64) / (draft_steps as f64)
+        } else {
+            0.0
+        };
+        format!(
+            " | pld={draft_accepted}/{draft_proposed} ({draft_steps} hits, avg {mean_accept:.2})"
+        )
+    } else {
+        String::new()
+    };
+    eprintln!(
+        "\n[qwen4] pp={pp_tokens} tok ({pp_tps:.1} tok/s, {pp_ms:.0}ms) | tg={tg_tokens} tok ({tg_tps:.1} tok/s, {tg_ms:.0}ms){pld_suffix}"
+    );
+}
+
+/// Remote Qwen4 client talking to `droska-infer serve` over newline-delimited JSON TCP.
+pub struct RemoteQwen4ChatBackend {
+    addr: String,
+    conn: Option<(BufReader<TcpStream>, TcpStream)>,
+    effort: ReasoningEffort,
+    max_tokens: usize,
+    temperature: Option<f32>,
+    tools: Vec<Value>,
+    allowed_tool_names: Vec<String>,
+    live_stats: LiveStatsWriter,
+}
+
+impl RemoteQwen4ChatBackend {
+    pub fn new(
+        addr: String,
+        effort: ReasoningEffort,
+        max_tokens: usize,
+        temperature: Option<f32>,
+    ) -> Self {
+        Self {
+            addr,
+            conn: None,
+            effort,
+            max_tokens,
+            temperature,
+            tools: Vec::new(),
+            allowed_tool_names: Vec::new(),
+            live_stats: LiveStatsWriter::from_env(),
+        }
+    }
+
+    fn ensure_conn(&mut self) -> Result<&mut (BufReader<TcpStream>, TcpStream), AgentError> {
+        if self.conn.is_none() {
+            let stream = TcpStream::connect(&self.addr).map_err(|err| {
+                AgentError::ContractViolation(format!(
+                    "failed to connect to droska-infer server at {}: {err}",
+                    self.addr
+                ))
+            })?;
+            let _ = stream.set_nodelay(true);
+            let read_stream = stream.try_clone().map_err(|err| {
+                AgentError::ContractViolation(format!(
+                    "failed to clone TCP stream to {}: {err}",
+                    self.addr
+                ))
+            })?;
+            self.conn = Some((BufReader::new(read_stream), stream));
+        }
+        Ok(self.conn.as_mut().unwrap())
+    }
+
+    fn send_req(writer: &mut TcpStream, req: &ClientRequest) -> Result<(), AgentError> {
+        let line = serde_json::to_string(req)?;
+        writer.write_all(line.as_bytes()).map_err(|err| {
+            AgentError::ContractViolation(format!("failed to write to droska-infer server: {err}"))
+        })?;
+        writer.write_all(b"\n").map_err(|err| {
+            AgentError::ContractViolation(format!("failed to write to droska-infer server: {err}"))
+        })?;
+        writer.flush().map_err(|err| {
+            AgentError::ContractViolation(format!("failed to flush to droska-infer server: {err}"))
+        })
+    }
+
+    fn run_turn_with_retry(
+        &mut self,
+        initial_req: ClientRequest,
+        on_chunk: &mut dyn FnMut(&str),
+    ) -> Result<ParsedAssistantResponse, AgentError> {
+        let mut next_req = initial_req;
+        for attempt in 0..=MAX_PARSE_RETRIES {
+            let outcome: Result<ParsedAssistantResponse, (TurnErrorKind, String, TurnStats)> = {
+                self.ensure_conn()?;
+                let live_stats = &self.live_stats;
+                let (reader, writer) = self.conn.as_mut().unwrap();
+                Self::send_req(writer, &next_req)?;
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    let n = reader.read_line(&mut line).map_err(|err| {
+                        AgentError::ContractViolation(format!(
+                            "failed to read from droska-infer server: {err}"
+                        ))
+                    })?;
+                    if n == 0 {
+                        return Err(AgentError::ContractViolation(
+                            "droska-infer server closed connection unexpectedly".to_owned(),
+                        ));
+                    }
+                    let ev: ServerEvent = serde_json::from_str(line.trim()).map_err(|err| {
+                        AgentError::ContractViolation(format!(
+                            "invalid event JSON from droska-infer server: {err}"
+                        ))
+                    })?;
+                    match ev {
+                        ServerEvent::Pong { .. } => {}
+                        ServerEvent::Chunk { text } => on_chunk(&text),
+                        ServerEvent::Progress {
+                            pp_tokens,
+                            pp_ms,
+                            tg_tokens,
+                            tg_ms,
+                            draft_steps,
+                            draft_proposed,
+                            draft_accepted,
+                        } => {
+                            live_stats.write(
+                                pp_tokens,
+                                pp_ms,
+                                tg_tokens,
+                                tg_ms,
+                                draft_steps,
+                                draft_proposed,
+                                draft_accepted,
+                            );
+                        }
+                        ServerEvent::Done { parsed, stats } => {
+                            print_qwen4_turn_summary(
+                                stats.pp_tokens,
+                                stats.pp_ms,
+                                stats.tg_tokens,
+                                stats.tg_ms,
+                                stats.draft_steps,
+                                stats.draft_proposed,
+                                stats.draft_accepted,
+                            );
+                            live_stats.clear();
+                            break Ok(parsed);
+                        }
+                        ServerEvent::TurnError {
+                            kind,
+                            message,
+                            stats,
+                        } => {
+                            print_qwen4_turn_summary(
+                                stats.pp_tokens,
+                                stats.pp_ms,
+                                stats.tg_tokens,
+                                stats.tg_ms,
+                                stats.draft_steps,
+                                stats.draft_proposed,
+                                stats.draft_accepted,
+                            );
+                            live_stats.clear();
+                            break Err((kind, message, stats));
+                        }
+                        ServerEvent::Error { message } => {
+                            live_stats.clear();
+                            return Err(AgentError::ContractViolation(format!(
+                                "droska-infer server error: {message}"
+                            )));
+                        }
+                    }
+                }
+            };
+
+            match outcome {
+                Ok(parsed) => return Ok(parsed),
+                Err((TurnErrorKind::MaxTokens, msg, _)) => {
+                    return Err(AgentError::ContractViolation(msg));
+                }
+                Err((TurnErrorKind::AbortedLoop, msg, _)) if attempt < MAX_PARSE_RETRIES => {
+                    eprintln!(
+                        "\n[qwen4] aborted repetition loop; requesting retry {}/{MAX_PARSE_RETRIES}",
+                        attempt + 1
+                    );
+                    let mut correction =
+                        "Your previous response entered a repetition loop and was aborted. \
+                         Stop repeating and emit a single concise, valid response or tool call using:\n\
+                         <tool_call>\n<function=TOOL_NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n</function>\n</tool_call>"
+                            .to_owned();
+                    if !self.allowed_tool_names.is_empty() {
+                        correction.push_str(&format!(
+                            "\nAllowed tools: {}",
+                            self.allowed_tool_names.join(", ")
+                        ));
+                    }
+                    let _ = msg;
+                    next_req = ClientRequest::ContinueUser {
+                        message: correction,
+                    };
+                }
+                Err((TurnErrorKind::Malformed, err, _)) if attempt < MAX_PARSE_RETRIES => {
+                    eprintln!(
+                        "\n[qwen4] malformed response ({err}); requesting retry {}/{MAX_PARSE_RETRIES}",
+                        attempt + 1
+                    );
+                    let mut correction = format!(
+                        "Your previous response had a formatting error ({err}). \
+                         Re-emit your response using valid tool-call XML:\n\
+                         <tool_call>\n<function=TOOL_NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n</function>\n</tool_call>"
+                    );
+                    if !self.allowed_tool_names.is_empty() {
+                        correction.push_str(&format!(
+                            "\nAllowed tools: {}",
+                            self.allowed_tool_names.join(", ")
+                        ));
+                    }
+                    next_req = ClientRequest::ContinueUser {
+                        message: correction,
+                    };
+                }
+                Err((_, msg, _)) => return Err(AgentError::ContractViolation(msg)),
+            }
+        }
+        unreachable!("loop returns on final attempt")
+    }
+}
+
+impl Drop for RemoteQwen4ChatBackend {
+    fn drop(&mut self) {
+        self.live_stats.clear();
+        if let Some((_, mut writer)) = self.conn.take() {
+            let _ = Self::send_req(&mut writer, &ClientRequest::Close);
+        }
+    }
+}
+
+impl ChatBackend for RemoteQwen4ChatBackend {
+    fn start_turn(
+        &mut self,
+        system_prompt: &str,
+        user_prompt: &str,
+        tools: &[Value],
+        on_chunk: &mut dyn FnMut(&str),
+    ) -> Result<ParsedAssistantResponse, AgentError> {
+        self.tools = tools.to_vec();
+        self.allowed_tool_names = schema_tool_names(tools);
+        let req = ClientRequest::StartTurn {
+            system: system_prompt.to_owned(),
+            user: user_prompt.to_owned(),
+            tools: self.tools.clone(),
+            effort: self.effort.as_str().to_owned(),
+            max_tokens: self.max_tokens,
+            temperature: self.temperature,
+        };
+        self.run_turn_with_retry(req, on_chunk)
+    }
+
+    fn continue_with_tool_results(
+        &mut self,
+        results: &[ToolResultMessage],
+        on_chunk: &mut dyn FnMut(&str),
+    ) -> Result<ParsedAssistantResponse, AgentError> {
+        if self.conn.is_none() {
+            return Err(AgentError::ContractViolation(
+                "continue_with_tool_results called before start_turn".to_owned(),
+            ));
+        }
+        let outputs: Vec<String> = results.iter().map(|r| r.content.clone()).collect();
+        self.run_turn_with_retry(ClientRequest::ContinueToolResults { outputs }, on_chunk)
+    }
+
+    fn continue_with_user_message(
+        &mut self,
+        message: &str,
+        on_chunk: &mut dyn FnMut(&str),
+    ) -> Result<ParsedAssistantResponse, AgentError> {
+        if self.conn.is_none() {
+            return Err(AgentError::ContractViolation(
+                "continue_user called before start_turn".to_owned(),
+            ));
+        }
+        self.run_turn_with_retry(
+            ClientRequest::ContinueUser {
+                message: message.to_owned(),
+            },
+            on_chunk,
+        )
+    }
+}
+
 /// Configured LLM backend provider shared across wizard tools, Verifier, and Requester.
 #[derive(Clone)]
 pub enum BackendProvider {
     Qwen4 {
         model: Arc<SharedQwen4>,
+        reasoning_effort: ReasoningEffort,
+        max_tokens: usize,
+        temperature: Option<f32>,
+    },
+    Qwen4Remote {
+        addr: String,
         reasoning_effort: ReasoningEffort,
         max_tokens: usize,
         temperature: Option<f32>,
@@ -466,6 +782,22 @@ impl BackendProvider {
                 eprintln!();
                 Ok(out)
             }
+            Self::Qwen4Remote {
+                addr,
+                reasoning_effort,
+                max_tokens,
+                temperature,
+            } => {
+                let mut backend = RemoteQwen4ChatBackend::new(
+                    addr.clone(),
+                    *reasoning_effort,
+                    *max_tokens,
+                    *temperature,
+                );
+                let out = f(&mut backend, &mut stderr_chunk)?;
+                eprintln!();
+                Ok(out)
+            }
             Self::OpenAi {
                 client,
                 max_tokens,
@@ -487,7 +819,7 @@ impl BackendProvider {
 
     pub fn log_tag(&self, role: &str) -> String {
         match self {
-            Self::Qwen4 { .. } => role.to_owned(),
+            Self::Qwen4 { .. } | Self::Qwen4Remote { .. } => role.to_owned(),
             Self::OpenAi { .. } => format!("{role}/openai"),
             Self::Pi(_) => format!("{role}/pi"),
         }
@@ -495,7 +827,7 @@ impl BackendProvider {
 
     pub fn model_hint(&self) -> Option<&str> {
         match self {
-            Self::Qwen4 { .. } => None,
+            Self::Qwen4 { .. } | Self::Qwen4Remote { .. } => None,
             Self::OpenAi { client, .. } => Some(client.config().model.as_str()),
             Self::Pi(cfg) => cfg.model.as_deref(),
         }

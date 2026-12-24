@@ -1321,6 +1321,9 @@ pub fn run_executor(
                 BackendProvider::Pi(_) => {
                     unreachable!("ExecutorConfig never constructs BackendProvider::Pi")
                 }
+                BackendProvider::Qwen4Remote { .. } => {
+                    unreachable!("ExecutorConfig never constructs BackendProvider::Qwen4Remote")
+                }
             }
         }
         other => Err(AgentError::ContractViolation(format!(

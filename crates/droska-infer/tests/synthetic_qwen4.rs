@@ -181,7 +181,7 @@ fn build_synthetic_checkpoint_with_lm_head_scale(dir: &Path, lm_head_scale: f32)
             "ngram_size": 3,
             "heads_per_ngram": 2,
             "split_ngram_parts": 2,
-            "eos_token_id": 31,
+            "eos_token_id": vocab - 1,
             "linear_conv_kernel_dim": l_conv_k,
             "linear_key_head_dim": l_dk,
             "linear_value_head_dim": l_dv,
@@ -207,7 +207,7 @@ fn build_synthetic_checkpoint_with_lm_head_scale(dir: &Path, lm_head_scale: f32)
     fs::write(dir.join("config.json"), cfg.to_string()).unwrap();
     fs::write(
         dir.join("generation_config.json"),
-        serde_json::json!({ "eos_token_id": [30, 31] }).to_string(),
+        serde_json::json!({ "eos_token_id": [vocab - 2, vocab - 1] }).to_string(),
     )
     .unwrap();
 
@@ -1248,7 +1248,7 @@ fn compressed_fwht_dropped_attn_variable_experts_asymmetric_vocab_matches_dequan
         fs::write(d.join("config.json"), cfg.to_string()).unwrap();
         fs::write(
             d.join("generation_config.json"),
-            serde_json::json!({ "eos_token_id": [30, 31] }).to_string(),
+            serde_json::json!({ "eos_token_id": [vocab - 2, vocab - 1] }).to_string(),
         )
         .unwrap();
     }
@@ -1902,7 +1902,7 @@ fn synthetic_qwen4_prefill_tail_skip_matches_single_token() {
             "ngram_size": 3,
             "heads_per_ngram": 2,
             "split_ngram_parts": 2,
-            "eos_token_id": 31,
+            "eos_token_id": vocab - 1,
             "linear_conv_kernel_dim": l_conv_k,
             "linear_key_head_dim": l_dk,
             "linear_value_head_dim": l_dv,
@@ -1928,7 +1928,7 @@ fn synthetic_qwen4_prefill_tail_skip_matches_single_token() {
     fs::write(dir.join("config.json"), cfg.to_string()).unwrap();
     fs::write(
         dir.join("generation_config.json"),
-        serde_json::json!({ "eos_token_id": [30, 31] }).to_string(),
+        serde_json::json!({ "eos_token_id": [vocab - 2, vocab - 1] }).to_string(),
     )
     .unwrap();
 
@@ -2214,4 +2214,385 @@ fn synthetic_qwen4_w8_lm_head_forward_and_transpose() {
 
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&dir_ref);
+}
+
+fn build_multi_slot_test_model(dir: &Path, vocab: usize) -> (Qwen4Model, usize, usize) {
+    let _ = fs::remove_dir_all(dir);
+    fs::create_dir_all(dir).unwrap();
+
+    let hidden = 64usize;
+    let hc_count = 4usize;
+    let hc_lowrank = 16usize;
+    let hc_hidden = hc_count * hidden;
+    let l_conv_k = 4usize;
+    let l_dk = 16usize;
+    let l_dv = 16usize;
+    let l_nk = 2usize;
+    let l_nv = 4usize;
+    let n_q = 4usize;
+    let n_kv = 2usize;
+    let hd = 16usize;
+    let i_nq = 2usize;
+    let i_kv = 1usize;
+    let i_hd = 16usize;
+    let i_budget = 8usize;
+    let i_comp = 2usize;
+    let n_exp = 4usize;
+    let k_exp = 2usize;
+    let i_moe = 16usize;
+    let i_sh = 16usize;
+    let n_layers = 4usize;
+    let dropped_attn = [3usize];
+
+    let cfg = serde_json::json!({
+        "text_config": {
+            "vocab_size": vocab,
+            "lm_head_vocab_size": vocab,
+            "hidden_size": hidden,
+            "num_hidden_layers": n_layers,
+            "layer_types": ["linear_attention", "linear_attention", "full_attention", "full_attention"],
+            "dropped_attn_layers": dropped_attn,
+            "rms_norm_eps": 1e-6,
+            "hc_count": hc_count,
+            "hc_lowrank": hc_lowrank,
+            "ple_layer_ids": [2],
+            "ple_embed_dim": 8,
+            "ple_conv_kernel_size": 4,
+            "ngram_size": 3,
+            "heads_per_ngram": 2,
+            "split_ngram_parts": 2,
+            "eos_token_id": vocab - 1,
+            "linear_conv_kernel_dim": l_conv_k,
+            "linear_key_head_dim": l_dk,
+            "linear_value_head_dim": l_dv,
+            "linear_num_key_heads": l_nk,
+            "linear_num_value_heads": l_nv,
+            "output_gate_type": "sigmoid",
+            "num_attention_heads": n_q,
+            "num_key_value_heads": n_kv,
+            "head_dim": hd,
+            "partial_rotary_factor": 0.5,
+            "rope_parameters": { "rope_theta": 10000.0, "partial_rotary_factor": 0.5 },
+            "indexer_n_heads": i_nq,
+            "indexer_kv_heads": i_kv,
+            "indexer_head_dim": i_hd,
+            "indexer_budget": i_budget,
+            "indexer_compress_ratio": i_comp,
+            "num_experts": n_exp,
+            "num_experts_per_tok": k_exp,
+            "moe_intermediate_size": i_moe,
+            "shared_expert_intermediate_size": i_sh,
+        }
+    });
+    fs::write(dir.join("config.json"), cfg.to_string()).unwrap();
+    fs::write(
+        dir.join("generation_config.json"),
+        serde_json::json!({ "eos_token_id": [vocab - 2, vocab - 1] }).to_string(),
+    )
+    .unwrap();
+
+    let mut tb = TensorBuilder::new();
+    let mut seed = 777u64;
+    let mut next_seed = || {
+        seed += 1;
+        seed
+    };
+
+    tb.add_bf16("model.language_model.embed_tokens.weight", vec![vocab, hidden], next_seed());
+    tb.add_bf16("lm_head.weight", vec![vocab, hidden], next_seed());
+    tb.add_bf16("model.language_model.hyper_connection_mixer.hc_norm.weight", vec![hc_hidden], next_seed());
+    tb.add_bf16("model.language_model.hyper_connection_mixer.input_mix_weight_down.weight", vec![hc_lowrank, hc_hidden], next_seed());
+    tb.add_bf16("model.language_model.hyper_connection_mixer.input_mix_weight_up.weight", vec![hc_hidden, hc_lowrank], next_seed());
+
+    for l in 0..n_layers {
+        let lp = format!("model.language_model.layers.{l}");
+        let is_dropped = dropped_attn.contains(&l);
+        if !is_dropped {
+            tb.add_bf16(format!("{lp}.attn_hyper_connection.hc_norm.weight"), vec![hc_hidden], next_seed());
+            tb.add_bf16(format!("{lp}.attn_hyper_connection.input_mix_weight_down.weight"), vec![hc_lowrank, hc_hidden], next_seed());
+            tb.add_bf16(format!("{lp}.attn_hyper_connection.input_mix_weight_up.weight"), vec![hc_hidden, hc_lowrank], next_seed());
+            tb.add_bf16(format!("{lp}.attn_hyper_connection.block_inject_weight.weight"), vec![hc_count, hc_hidden], next_seed());
+        }
+        tb.add_bf16(format!("{lp}.mlp_hyper_connection.hc_norm.weight"), vec![hc_hidden], next_seed());
+        tb.add_bf16(format!("{lp}.mlp_hyper_connection.input_mix_weight_down.weight"), vec![hc_lowrank, hc_hidden], next_seed());
+        tb.add_bf16(format!("{lp}.mlp_hyper_connection.input_mix_weight_up.weight"), vec![hc_hidden, hc_lowrank], next_seed());
+        tb.add_bf16(format!("{lp}.mlp_hyper_connection.block_inject_weight.weight"), vec![hc_count, hc_hidden], next_seed());
+
+        if l == 1 {
+            tb.add_bf16(format!("{lp}.ple.key_proj.weight"), vec![hc_hidden, 8], next_seed());
+            tb.add_bf16(format!("{lp}.ple.value_proj.weight"), vec![hidden, 8], next_seed());
+            tb.add_bf16(format!("{lp}.ple.norm_key.weight"), vec![hc_hidden], next_seed());
+            tb.add_bf16(format!("{lp}.ple.norm_query.weight"), vec![hc_hidden], next_seed());
+            tb.add_bf16(format!("{lp}.ple.norm_conv.weight"), vec![hc_hidden], next_seed());
+            tb.add_bf16(format!("{lp}.ple.conv1d.weight"), vec![hc_hidden, 1, 4], next_seed());
+            tb.add_i64(format!("{lp}.ple.ple_embedding.layer_multipliers"), &[3, 7, 11]);
+            tb.add_i64(format!("{lp}.ple.ple_embedding.ngram_heads_offsets"), &[0, 4, 8, 12]);
+            tb.add_i64(format!("{lp}.ple.ple_embedding.ngram_heads_vocab_sizes"), &[4, 4, 4, 4]);
+            tb.add_bf16(format!("{lp}.ple.ple_embedding.ngram_embedding.shard_0.weight"), vec![8, 2], next_seed());
+            tb.add_bf16(format!("{lp}.ple.ple_embedding.ngram_embedding.shard_1.weight"), vec![8, 2], next_seed());
+        }
+
+        if !is_dropped {
+            if l < 2 {
+                let kd = l_nk * l_dk;
+                let vd = l_nv * l_dv;
+                tb.add_bf16(format!("{lp}.linear_attn.in_proj_qkv.weight"), vec![kd * 2 + vd, hidden], next_seed());
+                tb.add_bf16(format!("{lp}.linear_attn.in_proj_z.weight"), vec![vd, hidden], next_seed());
+                tb.add_bf16(format!("{lp}.linear_attn.in_proj_b.weight"), vec![l_nv, hidden], next_seed());
+                tb.add_bf16(format!("{lp}.linear_attn.in_proj_a.weight"), vec![l_nv, hidden], next_seed());
+                tb.add_bf16(format!("{lp}.linear_attn.conv1d.weight"), vec![kd * 2 + vd, 1, l_conv_k], next_seed());
+                tb.add_bf16(format!("{lp}.linear_attn.A_log"), vec![l_nv], next_seed());
+                tb.add_bf16(format!("{lp}.linear_attn.dt_bias"), vec![l_nv], next_seed());
+                tb.add_bf16(format!("{lp}.linear_attn.norm.weight"), vec![l_dv], next_seed());
+                tb.add_bf16(format!("{lp}.linear_attn.out_proj.weight"), vec![hidden, vd], next_seed());
+            } else {
+                tb.add_bf16(format!("{lp}.self_attn.q_proj.weight"), vec![n_q * hd * 2, hidden], next_seed());
+                tb.add_bf16(format!("{lp}.self_attn.k_proj.weight"), vec![n_kv * hd, hidden], next_seed());
+                tb.add_bf16(format!("{lp}.self_attn.v_proj.weight"), vec![n_kv * hd, hidden], next_seed());
+                tb.add_bf16(format!("{lp}.self_attn.o_proj.weight"), vec![hidden, n_q * hd], next_seed());
+                tb.add_bf16(format!("{lp}.self_attn.q_norm.weight"), vec![hd], next_seed());
+                tb.add_bf16(format!("{lp}.self_attn.k_norm.weight"), vec![hd], next_seed());
+                tb.add_bf16(format!("{lp}.self_attn.indexer.index_qk_proj.weight"), vec![(i_nq + i_kv) * i_hd, hidden], next_seed());
+                tb.add_bf16(format!("{lp}.self_attn.indexer.q_layernorm.weight"), vec![i_hd], next_seed());
+                tb.add_bf16(format!("{lp}.self_attn.indexer.k_layernorm.weight"), vec![i_hd], next_seed());
+            }
+        }
+
+        tb.add_bf16(format!("{lp}.mlp.gate.weight"), vec![n_exp, hidden], next_seed());
+        tb.add_bf16(format!("{lp}.mlp.experts.gate_up_proj"), vec![n_exp, 2 * i_moe, hidden], next_seed());
+        tb.add_bf16(format!("{lp}.mlp.experts.down_proj"), vec![n_exp, hidden, i_moe], next_seed());
+        tb.add_bf16(format!("{lp}.mlp.shared_expert.gate_proj.weight"), vec![i_sh, hidden], next_seed());
+        tb.add_bf16(format!("{lp}.mlp.shared_expert.up_proj.weight"), vec![i_sh, hidden], next_seed());
+        tb.add_bf16(format!("{lp}.mlp.shared_expert.down_proj.weight"), vec![hidden, i_sh], next_seed());
+        tb.add_bf16(format!("{lp}.mlp.shared_expert_gate.weight"), vec![1, hidden], next_seed());
+    }
+    tb.write(&dir.join("model.safetensors"));
+    (Qwen4Model::load(dir).unwrap(), vocab, hidden)
+}
+
+#[test]
+fn synthetic_qwen4_multi_slot_matches_single_slot() {
+    use droska_infer::model::SlotForwardItem;
+
+    let dir = std::env::temp_dir().join(format!(
+        "droska-synthetic-multislot-{}",
+        std::process::id()
+    ));
+    let (model, vocab, _hidden) = build_multi_slot_test_model(&dir, 32);
+
+    let seq0 = vec![1u32, 2, 3, 4, 5, 6]; // non-final prefill chunk (logits_start == 6)
+    let seq1 = vec![7u32, 8, 9, 10, 11]; // final prefill chunk (logits_start == 4)
+    let seq2 = vec![12u32]; // single-token decode (logits_start == 0)
+    let seq3 = vec![13u32, 14, 15, 16, 17]; // 5-token PLD verify (logits_start == 0)
+
+    // Reference single-slot execution (with distinct initial prefix on slots 2 & 3).
+    let mut r0 = model.new_cache();
+    let mut r1 = model.new_cache();
+    let mut r2 = model.new_cache();
+    let mut r3 = model.new_cache();
+    let mut m0 = model.new_cache();
+    let mut m1 = model.new_cache();
+    let mut m2 = model.new_cache();
+    let mut m3 = model.new_cache();
+
+    let mut tmp = vec![0.0_f32; vocab];
+    for &t in &[20u32, 21, 22] {
+        model.forward_logits_into(&mut r2, t, &mut tmp);
+        model.forward_logits_into(&mut m2, t, &mut tmp);
+    }
+    for &t in &[23u32, 24] {
+        model.forward_logits_into(&mut r3, t, &mut tmp);
+        model.forward_logits_into(&mut m3, t, &mut tmp);
+    }
+
+    for &t in &seq0 {
+        model.forward_logits_into(&mut r0, t, &mut tmp);
+    }
+    let mut ref_logits_1 = vec![0.0_f32; vocab];
+    for &t in &seq1 {
+        model.forward_logits_into(&mut r1, t, &mut ref_logits_1);
+    }
+    let mut ref_logits_2 = vec![0.0_f32; vocab];
+    model.forward_logits_into(&mut r2, seq2[0], &mut ref_logits_2);
+    let mut ref_logits_3 = vec![0.0_f32; seq3.len() * vocab];
+    for (i, &t) in seq3.iter().enumerate() {
+        model.forward_logits_into(&mut r3, t, &mut ref_logits_3[i * vocab..(i + 1) * vocab]);
+    }
+
+    // Multi-slot batched step combining all 4 heterogeneous slots in one forward call.
+    let mut scratch = model.new_multi_slot_scratch(32);
+    let mut out = vec![0.0_f32; (1 + 1 + seq3.len()) * vocab];
+    {
+        let mut items = vec![
+            SlotForwardItem { cache: &mut m0, tokens: &seq0, logits_start: seq0.len() },
+            SlotForwardItem { cache: &mut m1, tokens: &seq1, logits_start: seq1.len() - 1 },
+            SlotForwardItem { cache: &mut m2, tokens: &seq2, logits_start: 0 },
+            SlotForwardItem { cache: &mut m3, tokens: &seq3, logits_start: 0 },
+        ];
+        model.forward_multi_slot_into(&mut items, &mut scratch, &mut out);
+    }
+
+    let max_diff = |a: &[f32], b: &[f32]| -> f32 {
+        a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0_f32, f32::max)
+    };
+    let d1 = max_diff(&out[0..vocab], &ref_logits_1);
+    let d2 = max_diff(&out[vocab..2 * vocab], &ref_logits_2);
+    let d3 = max_diff(&out[2 * vocab..], &ref_logits_3);
+    assert!(d1 < 1e-4, "slot1 logits diff={d1}");
+    assert!(d2 < 1e-4, "slot2 logits diff={d2}");
+    assert!(d3 < 1e-4, "slot3 logits diff={d3}");
+
+    // Follow-up single-token step verifies every slot's state (including slot0's tail-skipped prefix).
+    for (r, m, tok, label) in [
+        (&mut r0, &mut m0, 3u32, "slot0"),
+        (&mut r1, &mut m1, 4u32, "slot1"),
+        (&mut r2, &mut m2, 5u32, "slot2"),
+        (&mut r3, &mut m3, 6u32, "slot3"),
+    ] {
+        let mut rl = vec![0.0_f32; vocab];
+        let mut ml = vec![0.0_f32; vocab];
+        model.forward_logits_into(r, tok, &mut rl);
+        model.forward_logits_into(m, tok, &mut ml);
+        let d = max_diff(&rl, &ml);
+        assert!(d < 1e-4, "{label} follow-up diff={d}");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn synthetic_qwen4_serve_four_concurrent_clients() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpStream;
+    use std::sync::Arc;
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64;
+    use droska_infer::serve::{ClientRequest, ServerEvent, start_server_with_model};
+
+    let dir = std::env::temp_dir().join(format!(
+        "droska-synthetic-serve-{}",
+        std::process::id()
+    ));
+    let (model, _vocab, _hidden) = build_multi_slot_test_model(&dir, 264);
+    let mut lines = Vec::new();
+    for b in 0..=255u8 {
+        lines.push(format!("{} {b}", BASE64.encode([b])));
+    }
+    fs::write(dir.join("tiktoken.model"), lines.join("\n")).unwrap();
+    fs::write(
+        dir.join("tokenizer_config.json"),
+        serde_json::json!({
+            "added_tokens_decoder": {
+                "256": { "content": "<|im_start|>" },
+                "257": { "content": "<|im_end|>" },
+                "258": { "content": "<tool_call>" },
+                "259": { "content": "</tool_call>" },
+                "260": { "content": "<think>" },
+                "261": { "content": "</think>" },
+                "262": { "content": "<|endoftext|>" },
+                "263": { "content": "<|pad|>" }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let tok = Qwen4Tokenizer::load(&dir).unwrap();
+    let (addr, _accept, _sched) =
+        start_server_with_model(Arc::new(model), Arc::new(tok), "127.0.0.1:0", 4).unwrap();
+
+    let send_recv = |stream: &mut TcpStream, reader: &mut BufReader<TcpStream>, req: &ClientRequest| -> ServerEvent {
+        let s = serde_json::to_string(req).unwrap();
+        stream.write_all(s.as_bytes()).unwrap();
+        stream.write_all(b"\n").unwrap();
+        stream.flush().unwrap();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).unwrap();
+            assert!(n > 0, "server closed connection prematurely");
+            let ev: ServerEvent = serde_json::from_str(line.trim()).unwrap();
+            if matches!(
+                ev,
+                ServerEvent::Pong { .. }
+                    | ServerEvent::Done { .. }
+                    | ServerEvent::TurnError { .. }
+                    | ServerEvent::Error { .. }
+            ) {
+                return ev;
+            }
+        }
+    };
+
+    let handles: Vec<_> = (0..4)
+        .map(|i| {
+            std::thread::spawn(move || {
+                let mut stream = TcpStream::connect(addr).unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                assert!(matches!(
+                    send_recv(&mut stream, &mut reader, &ClientRequest::Ping),
+                    ServerEvent::Pong { max_slots: 4 }
+                ));
+                let ev1 = send_recv(
+                    &mut stream,
+                    &mut reader,
+                    &ClientRequest::StartTurn {
+                        system: "abc".to_owned(),
+                        user: format!("{}", (b'a' + (i as u8)) as char),
+                        tools: Vec::new(),
+                        effort: "off".to_owned(),
+                        max_tokens: 4,
+                        temperature: Some(0.0),
+                    },
+                );
+                assert!(matches!(
+                    ev1,
+                    ServerEvent::Done { .. } | ServerEvent::TurnError { .. }
+                ), "client {i} ev1={ev1:?}");
+                let ev2 = send_recv(
+                    &mut stream,
+                    &mut reader,
+                    &ClientRequest::ContinueUser {
+                        message: "def".to_owned(),
+                    },
+                );
+                assert!(matches!(
+                    ev2,
+                    ServerEvent::Done { .. } | ServerEvent::TurnError { .. }
+                ), "client {i} ev2={ev2:?}");
+                if i < 3 {
+                    let s = serde_json::to_string(&ClientRequest::Close).unwrap();
+                    stream.write_all(s.as_bytes()).unwrap();
+                    stream.write_all(b"\n").unwrap();
+                    stream.flush().unwrap();
+                }
+                // Client 3 drops TCP abruptly without Close to verify slot release on EOF.
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    // 5th client must acquire a released slot without blocking.
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let ev = send_recv(
+        &mut stream,
+        &mut reader,
+        &ClientRequest::StartTurn {
+            system: "a".to_owned(),
+            user: "b".to_owned(),
+            tools: Vec::new(),
+            effort: "off".to_owned(),
+            max_tokens: 3,
+            temperature: Some(0.0),
+        },
+    );
+    assert!(matches!(
+        ev,
+        ServerEvent::Done { .. } | ServerEvent::TurnError { .. }
+    ));
+
+    let _ = fs::remove_dir_all(&dir);
 }

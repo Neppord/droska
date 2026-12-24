@@ -6,8 +6,8 @@ use crate::hebbian::HebbianDownAdapter;
 use crate::model::{DecodeCache, DecodeCacheCheckpoint, Qwen4Model};
 use crate::tokenizer::{Qwen4Tokenizer, ReasoningEffort};
 
-const PLD_NGRAM: usize = 4;
-const DEFAULT_PLD_DRAFT_TOKENS: usize = 4;
+pub(crate) const PLD_NGRAM: usize = 4;
+pub(crate) const DEFAULT_PLD_DRAFT_TOKENS: usize = 4;
 
 /// Sampling parameters controlling token selection.
 #[derive(Debug, Clone, Copy)]
@@ -103,13 +103,13 @@ pub struct LiveProgress {
     pub draft_accepted: usize,
 }
 
-struct PromptLookupIndex {
+pub(crate) struct PromptLookupIndex {
     tokens: Vec<u32>,
     latest_pos: HashMap<[u32; PLD_NGRAM], usize>,
 }
 
 impl PromptLookupIndex {
-    fn from_tokens(initial: &[u32]) -> Self {
+    pub(crate) fn from_tokens(initial: &[u32]) -> Self {
         let mut idx = Self {
             tokens: Vec::with_capacity(initial.len()),
             latest_pos: HashMap::new(),
@@ -118,13 +118,13 @@ impl PromptLookupIndex {
         idx
     }
 
-    fn push_slice(&mut self, slice: &[u32]) {
+    pub(crate) fn push_slice(&mut self, slice: &[u32]) {
         for &tok in slice {
             self.push(tok);
         }
     }
 
-    fn push(&mut self, tok: u32) {
+    pub(crate) fn push(&mut self, tok: u32) {
         self.tokens.push(tok);
         let len = self.tokens.len();
         if len >= PLD_NGRAM {
@@ -172,7 +172,7 @@ impl PromptLookupIndex {
         self.latest_pos.insert(key, len);
     }
 
-    fn push_and_draft(
+    pub(crate) fn push_and_draft(
         &mut self,
         tok: u32,
         max_draft: usize,
@@ -247,7 +247,7 @@ fn next_u64(state: &mut u64) -> u64 {
     x.wrapping_mul(0x2545_F491_4F6C_DD1D)
 }
 
-fn init_rng(seed: Option<u64>) -> Result<u64, InferError> {
+pub(crate) fn init_rng(seed: Option<u64>) -> Result<u64, InferError> {
     let raw = match seed {
         Some(s) => s,
         None => {
@@ -449,7 +449,7 @@ fn compute_target_dist(
     TargetDist::Probs(kept_len)
 }
 
-fn sample_next_token_inner(
+pub(crate) fn sample_next_token_inner(
     logits: &[f32],
     cfg: &SamplingConfig,
     seen_local: &[bool],
@@ -475,7 +475,7 @@ fn sample_next_token_inner(
 
 /// Losslessly verify a single speculative draft token against the exact target distribution.
 /// Returns `(chosen_local_id, accepted)`.
-fn verify_draft_token(
+pub(crate) fn verify_draft_token(
     logits: &[f32],
     draft_local: u32,
     cfg: &SamplingConfig,
@@ -1151,7 +1151,7 @@ impl<'a> ChatSession<'a> {
     }
 }
 
-fn emit_token_utf8(
+pub(crate) fn emit_token_utf8(
     tokenizer: &Qwen4Tokenizer,
     tok_id: u32,
     pending_bytes: &mut Vec<u8>,

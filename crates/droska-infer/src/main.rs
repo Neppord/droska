@@ -7,10 +7,22 @@ use std::time::Instant;
 use droska_infer::error::InferError;
 use droska_infer::generate::{SamplingConfig, generate};
 use droska_infer::model::Qwen4Model;
+use droska_infer::serve::run_server;
 use droska_infer::tokenizer::{ChatMessage, Qwen4Tokenizer, ReasoningEffort};
 use droska_infer::{DEFAULT_MODEL_REPO, resolve_hf_snapshot};
 
 const DEFAULT_MAX_TOKENS: usize = 64;
+const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:8090";
+const DEFAULT_MAX_SLOTS: usize = 4;
+
+enum Command {
+    Generate(CliArgs),
+    Serve {
+        model_dir: Option<PathBuf>,
+        listen: String,
+        max_slots: usize,
+    },
+}
 
 struct CliArgs {
     model_dir: Option<PathBuf>,
@@ -21,8 +33,53 @@ struct CliArgs {
     prompt: String,
 }
 
-fn parse_args() -> Result<CliArgs, InferError> {
-    let mut args = env::args().skip(1);
+fn parse_args() -> Result<Command, InferError> {
+    let mut args = env::args().skip(1).peekable();
+    if args.peek().map(String::as_str) == Some("serve") {
+        let _ = args.next();
+        let mut model_dir = None;
+        let mut listen = DEFAULT_LISTEN_ADDR.to_owned();
+        let mut max_slots = DEFAULT_MAX_SLOTS;
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--model-dir" => {
+                    let val = args.next().ok_or_else(|| {
+                        InferError::InvalidConfig("--model-dir requires a path".into())
+                    })?;
+                    model_dir = Some(PathBuf::from(val));
+                }
+                "--listen" => {
+                    listen = args.next().ok_or_else(|| {
+                        InferError::InvalidConfig("--listen requires HOST:PORT".into())
+                    })?;
+                }
+                "--max-slots" => {
+                    let val = args.next().ok_or_else(|| {
+                        InferError::InvalidConfig("--max-slots requires an integer".into())
+                    })?;
+                    max_slots = val.parse().map_err(|_| {
+                        InferError::InvalidConfig(format!("invalid --max-slots '{val}'"))
+                    })?;
+                    if max_slots == 0 {
+                        return Err(InferError::InvalidConfig(
+                            "--max-slots must be >= 1".into(),
+                        ));
+                    }
+                }
+                other => {
+                    return Err(InferError::InvalidConfig(format!(
+                        "unexpected serve argument '{other}'"
+                    )));
+                }
+            }
+        }
+        return Ok(Command::Serve {
+            model_dir,
+            listen,
+            max_slots,
+        });
+    }
+
     let mut model_dir = None;
     let mut raw = false;
     let mut reasoning_effort = ReasoningEffort::High;
@@ -89,23 +146,37 @@ fn parse_args() -> Result<CliArgs, InferError> {
 
     let prompt = prompt.ok_or_else(|| {
         InferError::InvalidConfig(
-            "usage: droska-infer [--model-dir PATH] [--raw] [--reasoning-effort off|low|high|xhigh] [--max-tokens N] [--temperature F] <PROMPT>"
+            "usage:\n  droska-infer serve [--model-dir PATH] [--listen HOST:PORT] [--max-slots N]\n  droska-infer [--model-dir PATH] [--raw] [--reasoning-effort off|low|high|xhigh] [--max-tokens N] [--temperature F] <PROMPT>"
                 .into(),
         )
     })?;
 
-    Ok(CliArgs {
+    Ok(Command::Generate(CliArgs {
         model_dir,
         raw,
         reasoning_effort,
         max_tokens,
         temperature,
         prompt,
-    })
+    }))
 }
 
 fn run() -> Result<(), InferError> {
-    let cli = parse_args()?;
+    let cmd = parse_args()?;
+    let cli = match cmd {
+        Command::Serve {
+            model_dir,
+            listen,
+            max_slots,
+        } => {
+            let model_dir = match model_dir {
+                Some(dir) => dir,
+                None => resolve_hf_snapshot(DEFAULT_MODEL_REPO)?,
+            };
+            return run_server(&model_dir, &listen, max_slots);
+        }
+        Command::Generate(cli) => cli,
+    };
     let model_dir = match cli.model_dir {
         Some(dir) => dir,
         None => resolve_hf_snapshot(DEFAULT_MODEL_REPO)?,

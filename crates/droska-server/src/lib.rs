@@ -92,18 +92,32 @@ pub fn build_pi_agent_runtime(
 }
 
 /// Build an [`AgentRuntime`] backed by a local Qwen4 model directory (or the default HF snapshot).
+const DEFAULT_QWEN4_REASONING_EFFORT: ReasoningEffort = ReasoningEffort::High;
+const DEFAULT_QWEN4_MAX_TOKENS: usize = 4096;
+
 pub fn build_local_qwen4_runtime(
     initial_dir: PathBuf,
     model_dir: Option<PathBuf>,
 ) -> AgentRuntime {
-    const DEFAULT_REASONING_EFFORT: ReasoningEffort = ReasoningEffort::High;
-    const DEFAULT_MAX_TOKENS: usize = 4096;
     build_agent_runtime_with_provider(
         initial_dir,
         BackendProvider::Qwen4 {
             model: Arc::new(SharedQwen4::new(model_dir)),
-            reasoning_effort: DEFAULT_REASONING_EFFORT,
-            max_tokens: DEFAULT_MAX_TOKENS,
+            reasoning_effort: DEFAULT_QWEN4_REASONING_EFFORT,
+            max_tokens: DEFAULT_QWEN4_MAX_TOKENS,
+            temperature: None,
+        },
+    )
+}
+
+/// Build the shared runtime backed by a remote `droska-infer serve` TCP instance.
+pub fn build_remote_qwen4_runtime(initial_dir: PathBuf, addr: String) -> AgentRuntime {
+    build_agent_runtime_with_provider(
+        initial_dir,
+        BackendProvider::Qwen4Remote {
+            addr,
+            reasoning_effort: DEFAULT_QWEN4_REASONING_EFFORT,
+            max_tokens: DEFAULT_QWEN4_MAX_TOKENS,
             temperature: None,
         },
     )

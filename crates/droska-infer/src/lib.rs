@@ -7,6 +7,7 @@ pub mod model;
 pub mod ops;
 pub mod quant;
 pub mod safetensors;
+pub mod serve;
 pub mod tokenizer;
 pub mod train;
 #[cfg(feature = "vulkan")]

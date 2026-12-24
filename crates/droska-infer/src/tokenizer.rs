@@ -5,7 +5,7 @@ use std::path::Path;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use fancy_regex::Regex;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::InferError;
 
@@ -73,7 +73,7 @@ impl ChatRole {
 }
 
 /// Assistant tool invocation in chat history or parsed model output.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolCall {
     pub id: Option<String>,
     pub name: String,
@@ -113,7 +113,7 @@ impl ChatMessage {
 }
 
 /// Parsed fields of a generated Qwen4 assistant turn.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ParsedAssistantResponse {
     pub reasoning_content: Option<String>,
     pub content: Option<String>,
