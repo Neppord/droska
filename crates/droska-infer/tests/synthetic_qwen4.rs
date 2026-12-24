@@ -2051,3 +2051,167 @@ fn synthetic_qwen4_prefill_tail_skip_matches_single_token() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn synthetic_qwen4_w8_lm_head_forward_and_transpose() {
+    use droska_infer::ops::f32_to_bf16;
+    use droska_infer::quant::{W8_BLOCK_BYTES, W8_GROUP, w8_row_bytes};
+
+    let dir = std::env::temp_dir().join(format!(
+        "droska-synthetic-w8-lmhead-{}",
+        std::process::id()
+    ));
+    let dir_ref = std::env::temp_dir().join(format!(
+        "droska-synthetic-w8-lmhead-ref-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir_ref);
+    fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(&dir_ref).unwrap();
+
+    let hidden = 64usize;
+    let vocab = 32usize;
+    let hc_count = 4usize;
+    let hc_lowrank = 16usize;
+    let n_exp = 2usize;
+    let i_moe = 16usize;
+    let i_sh = 16usize;
+    let cfg = serde_json::json!({
+        "text_config": {
+            "vocab_size": vocab,
+            "lm_head_vocab_size": vocab,
+            "hidden_size": hidden,
+            "num_hidden_layers": 1,
+            "layer_types": ["full_attention"],
+            "dropped_attn_layers": [0],
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "head_dim": 16,
+            "hc_count": hc_count,
+            "hc_lowrank": hc_lowrank,
+            "linear_num_key_heads": 2,
+            "linear_num_value_heads": 2,
+            "linear_key_head_dim": 16,
+            "linear_value_head_dim": 16,
+            "linear_conv_kernel_dim": 2,
+            "output_gate_type": "sigmoid",
+            "num_experts": n_exp,
+            "num_experts_per_tok": 2,
+            "moe_intermediate_size": i_moe,
+            "shared_expert_intermediate_size": i_sh,
+            "rms_norm_eps": 1e-6,
+            "partial_rotary_factor": 0.5,
+            "rope_parameters": { "rope_theta": 10000.0, "partial_rotary_factor": 0.5 },
+            "indexer_n_heads": 2,
+            "indexer_kv_heads": 1,
+            "indexer_head_dim": 16,
+            "indexer_compress_ratio": 2,
+            "indexer_budget": 16,
+            "ple_layer_ids": [],
+            "ngram_size": 2,
+            "heads_per_ngram": 1,
+            "ple_embed_dim": 16,
+            "ple_conv_kernel_size": 2,
+            "split_ngram_parts": 1,
+            "eos_token_id": 1
+        }
+    });
+    fs::write(dir.join("config.json"), cfg.to_string()).unwrap();
+    fs::write(dir_ref.join("config.json"), cfg.to_string()).unwrap();
+    let gen_cfg = serde_json::json!({ "eos_token_id": [1] }).to_string();
+    fs::write(dir.join("generation_config.json"), &gen_cfg).unwrap();
+    fs::write(dir_ref.join("generation_config.json"), &gen_cfg).unwrap();
+
+    let mut seed = 42u64;
+    let mut next_seed = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        seed
+    };
+
+    let mut tb_w8 = TensorBuilder::new();
+    let mut tb_ref = TensorBuilder::new();
+    let mut add_both = |name: &str, shape: Vec<usize>, s: u64| {
+        tb_w8.add_bf16(name.to_owned(), shape.clone(), s);
+        tb_ref.add_bf16(name.to_owned(), shape, s);
+    };
+    add_both("model.language_model.embed_tokens.weight", vec![vocab, hidden], next_seed());
+    add_both("model.language_model.hyper_connection_mixer.hc_norm.weight", vec![hc_count * hidden], next_seed());
+    add_both("model.language_model.hyper_connection_mixer.input_mix_weight_down.weight", vec![hc_lowrank, hc_count * hidden], next_seed());
+    add_both("model.language_model.hyper_connection_mixer.input_mix_weight_up.weight", vec![hc_count * hidden, hc_lowrank], next_seed());
+    let lp = "model.language_model.layers.0";
+    add_both(&format!("{lp}.mlp_hyper_connection.hc_norm.weight"), vec![hc_count * hidden], next_seed());
+    add_both(&format!("{lp}.mlp_hyper_connection.input_mix_weight_down.weight"), vec![hc_lowrank, hc_count * hidden], next_seed());
+    add_both(&format!("{lp}.mlp_hyper_connection.input_mix_weight_up.weight"), vec![hc_count * hidden, hc_lowrank], next_seed());
+    add_both(&format!("{lp}.mlp_hyper_connection.block_inject_weight.weight"), vec![hc_count, hc_count * hidden], next_seed());
+    add_both(&format!("{lp}.mlp.gate.weight"), vec![n_exp, hidden], next_seed());
+    add_both(&format!("{lp}.mlp.experts.gate_up_proj"), vec![n_exp, 2 * i_moe, hidden], next_seed());
+    add_both(&format!("{lp}.mlp.experts.down_proj"), vec![n_exp, hidden, i_moe], next_seed());
+    add_both(&format!("{lp}.mlp.shared_expert.gate_proj.weight"), vec![i_sh, hidden], next_seed());
+    add_both(&format!("{lp}.mlp.shared_expert.up_proj.weight"), vec![i_sh, hidden], next_seed());
+    add_both(&format!("{lp}.mlp.shared_expert.down_proj.weight"), vec![hidden, i_sh], next_seed());
+    add_both(&format!("{lp}.mlp.shared_expert_gate.weight"), vec![1, hidden], next_seed());
+
+    let rb = w8_row_bytes(hidden);
+    let mut lm_packed = vec![0u8; vocab * rb];
+    let mut lm_deq_bf16 = vec![0u8; vocab * hidden * 2];
+    let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+    for r in 0..vocab {
+        for g in 0..(hidden / W8_GROUP) {
+            let mut vals = [0.0_f32; W8_GROUP];
+            let mut max_abs = 0.0_f32;
+            for v in &mut vals {
+                *v = (next_rand(&mut rng) - 0.5) * 0.4;
+                max_abs = max_abs.max(v.abs());
+            }
+            let sc_bf16 = f32_to_bf16((max_abs / 127.0).max(1e-12));
+            let sc = f32::from_bits((sc_bf16 as u32) << 16);
+            let off = r * rb + g * W8_BLOCK_BYTES;
+            lm_packed[off..off + 2].copy_from_slice(&sc_bf16.to_le_bytes());
+            for i in 0..W8_GROUP {
+                let q = (vals[i] / sc).round().clamp(-127.0, 127.0) as i8;
+                lm_packed[off + 2 + i] = q as u8;
+                let d_bf16 = f32_to_bf16((q as f32) * sc);
+                let b_off = (r * hidden + g * W8_GROUP + i) * 2;
+                lm_deq_bf16[b_off..b_off + 2].copy_from_slice(&d_bf16.to_le_bytes());
+            }
+        }
+    }
+    tb_w8.add_u8("lm_head.weight.w8_g64", vec![vocab, rb], lm_packed);
+    tb_ref.add_bf16_raw("lm_head.weight", vec![vocab, hidden], lm_deq_bf16);
+
+    tb_w8.write(&dir.join("model.safetensors"));
+    tb_ref.write(&dir_ref.join("model.safetensors"));
+
+    let m_w8 = Qwen4Model::load(&dir).unwrap();
+    let m_ref = Qwen4Model::load(&dir_ref).unwrap();
+
+    let h: Vec<f32> = (0..hidden).map(|i| ((i as f32) * 0.13).sin()).collect();
+    let mut l_w8 = vec![0.0_f32; vocab];
+    let mut l_ref = vec![0.0_f32; vocab];
+    m_w8.logits_into(&h, &mut l_w8);
+    m_ref.logits_into(&h, &mut l_ref);
+    let diff = l_w8.iter().zip(&l_ref).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+    assert!(diff < 1e-2, "w8 lm_head logits_into diff={diff}");
+
+    let mut c_w8 = m_w8.new_cache();
+    let mut c_ref = m_ref.new_cache();
+    let toks = [2u32, 5, 7, 11];
+    let mut bl_w8 = vec![0.0_f32; toks.len() * vocab];
+    let mut bl_ref = vec![0.0_f32; toks.len() * vocab];
+    m_w8.forward_logits_batch_into(&mut c_w8, &toks, &mut bl_w8);
+    m_ref.forward_logits_batch_into(&mut c_ref, &toks, &mut bl_ref);
+    let bdiff = bl_w8.iter().zip(&bl_ref).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+    assert!(bdiff < 1e-2, "w8 lm_head batch logits diff={bdiff}");
+
+    let v: Vec<f32> = (0..vocab).map(|i| ((i as f32) * 0.29).cos()).collect();
+    let mut t_w8 = vec![0.0_f32; hidden];
+    let mut t_ref = vec![0.0_f32; hidden];
+    m_w8.lm_head_transpose_into(&v, &mut t_w8);
+    m_ref.lm_head_transpose_into(&v, &mut t_ref);
+    let tdiff = t_w8.iter().zip(&t_ref).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+    assert!(tdiff < 1e-2, "w8 lm_head transpose diff={tdiff}");
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir_ref);
+}

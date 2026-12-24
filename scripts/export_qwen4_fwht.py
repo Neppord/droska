@@ -52,6 +52,7 @@ PRESETS: Dict[str, Dict[str, str]] = {
         "fa": "fwht_w4_g64",
         "hc": "fwht_w4_g64",
         "shmlp": "fwht_w4_g64",
+        "lm_head": "bf16",
     },
     "optC": {
         "exp": "fwht_reg_d4_g32",
@@ -59,6 +60,7 @@ PRESETS: Dict[str, Dict[str, str]] = {
         "fa": "fwht_w4_g64",
         "hc": "fwht_w4_g64",
         "shmlp": "fwht_w4_g64",
+        "lm_head": "bf16",
     },
     "w8": {
         "exp": "w8_g64",
@@ -66,6 +68,7 @@ PRESETS: Dict[str, Dict[str, str]] = {
         "fa": "w8_g64",
         "hc": "w8_g64",
         "shmlp": "w8_g64",
+        "lm_head": "w8_g64",
     },
     "bf16": {
         "exp": "bf16",
@@ -73,6 +76,7 @@ PRESETS: Dict[str, Dict[str, str]] = {
         "fa": "bf16",
         "hc": "bf16",
         "shmlp": "bf16",
+        "lm_head": "bf16",
     },
 }
 
@@ -290,6 +294,11 @@ def run_self_test() -> None:
     assert diff_w8_ref < 1e-6, f"w8_g64 dequant parity diff={diff_w8_ref}"
     assert diff_w8_err < 0.05, f"w8_g64 quant error too high={diff_w8_err}"
 
+    w_lm = torch.randn((64, 256), dtype=torch.float32) * 0.2
+    lm_suf, lm_packed = pack_tensor("w8_g64", w_lm, cb_fp32, cb_n2)
+    assert lm_suf == ".w8_g64" and lm_packed.shape == (64, 4 * W8_BLOCK_BYTES)
+    assert float((dequant_w8_g64(lm_packed) - w_lm).abs().max().item()) < 0.05
+
     # Verify zero sub-group stays exact zero
     w_zero = w.clone()
     w_zero[0, :] = 0.0
@@ -422,7 +431,8 @@ def export_model(args: argparse.Namespace) -> None:
 
     lm_head_vocab = int(gen.lm_head_dev1.shape[0])
     kept_ids = resolve_kept_ids(Path(args.ckpt), lm_head_vocab, full_vocab, gen.kept_ids_cpu)
-    record("lm_head.weight", gen.lm_head_dev1.to(dtype=torch.bfloat16), "lm_head")
+    lm_suf, lm_packed = pack_tensor(preset["lm_head"], gen.lm_head_dev1, cb_fp32, cb_n2)
+    record("lm_head.weight" + lm_suf, lm_packed, "lm_head")
     if kept_ids is not None:
         record("lm_head.kept_ids", kept_ids, "lm_head")
 

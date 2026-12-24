@@ -16,8 +16,9 @@ use crate::ops::{
 };
 use crate::quant::{
     ExpertWeight, FWHT_REG_D4_SUPER_BLOCK, FWHT_W4_GROUP, FwhtRegD4Codebook, LinearWeight,
-    W8_GROUP, fwht_f32, fwht_f32_in_place, fwht_reg_d4_row_bytes, fwht_w4_row_bytes, matmat_bf16,
-    matmat_experts_par, matmat_fused_par, matvec_experts_par, matvec_fused_par, w8_row_bytes,
+    W8_GROUP, decode_row_w8_g64, fwht_f32, fwht_f32_in_place, fwht_reg_d4_row_bytes,
+    fwht_w4_row_bytes, matmat_bf16, matmat_experts_par, matmat_fused_par, matvec_experts_par,
+    matvec_fused_par, w8_row_bytes,
 };
 use crate::safetensors::{Bf16Tensor, SafetensorsStore};
 
@@ -99,7 +100,7 @@ pub struct Qwen4Model {
     embed_tokens: Bf16Tensor,
     layers: Vec<DecoderLayerWeights>,
     final_hc: HyperConnectionWeights,
-    lm_head: Bf16Tensor,
+    lm_head: LinearWeight,
     kept_ids: Option<Vec<u32>>,
     global_to_local: Option<Vec<u32>>,
     rope_inv_freq: Vec<f32>,
@@ -1022,6 +1023,7 @@ impl Qwen4Model {
         let gen_config = GenerationConfig::from_dir(snapshot_dir, &config)?;
         let store = SafetensorsStore::open(snapshot_dir, |name| {
             name == "lm_head.weight"
+                || name == "lm_head.weight.w8_g64"
                 || name == "lm_head.kept_ids"
                 || name.starts_with("model.language_model.")
                 || name.starts_with("quant.")
@@ -1043,10 +1045,18 @@ impl Qwen4Model {
             "model.language_model.embed_tokens.weight",
             &[config.vocab_size, config.hidden_size],
         )?;
-        let lm_head = store.bf16_tensor(
+        let lm_head = load_linear_weight(
+            &store,
             "lm_head.weight",
-            &[config.lm_head_vocab_size, config.hidden_size],
+            config.lm_head_vocab_size,
+            config.hidden_size,
+            reg_cb.as_ref(),
         )?;
+        if lm_head.is_fwht() {
+            return Err(InferError::InvalidWeights(
+                "lm_head.weight must be unrotated (bf16 or w8_g64)".into(),
+            ));
+        }
         let kept_ids = if config.lm_head_vocab_size != config.vocab_size {
             let raw = store.i64_vec("lm_head.kept_ids", config.lm_head_vocab_size)?;
             let mut ids = Vec::with_capacity(raw.len());
@@ -1659,7 +1669,7 @@ impl Qwen4Model {
 
     /// Project a hidden state `[hidden_size]` through `lm_head` into `out_logits` (`[lm_head_vocab_size]`).
     pub fn logits_into(&self, hidden: &[f32], out_logits: &mut [f32]) {
-        matvec_bf16(&self.lm_head, hidden, out_logits);
+        self.lm_head.matvec(hidden, out_logits);
     }
 
     /// Project a vocabulary-space signal `[lm_head_vocab_size]` through `lm_head^T` into `out_hidden` (`[hidden_size]`).
@@ -1669,34 +1679,88 @@ impl Qwen4Model {
         assert_eq!(out_hidden.len(), h);
 
         out_hidden.fill(0.0);
-        if vocab_vec.len() >= 1024 {
-            let chunk_size = (vocab_vec.len() / rayon::current_num_threads().max(1)).max(1024);
-            let partials: Vec<Vec<f32>> = vocab_vec
-                .par_chunks(chunk_size)
-                .enumerate()
-                .map(|(chunk_idx, chunk)| {
-                    let base = chunk_idx * chunk_size;
-                    let mut local = vec![0.0_f32; h];
-                    for (offset, &coeff) in chunk.iter().enumerate() {
+        match &self.lm_head {
+            LinearWeight::Bf16(t) => {
+                if vocab_vec.len() >= 1024 {
+                    let chunk_size =
+                        (vocab_vec.len() / rayon::current_num_threads().max(1)).max(1024);
+                    let partials: Vec<Vec<f32>> = vocab_vec
+                        .par_chunks(chunk_size)
+                        .enumerate()
+                        .map(|(chunk_idx, chunk)| {
+                            let base = chunk_idx * chunk_size;
+                            let mut local = vec![0.0_f32; h];
+                            for (offset, &coeff) in chunk.iter().enumerate() {
+                                if coeff.abs() < 1e-8 {
+                                    continue;
+                                }
+                                axpy_bf16_f32(&mut local, coeff, t.row_bytes(base + offset, h));
+                            }
+                            local
+                        })
+                        .collect();
+                    for partial in partials {
+                        for (dst, &val) in out_hidden.iter_mut().zip(partial.iter()) {
+                            *dst += val;
+                        }
+                    }
+                } else {
+                    for (v, &coeff) in vocab_vec.iter().enumerate() {
                         if coeff.abs() < 1e-8 {
                             continue;
                         }
-                        axpy_bf16_f32(&mut local, coeff, self.lm_head.row_bytes(base + offset, h));
+                        axpy_bf16_f32(out_hidden, coeff, t.row_bytes(v, h));
                     }
-                    local
-                })
-                .collect();
-            for partial in partials {
-                for (dst, &val) in out_hidden.iter_mut().zip(partial.iter()) {
-                    *dst += val;
                 }
             }
-        } else {
-            for (v, &coeff) in vocab_vec.iter().enumerate() {
-                if coeff.abs() < 1e-8 {
-                    continue;
+            LinearWeight::W8G64 { data, cols, .. } => {
+                let rb = w8_row_bytes(*cols);
+                if vocab_vec.len() >= 1024 {
+                    let chunk_size =
+                        (vocab_vec.len() / rayon::current_num_threads().max(1)).max(1024);
+                    let partials: Vec<Vec<f32>> = vocab_vec
+                        .par_chunks(chunk_size)
+                        .enumerate()
+                        .map(|(chunk_idx, chunk)| {
+                            let base = chunk_idx * chunk_size;
+                            let mut local = vec![0.0_f32; h];
+                            let mut row_f32 = vec![0.0_f32; h];
+                            for (offset, &coeff) in chunk.iter().enumerate() {
+                                if coeff.abs() < 1e-8 {
+                                    continue;
+                                }
+                                decode_row_w8_g64(
+                                    data.row_bytes(base + offset, rb),
+                                    *cols,
+                                    &mut row_f32,
+                                );
+                                for (dst, &val) in local.iter_mut().zip(row_f32.iter()) {
+                                    *dst += coeff * val;
+                                }
+                            }
+                            local
+                        })
+                        .collect();
+                    for partial in partials {
+                        for (dst, &val) in out_hidden.iter_mut().zip(partial.iter()) {
+                            *dst += val;
+                        }
+                    }
+                } else {
+                    let mut row_f32 = vec![0.0_f32; h];
+                    for (v, &coeff) in vocab_vec.iter().enumerate() {
+                        if coeff.abs() < 1e-8 {
+                            continue;
+                        }
+                        decode_row_w8_g64(data.row_bytes(v, rb), *cols, &mut row_f32);
+                        for (dst, &val) in out_hidden.iter_mut().zip(row_f32.iter()) {
+                            *dst += coeff * val;
+                        }
+                    }
                 }
-                axpy_bf16_f32(out_hidden, coeff, self.lm_head.row_bytes(v, h));
+            }
+            LinearWeight::FwhtW4G64 { .. } | LinearWeight::FwhtRegD4G32 { .. } => {
+                unreachable!("lm_head validated unrotated on load");
             }
         }
     }
@@ -2000,8 +2064,7 @@ impl Qwen4Model {
                     None,
                 );
             }
-            matmat_bf16(
-                &self.lm_head,
+            self.lm_head.matmat(
                 &b.mixed_all[..t_len * hidden],
                 t_len,
                 &mut out_logits_batch[row_off..row_off + t_len * vocab],
