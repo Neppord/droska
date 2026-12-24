@@ -23,6 +23,13 @@ pub const W8_BLOCK_BYTES: usize = 66;
 
 const PAR_WORK_THRESHOLD: usize = 65_536;
 
+#[inline]
+fn par_chunk_rows(rows: usize) -> usize {
+    let target = rayon::current_num_threads().max(1) * 2;
+    let raw = rows.div_ceil(target);
+    (raw.div_ceil(4) * 4).clamp(4, 64)
+}
+
 /// Apply an exact orthonormal Fast Walsh-Hadamard transform in place over a power-of-2 slice.
 pub fn fwht_f32_in_place(buf: &mut [f32]) {
     let n = buf.len();
@@ -409,8 +416,9 @@ pub fn matvec_fwht_reg_d4_g32(
         return;
     }
     let kernel = select_reg_d4_kernel();
-    out.par_chunks_mut(64).enumerate().for_each(|(ci, chunk)| {
-        let row_start = ci * 64;
+    let chunk_rows = par_chunk_rows(rows);
+    out.par_chunks_mut(chunk_rows).enumerate().for_each(|(ci, chunk)| {
+        let row_start = ci * chunk_rows;
         for (i, o) in chunk.iter_mut().enumerate() {
             let r = row_start + i;
             *o = dot_fwht_reg_d4_g32_row(kernel, &data[r * rb..(r + 1) * rb], x_rot, cb);
@@ -742,8 +750,9 @@ pub fn matvec_fwht_w4_g64(
         return;
     }
     let kernel = select_w4_kernel();
-    out.par_chunks_mut(64).enumerate().for_each(|(ci, chunk)| {
-        matvec_fwht_w4_g64_rows(kernel, data, rb, ci * 64, x_rot, chunk);
+    let chunk_rows = par_chunk_rows(rows);
+    out.par_chunks_mut(chunk_rows).enumerate().for_each(|(ci, chunk)| {
+        matvec_fwht_w4_g64_rows(kernel, data, rb, ci * chunk_rows, x_rot, chunk);
     });
 }
 
@@ -952,8 +961,9 @@ pub fn matvec_w8_g64(data: &[u8], rows: usize, cols: usize, x: &[f32], out: &mut
         return;
     }
     let kernel = select_w4_kernel();
-    out.par_chunks_mut(64).enumerate().for_each(|(ci, chunk)| {
-        matvec_w8_g64_rows(kernel, data, rb, ci * 64, x, chunk);
+    let chunk_rows = par_chunk_rows(rows);
+    out.par_chunks_mut(chunk_rows).enumerate().for_each(|(ci, chunk)| {
+        matvec_w8_g64_rows(kernel, data, rb, ci * chunk_rows, x, chunk);
     });
 }
 
@@ -1451,7 +1461,7 @@ fn matmat_rows_par(
         matmat_rows_seq(data, rows, cols, row_bytes, x_batch, batch, out_batch, decode_row);
         return;
     }
-    let chunk_rows = 16usize;
+    let chunk_rows = par_chunk_rows(rows);
     let n_chunks = rows.div_ceil(chunk_rows);
     let out_ptr = SendMutPtr(out_batch.as_mut_ptr());
     (0..n_chunks).into_par_iter().for_each_init(
@@ -1627,15 +1637,157 @@ impl LinearWeight {
         }
     }
 
-    #[inline]
-    pub fn advise_willneed(&self) {
+    fn matvec_row_range(&self, x_or_x_rot: &[f32], row_start: usize, out_slice: &mut [f32]) {
         match self {
-            Self::Bf16(t) => t.advise_willneed(0, t.shape[0] * t.shape[1]),
-            Self::W8G64 { data, .. }
-            | Self::FwhtW4G64 { data, .. }
-            | Self::FwhtRegD4G32 { data, .. } => data.advise_willneed(0, data.bytes().len()),
+            Self::Bf16(t) => {
+                let cols = t.shape[1];
+                let rows = out_slice.len();
+                let slice = t.slice_bytes(row_start * cols, rows * cols);
+                crate::ops::matvec_bf16_bytes_seq(slice, rows, cols, x_or_x_rot, out_slice);
+            }
+            Self::W8G64 { data, cols, .. } => {
+                let rb = w8_row_bytes(*cols);
+                matvec_w8_g64_rows(select_w4_kernel(), data.bytes(), rb, row_start, x_or_x_rot, out_slice);
+            }
+            Self::FwhtW4G64 { data, cols, .. } => {
+                let rb = fwht_w4_row_bytes(*cols);
+                matvec_fwht_w4_g64_rows(select_w4_kernel(), data.bytes(), rb, row_start, x_or_x_rot, out_slice);
+            }
+            Self::FwhtRegD4G32 {
+                data,
+                cols,
+                codebook,
+                ..
+            } => {
+                let rb = fwht_reg_d4_row_bytes(*cols);
+                let bytes = data.bytes();
+                let kernel = select_reg_d4_kernel();
+                for (i, o) in out_slice.iter_mut().enumerate() {
+                    let r = row_start + i;
+                    *o = dot_fwht_reg_d4_g32_row(kernel, &bytes[r * rb..(r + 1) * rb], x_or_x_rot, codebook);
+                }
+            }
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn matmat_row_range(
+        &self,
+        x_batch: &[f32],
+        batch: usize,
+        row_start: usize,
+        n_rows: usize,
+        out_ptr: SendMutPtr,
+        total_rows: usize,
+        w_tile: &mut [f32],
+    ) {
+        let (bytes, cols, row_bytes, kind): (&[u8], usize, usize, Option<&FwhtRegD4Codebook>) = match self {
+            Self::Bf16(t) => (t.bytes(), t.shape[1], t.shape[1] * 2, None),
+            Self::W8G64 { data, cols, .. } => (data.bytes(), *cols, w8_row_bytes(*cols), None),
+            Self::FwhtW4G64 { data, cols, .. } => (data.bytes(), *cols, fwht_w4_row_bytes(*cols), None),
+            Self::FwhtRegD4G32 {
+                data,
+                cols,
+                codebook,
+                ..
+            } => (data.bytes(), *cols, fwht_reg_d4_row_bytes(*cols), Some(codebook.as_ref())),
+        };
+        let r_end = row_start + n_rows;
+        let mut r = row_start;
+        while r < r_end {
+            let n_r = (r_end - r).min(4);
+            for ri in 0..n_r {
+                let off = (r + ri) * row_bytes;
+                let row = &bytes[off..off + row_bytes];
+                let dst = &mut w_tile[ri * cols..(ri + 1) * cols];
+                match self {
+                    Self::Bf16(_) => decode_row_bf16(row, cols, dst),
+                    Self::W8G64 { .. } => decode_row_w8_g64(row, cols, dst),
+                    Self::FwhtW4G64 { .. } => decode_row_fwht_w4_g64(row, cols, dst),
+                    Self::FwhtRegD4G32 { .. } => {
+                        decode_row_fwht_reg_d4_g32(row, cols, kind.unwrap(), dst)
+                    }
+                }
+            }
+            gemm_rows_f32(&w_tile[..4 * cols], n_r, cols, x_batch, batch, out_ptr, r, total_rows);
+            r += n_r;
+        }
+    }
+}
+
+/// Execute multiple sibling linear `matvec` projections in a single Rayon dispatch.
+pub fn matvec_fused_par(items: &mut [(&LinearWeight, &[f32], &mut [f32])]) {
+    let total_work: usize = items.iter().map(|(w, _, _)| w.rows() * w.cols()).sum();
+    if total_work < PAR_WORK_THRESHOLD {
+        for (w, x, out) in items.iter_mut() {
+            w.matvec_row_range(x, 0, out);
+        }
+        return;
+    }
+    let total_rows: usize = items.iter().map(|(w, _, _)| w.rows()).sum();
+    let chunk_rows = par_chunk_rows(total_rows);
+    let mut tasks: Vec<(&LinearWeight, &[f32], usize, &mut [f32])> = Vec::new();
+    for (w, x, out) in items.iter_mut() {
+        assert_eq!(out.len(), w.rows());
+        let mut row_start = 0usize;
+        for chunk in out.chunks_mut(chunk_rows) {
+            let len = chunk.len();
+            tasks.push((*w, *x, row_start, chunk));
+            row_start += len;
+        }
+    }
+    tasks.into_par_iter().for_each(|(w, x, row_start, chunk)| {
+        w.matvec_row_range(x, row_start, chunk);
+    });
+}
+
+/// Execute multiple sibling linear `matmat` projections in a single Rayon dispatch.
+pub fn matmat_fused_par(items: &mut [(&LinearWeight, &[f32], &mut [f32])], batch: usize) {
+    if batch == 1 {
+        matvec_fused_par(items);
+        return;
+    }
+    let total_work: usize = items
+        .iter()
+        .map(|(w, _, _)| w.rows() * w.cols() * batch)
+        .sum();
+    if total_work < PAR_WORK_THRESHOLD {
+        let max_cols = items.iter().map(|(w, _, _)| w.cols()).max().unwrap_or(0);
+        let mut w_tile = vec![0.0_f32; 4 * max_cols];
+        for (w, x, out) in items.iter_mut() {
+            let rows = w.rows();
+            let ptr = SendMutPtr(out.as_mut_ptr());
+            w.matmat_row_range(x, batch, 0, rows, ptr, rows, &mut w_tile);
+        }
+        return;
+    }
+    let total_rows: usize = items.iter().map(|(w, _, _)| w.rows()).sum();
+    let chunk_rows = par_chunk_rows(total_rows);
+    let max_cols = items.iter().map(|(w, _, _)| w.cols()).max().unwrap_or(0);
+    let meta: Vec<(&LinearWeight, &[f32], SendMutPtr, usize)> = items
+        .iter_mut()
+        .map(|(w, x, out)| {
+            let rows = w.rows();
+            assert_eq!(out.len(), batch * rows);
+            (*w, *x, SendMutPtr(out.as_mut_ptr()), rows)
+        })
+        .collect();
+    let mut tasks: Vec<(usize, usize, usize)> = Vec::new();
+    for (idx, (_, _, _, rows)) in meta.iter().enumerate() {
+        let mut r = 0usize;
+        while r < *rows {
+            let n_r = (*rows - r).min(chunk_rows);
+            tasks.push((idx, r, n_r));
+            r += n_r;
+        }
+    }
+    tasks.into_par_iter().for_each_init(
+        || vec![0.0_f32; 4 * max_cols],
+        |w_tile, (idx, row_start, n_rows)| {
+            let (w, x, out_ptr, rows) = meta[idx];
+            w.matmat_row_range(x, batch, row_start, n_rows, out_ptr, rows, w_tile);
+        },
+    );
 }
 
 /// Fused MoE expert projection weight stored as BF16, unrotated W8, or FWHT-rotated quantized bytes.
@@ -1807,33 +1959,248 @@ impl ExpertWeight {
     }
 
     #[inline]
-    pub fn advise_willneed(&self, expert: usize) {
+    pub fn rows(&self) -> usize {
+        match self {
+            Self::Bf16(t) => t.shape[1],
+            Self::W8G64 { rows, .. }
+            | Self::FwhtW4G64 { rows, .. }
+            | Self::FwhtRegD4G32 { rows, .. } => *rows,
+        }
+    }
+
+    #[inline]
+    pub fn cols(&self) -> usize {
+        match self {
+            Self::Bf16(t) => t.shape[2],
+            Self::W8G64 { cols, .. }
+            | Self::FwhtW4G64 { cols, .. }
+            | Self::FwhtRegD4G32 { cols, .. } => *cols,
+        }
+    }
+
+    fn matvec_expert_row_range(
+        &self,
+        expert: usize,
+        x_or_x_rot: &[f32],
+        row_start: usize,
+        out_slice: &mut [f32],
+    ) {
         match self {
             Self::Bf16(t) => {
                 let rows = t.shape[1];
                 let cols = t.shape[2];
-                t.advise_willneed(expert * rows * cols, rows * cols);
+                let slice = t.slice_bytes((expert * rows + row_start) * cols, out_slice.len() * cols);
+                crate::ops::matvec_bf16_bytes_seq(slice, out_slice.len(), cols, x_or_x_rot, out_slice);
             }
             Self::W8G64 {
-                data, rows, cols, ..
+                data,
+                num_experts,
+                rows,
+                cols,
             } => {
-                let e_bytes = rows * w8_row_bytes(*cols);
-                data.advise_willneed(expert * e_bytes, e_bytes);
+                assert!(expert < *num_experts);
+                let rb = w8_row_bytes(*cols);
+                let e_bytes = rows * rb;
+                let slice = data.slice_bytes(expert * e_bytes, e_bytes);
+                matvec_w8_g64_rows(select_w4_kernel(), slice, rb, row_start, x_or_x_rot, out_slice);
             }
             Self::FwhtW4G64 {
-                data, rows, cols, ..
+                data,
+                num_experts,
+                rows,
+                cols,
             } => {
-                let e_bytes = rows * fwht_w4_row_bytes(*cols);
-                data.advise_willneed(expert * e_bytes, e_bytes);
+                assert!(expert < *num_experts);
+                let rb = fwht_w4_row_bytes(*cols);
+                let e_bytes = rows * rb;
+                let slice = data.slice_bytes(expert * e_bytes, e_bytes);
+                matvec_fwht_w4_g64_rows(
+                    select_w4_kernel(),
+                    slice,
+                    rb,
+                    row_start,
+                    x_or_x_rot,
+                    out_slice,
+                );
             }
             Self::FwhtRegD4G32 {
-                data, rows, cols, ..
+                data,
+                num_experts,
+                rows,
+                cols,
+                codebook,
             } => {
-                let e_bytes = rows * fwht_reg_d4_row_bytes(*cols);
-                data.advise_willneed(expert * e_bytes, e_bytes);
+                assert!(expert < *num_experts);
+                let rb = fwht_reg_d4_row_bytes(*cols);
+                let e_bytes = rows * rb;
+                let slice = data.slice_bytes(expert * e_bytes, e_bytes);
+                let kernel = select_reg_d4_kernel();
+                for (i, o) in out_slice.iter_mut().enumerate() {
+                    let r = row_start + i;
+                    *o = dot_fwht_reg_d4_g32_row(kernel, &slice[r * rb..(r + 1) * rb], x_or_x_rot, codebook);
+                }
             }
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn matmat_expert_row_range(
+        &self,
+        expert: usize,
+        x_batch: &[f32],
+        batch: usize,
+        row_start: usize,
+        n_rows: usize,
+        out_ptr: SendMutPtr,
+        total_rows: usize,
+        w_tile: &mut [f32],
+    ) {
+        let (slice, cols, rb, cb_opt) = match self {
+            Self::Bf16(t) => {
+                let rows = t.shape[1];
+                let cols = t.shape[2];
+                (t.slice_bytes(expert * rows * cols, rows * cols), cols, cols * 2, None)
+            }
+            Self::W8G64 {
+                data,
+                num_experts,
+                rows,
+                cols,
+            } => {
+                assert!(expert < *num_experts);
+                let rb = w8_row_bytes(*cols);
+                let e_bytes = rows * rb;
+                (data.slice_bytes(expert * e_bytes, e_bytes), *cols, rb, None)
+            }
+            Self::FwhtW4G64 {
+                data,
+                num_experts,
+                rows,
+                cols,
+            } => {
+                assert!(expert < *num_experts);
+                let rb = fwht_w4_row_bytes(*cols);
+                let e_bytes = rows * rb;
+                (data.slice_bytes(expert * e_bytes, e_bytes), *cols, rb, None)
+            }
+            Self::FwhtRegD4G32 {
+                data,
+                num_experts,
+                rows,
+                cols,
+                codebook,
+            } => {
+                assert!(expert < *num_experts);
+                let rb = fwht_reg_d4_row_bytes(*cols);
+                let e_bytes = rows * rb;
+                (
+                    data.slice_bytes(expert * e_bytes, e_bytes),
+                    *cols,
+                    rb,
+                    Some(codebook.as_ref()),
+                )
+            }
+        };
+        let r_end = row_start + n_rows;
+        let mut r = row_start;
+        while r < r_end {
+            let n_r = (r_end - r).min(4);
+            for ri in 0..n_r {
+                let off = (r + ri) * rb;
+                let row = &slice[off..off + rb];
+                let dst = &mut w_tile[ri * cols..(ri + 1) * cols];
+                match self {
+                    Self::Bf16(_) => decode_row_bf16(row, cols, dst),
+                    Self::W8G64 { .. } => decode_row_w8_g64(row, cols, dst),
+                    Self::FwhtW4G64 { .. } => decode_row_fwht_w4_g64(row, cols, dst),
+                    Self::FwhtRegD4G32 { .. } => {
+                        decode_row_fwht_reg_d4_g32(row, cols, cb_opt.unwrap(), dst)
+                    }
+                }
+            }
+            gemm_rows_f32(&w_tile[..4 * cols], n_r, cols, x_batch, batch, out_ptr, r, total_rows);
+            r += n_r;
+        }
+    }
+}
+
+/// Run single-token projections across multiple MoE experts with row splitting in one Rayon dispatch.
+pub fn matvec_experts_par(weight: &ExpertWeight, jobs: &mut [(usize, &[f32], &mut [f32])]) {
+    if jobs.is_empty() {
+        return;
+    }
+    let rows = weight.rows();
+    let target = rayon::current_num_threads().max(1) * 2;
+    let n_splits = target.div_ceil(jobs.len()).max(1);
+    let chunk_rows = (rows.div_ceil(n_splits).div_ceil(4) * 4).clamp(4, 256);
+    let mut tasks: Vec<(usize, &[f32], usize, &mut [f32])> = Vec::with_capacity(jobs.len() * n_splits);
+    for (exp_idx, x, out) in jobs.iter_mut() {
+        assert_eq!(out.len(), rows);
+        let mut r = 0usize;
+        for chunk in out.chunks_mut(chunk_rows) {
+            let len = chunk.len();
+            tasks.push((*exp_idx, *x, r, chunk));
+            r += len;
+        }
+    }
+    tasks.into_par_iter().for_each(|(exp_idx, x, r, chunk)| {
+        weight.matvec_expert_row_range(exp_idx, x, r, chunk);
+    });
+}
+
+/// Run batched projections across active MoE experts in one load-balanced Rayon dispatch.
+/// Each entry in `specs` is `(exp_idx, tok_offset, n_tok)` referencing packed rows in `x_all`/`out_all`.
+pub fn matmat_experts_par(
+    weight: &ExpertWeight,
+    specs: &[(usize, usize, usize)],
+    x_all: &[f32],
+    out_all: &mut [f32],
+) {
+    if specs.is_empty() {
+        return;
+    }
+    let rows = weight.rows();
+    let cols = weight.cols();
+    let total_toks: usize = specs.iter().map(|&(_, _, n)| n).sum();
+    let target = rayon::current_num_threads().max(1) * 2;
+    let mut tasks: Vec<(usize, usize, usize, usize, usize)> = Vec::new();
+    for &(exp_idx, tok_off, n_tok) in specs {
+        let n_splits = (target * n_tok).div_ceil(total_toks.max(1)).max(1);
+        let chunk_rows = (rows.div_ceil(n_splits).div_ceil(4) * 4).clamp(4, 256);
+        let mut r = 0usize;
+        while r < rows {
+            let n_r = (rows - r).min(chunk_rows);
+            tasks.push((exp_idx, tok_off, n_tok, r, n_r));
+            r += n_r;
+        }
+    }
+    let out_ptr = SendMutPtr(out_all.as_mut_ptr());
+    tasks.into_par_iter().for_each_init(
+        || vec![0.0_f32; 4 * cols],
+        |w_tile, (exp_idx, tok_off, n_tok, row_start, n_rows)| {
+            let x_slice = &x_all[tok_off * cols..(tok_off + n_tok) * cols];
+            let p = out_ptr;
+            if n_tok == 1 {
+                // SAFETY: Each task owns a strictly disjoint `[row_start..row_start + n_rows)` slice for this `tok_off`.
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut({ p }.0.add(tok_off * rows + row_start), n_rows)
+                };
+                weight.matvec_expert_row_range(exp_idx, x_slice, row_start, dst);
+            } else {
+                let sub_out_ptr = SendMutPtr(unsafe { { p }.0.add(tok_off * rows) });
+                weight.matmat_expert_row_range(
+                    exp_idx,
+                    x_slice,
+                    n_tok,
+                    row_start,
+                    n_rows,
+                    sub_out_ptr,
+                    rows,
+                    w_tile,
+                );
+            }
+        },
+    );
 }
 
 #[inline]

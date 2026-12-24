@@ -70,14 +70,6 @@ impl Bf16Tensor {
         &self.bytes()[start..end]
     }
 
-    /// Advise the OS to asynchronously read ahead `elem_count` elements starting at `elem_offset`.
-    #[inline]
-    pub fn advise_willneed(&self, elem_offset: usize, elem_count: usize) {
-        let start = self.byte_start + elem_offset * 2;
-        let len = elem_count * 2;
-        let _ = self.mmap.advise_range(Advice::WillNeed, start, len);
-    }
-
     /// Decode the tensor to `f32` elements (intended for small 1D/vector parameters).
     pub fn to_f32_vec(&self) -> Vec<f32> {
         let (chunks, _) = self.bytes().as_chunks::<2>();
@@ -127,13 +119,6 @@ impl RawBytesTensor {
             self.byte_len
         );
         &self.bytes()[byte_offset..end]
-    }
-
-    /// Advise the OS to asynchronously read ahead `len` bytes starting at `byte_offset`.
-    #[inline]
-    pub fn advise_willneed(&self, byte_offset: usize, len: usize) {
-        let start = self.byte_start + byte_offset;
-        let _ = self.mmap.advise_range(Advice::WillNeed, start, len);
     }
 }
 

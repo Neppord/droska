@@ -17,7 +17,7 @@ use crate::ops::{
 use crate::quant::{
     ExpertWeight, FWHT_REG_D4_SUPER_BLOCK, FWHT_W4_GROUP, FwhtRegD4Codebook, LinearWeight,
     W8_GROUP, fwht_f32, fwht_f32_in_place, fwht_reg_d4_row_bytes, fwht_w4_row_bytes, matmat_bf16,
-    w8_row_bytes,
+    matmat_experts_par, matmat_fused_par, matvec_experts_par, matvec_fused_par, w8_row_bytes,
 };
 use crate::safetensors::{Bf16Tensor, SafetensorsStore};
 
@@ -2047,6 +2047,13 @@ struct BatchScratch {
     moe_sh_gate_rot_all: Vec<f32>,
     moe_sh_up_all: Vec<f32>,
     moe_sh_out_all: Vec<f32>,
+    moe_buckets: Vec<Vec<(usize, f32)>>,
+    moe_topk_buf: Vec<(usize, f32)>,
+    moe_active_specs: Vec<(usize, usize, usize)>,
+    moe_exp_x_all: Vec<f32>,
+    moe_exp_gu_all: Vec<f32>,
+    moe_exp_dn_in_all: Vec<f32>,
+    moe_exp_out_all: Vec<f32>,
 }
 
 impl BatchScratch {
@@ -2059,6 +2066,8 @@ impl BatchScratch {
         let o_in = cfg.num_attention_heads * cfg.head_dim;
         let kv_out = cfg.num_key_value_heads * cfg.head_dim;
         let i_qk_out = (cfg.indexer_n_heads + cfg.indexer_kv_heads) * cfg.indexer_head_dim;
+        let max_pairs = max_t * cfg.num_experts_per_tok;
+        let max_exp = cfg.max_experts();
         Self {
             max_t,
             h_buf: vec![0.0; max_t * hc_hidden],
@@ -2089,11 +2098,18 @@ impl BatchScratch {
             qsa_iqk_all: vec![0.0; max_t * i_qk_out],
             qsa_attn_out_all: vec![0.0; max_t * o_in],
             qsa_out_rot_all: vec![0.0; max_t * o_in],
-            moe_router_all: vec![0.0; max_t * cfg.max_experts()],
+            moe_router_all: vec![0.0; max_t * max_exp],
             moe_sh_gate_all: vec![0.0; max_t * cfg.shared_expert_intermediate_size],
             moe_sh_gate_rot_all: vec![0.0; max_t * cfg.shared_expert_intermediate_size],
             moe_sh_up_all: vec![0.0; max_t * cfg.shared_expert_intermediate_size],
             moe_sh_out_all: vec![0.0; max_t * h],
+            moe_buckets: (0..max_exp).map(|_| Vec::new()).collect(),
+            moe_topk_buf: Vec::with_capacity(cfg.num_experts_per_tok),
+            moe_active_specs: Vec::with_capacity(max_exp),
+            moe_exp_x_all: vec![0.0; max_pairs * h],
+            moe_exp_gu_all: vec![0.0; max_pairs * 2 * cfg.moe_intermediate_size],
+            moe_exp_dn_in_all: vec![0.0; max_pairs * cfg.moe_intermediate_size],
+            moe_exp_out_all: vec![0.0; max_pairs * h],
         }
     }
 }
@@ -2338,15 +2354,20 @@ fn step_gdn_batch(
     let b_all = &mut b.gdn_b_all[..t_len * nv];
     let a_all = &mut b.gdn_a_all[..t_len * nv];
 
-    gdn.in_proj_qkv.matmat(
-        if gdn.in_proj_qkv.is_fwht() { x_rot } else { x_all },
+    matmat_fused_par(
+        &mut [
+            (
+                &gdn.in_proj_qkv,
+                if gdn.in_proj_qkv.is_fwht() { x_rot } else { x_all },
+                qkv_all,
+            ),
+            (
+                &gdn.in_proj_z,
+                if gdn.in_proj_z.is_fwht() { x_rot } else { x_all },
+                z_all,
+            ),
+        ],
         t_len,
-        qkv_all,
-    );
-    gdn.in_proj_z.matmat(
-        if gdn.in_proj_z.is_fwht() { x_rot } else { x_all },
-        t_len,
-        z_all,
     );
     matmat_bf16(&gdn.in_proj_b, x_all, t_len, b_all);
     matmat_bf16(&gdn.in_proj_a, x_all, t_len, a_all);
@@ -2520,9 +2541,26 @@ fn step_qsa_batch(
     let v_all = &mut b.qsa_v_all[..t_len * kv_out];
     let iqk_all = &mut b.qsa_iqk_all[..t_len * i_qk_out];
 
-    qsa.q_proj.matmat(if qsa.q_proj.is_fwht() { x_rot } else { x_all }, t_len, qg_all);
-    qsa.k_proj.matmat(if qsa.k_proj.is_fwht() { x_rot } else { x_all }, t_len, k_all);
-    qsa.v_proj.matmat(if qsa.v_proj.is_fwht() { x_rot } else { x_all }, t_len, v_all);
+    matmat_fused_par(
+        &mut [
+            (
+                &qsa.q_proj,
+                if qsa.q_proj.is_fwht() { x_rot } else { x_all },
+                qg_all,
+            ),
+            (
+                &qsa.k_proj,
+                if qsa.k_proj.is_fwht() { x_rot } else { x_all },
+                k_all,
+            ),
+            (
+                &qsa.v_proj,
+                if qsa.v_proj.is_fwht() { x_rot } else { x_all },
+                v_all,
+            ),
+        ],
+        t_len,
+    );
     matmat_bf16(&qsa.index_qk_proj, x_all, t_len, iqk_all);
 
     let attn_out_all = &mut b.qsa_attn_out_all[..t_len * o_in];
@@ -2700,8 +2738,10 @@ fn step_moe_batch(
     let router_all = &mut b.moe_router_all[..t_len * n_exp];
     matmat_bf16(&moe.gate, x_all, t_len, router_all);
 
-    let mut buckets: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n_exp];
-    let mut topk = Vec::with_capacity(k_exp);
+    for bucket in b.moe_buckets.iter_mut().take(n_exp) {
+        bucket.clear();
+    }
+    let topk = &mut b.moe_topk_buf;
     for t in 0..t_len {
         let router = &mut router_all[t * n_exp..(t + 1) * n_exp];
         softmax_in_place(router);
@@ -2722,12 +2762,12 @@ fn step_moe_batch(
         if cfg.norm_topk_prob {
             let sum: f32 = topk.iter().map(|&(_, w)| w).sum();
             let inv = sum.recip();
-            for &mut (_, ref mut w) in &mut topk {
+            for &mut (_, ref mut w) in topk.iter_mut() {
                 *w *= inv;
             }
         }
-        for &(exp_idx, weight) in &topk {
-            buckets[exp_idx].push((t, weight));
+        for &(exp_idx, weight) in topk.iter() {
+            b.moe_buckets[exp_idx].push((t, weight));
         }
     }
 
@@ -2741,15 +2781,20 @@ fn step_moe_batch(
     let sh_gate_all = &mut b.moe_sh_gate_all[..t_len * i_sh];
     let sh_up_all = &mut b.moe_sh_up_all[..t_len * i_sh];
     let sh_out_all = &mut b.moe_sh_out_all[..t_len * h];
-    moe.shared_gate.matmat(
-        if moe.shared_gate.is_fwht() { x_rot } else { x_all },
+    matmat_fused_par(
+        &mut [
+            (
+                &moe.shared_gate,
+                if moe.shared_gate.is_fwht() { x_rot } else { x_all },
+                sh_gate_all,
+            ),
+            (
+                &moe.shared_up,
+                if moe.shared_up.is_fwht() { x_rot } else { x_all },
+                sh_up_all,
+            ),
+        ],
         t_len,
-        sh_gate_all,
-    );
-    moe.shared_up.matmat(
-        if moe.shared_up.is_fwht() { x_rot } else { x_all },
-        t_len,
-        sh_up_all,
     );
     for (g, &u) in sh_gate_all.iter_mut().zip(sh_up_all.iter()) {
         *g = silu(*g) * u;
@@ -2780,46 +2825,51 @@ fn step_moe_batch(
     } else {
         x_all
     };
-    let active: Vec<(usize, &[(usize, f32)])> = buckets
-        .iter()
-        .enumerate()
-        .filter(|(_, entries)| !entries.is_empty())
-        .map(|(exp_idx, entries)| (exp_idx, entries.as_slice()))
-        .collect();
+    let specs = &mut b.moe_active_specs;
+    specs.clear();
+    let mut total_pairs = 0usize;
+    for (exp_idx, entries) in b.moe_buckets.iter().take(n_exp).enumerate() {
+        if entries.is_empty() {
+            continue;
+        }
+        let n_tok = entries.len();
+        specs.push((exp_idx, total_pairs, n_tok));
+        for (k, &(t, _)) in entries.iter().enumerate() {
+            let p = total_pairs + k;
+            b.moe_exp_x_all[p * h..(p + 1) * h]
+                .copy_from_slice(&x_exp_gu[t * h..(t + 1) * h]);
+        }
+        total_pairs += n_tok;
+    }
+
     let dn_fwht = moe.experts_down.is_fwht();
+    matmat_experts_par(
+        &moe.experts_gate_up,
+        specs,
+        &b.moe_exp_x_all[..total_pairs * h],
+        &mut b.moe_exp_gu_all[..total_pairs * 2 * i_moe],
+    );
+    for p in 0..total_pairs {
+        let gu_p = &b.moe_exp_gu_all[p * 2 * i_moe..(p + 1) * 2 * i_moe];
+        let d_p = &mut b.moe_exp_dn_in_all[p * i_moe..(p + 1) * i_moe];
+        for i in 0..i_moe {
+            d_p[i] = silu(gu_p[i]) * gu_p[i_moe + i];
+        }
+        if dn_fwht {
+            fwht_f32_in_place(d_p);
+        }
+    }
+    matmat_experts_par(
+        &moe.experts_down,
+        specs,
+        &b.moe_exp_dn_in_all[..total_pairs * i_moe],
+        &mut b.moe_exp_out_all[..total_pairs * h],
+    );
 
-    let results: Vec<_> = active
-        .par_iter()
-        .map(|&(exp_idx, entries)| {
-            let n_tok = entries.len();
-            let mut x_exp = vec![0.0_f32; n_tok * h];
-            for (k, &(t, _)) in entries.iter().enumerate() {
-                x_exp[k * h..(k + 1) * h].copy_from_slice(&x_exp_gu[t * h..(t + 1) * h]);
-            }
-            let mut gu_exp = vec![0.0_f32; n_tok * 2 * i_moe];
-            moe.experts_gate_up
-                .matmat_expert_seq(exp_idx, &x_exp, n_tok, &mut gu_exp);
-            let mut dn_in = vec![0.0_f32; n_tok * i_moe];
-            for k in 0..n_tok {
-                let gu_k = &gu_exp[k * 2 * i_moe..(k + 1) * 2 * i_moe];
-                let d_k = &mut dn_in[k * i_moe..(k + 1) * i_moe];
-                for i in 0..i_moe {
-                    d_k[i] = silu(gu_k[i]) * gu_k[i_moe + i];
-                }
-                if dn_fwht {
-                    fwht_f32_in_place(d_k);
-                }
-            }
-            let mut out_exp = vec![0.0_f32; n_tok * h];
-            moe.experts_down
-                .matmat_expert_seq(exp_idx, &dn_in, n_tok, &mut out_exp);
-            (entries, out_exp)
-        })
-        .collect();
-
-    for (entries, out_exp) in results {
-        for (k, &(t, weight)) in entries.iter().enumerate() {
-            let src = &out_exp[k * h..(k + 1) * h];
+    for &(exp_idx, tok_off, _) in specs.iter() {
+        for (k, &(t, weight)) in b.moe_buckets[exp_idx].iter().enumerate() {
+            let p = tok_off + k;
+            let src = &b.moe_exp_out_all[p * h..(p + 1) * h];
             let dst = &mut b.sub_out_all[t * h..(t + 1) * h];
             for d in 0..h {
                 dst[d] += weight * src[d];
@@ -3031,14 +3081,18 @@ fn step_gdn(
     if gdn.in_proj_qkv.is_fwht() || gdn.in_proj_z.is_fwht() {
         fwht_f32(x, &mut s.mixed_rot_buf);
     }
-    gdn.in_proj_qkv.matvec(
-        if gdn.in_proj_qkv.is_fwht() { &s.mixed_rot_buf } else { x },
-        &mut s.gdn_qkv_buf,
-    );
-    gdn.in_proj_z.matvec(
-        if gdn.in_proj_z.is_fwht() { &s.mixed_rot_buf } else { x },
-        &mut s.gdn_z_buf,
-    );
+    matvec_fused_par(&mut [
+        (
+            &gdn.in_proj_qkv,
+            if gdn.in_proj_qkv.is_fwht() { &s.mixed_rot_buf } else { x },
+            &mut s.gdn_qkv_buf,
+        ),
+        (
+            &gdn.in_proj_z,
+            if gdn.in_proj_z.is_fwht() { &s.mixed_rot_buf } else { x },
+            &mut s.gdn_z_buf,
+        ),
+    ]);
     matvec_bf16(&gdn.in_proj_b, x, &mut s.gdn_b_buf);
     matvec_bf16(&gdn.in_proj_a, x, &mut s.gdn_a_buf);
 
@@ -3174,18 +3228,23 @@ fn step_qsa(
     if qsa.q_proj.is_fwht() || qsa.k_proj.is_fwht() || qsa.v_proj.is_fwht() {
         fwht_f32(x, &mut s.mixed_rot_buf);
     }
-    qsa.q_proj.matvec(
-        if qsa.q_proj.is_fwht() { &s.mixed_rot_buf } else { x },
-        &mut s.qsa_qg_buf,
-    );
-    qsa.k_proj.matvec(
-        if qsa.k_proj.is_fwht() { &s.mixed_rot_buf } else { x },
-        &mut s.qsa_k_buf,
-    );
-    qsa.v_proj.matvec(
-        if qsa.v_proj.is_fwht() { &s.mixed_rot_buf } else { x },
-        &mut s.qsa_v_buf,
-    );
+    matvec_fused_par(&mut [
+        (
+            &qsa.q_proj,
+            if qsa.q_proj.is_fwht() { &s.mixed_rot_buf } else { x },
+            &mut s.qsa_qg_buf,
+        ),
+        (
+            &qsa.k_proj,
+            if qsa.k_proj.is_fwht() { &s.mixed_rot_buf } else { x },
+            &mut s.qsa_k_buf,
+        ),
+        (
+            &qsa.v_proj,
+            if qsa.v_proj.is_fwht() { &s.mixed_rot_buf } else { x },
+            &mut s.qsa_v_buf,
+        ),
+    ]);
 
     for h in 0..n_q {
         let qg_off = h * hd * 2;
@@ -3390,11 +3449,6 @@ fn step_moe(
         }
     }
 
-    for &(exp_idx, _) in &s.moe_topk_buf {
-        moe.experts_gate_up.advise_willneed(exp_idx);
-        moe.experts_down.advise_willneed(exp_idx);
-    }
-
     if moe.shared_gate.is_fwht() || moe.shared_up.is_fwht() || moe.experts_gate_up.is_fwht() {
         fwht_f32(x, &mut s.mixed_rot_buf);
     }
@@ -3414,8 +3468,10 @@ fn step_moe(
         x
     };
 
-    moe.shared_gate.matvec(x_sh_gate, &mut s.moe_sh_gate_buf);
-    moe.shared_up.matvec(x_sh_up, &mut s.moe_sh_up_buf);
+    matvec_fused_par(&mut [
+        (&moe.shared_gate, x_sh_gate, &mut s.moe_sh_gate_buf),
+        (&moe.shared_up, x_sh_up, &mut s.moe_sh_up_buf),
+    ]);
     for i in 0..i_sh {
         s.moe_sh_gate_buf[i] = silu(s.moe_sh_gate_buf[i]) * s.moe_sh_up_buf[i];
     }
@@ -3441,22 +3497,34 @@ fn step_moe(
     }
 
     let topk = &s.moe_topk_buf;
-    s.moe_exp_gu_buf
-        .par_chunks_mut(2 * i_moe)
-        .zip(s.moe_exp_out_buf.par_chunks_mut(h))
-        .zip(topk.par_iter())
-        .for_each(|((gu_buf, out_buf), &(exp_idx, _weight))| {
-            moe.experts_gate_up
-                .matvec_expert_seq(exp_idx, x_exp_gu, gu_buf);
-            for i in 0..i_moe {
-                gu_buf[i] = silu(gu_buf[i]) * gu_buf[i_moe + i];
-            }
-            if moe.experts_down.is_fwht() {
-                fwht_f32_in_place(&mut gu_buf[..i_moe]);
-            }
-            moe.experts_down
-                .matvec_expert_seq(exp_idx, &gu_buf[..i_moe], out_buf);
-        });
+    let mut gu_jobs: Vec<(usize, &[f32], &mut [f32])> = s
+        .moe_exp_gu_buf
+        .chunks_mut(2 * i_moe)
+        .zip(topk.iter())
+        .map(|(gu_buf, &(exp_idx, _))| (exp_idx, x_exp_gu.as_slice(), gu_buf))
+        .collect();
+    matvec_experts_par(&moe.experts_gate_up, &mut gu_jobs);
+    drop(gu_jobs);
+
+    let dn_fwht = moe.experts_down.is_fwht();
+    for gu_buf in s.moe_exp_gu_buf.chunks_mut(2 * i_moe).take(topk.len()) {
+        for i in 0..i_moe {
+            gu_buf[i] = silu(gu_buf[i]) * gu_buf[i_moe + i];
+        }
+        if dn_fwht {
+            fwht_f32_in_place(&mut gu_buf[..i_moe]);
+        }
+    }
+
+    let mut dn_jobs: Vec<(usize, &[f32], &mut [f32])> = s
+        .moe_exp_gu_buf
+        .chunks(2 * i_moe)
+        .zip(s.moe_exp_out_buf.chunks_mut(h))
+        .zip(topk.iter())
+        .map(|((gu_buf, out_buf), &(exp_idx, _))| (exp_idx, &gu_buf[..i_moe], out_buf))
+        .collect();
+    matvec_experts_par(&moe.experts_down, &mut dn_jobs);
+    drop(dn_jobs);
 
     for (slot, &(_exp_idx, weight)) in topk.iter().enumerate() {
         let out_buf = &s.moe_exp_out_buf[slot * h..(slot + 1) * h];
