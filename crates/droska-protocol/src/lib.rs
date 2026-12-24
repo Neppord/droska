@@ -20,7 +20,7 @@ pub enum Role {
 }
 
 impl Role {
-    /// Map the fine-grained authorization role to the SIM actor recorded on tickets.
+    /// Map the fine-grained authorization role to the actor recorded on tickets.
     pub fn actor(self) -> Actor {
         match self {
             Self::Human => Actor::Human,
@@ -58,7 +58,7 @@ pub struct ToolDescriptor {
     pub backend: ToolBackendKind,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_tools: Vec<String>,
-    pub requires_sim_ticket: bool,
+    pub requires_ticket: bool,
 }
 
 impl ToolDescriptor {
@@ -349,10 +349,10 @@ pub struct AppContext {
     pub home_dir: Option<String>,
 }
 
-/// Lifecycle state of a SIM ticket in the 3-role WoOT workflow.
+/// Lifecycle state of a ticket (implementing the Self-Improvement Memory (SIM) protocol).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum SimStatus {
+pub enum TicketStatus {
     Open,
     GateFailed,
     AwaitingVerification,
@@ -361,75 +361,75 @@ pub enum SimStatus {
     Reverted,
 }
 
-/// Structured tool invocation attached to a SIM ticket.
+/// Structured tool invocation attached to a ticket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SimToolCall {
+pub struct TicketToolCall {
     pub tool: String,
     pub args: serde_json::Value,
 }
 
-/// Arguments for opening a new `.sim/<id>.md` ticket before an edit action.
+/// Arguments for opening a new `.tickets/<id>.md` ticket before an edit action.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SimOpenArgs {
+pub struct TicketOpenArgs {
     pub root: String,
     pub subject: String,
     pub rationale: String,
     #[serde(default)]
-    pub tool_call: Option<SimToolCall>,
+    pub tool_call: Option<TicketToolCall>,
     pub predicted_outcome: String,
     pub parents: Option<Vec<String>>,
     pub model: Option<String>,
 }
 
-/// Arguments for marking an open SIM ticket as failed by its deterministic review gate (`open -> gate_failed`).
+/// Arguments for marking an open ticket as failed by its deterministic review gate (`open -> gate_failed`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SimMarkGateFailedArgs {
+pub struct TicketMarkGateFailedArgs {
     pub root: String,
     pub id: String,
     pub gate_failure: String,
 }
 
-/// Arguments for revising a gate-failed SIM ticket in-place (`gate_failed -> open`).
+/// Arguments for revising a gate-failed ticket in-place (`gate_failed -> open`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SimReviseArgs {
+pub struct TicketReviseArgs {
     pub root: String,
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subject: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rationale: Option<String>,
-    pub tool_call: SimToolCall,
+    pub tool_call: TicketToolCall,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub predicted_outcome: Option<String>,
 }
 
-/// Arguments for escalating a gate-failed SIM ticket to reverted/prerequisites (`gate_failed -> reverted`).
+/// Arguments for escalating a gate-failed ticket to reverted/prerequisites (`gate_failed -> reverted`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SimEscalateGateFailureArgs {
+pub struct TicketEscalateGateFailureArgs {
     pub root: String,
     pub id: String,
     pub failure_hypothesis: String,
 }
 
-/// Arguments for marking an open SIM ticket as executed (`open -> awaiting_verification`).
+/// Arguments for marking an open ticket as executed (`open -> awaiting_verification`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SimMarkExecutedArgs {
+pub struct TicketMarkExecutedArgs {
     pub root: String,
     pub id: String,
     pub execution_summary: String,
 }
 
-/// Arguments for verifying and keeping a SIM ticket (`awaiting_verification -> kept`).
+/// Arguments for verifying and keeping a ticket (`awaiting_verification -> kept`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SimKeepArgs {
+pub struct TicketKeepArgs {
     pub root: String,
     pub id: String,
     pub observed_outcome: String,
 }
 
-/// Arguments for rejecting an executed SIM ticket and requesting revert (`awaiting_verification -> revert_requested`).
+/// Arguments for rejecting an executed ticket and requesting revert (`awaiting_verification -> revert_requested`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SimRequestRevertArgs {
+pub struct TicketRequestRevertArgs {
     pub root: String,
     pub id: String,
     pub observed_outcome: String,
@@ -438,38 +438,38 @@ pub struct SimRequestRevertArgs {
 
 /// Arguments for confirming revert completion (`revert_requested -> reverted`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SimMarkRevertedArgs {
+pub struct TicketMarkRevertedArgs {
     pub root: String,
     pub id: String,
     pub revert_summary: String,
 }
 
-/// Arguments for retrieving a single SIM ticket by ID.
+/// Arguments for retrieving a single ticket by ID.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SimGetArgs {
+pub struct TicketGetArgs {
     pub root: String,
     pub id: String,
 }
 
-/// Arguments for listing and searching SIM tickets under `<root>/.sim/`.
+/// Arguments for listing and searching tickets under `<root>/.tickets/`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SimListArgs {
+pub struct TicketListArgs {
     pub root: String,
-    pub status: Option<SimStatus>,
+    pub status: Option<TicketStatus>,
     pub subject: Option<String>,
     pub actor: Option<Actor>,
     pub query: Option<String>,
 }
 
-/// Full SIM ticket record including derived DAG links (`children`, `is_tip`).
+/// Full ticket record (Self-Improvement Memory / SIM protocol) including derived DAG links (`children`, `is_tip`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SimTicket {
+pub struct Ticket {
     pub id: String,
     pub file_path: String,
     pub parents: Vec<String>,
     pub children: Vec<String>,
     pub is_tip: bool,
-    pub status: SimStatus,
+    pub status: TicketStatus,
     pub subject: String,
     pub actor: Actor,
     pub model: Option<String>,
@@ -481,9 +481,9 @@ pub struct SimTicket {
     pub revert_requested_at: Option<String>,
     pub closed_at: Option<String>,
     pub rationale: String,
-    pub tool_call: Option<SimToolCall>,
+    pub tool_call: Option<TicketToolCall>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub review_gate: Option<SimToolCall>,
+    pub review_gate: Option<TicketToolCall>,
     #[serde(default)]
     pub gate_revisions: usize,
     #[serde(default)]
@@ -497,41 +497,41 @@ pub struct SimTicket {
     pub revert_summary: Option<String>,
 }
 
-/// Count of tickets sharing a subject within `<root>/.sim/`.
+/// Count of tickets sharing a subject within `<root>/.tickets/`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SimSubjectSummary {
+pub struct TicketSubjectSummary {
     pub subject: String,
     pub count: usize,
 }
 
-/// Output produced by [`SimAction::List`].
+/// Output produced by [`TicketAction::List`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SimListOutput {
+pub struct TicketListOutput {
     pub root: String,
-    pub sim_dir: String,
+    pub tickets_dir: String,
     pub total_tickets: usize,
     pub tips: Vec<String>,
-    pub subjects: Vec<SimSubjectSummary>,
-    pub tickets: Vec<SimTicket>,
+    pub subjects: Vec<TicketSubjectSummary>,
+    pub tickets: Vec<Ticket>,
 }
 
-/// Canonical SIM lifecycle or query operation dispatched outside the agent tool registry.
+/// Canonical ticket lifecycle or query operation dispatched outside the agent tool registry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", content = "args", rename_all = "snake_case")]
-pub enum SimAction {
-    Open(SimOpenArgs),
-    MarkGateFailed(SimMarkGateFailedArgs),
-    Revise(SimReviseArgs),
-    EscalateGateFailure(SimEscalateGateFailureArgs),
-    MarkExecuted(SimMarkExecutedArgs),
-    Keep(SimKeepArgs),
-    RequestRevert(SimRequestRevertArgs),
-    MarkReverted(SimMarkRevertedArgs),
-    Get(SimGetArgs),
-    List(SimListArgs),
+pub enum TicketAction {
+    Open(TicketOpenArgs),
+    MarkGateFailed(TicketMarkGateFailedArgs),
+    Revise(TicketReviseArgs),
+    EscalateGateFailure(TicketEscalateGateFailureArgs),
+    MarkExecuted(TicketMarkExecutedArgs),
+    Keep(TicketKeepArgs),
+    RequestRevert(TicketRequestRevertArgs),
+    MarkReverted(TicketMarkRevertedArgs),
+    Get(TicketGetArgs),
+    List(TicketListArgs),
 }
 
-impl SimAction {
+impl TicketAction {
     /// Canonical snake_case action name matching serde tag serialization.
     pub fn name(&self) -> &'static str {
         match self {
@@ -549,70 +549,70 @@ impl SimAction {
     }
 }
 
-/// HTTP request envelope for `POST /api/sim`.
+/// HTTP request envelope for `POST /api/ticket`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SimRequest {
+pub struct TicketRequest {
     pub role: Role,
-    pub action: SimAction,
+    pub action: TicketAction,
 }
 
-/// Successful output returned by a SIM action.
+/// Successful output returned by a ticket action.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", content = "result", rename_all = "snake_case")]
-pub enum SimOutput {
-    Open(SimTicket),
-    MarkGateFailed(SimTicket),
-    Revise(SimTicket),
-    EscalateGateFailure(SimTicket),
-    MarkExecuted(SimTicket),
-    Keep(SimTicket),
-    RequestRevert(SimTicket),
-    MarkReverted(SimTicket),
-    Get(SimTicket),
-    List(SimListOutput),
+pub enum TicketOutput {
+    Open(Ticket),
+    MarkGateFailed(Ticket),
+    Revise(Ticket),
+    EscalateGateFailure(Ticket),
+    MarkExecuted(Ticket),
+    Keep(Ticket),
+    RequestRevert(Ticket),
+    MarkReverted(Ticket),
+    Get(Ticket),
+    List(TicketListOutput),
 }
 
-/// Tagged outcome of a SIM action.
+/// Tagged outcome of a ticket action.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 #[allow(clippy::large_enum_variant)]
-pub enum SimResult {
-    Ok { output: SimOutput },
+pub enum TicketResult {
+    Ok { output: TicketOutput },
     Err { error: ToolError },
 }
 
-/// HTTP response envelope returned by `POST /api/sim`.
+/// HTTP response envelope returned by `POST /api/ticket`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SimResponse {
+pub struct TicketResponse {
     pub role: Role,
-    pub result: SimResult,
+    pub result: TicketResult,
 }
 
-/// Phase of work currently active or completed in the SIM event loop.
+/// Phase of work currently active or completed in the ticket event loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum SimWorkPhase {
+pub enum TicketWorkPhase {
     ExecutingTool,
     RevisingTicket,
     Verifying,
     Reverting,
 }
 
-/// Execution status for a SIM ticket processed by the runtime event loop.
+/// Execution status for a ticket processed by the runtime event loop.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
-pub enum SimExecutionStatus {
+pub enum TicketExecutionStatus {
     Idle,
     Running {
-        phase: SimWorkPhase,
+        phase: TicketWorkPhase,
         label: String,
     },
     Completed {
-        phase: SimWorkPhase,
+        phase: TicketWorkPhase,
         label: String,
     },
     Failed {
-        phase: SimWorkPhase,
+        phase: TicketWorkPhase,
         label: String,
         error: String,
     },
@@ -629,7 +629,7 @@ pub enum MikadoNodeStatus {
     Done,
 }
 
-/// Outer-loop Mikado engine state driving or waiting on inner SIM experiments.
+/// Outer-loop Mikado engine state driving or waiting on inner ticket experiments.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum MikadoLoopState {
@@ -641,12 +641,12 @@ pub enum MikadoLoopState {
     Experimenting {
         goal_id: String,
         node_id: String,
-        sim_ticket_id: String,
+        ticket_id: String,
     },
     DiscoveringPrerequisites {
         goal_id: String,
         node_id: String,
-        failed_sim_ticket_id: String,
+        failed_ticket_id: String,
     },
     Completed {
         goal_id: String,
@@ -660,13 +660,13 @@ pub struct MikadoNode {
     pub goal_id: String,
     pub parent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub discovered_by_sim_ticket: Option<String>,
+    pub discovered_by_ticket: Option<String>,
     pub children: Vec<String>,
     pub status: MikadoNodeStatus,
     pub description: String,
-    pub active_sim_ticket: Option<String>,
-    pub last_reverted_sim_ticket: Option<String>,
-    pub sim_tickets: Vec<String>,
+    pub active_ticket: Option<String>,
+    pub last_reverted_ticket: Option<String>,
+    pub tickets: Vec<String>,
     pub is_ready_leaf: bool,
     pub file_path: String,
     pub created_at: String,
@@ -715,7 +715,7 @@ pub struct MikadoCreateGoalArgs {
     pub description: String,
 }
 
-/// Arguments for launching an inner SIM experiment for the active Mikado leaf.
+/// Arguments for launching an inner ticket experiment for the active Mikado leaf.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MikadoStartExperimentArgs {
     pub root: String,
@@ -724,7 +724,7 @@ pub struct MikadoStartExperimentArgs {
     pub subject: String,
     pub rationale: String,
     #[serde(default)]
-    pub tool_call: Option<SimToolCall>,
+    pub tool_call: Option<TicketToolCall>,
     pub predicted_outcome: String,
     #[serde(default)]
     pub model: Option<String>,
@@ -760,11 +760,11 @@ pub struct MikadoListArgs {
     pub root: String,
 }
 
-/// Result returned when starting an inner SIM experiment from a Mikado leaf.
+/// Result returned when starting an inner ticket experiment from a Mikado leaf.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MikadoStartExperimentOutput {
     pub graph: MikadoGoalGraph,
-    pub ticket: SimTicket,
+    pub ticket: Ticket,
 }
 
 /// Canonical Mikado outer-loop operation dispatched through `POST /api/mikado` (never a tool).
@@ -847,11 +847,11 @@ pub enum MikadoExecutionStatus {
     },
     DiscoveringPrerequisites {
         node_id: String,
-        failed_sim_ticket_id: String,
+        failed_ticket_id: String,
     },
     Completed {
         node_id: String,
-        sim_ticket_id: String,
+        ticket_id: String,
     },
     PrerequisitesAdded {
         node_id: String,
@@ -924,7 +924,7 @@ pub struct ConversationTranscript {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mikado_node_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sim_ticket_id: Option<String>,
+    pub ticket_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -962,7 +962,7 @@ pub struct SearchTranscriptsArgs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mikado_node_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sim_ticket_id: Option<String>,
+    pub ticket_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<Role>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -983,7 +983,7 @@ pub struct TranscriptSearchHit {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mikado_node_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sim_ticket_id: Option<String>,
+    pub ticket_id: Option<String>,
     pub outcome: TranscriptOutcome,
     pub started_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1252,7 +1252,7 @@ pub struct EvalChallengeProgress {
     pub elapsed_sec: Option<f64>,
     pub eta_sec: Option<f64>,
     pub progress_pct: f64,
-    pub sim_tickets: usize,
+    pub tickets: usize,
     pub transcripts: usize,
     #[serde(default)]
     pub pp_tok_per_sec: Option<f64>,
@@ -1295,7 +1295,7 @@ pub struct EvalRunSummary {
     pub avg_duration_sec: Option<f64>,
     pub eta_sec: Option<f64>,
     pub elapsed_sec: Option<f64>,
-    pub total_sim_tickets: usize,
+    pub total_tickets: usize,
     pub total_transcripts: usize,
     #[serde(default)]
     pub avg_pp_tok_per_sec: Option<f64>,
@@ -1336,7 +1336,7 @@ pub enum ActivityStepStatus {
     Failed,
 }
 
-/// One chronological transcript step attached to a SIM edge, Mikado node, or orphan list.
+/// One chronological transcript step attached to a ticket edge, Mikado node, or orphan list.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActivityTranscriptStep {
     pub id: String,
@@ -1347,11 +1347,11 @@ pub struct ActivityTranscriptStep {
     pub message_count: usize,
 }
 
-/// One SIM ticket edge nested under its Mikado node (with discovered prerequisites attached).
+/// One ticket edge nested under its Mikado node (with discovered prerequisites attached).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ActivitySimEdge {
+pub struct ActivityTicketEdge {
     pub id: String,
-    pub status: SimStatus,
+    pub status: TicketStatus,
     pub subject: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool: Option<String>,
@@ -1363,7 +1363,7 @@ pub struct ActivitySimEdge {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ActivityNodeItem {
-    Sim(ActivitySimEdge),
+    Ticket(ActivityTicketEdge),
     Transcript(ActivityTranscriptStep),
     ChildNode(ActivityMikadoNode),
 }
@@ -1381,12 +1381,12 @@ pub struct ActivityMikadoNode {
     pub items: Vec<ActivityNodeItem>,
 }
 
-/// Shared structured Mikado + SIM + transcript activity graph rendered by CLI and Web UI.
+/// Shared structured Mikado + ticket + transcript activity graph rendered by CLI and Web UI.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MikadoActivityGraph {
     pub goals: Vec<ActivityMikadoNode>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub orphan_sims: Vec<ActivitySimEdge>,
+    pub orphan_tickets: Vec<ActivityTicketEdge>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub orphan_transcripts: Vec<ActivityTranscriptStep>,
 }
@@ -1408,7 +1408,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn role_maps_to_sim_actor() {
+    fn role_maps_to_ticket_actor() {
         assert_eq!(Role::Human.actor(), Actor::Human);
         assert_eq!(Role::Requester.actor(), Actor::Agent);
         assert_eq!(Role::ToolExecutor.actor(), Actor::Agent);
@@ -1565,14 +1565,14 @@ mod tests {
     }
 
     #[test]
-    fn sim_requests_and_responses_roundtrip() {
-        let open_req = SimRequest {
+    fn ticket_requests_and_responses_roundtrip() {
+        let open_req = TicketRequest {
             role: Role::Human,
-            action: SimAction::Open(SimOpenArgs {
+            action: TicketAction::Open(TicketOpenArgs {
                 root: "/tmp/repo".to_owned(),
                 subject: "Fix slice bounds in read_file".to_owned(),
                 rationale: "Truncate check was off by one at end_line boundary.".to_owned(),
-                tool_call: Some(SimToolCall {
+                tool_call: Some(TicketToolCall {
                     tool: "touch_file".to_owned(),
                     args: serde_json::json!({ "path": "AGENTS.md" }),
                 }),
@@ -1584,11 +1584,11 @@ mod tests {
         assert_eq!(open_req.action.name(), "open");
         let open_json = serde_json::to_value(&open_req).unwrap();
         assert_eq!(open_json["action"]["action"], "open");
-        assert_eq!(serde_json::from_value::<SimRequest>(open_json).unwrap(), open_req);
+        assert_eq!(serde_json::from_value::<TicketRequest>(open_json).unwrap(), open_req);
 
-        let exec_req = SimRequest {
+        let exec_req = TicketRequest {
             role: Role::ToolExecutor,
-            action: SimAction::MarkExecuted(SimMarkExecutedArgs {
+            action: TicketAction::MarkExecuted(TicketMarkExecutedArgs {
                 root: "/tmp/repo".to_owned(),
                 id: "20261214T214500Z-a1b2c3".to_owned(),
                 execution_summary: "Edited read_file slice bounds".to_owned(),
@@ -1597,11 +1597,11 @@ mod tests {
         assert_eq!(exec_req.action.name(), "mark_executed");
         let exec_json = serde_json::to_value(&exec_req).unwrap();
         assert_eq!(exec_json["action"]["action"], "mark_executed");
-        assert_eq!(serde_json::from_value::<SimRequest>(exec_json).unwrap(), exec_req);
+        assert_eq!(serde_json::from_value::<TicketRequest>(exec_json).unwrap(), exec_req);
 
-        let keep_req = SimRequest {
+        let keep_req = TicketRequest {
             role: Role::Verifier,
-            action: SimAction::Keep(SimKeepArgs {
+            action: TicketAction::Keep(TicketKeepArgs {
                 root: "/tmp/repo".to_owned(),
                 id: "20261214T214500Z-a1b2c3".to_owned(),
                 observed_outcome: "All 8 tests passed".to_owned(),
@@ -1610,11 +1610,11 @@ mod tests {
         assert_eq!(keep_req.action.name(), "keep");
         let keep_json = serde_json::to_value(&keep_req).unwrap();
         assert_eq!(keep_json["action"]["action"], "keep");
-        assert_eq!(serde_json::from_value::<SimRequest>(keep_json).unwrap(), keep_req);
+        assert_eq!(serde_json::from_value::<TicketRequest>(keep_json).unwrap(), keep_req);
 
-        let req_revert = SimRequest {
+        let req_revert = TicketRequest {
             role: Role::Verifier,
-            action: SimAction::RequestRevert(SimRequestRevertArgs {
+            action: TicketAction::RequestRevert(TicketRequestRevertArgs {
                 root: "/tmp/repo".to_owned(),
                 id: "20261214T214500Z-a1b2c3".to_owned(),
                 observed_outcome: "Panicked in tachys".to_owned(),
@@ -1629,13 +1629,13 @@ mod tests {
             "Missing tachys ssr feature"
         );
         assert_eq!(
-            serde_json::from_value::<SimRequest>(req_revert_json).unwrap(),
+            serde_json::from_value::<TicketRequest>(req_revert_json).unwrap(),
             req_revert
         );
 
-        let mark_reverted = SimRequest {
+        let mark_reverted = TicketRequest {
             role: Role::ToolExecutor,
-            action: SimAction::MarkReverted(SimMarkRevertedArgs {
+            action: TicketAction::MarkReverted(TicketMarkRevertedArgs {
                 root: "/tmp/repo".to_owned(),
                 id: "20261214T214500Z-a1b2c3".to_owned(),
                 revert_summary: "Restored app.rs to clean state".to_owned(),
@@ -1645,13 +1645,13 @@ mod tests {
         let mark_reverted_json = serde_json::to_value(&mark_reverted).unwrap();
         assert_eq!(mark_reverted_json["action"]["action"], "mark_reverted");
         assert_eq!(
-            serde_json::from_value::<SimRequest>(mark_reverted_json).unwrap(),
+            serde_json::from_value::<TicketRequest>(mark_reverted_json).unwrap(),
             mark_reverted
         );
 
-        let get_req = SimRequest {
+        let get_req = TicketRequest {
             role: Role::Human,
-            action: SimAction::Get(SimGetArgs {
+            action: TicketAction::Get(TicketGetArgs {
                 root: "/tmp/repo".to_owned(),
                 id: "20261214T214500Z-a1b2c3".to_owned(),
             }),
@@ -1659,13 +1659,13 @@ mod tests {
         assert_eq!(get_req.action.name(), "get");
         let get_json = serde_json::to_value(&get_req).unwrap();
         assert_eq!(get_json["action"]["action"], "get");
-        assert_eq!(serde_json::from_value::<SimRequest>(get_json).unwrap(), get_req);
+        assert_eq!(serde_json::from_value::<TicketRequest>(get_json).unwrap(), get_req);
 
-        let list_req = SimRequest {
+        let list_req = TicketRequest {
             role: Role::Human,
-            action: SimAction::List(SimListArgs {
+            action: TicketAction::List(TicketListArgs {
                 root: "/tmp/repo".to_owned(),
-                status: Some(SimStatus::Open),
+                status: Some(TicketStatus::Open),
                 subject: Some("slice".to_owned()),
                 actor: Some(Actor::Human),
                 query: Some("slice".to_owned()),
@@ -1674,15 +1674,15 @@ mod tests {
         assert_eq!(list_req.action.name(), "list");
         let list_json = serde_json::to_value(&list_req).unwrap();
         assert_eq!(list_json["action"]["action"], "list");
-        assert_eq!(serde_json::from_value::<SimRequest>(list_json).unwrap(), list_req);
+        assert_eq!(serde_json::from_value::<TicketRequest>(list_json).unwrap(), list_req);
 
-        let ticket = SimTicket {
+        let ticket = Ticket {
             id: "20261214T214500Z-a1b2c3".to_owned(),
-            file_path: "/tmp/repo/.sim/20261214T214500Z-a1b2c3.md".to_owned(),
+            file_path: "/tmp/repo/.tickets/20261214T214500Z-a1b2c3.md".to_owned(),
             parents: vec![],
             children: vec![],
             is_tip: true,
-            status: SimStatus::Kept,
+            status: TicketStatus::Kept,
             subject: "Fix bounds in read_file".to_owned(),
             actor: Actor::Human,
             model: Some("local-7b".to_owned()),
@@ -1706,28 +1706,28 @@ mod tests {
             revert_summary: None,
         };
 
-        let resp = SimResponse {
+        let resp = TicketResponse {
             role: Role::Human,
-            result: SimResult::Ok {
-                output: SimOutput::Get(ticket.clone()),
+            result: TicketResult::Ok {
+                output: TicketOutput::Get(ticket.clone()),
             },
         };
         let resp_json = serde_json::to_value(&resp).unwrap();
         assert_eq!(resp_json["result"]["output"]["action"], "get");
-        assert_eq!(serde_json::from_value::<SimResponse>(resp_json).unwrap(), resp);
+        assert_eq!(serde_json::from_value::<TicketResponse>(resp_json).unwrap(), resp);
 
-        let err_resp = SimResponse {
+        let err_resp = TicketResponse {
             role: Role::Requester,
-            result: SimResult::Err {
+            result: TicketResult::Err {
                 error: ToolError {
                     code: ToolErrorCode::PermissionDenied,
-                    message: "role requester is not permitted to perform SIM action keep"
+                    message: "role requester is not permitted to perform ticket action keep"
                         .to_owned(),
                 },
             },
         };
         let err_json = serde_json::to_value(&err_resp).unwrap();
-        assert_eq!(serde_json::from_value::<SimResponse>(err_json).unwrap(), err_resp);
+        assert_eq!(serde_json::from_value::<TicketResponse>(err_json).unwrap(), err_resp);
     }
 
     #[test]
@@ -1813,7 +1813,7 @@ mod tests {
             tags: vec![ToolTag::Read],
             backend: ToolBackendKind::Rust,
             allowed_tools: vec![],
-            requires_sim_ticket: false,
+            requires_ticket: false,
         };
         assert!(ro_desc.is_read_only());
         assert!(!ro_desc.is_write());
@@ -1826,7 +1826,7 @@ mod tests {
             tags: vec![ToolTag::Read, ToolTag::Write],
             backend: ToolBackendKind::SingleShotWizard,
             allowed_tools: vec!["bash".to_owned()],
-            requires_sim_ticket: true,
+            requires_ticket: true,
         };
         assert!(!write_desc.is_read_only());
         assert!(write_desc.is_write());
@@ -1845,23 +1845,23 @@ mod tests {
         );
 
         for status in [
-            SimExecutionStatus::Idle,
-            SimExecutionStatus::Running {
-                phase: SimWorkPhase::ExecutingTool,
+            TicketExecutionStatus::Idle,
+            TicketExecutionStatus::Running {
+                phase: TicketWorkPhase::ExecutingTool,
                 label: "delete_lines (wizard)".to_owned(),
             },
-            SimExecutionStatus::Completed {
-                phase: SimWorkPhase::Verifying,
+            TicketExecutionStatus::Completed {
+                phase: TicketWorkPhase::Verifying,
                 label: "Verifier".to_owned(),
             },
-            SimExecutionStatus::Failed {
-                phase: SimWorkPhase::Reverting,
+            TicketExecutionStatus::Failed {
+                phase: TicketWorkPhase::Reverting,
                 label: "Revert".to_owned(),
                 error: "command failed".to_owned(),
             },
         ] {
             let val = serde_json::to_value(&status).unwrap();
-            assert_eq!(serde_json::from_value::<SimExecutionStatus>(val).unwrap(), status);
+            assert_eq!(serde_json::from_value::<TicketExecutionStatus>(val).unwrap(), status);
         }
     }
 
@@ -1998,7 +1998,7 @@ mod tests {
                 node_id: "20261215T183000Z-abcdef".to_owned(),
                 subject: "Try adding profile handler".to_owned(),
                 rationale: "Check if auth middleware blocks or permits it.".to_owned(),
-                tool_call: Some(SimToolCall {
+                tool_call: Some(TicketToolCall {
                     tool: "touch_file".to_owned(),
                     args: serde_json::json!({ "path": "profile.rs" }),
                 }),
@@ -2079,14 +2079,14 @@ mod tests {
             id: "20261215T183000Z-abcdef".to_owned(),
             goal_id: "20261215T183000Z-abcdef".to_owned(),
             parent_id: None,
-            discovered_by_sim_ticket: None,
+            discovered_by_ticket: None,
             children: vec!["20261215T183100Z-123456".to_owned()],
             status: MikadoNodeStatus::NeedsPrerequisites,
             description: "Expose user profile endpoint and UI so GET /api/profile returns 200."
                 .to_owned(),
-            active_sim_ticket: None,
-            last_reverted_sim_ticket: Some("20261215T183030Z-fedcba".to_owned()),
-            sim_tickets: vec!["20261215T183030Z-fedcba".to_owned()],
+            active_ticket: None,
+            last_reverted_ticket: Some("20261215T183030Z-fedcba".to_owned()),
+            tickets: vec!["20261215T183030Z-fedcba".to_owned()],
             is_ready_leaf: false,
             file_path: "/tmp/repo/.mikado/20261215T183000Z-abcdef.md".to_owned(),
             created_at: "2026-12-15T18:30:00Z".to_owned(),
@@ -2098,7 +2098,7 @@ mod tests {
             loop_state: MikadoLoopState::DiscoveringPrerequisites {
                 goal_id: node.goal_id.clone(),
                 node_id: node.id.clone(),
-                failed_sim_ticket_id: "20261215T183030Z-fedcba".to_owned(),
+                failed_ticket_id: "20261215T183030Z-fedcba".to_owned(),
             },
             nodes: vec![node],
         };
@@ -2106,13 +2106,13 @@ mod tests {
             id: "20261215T183100Z-123456".to_owned(),
             goal_id: "20261215T183000Z-abcdef".to_owned(),
             parent_id: Some("20261215T183000Z-abcdef".to_owned()),
-            discovered_by_sim_ticket: Some("20261215T183030Z-fedcba".to_owned()),
+            discovered_by_ticket: Some("20261215T183030Z-fedcba".to_owned()),
             children: Vec::new(),
             status: MikadoNodeStatus::Active,
             description: "Prerequisite".to_owned(),
-            active_sim_ticket: None,
-            last_reverted_sim_ticket: None,
-            sim_tickets: Vec::new(),
+            active_ticket: None,
+            last_reverted_ticket: None,
+            tickets: Vec::new(),
             is_ready_leaf: true,
             file_path: "/tmp/repo/.mikado/20261215T183100Z-123456.md".to_owned(),
             created_at: "2026-12-15T18:31:00Z".to_owned(),
@@ -2173,11 +2173,11 @@ mod tests {
             },
             MikadoExecutionStatus::DiscoveringPrerequisites {
                 node_id: "20261215T183000Z-abcdef".to_owned(),
-                failed_sim_ticket_id: "20261215T183030Z-fedcba".to_owned(),
+                failed_ticket_id: "20261215T183030Z-fedcba".to_owned(),
             },
             MikadoExecutionStatus::Completed {
                 node_id: "20261215T183000Z-abcdef".to_owned(),
-                sim_ticket_id: "20261215T183030Z-fedcba".to_owned(),
+                ticket_id: "20261215T183030Z-fedcba".to_owned(),
             },
             MikadoExecutionStatus::PrerequisitesAdded {
                 node_id: "20261215T183000Z-abcdef".to_owned(),

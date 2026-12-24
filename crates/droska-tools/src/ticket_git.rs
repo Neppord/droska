@@ -3,9 +3,9 @@ use std::process::{Command, Output};
 
 use droska_protocol::{ToolError, ToolErrorCode};
 
-const TRAILER_TICKET: &str = "Droska-Sim-Ticket:";
-const TRAILER_PHASE: &str = "Droska-Sim-Phase:";
-const TRAILER_ACTION_BASE: &str = "Droska-Sim-Action-Base:";
+const TRAILER_TICKET: &str = "Droska-Ticket:";
+const TRAILER_PHASE: &str = "Droska-Ticket-Phase:";
+const TRAILER_ACTION_BASE: &str = "Droska-Ticket-Action-Base:";
 const TRAILER_MIKADO_GOAL: &str = "Droska-Mikado-Goal:";
 const TRAILER_MIKADO_NODE: &str = "Droska-Mikado-Node:";
 const TRAILER_MIKADO_PHASE: &str = "Droska-Mikado-Phase:";
@@ -192,21 +192,21 @@ pub fn commit_open(
     subject: &str,
     rationale: &str,
 ) -> Result<String, ToolError> {
-    let rel_sim_path = format!(".sim/{ticket_id}.md");
-    stage_path(repo_root, &rel_sim_path)?;
+    let rel_ticket_path = format!(".tickets/{ticket_id}.md");
+    stage_path(repo_root, &rel_ticket_path)?;
 
     let first_line_subject = subject
         .lines()
         .map(str::trim)
         .find(|l| !l.is_empty())
-        .unwrap_or("SIM ticket");
+        .unwrap_or("ticket");
     let message = format!(
         "{first_line_subject}\n\n{}\n\n{TRAILER_TICKET} {ticket_id}\n{TRAILER_PHASE} open",
         rationale.trim()
     );
     run_git(
         repo_root,
-        &["commit", "-m", &message, "--", &rel_sim_path],
+        &["commit", "-m", &message, "--", &rel_ticket_path],
         true,
     )?;
     head_sha(repo_root)
@@ -216,10 +216,10 @@ pub fn find_open_commit(repo_root: &Path, ticket_id: &str) -> Result<String, Too
     if !has_commits(repo_root)? {
         return Err(ToolError {
             code: ToolErrorCode::Conflict,
-            message: format!("no opening commit found for SIM ticket {ticket_id}"),
+            message: format!("no opening commit found for ticket {ticket_id}"),
         });
     }
-    let rel_sim_path = format!(".sim/{ticket_id}.md");
+    let rel_ticket_path = format!(".tickets/{ticket_id}.md");
     let raw = run_git(
         repo_root,
         &[
@@ -229,7 +229,7 @@ pub fn find_open_commit(repo_root: &Path, ticket_id: &str) -> Result<String, Too
             "1",
             "--format=%H",
             "--",
-            &rel_sim_path,
+            &rel_ticket_path,
         ],
         false,
     )?;
@@ -239,7 +239,7 @@ pub fn find_open_commit(repo_root: &Path, ticket_id: &str) -> Result<String, Too
         .map(str::to_owned)
         .ok_or_else(|| ToolError {
             code: ToolErrorCode::Conflict,
-            message: format!("no opening commit found for SIM ticket {ticket_id}"),
+            message: format!("no opening commit found for ticket {ticket_id}"),
         })
 }
 
@@ -419,7 +419,7 @@ pub fn commit_action_since(
             "--porcelain=v1",
             "--untracked-files=all",
             "--",
-            ".sim",
+            ".tickets",
             ".mikado",
             ".droska",
         ],
@@ -429,7 +429,7 @@ pub fn commit_action_since(
         return Err(ToolError {
             code: ToolErrorCode::Conflict,
             message: format!(
-                "action modified protected .sim/, .mikado/, or .droska/ directory:\n{}",
+                "action modified protected .tickets/, .mikado/, or .droska/ directory:\n{}",
                 protected_dirty.trim_end()
             ),
         });
@@ -442,7 +442,7 @@ pub fn commit_action_since(
             "-A",
             "--",
             ".",
-            ":(exclude).sim",
+            ":(exclude).tickets",
             ":(exclude).mikado",
             ":(exclude).droska",
         ],
@@ -485,7 +485,7 @@ pub fn action_diff(repo_root: &Path, ticket_id: &str) -> Result<ActionDiff, Tool
         })
         .ok_or_else(|| ToolError {
             code: ToolErrorCode::Conflict,
-            message: format!("no action commit found for SIM ticket {ticket_id}"),
+            message: format!("no action commit found for ticket {ticket_id}"),
         })?;
     let action_commit = action_entry.sha.clone();
 
@@ -557,7 +557,7 @@ pub fn reset_to_open_commit(
                     return Err(ToolError {
                         code: ToolErrorCode::Conflict,
                         message: format!(
-                            "cannot revert SIM ticket {ticket_id}: commit {} since target {target} belongs to {:?}",
+                            "cannot revert ticket {ticket_id}: commit {} since target {target} belongs to {:?}",
                             commit.sha, commit.ticket_id
                         ),
                     });
@@ -572,7 +572,7 @@ pub fn reset_to_open_commit(
                     return Err(ToolError {
                         code: ToolErrorCode::Conflict,
                         message: format!(
-                            "cannot revert SIM ticket {ticket_id}: commit {} since target {target} belongs to {:?}",
+                            "cannot revert ticket {ticket_id}: commit {} since target {target} belongs to {:?}",
                             commit.sha, commit.ticket_id
                         ),
                     });
@@ -599,7 +599,7 @@ pub fn reset_to_open_commit(
                     return Err(ToolError {
                         code: ToolErrorCode::Conflict,
                         message: format!(
-                            "cannot revert SIM ticket {ticket_id}: commit {} since target {target} belongs to {:?}",
+                            "cannot revert ticket {ticket_id}: commit {} since target {target} belongs to {:?}",
                             commit.sha, commit.ticket_id
                         ),
                     });
@@ -633,10 +633,10 @@ mod tests {
     fn temp_git_repo(prefix: &str) -> PathBuf {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "droska-sim-git-{prefix}-{}-{id}",
+            "droska-ticket-git-{prefix}-{}-{id}",
             std::process::id()
         ));
-        fs::create_dir_all(dir.join(".sim")).unwrap();
+        fs::create_dir_all(dir.join(".tickets")).unwrap();
         let run = |args: &[&str]| {
             let st = Command::new("git")
                 .arg("-C")
@@ -659,7 +659,7 @@ mod tests {
     fn trailer_parsing_ignores_spoofed_body_lines() {
         let dir = temp_git_repo("spoof");
         let ticket_id = "20261219T000000Z-aaaaaa";
-        fs::write(dir.join(".sim").join(format!("{ticket_id}.md")), "body").unwrap();
+        fs::write(dir.join(".tickets").join(format!("{ticket_id}.md")), "body").unwrap();
         let open_sha = commit_open(&dir, ticket_id, "Open", "open").unwrap();
 
         fs::write(dir.join("work.txt"), "x").unwrap();
@@ -688,7 +688,7 @@ mod tests {
     fn action_base_captures_and_reverts_wizard_commits() {
         let dir = temp_git_repo("wizard-commit");
         let ticket_id = "20261219T000000Z-bbbbbb";
-        fs::write(dir.join(".sim").join(format!("{ticket_id}.md")), "body").unwrap();
+        fs::write(dir.join(".tickets").join(format!("{ticket_id}.md")), "body").unwrap();
         let open_sha = commit_open(&dir, ticket_id, "Open", "open").unwrap();
 
         // Capture base before wizard action starts.
@@ -719,7 +719,7 @@ mod tests {
     fn reset_to_open_commit_preserves_mikado_and_transcript_commits_after_action() {
         let dir = temp_git_repo("preserve-mikado-after-action");
         let ticket_id = "20261219T000000Z-cccccc";
-        fs::write(dir.join(".sim").join(format!("{ticket_id}.md")), "body").unwrap();
+        fs::write(dir.join(".tickets").join(format!("{ticket_id}.md")), "body").unwrap();
         let open_sha = commit_open(&dir, ticket_id, "Open", "open").unwrap();
 
         let pre_action = head_sha(&dir).unwrap();

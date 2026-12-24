@@ -13,7 +13,7 @@ pub struct TranscriptRecorder {
     phase: String,
     mikado_goal_id: Option<String>,
     mikado_node_id: Option<String>,
-    sim_ticket_id: Option<String>,
+    ticket_id: Option<String>,
     model: Option<String>,
     temperature: Option<f32>,
     max_tokens: Option<usize>,
@@ -29,7 +29,7 @@ impl TranscriptRecorder {
             phase: phase.into(),
             mikado_goal_id: None,
             mikado_node_id: None,
-            sim_ticket_id: None,
+            ticket_id: None,
             model: None,
             temperature: None,
             max_tokens: None,
@@ -45,8 +45,8 @@ impl TranscriptRecorder {
         self
     }
 
-    pub fn with_sim_ticket(mut self, ticket_id: Option<String>) -> Self {
-        self.sim_ticket_id = ticket_id;
+    pub fn with_ticket(mut self, ticket_id: Option<String>) -> Self {
+        self.ticket_id = ticket_id;
         self
     }
 
@@ -156,7 +156,7 @@ impl TranscriptRecorder {
             phase: self.phase,
             mikado_goal_id: self.mikado_goal_id,
             mikado_node_id: self.mikado_node_id,
-            sim_ticket_id: self.sim_ticket_id,
+            ticket_id: self.ticket_id,
             model: self.model,
             temperature: self
                 .temperature

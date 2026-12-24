@@ -6,9 +6,9 @@ use droska_agent::verifier::{VerifierConfig, VerificationOutcome, run_verifier};
 use droska_agent::executor::{ExecutorConfig, ExecutionOutcome, run_executor};
 use droska_infer::tokenizer::ReasoningEffort;
 use droska_protocol::{
-    Role, SimAction, SimOpenArgs, SimOutput, SimRequestRevertArgs, SimStatus, SimToolCall,
+    Role, TicketAction, TicketOpenArgs, TicketOutput, TicketRequestRevertArgs, TicketStatus, TicketToolCall,
 };
-use droska_tools::sim;
+use droska_tools::ticket;
 
 #[test]
 #[ignore]
@@ -56,9 +56,9 @@ fn real_qwen4_executor_execute_and_revert_e2e() {
             .success()
     );
 
-    let opened = match sim::dispatch(
+    let opened = match ticket::dispatch(
         Role::Requester,
-        &SimAction::Open(SimOpenArgs {
+        &TicketAction::Open(TicketOpenArgs {
             root: dir_str.clone(),
             subject: "Replace world with droska in hello.txt".to_owned(),
             rationale: "Update greeting from world to droska in hello.txt.".to_owned(),
@@ -70,7 +70,7 @@ fn real_qwen4_executor_execute_and_revert_e2e() {
     )
     .unwrap()
     {
-        SimOutput::Open(t) => t,
+        TicketOutput::Open(t) => t,
         other => panic!("unexpected Open output: {other:?}"),
     };
 
@@ -101,7 +101,7 @@ fn real_qwen4_executor_execute_and_revert_e2e() {
         } => {
             eprintln!("Executed ticket {} cmd={bash_command:?} exit={bash_exit_code}\n{diff_stat}", ticket.id);
             assert_eq!(ticket.id, opened.id);
-            assert_eq!(ticket.status, SimStatus::AwaitingVerification);
+            assert_eq!(ticket.status, TicketStatus::AwaitingVerification);
             assert_eq!(*bash_exit_code, 0);
             let summary = ticket.execution_summary.as_deref().unwrap();
             eprintln!("{summary}");
@@ -121,9 +121,9 @@ fn real_qwen4_executor_execute_and_revert_e2e() {
         "hello droska\n"
     );
 
-    sim::dispatch(
+    ticket::dispatch(
         Role::Verifier,
-        &SimAction::RequestRevert(SimRequestRevertArgs {
+        &TicketAction::RequestRevert(TicketRequestRevertArgs {
             root: dir_str,
             id: opened.id.clone(),
             observed_outcome: "test revert path".to_owned(),
@@ -139,7 +139,7 @@ fn real_qwen4_executor_execute_and_revert_e2e() {
             revert_summary,
         } => {
             eprintln!("Reverted ticket {}: {revert_summary}", ticket.id);
-            assert_eq!(ticket.status, SimStatus::Reverted);
+            assert_eq!(ticket.status, TicketStatus::Reverted);
         }
         other => panic!("expected Reverted, got {other:?}"),
     }
@@ -198,15 +198,15 @@ fn real_qwen4_touch_file_agents_md_e2e() {
             .success()
     );
 
-    let opened = match sim::dispatch(
+    let opened = match ticket::dispatch(
         Role::Requester,
-        &SimAction::Open(SimOpenArgs {
+        &TicketAction::Open(TicketOpenArgs {
             root: dir_str.clone(),
             subject: "Add an empty AGENTS.md file".to_owned(),
             rationale:
                 "This is so that we have a place to put instructions for agents working in the repository."
                     .to_owned(),
-            tool_call: Some(SimToolCall {
+            tool_call: Some(TicketToolCall {
                 tool: "touch_file".to_owned(),
                 args: serde_json::json!({ "path": "AGENTS.md" }),
             }),
@@ -219,7 +219,7 @@ fn real_qwen4_touch_file_agents_md_e2e() {
     )
     .unwrap()
     {
-        SimOutput::Open(t) => t,
+        TicketOutput::Open(t) => t,
         other => panic!("unexpected Open output: {other:?}"),
     };
 
@@ -250,7 +250,7 @@ fn real_qwen4_touch_file_agents_md_e2e() {
         } => {
             eprintln!("Executed touch_file ticket {} cmd={bash_command:?} exit={bash_exit_code}\n{diff_stat}", ticket.id);
             assert_eq!(ticket.id, opened.id);
-            assert_eq!(ticket.status, SimStatus::AwaitingVerification);
+            assert_eq!(ticket.status, TicketStatus::AwaitingVerification);
             assert_eq!(*bash_exit_code, 0);
             let summary = ticket.execution_summary.as_deref().unwrap();
             eprintln!("{summary}");
@@ -262,9 +262,9 @@ fn real_qwen4_touch_file_agents_md_e2e() {
     assert_eq!(fs::read_to_string(dir.join("AGENTS.md")).unwrap(), "");
     assert_eq!(fs::read_to_string(dir.join("README.md")).unwrap(), "# Demo Repo\n");
 
-    sim::dispatch(
+    ticket::dispatch(
         Role::Verifier,
-        &SimAction::RequestRevert(SimRequestRevertArgs {
+        &TicketAction::RequestRevert(TicketRequestRevertArgs {
             root: dir_str,
             id: opened.id.clone(),
             observed_outcome: "Verified empty AGENTS.md creation; testing revert".to_owned(),
@@ -280,7 +280,7 @@ fn real_qwen4_touch_file_agents_md_e2e() {
             revert_summary,
         } => {
             eprintln!("Reverted touch_file ticket {}: {revert_summary}", ticket.id);
-            assert_eq!(ticket.status, SimStatus::Reverted);
+            assert_eq!(ticket.status, TicketStatus::Reverted);
         }
         other => panic!("expected Reverted, got {other:?}"),
     }
@@ -325,15 +325,15 @@ fn real_qwen4_touch_file_executor_and_review_e2e() {
         );
     }
 
-    let opened = match sim::dispatch(
+    let opened = match ticket::dispatch(
         Role::Requester,
-        &SimAction::Open(SimOpenArgs {
+        &TicketAction::Open(TicketOpenArgs {
             root: dir_str,
             subject: "Add an empty AGENTS.md file".to_owned(),
             rationale:
                 "This is so that we have a place to put instructions for agents working in the repository."
                     .to_owned(),
-            tool_call: Some(SimToolCall {
+            tool_call: Some(TicketToolCall {
                 tool: "touch_file".to_owned(),
                 args: serde_json::json!({ "path": "AGENTS.md" }),
             }),
@@ -346,7 +346,7 @@ fn real_qwen4_touch_file_executor_and_review_e2e() {
     )
     .unwrap()
     {
-        SimOutput::Open(t) => t,
+        TicketOutput::Open(t) => t,
         other => panic!("unexpected Open output: {other:?}"),
     };
 
@@ -388,13 +388,13 @@ fn real_qwen4_touch_file_executor_and_review_e2e() {
         VerificationOutcome::Kept { ticket, turns } => {
             eprintln!("Kept ticket {} after {turns} review turn(s)", ticket.id);
             assert_eq!(ticket.id, opened.id);
-            assert_eq!(ticket.status, SimStatus::Kept);
+            assert_eq!(ticket.status, TicketStatus::Kept);
         }
         other => panic!("expected Kept, got {other:?}"),
     }
 
     assert_eq!(fs::read_to_string(dir.join("AGENTS.md")).unwrap(), "");
-    assert_eq!(sim::worktree_status(&dir).unwrap(), "");
+    assert_eq!(ticket::worktree_status(&dir).unwrap(), "");
 
     let _ = fs::remove_dir_all(&dir);
 }

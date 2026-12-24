@@ -672,9 +672,9 @@ pub fn EvalView(on_open_raw_file: Callback<String>) -> impl IntoView {
                                 </div>
                             </div>
                             <div class="eval-kpi-card">
-                                <div class="eval-kpi-label">"SIM tickets"</div>
+                                <div class="eval-kpi-label">"Tickets"</div>
                                 <div class="eval-kpi-value">
-                                    {move || summary_memo.with(|s| s.as_ref().map(|x| x.total_sim_tickets).unwrap_or(0))}
+                                    {move || summary_memo.with(|s| s.as_ref().map(|x| x.total_tickets).unwrap_or(0))}
                                 </div>
                             </div>
                             <div class="eval-kpi-card">
@@ -914,7 +914,7 @@ pub fn EvalView(on_open_raw_file: Callback<String>) -> impl IntoView {
                                                         {move || row_data.with(|r| r.as_ref().map(challenge_timing_text).unwrap_or_default())}
                                                     </span>
                                                     <span class="eval-muted">
-                                                        {move || row_data.with(|r| r.as_ref().map(|c| format!("sim:{} tr:{}", c.sim_tickets, c.transcripts)).unwrap_or_default())}
+                                                        {move || row_data.with(|r| r.as_ref().map(|c| format!("ticket:{} tr:{}", c.tickets, c.transcripts)).unwrap_or_default())}
                                                     </span>
                                                     <Show when=move || row_data.with(|r| r.as_ref().is_some_and(|c| c.pp_tok_per_sec.is_some() || c.tg_tok_per_sec.is_some() || c.queue_sec >= 0.05 || c.mean_draft_accept_len.is_some() || c.draft_proposed > 0))>
                                                         <span class="eval-muted eval-mono">

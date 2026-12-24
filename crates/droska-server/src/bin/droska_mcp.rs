@@ -1,4 +1,4 @@
-//! Stdio Model Context Protocol (MCP) JSON-RPC 2.0 server exposing Droska's tools, SIM, and Mikado.
+//! Stdio Model Context Protocol (MCP) JSON-RPC 2.0 server exposing Droska's tools, tickets, and Mikado.
 //!
 //! Usage: `droska-mcp [--root PATH] [--role human|requester|verifier]`
 
@@ -8,9 +8,9 @@ use std::path::{Path, PathBuf};
 use std::process;
 
 use droska_protocol::{
-    MikadoAction, MikadoCreateGoalArgs, MikadoListArgs, Role, SimAction, SimListArgs, SimOpenArgs,
+    MikadoAction, MikadoCreateGoalArgs, MikadoListArgs, Role, TicketAction, TicketListArgs, TicketOpenArgs,
 };
-use droska_tools::{ToolRegistry, mikado, sim};
+use droska_tools::{ToolRegistry, mikado, ticket};
 use serde_json::{Value, json};
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -97,8 +97,8 @@ fn mcp_tool_list(registry: &ToolRegistry, role: Role) -> Vec<Value> {
     }
 
     tools.push(json!({
-        "name": "droska__sim_list",
-        "description": "List SIM tickets in the repository.",
+        "name": "droska__ticket_list",
+        "description": "List tickets in the repository.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -110,8 +110,8 @@ fn mcp_tool_list(registry: &ToolRegistry, role: Role) -> Vec<Value> {
 
     if matches!(role, Role::Human | Role::Requester) {
         tools.push(json!({
-            "name": "droska__sim_open",
-            "description": "Open a new SIM ticket in the repository.",
+            "name": "droska__ticket_open",
+            "description": "Open a new ticket in the repository.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -181,14 +181,14 @@ fn call_mcp_tool(
                 Err(err) => (format!("error ({:?}): {}", err.code, err.message), true),
             }
         }
-        "droska__sim_list" => {
+        "droska__ticket_list" => {
             let query = arguments
                 .get("query")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
-            match sim::dispatch(
+            match ticket::dispatch(
                 role,
-                &SimAction::List(SimListArgs {
+                &TicketAction::List(TicketListArgs {
                     root: root_str,
                     status: None,
                     actor: None,
@@ -200,7 +200,7 @@ fn call_mcp_tool(
                 Err(err) => (format!("error ({:?}): {}", err.code, err.message), true),
             }
         }
-        "droska__sim_open" => {
+        "droska__ticket_open" => {
             let (Some(subject), Some(rationale), Some(predicted_outcome)) = (
                 arguments.get("subject").and_then(Value::as_str),
                 arguments.get("rationale").and_then(Value::as_str),
@@ -212,9 +212,9 @@ fn call_mcp_tool(
                     true,
                 );
             };
-            match sim::dispatch(
+            match ticket::dispatch(
                 role,
-                &SimAction::Open(SimOpenArgs {
+                &TicketAction::Open(TicketOpenArgs {
                     root: root_str,
                     subject: subject.to_owned(),
                     rationale: rationale.to_owned(),
@@ -415,7 +415,7 @@ mod tests {
             .filter_map(|t| t["name"].as_str())
             .collect();
         assert!(!req_names.contains(&"droska__mikado_create_goal"));
-        assert!(req_names.contains(&"droska__sim_open"));
+        assert!(req_names.contains(&"droska__ticket_open"));
         assert!(!req_names.contains(&"bash"));
 
         let ver_list = handle_jsonrpc(
@@ -431,7 +431,7 @@ mod tests {
             .iter()
             .filter_map(|t| t["name"].as_str())
             .collect();
-        assert!(!ver_names.contains(&"droska__sim_open"));
+        assert!(!ver_names.contains(&"droska__ticket_open"));
 
         let bad_req = handle_jsonrpc(&registry, &cwd, Role::Human, &json!([1, 2, 3])).unwrap();
         assert_eq!(bad_req["error"]["code"], -32600);

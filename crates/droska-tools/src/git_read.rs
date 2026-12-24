@@ -5,7 +5,7 @@ use droska_protocol::{
     GitDiffArgs, GitDiffOutput, GitLogArgs, GitLogEntry, GitLogOutput, ToolError, ToolErrorCode,
 };
 
-use crate::{resolve_non_empty_path, sim_git};
+use crate::{resolve_non_empty_path, ticket_git};
 
 pub const DEFAULT_GIT_LOG_MAX_COUNT: usize = 20;
 pub const DEFAULT_GIT_DIFF_MAX_BYTES: usize = 64 * 1024;
@@ -14,7 +14,7 @@ pub const MAX_GIT_DIFF_BYTES: usize = 1_048_576;
 /// Read-only `git log` returning recent commits for a repository (optionally scoped to a path).
 pub fn git_log(args: &GitLogArgs) -> Result<GitLogOutput, ToolError> {
     let root_path = resolve_non_empty_path(&args.root)?;
-    let repo_root = sim_git::resolve_git_root(&root_path)?;
+    let repo_root = ticket_git::resolve_git_root(&root_path)?;
     let max_count = args.max_count.unwrap_or(DEFAULT_GIT_LOG_MAX_COUNT).clamp(1, 200);
 
     let mut cmd = Command::new("git");
@@ -82,7 +82,7 @@ fn validate_git_ref(raw: &str, field: &str) -> Result<String, ToolError> {
 /// Read-only `git diff` between two refs (or working tree) with byte truncation.
 pub fn git_diff(args: &GitDiffArgs) -> Result<GitDiffOutput, ToolError> {
     let root_path = resolve_non_empty_path(&args.root)?;
-    let repo_root = sim_git::resolve_git_root(&root_path)?;
+    let repo_root = ticket_git::resolve_git_root(&root_path)?;
     let max_bytes = args
         .max_bytes
         .unwrap_or(DEFAULT_GIT_DIFF_MAX_BYTES)

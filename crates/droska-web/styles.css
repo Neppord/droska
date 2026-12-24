@@ -507,7 +507,7 @@ body {
   background: rgba(88, 166, 255, 0.24);
 }
 
-.sim-toolbar {
+.ticket-toolbar {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -526,7 +526,7 @@ body {
   color: var(--text-muted);
 }
 
-.sim-filters {
+.ticket-filters {
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -600,7 +600,7 @@ body {
   color: var(--accent);
 }
 
-.sim-list-meta {
+.ticket-list-meta {
   padding: 4px 10px 6px;
   font-family: var(--font-mono);
   font-size: 11px;
@@ -764,7 +764,7 @@ body {
   border-color: var(--accent);
 }
 
-.sim-detail {
+.ticket-detail {
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
@@ -774,14 +774,14 @@ body {
   gap: 14px;
 }
 
-.sim-section {
+.ticket-section {
   background: var(--bg-panel);
   border: 1px solid var(--border-subtle);
   border-radius: 8px;
   padding: 12px 14px;
 }
 
-.sim-section-title {
+.ticket-section-title {
   margin: 0 0 8px 0;
   font-size: 12px;
   font-weight: 600;
@@ -790,13 +790,13 @@ body {
   letter-spacing: 0.04em;
 }
 
-.sim-cause-value {
+.ticket-cause-value {
   font-family: var(--font-mono);
   font-size: 13px;
   color: var(--text-primary);
 }
 
-.sim-prose {
+.ticket-prose {
   margin: 0;
   white-space: pre-wrap;
   word-break: break-word;
@@ -806,29 +806,29 @@ body {
   color: var(--text-primary);
 }
 
-.sim-form {
+.ticket-form {
   display: flex;
   flex-direction: column;
   gap: 12px;
 }
 
-.sim-field {
+.ticket-field {
   display: flex;
   flex-direction: column;
   gap: 6px;
 }
 
-.sim-field-label {
+.ticket-field-label {
   font-size: 12px;
   font-weight: 600;
   color: var(--text-secondary);
 }
 
-.sim-select {
+.ticket-select {
   cursor: pointer;
 }
 
-.sim-tool-args-box {
+.ticket-tool-args-box {
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -838,7 +838,7 @@ body {
   border-radius: 6px;
 }
 
-.sim-tool-meta {
+.ticket-tool-meta {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -847,18 +847,18 @@ body {
   border-bottom: 1px solid var(--border-subtle);
 }
 
-.sim-tool-meta-desc {
+.ticket-tool-meta-desc {
   font-size: 12px;
   color: var(--text-secondary);
 }
 
-.sim-arg-header {
+.ticket-arg-header {
   display: flex;
   align-items: center;
   gap: 6px;
 }
 
-.sim-arg-type {
+.ticket-arg-type {
   font-family: var(--font-mono);
   font-size: 10.5px;
   color: var(--text-muted);
@@ -868,7 +868,7 @@ body {
   padding: 0 5px;
 }
 
-.sim-arg-required {
+.ticket-arg-required {
   font-family: var(--font-mono);
   font-size: 10.5px;
   color: var(--warn-text);
@@ -878,12 +878,12 @@ body {
   padding: 0 5px;
 }
 
-.sim-arg-help {
+.ticket-arg-help {
   font-size: 11.5px;
   color: var(--text-muted);
 }
 
-.sim-lineage-hint {
+.ticket-lineage-hint {
   font-family: var(--font-mono);
   font-size: 11.5px;
   color: var(--text-secondary);
@@ -903,7 +903,7 @@ body {
   padding: 8px 12px;
 }
 
-.sim-textarea {
+.ticket-textarea {
   width: 100%;
   resize: vertical;
   border: 1px solid var(--border-subtle);
@@ -917,7 +917,7 @@ body {
   outline: none;
 }
 
-.sim-textarea:focus {
+.ticket-textarea:focus {
   border-color: var(--accent);
   box-shadow: 0 0 0 2px var(--accent-soft);
 }
@@ -939,7 +939,7 @@ body {
   font-size: 12px;
 }
 
-.sim-form-actions {
+.ticket-form-actions {
   display: flex;
   justify-content: flex-end;
   gap: 8px;
@@ -1239,14 +1239,14 @@ body {
   border-top: 1px solid var(--border-subtle);
 }
 
-.mikado-failed-sim {
+.mikado-failed-ticket {
   display: flex;
   flex-direction: column;
   gap: 10px;
   margin-bottom: 12px;
 }
 
-.sim-layout {
+.ticket-layout {
   display: flex;
   flex-direction: column;
   flex: 1 1 auto;
@@ -1254,7 +1254,7 @@ body {
   overflow: hidden;
 }
 
-.sim-sidebar {
+.ticket-sidebar {
   width: 320px;
   max-width: 42vw;
 }
@@ -2050,21 +2050,21 @@ body {
   stroke: rgba(63, 185, 80, 0.45);
 }
 
-.mgraph-node-sim {
+.mgraph-node-ticket {
   stroke-width: 1.5;
 }
 
-.mgraph-sim-kept {
+.mgraph-ticket-kept {
   fill: #13241a;
   stroke: #3fb950;
 }
 
-.mgraph-sim-reverted {
+.mgraph-ticket-reverted {
   fill: #271f13;
   stroke: #f0b45b;
 }
 
-.mgraph-sim-active {
+.mgraph-ticket-active {
   fill: #132133;
   stroke: #58a6ff;
 }

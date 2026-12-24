@@ -17,7 +17,7 @@ import time
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_RUNS_ROOT = REPO_ROOT / "benchmarks" / "sft-traces" / "runs"
-DEFAULT_RUN_NAME = "droska-sft-v2-flat-sim"
+DEFAULT_RUN_NAME = "droska-sft-v2-flat-ticket"
 DEFAULT_OUT_JSONL = Path("/data/virvel_miniswe_lmhead/droska_sft_traces_v2.jsonl")
 DEFAULT_OUT_REPORT = Path("/data/virvel_miniswe_lmhead/droska_sft_traces_v2_report.json")
 DEFAULT_DROSKA_BIN = REPO_ROOT / "target" / "release" / "droska"
@@ -33,7 +33,7 @@ PYTHON_SCOPED_DROSKA_CONFIG = (
     "  - read_file\n"
     "  - edit_file\n"
     "  - write_file\n"
-    "  - sim\n"
+    "  - ticket\n"
     "  - python\n"
 )
 PYTHON_SCOPED_TASKS = frozenset({
@@ -1217,7 +1217,7 @@ def run_task(
             if error_lines:
                 error = error_lines[-1][:400]
 
-        sim_tickets = count_files(task_dir / ".sim", ".md")
+        tickets = count_files(task_dir / ".tickets", ".md")
         transcripts = count_files(task_dir / ".droska" / "transcripts", ".json")
         status_proc = subprocess.run(
             ["git", "-C", str(task_dir), "status", "--porcelain"],
@@ -1237,7 +1237,7 @@ def run_task(
         "droska_exit_code": rc,
         "passed": rc == 0,
         "duration_sec": duration_sec,
-        "sim_tickets": sim_tickets,
+        "tickets": tickets,
         "transcripts": transcripts,
         "clean_worktree": clean_worktree,
         "grade_error": None,
@@ -1347,7 +1347,7 @@ def export_dataset(
                 "phase": phase_name,
                 "mikado_goal_id": tr.get("mikado_goal_id"),
                 "mikado_node_id": tr.get("mikado_node_id"),
-                "sim_ticket_id": tr.get("sim_ticket_id"),
+                "ticket_id": tr.get("ticket_id"),
                 "reasoning_effort": effort,
                 "tools": tools,
                 "messages": norm_msgs,
@@ -1450,7 +1450,7 @@ def main() -> None:
                 err_suffix = f" | {rec['droska_error']}" if rec["droska_error"] else ""
                 print(
                     f"[{tag}] {rec['task_id']} ({rec['entry_point']}) "
-                    f"in {rec['duration_sec']:.1f}s | sim={rec['sim_tickets']} | tr={rec['transcripts']}{err_suffix}",
+                    f"in {rec['duration_sec']:.1f}s | tickets={rec['tickets']} | tr={rec['transcripts']}{err_suffix}",
                     flush=True,
                 )
 

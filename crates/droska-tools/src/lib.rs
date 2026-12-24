@@ -14,8 +14,8 @@ mod repo_config;
 pub mod repo_lock;
 pub mod rollout;
 pub mod rust_lsp;
-pub mod sim;
-mod sim_git;
+pub mod ticket;
+mod ticket_git;
 pub mod transcript;
 
 use std::fs::{self, OpenOptions};
@@ -158,7 +158,7 @@ pub(crate) fn validate_write_target(
                     message: format!("refusing to modify .git path '{}'", normalized.display()),
                 });
             }
-            if role != Role::Human && (name == ".sim" || name == ".mikado" || name == ".droska") {
+            if role != Role::Human && (name == ".tickets" || name == ".mikado" || name == ".droska") {
                 return Err(ToolError {
                     code: ToolErrorCode::PermissionDenied,
                     message: format!(
@@ -235,9 +235,9 @@ pub(crate) fn map_io_error(err: std::io::Error, path: &Path) -> ToolError {
 #[cfg(test)]
 mod tests {
     use droska_protocol::{
-        Actor, BashArgs, GrepArgs, ListDirArgs, ReadFileArgs, SimAction, SimGetArgs, SimKeepArgs,
-        SimListArgs, SimMarkExecutedArgs, SimMarkRevertedArgs, SimOpenArgs, SimOutput,
-        SimRequestRevertArgs, SimStatus,
+        Actor, BashArgs, GrepArgs, ListDirArgs, ReadFileArgs, TicketAction, TicketGetArgs, TicketKeepArgs,
+        TicketListArgs, TicketMarkExecutedArgs, TicketMarkRevertedArgs, TicketOpenArgs, TicketOutput,
+        TicketRequestRevertArgs, TicketStatus,
     };
 
     use super::*;
@@ -290,7 +290,7 @@ mod tests {
         assert!(!builtin_registry().is_allowed(Role::Verifier, "create_multi_shot_wizard_tool"));
         assert!(!builtin_registry().is_allowed(Role::Requester, "create_multi_shot_wizard_tool"));
 
-        // ToolExecutor is denied ReadFile, ListDir, Grep, RecursiveGrep, and SIM open/keep/request_revert
+        // ToolExecutor is denied ReadFile, ListDir, Grep, RecursiveGrep, and ticket open/keep/request_revert
         let read_call = ToolCall::ReadFile(ReadFileArgs {
             path: file.to_string_lossy().into_owned(),
             start_line: None,
@@ -346,13 +346,13 @@ mod tests {
         );
         assert_eq!(
             builtin_registry()
-                .invoke_json(Role::Human, "sim_open", serde_json::json!({}))
+                .invoke_json(Role::Human, "ticket_open", serde_json::json!({}))
                 .unwrap_err()
                 .code,
             ToolErrorCode::NotFound
         );
 
-        let open_action = SimAction::Open(SimOpenArgs {
+        let open_action = TicketAction::Open(TicketOpenArgs {
             root: root.clone(),
             subject: "Write after to note.txt".to_owned(),
             rationale: "Need note.txt to contain after.".to_owned(),
@@ -362,7 +362,7 @@ mod tests {
             model: None,
         });
         assert_eq!(
-            sim::dispatch(Role::ToolExecutor, &open_action).unwrap_err().code,
+            ticket::dispatch(Role::ToolExecutor, &open_action).unwrap_err().code,
             ToolErrorCode::PermissionDenied
         );
 
@@ -373,18 +373,18 @@ mod tests {
         };
         assert_eq!(human_bash.stdout, "hi\n");
 
-        // Requester opens ticket via SIM runtime dispatch
-        let ticket = match sim::dispatch(Role::Requester, &open_action).unwrap() {
-            SimOutput::Open(t) => t,
+        // Requester opens ticket via ticket runtime dispatch
+        let ticket = match ticket::dispatch(Role::Requester, &open_action).unwrap() {
+            TicketOutput::Open(t) => t,
             other => panic!("expected Open, got {other:?}"),
         };
         assert_eq!(ticket.actor, Actor::Agent);
 
         // ToolExecutor is denied Keep / RequestRevert
         assert_eq!(
-            sim::dispatch(
+            ticket::dispatch(
                 Role::ToolExecutor,
-                &SimAction::Keep(SimKeepArgs {
+                &TicketAction::Keep(TicketKeepArgs {
                     root: root.clone(),
                     id: ticket.id.clone(),
                     observed_outcome: "nope".to_owned(),
@@ -395,9 +395,9 @@ mod tests {
             ToolErrorCode::PermissionDenied
         );
         assert_eq!(
-            sim::dispatch(
+            ticket::dispatch(
                 Role::ToolExecutor,
-                &SimAction::RequestRevert(SimRequestRevertArgs {
+                &TicketAction::RequestRevert(TicketRequestRevertArgs {
                     root: root.clone(),
                     id: ticket.id.clone(),
                     observed_outcome: "nope".to_owned(),
@@ -411,29 +411,29 @@ mod tests {
 
         // ToolExecutor executes bash + mark_executed + reads get / list
         assert!(matches!(
-            sim::dispatch(
+            ticket::dispatch(
                 Role::ToolExecutor,
-                &SimAction::Get(SimGetArgs {
+                &TicketAction::Get(TicketGetArgs {
                     root: root.clone(),
                     id: ticket.id.clone(),
                 }),
             )
             .unwrap(),
-            SimOutput::Get(_)
+            TicketOutput::Get(_)
         ));
         assert!(matches!(
-            sim::dispatch(
+            ticket::dispatch(
                 Role::ToolExecutor,
-                &SimAction::List(SimListArgs {
+                &TicketAction::List(TicketListArgs {
                     root: root.clone(),
-                    status: Some(SimStatus::Open),
+                    status: Some(TicketStatus::Open),
                     subject: None,
                     actor: None,
                     query: None,
                 }),
             )
             .unwrap(),
-            SimOutput::List(_)
+            TicketOutput::List(_)
         ));
         let wiz_bash = match invoke(
             Role::ToolExecutor,
@@ -450,9 +450,9 @@ mod tests {
         };
         assert_eq!(wiz_bash.exit_code, 0);
 
-        let exec_ticket = match sim::dispatch(
+        let exec_ticket = match ticket::dispatch(
             Role::ToolExecutor,
-            &SimAction::MarkExecuted(SimMarkExecutedArgs {
+            &TicketAction::MarkExecuted(TicketMarkExecutedArgs {
                 root: root.clone(),
                 id: ticket.id.clone(),
                 execution_summary: "wrote after".to_owned(),
@@ -460,16 +460,16 @@ mod tests {
         )
         .unwrap()
         {
-            SimOutput::MarkExecuted(t) => t,
+            TicketOutput::MarkExecuted(t) => t,
             other => panic!("expected MarkExecuted, got {other:?}"),
         };
         assert_eq!(exec_ticket.executed_by, Some(Actor::Agent));
 
         // Verifier checks file via ReadFile and requests revert
         let _ = invoke(Role::Verifier, &read_call).unwrap();
-        let req_rev = match sim::dispatch(
+        let req_rev = match ticket::dispatch(
             Role::Verifier,
-            &SimAction::RequestRevert(SimRequestRevertArgs {
+            &TicketAction::RequestRevert(TicketRequestRevertArgs {
                 root: root.clone(),
                 id: ticket.id.clone(),
                 observed_outcome: "wrong text".to_owned(),
@@ -478,26 +478,26 @@ mod tests {
         )
         .unwrap()
         {
-            SimOutput::RequestRevert(t) => t,
+            TicketOutput::RequestRevert(t) => t,
             other => panic!("expected RequestRevert, got {other:?}"),
         };
-        assert_eq!(req_rev.status, SimStatus::RevertRequested);
+        assert_eq!(req_rev.status, TicketStatus::RevertRequested);
 
         // Requester cannot mark reverted; ToolExecutor can
-        let mark_rev_action = SimAction::MarkReverted(SimMarkRevertedArgs {
+        let mark_rev_action = TicketAction::MarkReverted(TicketMarkRevertedArgs {
             root: root.clone(),
             id: ticket.id,
             revert_summary: "restored".to_owned(),
         });
         assert_eq!(
-            sim::dispatch(Role::Requester, &mark_rev_action).unwrap_err().code,
+            ticket::dispatch(Role::Requester, &mark_rev_action).unwrap_err().code,
             ToolErrorCode::PermissionDenied
         );
-        let reverted = match sim::dispatch(Role::ToolExecutor, &mark_rev_action).unwrap() {
-            SimOutput::MarkReverted(t) => t,
+        let reverted = match ticket::dispatch(Role::ToolExecutor, &mark_rev_action).unwrap() {
+            TicketOutput::MarkReverted(t) => t,
             other => panic!("expected MarkReverted, got {other:?}"),
         };
-        assert_eq!(reverted.status, SimStatus::Reverted);
+        assert_eq!(reverted.status, TicketStatus::Reverted);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "before\n");
 
         let _ = std::fs::remove_dir_all(&dir);

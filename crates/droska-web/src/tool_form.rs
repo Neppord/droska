@@ -297,7 +297,7 @@ pub fn render_param_field(
         .into_any(),
         ParamKind::Enum(opts) => view! {
             <select
-                class="path-input sim-select"
+                class="path-input ticket-select"
                 prop:value=move || {
                     tool_values.with(|map| match map.get(&read_name) {
                         Some(FieldValue::Text(s)) => s.clone(),
@@ -365,7 +365,7 @@ pub fn render_param_field(
         .into_any(),
         ParamKind::Json => view! {
             <textarea
-                class="sim-textarea"
+                class="ticket-textarea"
                 rows="3"
                 spellcheck="false"
                 placeholder="{}"
@@ -386,7 +386,7 @@ pub fn render_param_field(
         .into_any(),
         ParamKind::String if is_multiline => view! {
             <textarea
-                class="sim-textarea"
+                class="ticket-textarea"
                 rows="4"
                 spellcheck="false"
                 prop:value=move || {
@@ -427,13 +427,13 @@ pub fn render_param_field(
     };
 
     view! {
-        <div class="sim-field">
-            <div class="sim-arg-header">
-                <span class="sim-field-label">{field.name}</span>
-                <span class="sim-arg-type">{type_label}</span>
-                {is_req.then(|| view! { <span class="sim-arg-required">"required"</span> })}
+        <div class="ticket-field">
+            <div class="ticket-arg-header">
+                <span class="ticket-field-label">{field.name}</span>
+                <span class="ticket-arg-type">{type_label}</span>
+                {is_req.then(|| view! { <span class="ticket-arg-required">"required"</span> })}
             </div>
-            {help_text.map(|help| view! { <div class="sim-arg-help">{help}</div> })}
+            {help_text.map(|help| view! { <div class="ticket-arg-help">{help}</div> })}
             {control}
         </div>
     }
@@ -596,13 +596,13 @@ mod tests {
         assert_eq!(fields[2].kind, ParamKind::Integer { minimum: Some(1) });
 
         let mut values = initial_values("delete_lines", &fields, "/repo");
-        values.insert("path".to_owned(), FieldValue::Text("src/sim_view.rs".to_owned()));
+        values.insert("path".to_owned(), FieldValue::Text("src/ticket_view.rs".to_owned()));
         values.insert("start_line".to_owned(), FieldValue::Text("10".to_owned()));
         values.insert("end_line".to_owned(), FieldValue::Text("20".to_owned()));
         assert_eq!(
             build_args_json(&fields, &values).unwrap(),
             serde_json::json!({
-                "path": "src/sim_view.rs",
+                "path": "src/ticket_view.rs",
                 "start_line": 10,
                 "end_line": 20
             })

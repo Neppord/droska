@@ -9,7 +9,7 @@ use droska_protocol::{
     EvalChallengeLog, EvalChallengeProgress, EvalRunDetail, EvalRunSummary, EvalRunsList,
     EvalTaskStatus,
 };
-use droska_tools::sim;
+use droska_tools::ticket;
 use serde::Deserialize;
 
 const LOG_TAIL_MAX_BYTES: u64 = 24 * 1024;
@@ -46,7 +46,7 @@ struct ResultRecord {
     passed: bool,
     duration_sec: f64,
     #[serde(default)]
-    sim_tickets: usize,
+    tickets: usize,
     #[serde(default)]
     transcripts: usize,
     #[serde(default)]
@@ -95,7 +95,7 @@ fn validate_segment(seg: &str, label: &str) -> Result<(), (StatusCode, String)> 
 }
 
 fn benchmarks_root(initial_dir: &Path) -> PathBuf {
-    sim::resolve_git_root(initial_dir)
+    ticket::resolve_git_root(initial_dir)
         .unwrap_or_else(|_| initial_dir.to_path_buf())
         .join("benchmarks")
 }
@@ -601,7 +601,7 @@ pub fn load_eval_run_detail(
 
     let mut running_tasks = 0usize;
     let mut pending_tasks = 0usize;
-    let mut total_sim_tickets = 0usize;
+    let mut total_tickets = 0usize;
     let mut total_transcripts = 0usize;
     let mut total_speed = SpeedAccum::default();
     let mut sum_running_frac = 0.0_f64;
@@ -618,7 +618,7 @@ pub fn load_eval_run_detail(
         let entry_point = task_entries.get(&tid).cloned().unwrap_or_default();
 
         if let Some(rec) = results.get(&tid) {
-            total_sim_tickets += rec.sim_tickets;
+            total_tickets += rec.tickets;
             total_transcripts += rec.transcripts;
             let speed = parse_qwen4_speed_stats(&log_file);
             total_speed.add(speed);
@@ -657,7 +657,7 @@ pub fn load_eval_run_detail(
                 elapsed_sec: None,
                 eta_sec: Some(0.0),
                 progress_pct: 100.0,
-                sim_tickets: rec.sim_tickets,
+                tickets: rec.tickets,
                 transcripts: rec.transcripts,
                 pp_tok_per_sec: speed.pp_tok_per_sec(),
                 tg_tok_per_sec: speed.tg_tok_per_sec(),
@@ -684,9 +684,9 @@ pub fn load_eval_run_detail(
             }
             total_speed.add(speed);
             let repo_dir = run_dir.join("repos").join(&slug);
-            let sim_tickets = count_files_with_ext(&repo_dir.join(".sim"), "md");
+            let tickets = count_files_with_ext(&repo_dir.join(".tickets"), "md");
             let transcripts = count_files_with_ext(&repo_dir.join(".droska").join("transcripts"), "json");
-            total_sim_tickets += sim_tickets;
+            total_tickets += tickets;
             total_transcripts += transcripts;
             let (progress_pct, eta_sec) = match avg_duration_sec {
                 Some(avg) if avg > 0.0 => {
@@ -712,7 +712,7 @@ pub fn load_eval_run_detail(
                 elapsed_sec: Some(elapsed),
                 eta_sec,
                 progress_pct,
-                sim_tickets,
+                tickets,
                 transcripts,
                 pp_tok_per_sec: speed.pp_tok_per_sec(),
                 tg_tok_per_sec: speed.tg_tok_per_sec(),
@@ -740,7 +740,7 @@ pub fn load_eval_run_detail(
                 elapsed_sec: None,
                 eta_sec: avg_duration_sec,
                 progress_pct: 0.0,
-                sim_tickets: 0,
+                tickets: 0,
                 transcripts: 0,
                 pp_tok_per_sec: None,
                 tg_tok_per_sec: None,
@@ -808,7 +808,7 @@ pub fn load_eval_run_detail(
         avg_duration_sec,
         eta_sec,
         elapsed_sec,
-        total_sim_tickets,
+        total_tickets,
         total_transcripts,
         avg_pp_tok_per_sec: total_speed.pp_tok_per_sec(),
         avg_tg_tok_per_sec: total_speed.tg_tok_per_sec(),
@@ -827,7 +827,7 @@ pub fn load_eval_run_detail(
 }
 
 /// Read up to the trailing 24 KiB of `<repo>/benchmarks/<benchmark>/runs/<run_name>/logs/<slug>.droska.log`
-/// alongside the live structured Mikado/SIM activity graph from `repos/<slug>/`.
+/// alongside the live structured Mikado/ticket activity graph from `repos/<slug>/`.
 pub fn load_eval_challenge_log(
     initial_dir: &Path,
     benchmark: &str,
@@ -865,7 +865,7 @@ pub fn load_eval_challenge_log(
             None,
         );
         if !built.goals.is_empty()
-            || !built.orphan_sims.is_empty()
+            || !built.orphan_tickets.is_empty()
             || !built.orphan_transcripts.is_empty()
         {
             Some(built)
@@ -920,7 +920,7 @@ mod tests {
         let run_dir = repo.join("benchmarks").join("humaneval").join("runs").join("demo");
         fs::create_dir_all(run_dir.join("active")).unwrap();
         fs::create_dir_all(run_dir.join("logs")).unwrap();
-        fs::create_dir_all(run_dir.join("repos").join("HumanEval_1").join(".sim")).unwrap();
+        fs::create_dir_all(run_dir.join("repos").join("HumanEval_1").join(".tickets")).unwrap();
         fs::create_dir_all(
             run_dir
                 .join("repos")
@@ -956,7 +956,7 @@ mod tests {
                 "droska_exit_code": 0,
                 "passed": true,
                 "duration_sec": 80.0,
-                "sim_tickets": 1,
+                "tickets": 1,
                 "transcripts": 3,
                 "clean_worktree": true,
                 "grade_error": null,
@@ -979,11 +979,11 @@ mod tests {
         .unwrap();
         fs::write(
             run_dir.join("logs").join("HumanEval_1.droska.log"),
-            "[requester] creating SIM ticket\n[verifier] verifying ticket\n",
+            "[requester] creating ticket\n[verifier] verifying ticket\n",
         )
         .unwrap();
         fs::write(
-            run_dir.join("repos").join("HumanEval_1").join(".sim").join("t1.md"),
+            run_dir.join("repos").join("HumanEval_1").join(".tickets").join("t1.md"),
             "ticket",
         )
         .unwrap();
@@ -1012,7 +1012,7 @@ mod tests {
         assert_eq!(detail.challenges[1].phase.as_deref(), Some("Verifier"));
         assert!(detail.challenges[1].progress_pct >= 20.0 && detail.challenges[1].progress_pct <= 40.0);
         assert!(detail.challenges[1].eta_sec.unwrap() > 40.0);
-        assert_eq!(detail.challenges[1].sim_tickets, 1);
+        assert_eq!(detail.challenges[1].tickets, 1);
         assert_eq!(detail.challenges[1].transcripts, 1);
         assert_eq!(detail.challenges[2].status, EvalTaskStatus::Pending);
         assert_eq!(detail.challenges[2].progress_pct, 0.0);
@@ -1037,7 +1037,7 @@ mod tests {
                 "entry_point": "trunc",
                 "passed": false,
                 "duration_sec": 12.0,
-                "sim_tickets": 1,
+                "tickets": 1,
                 "transcripts": 2,
                 "grade_error": "line1\nAssertionError"
             })
@@ -1084,7 +1084,7 @@ mod tests {
             "droska_exit_code": 1,
             "passed": true,
             "duration_sec": 239.8,
-            "sim_tickets": 1,
+            "tickets": 1,
             "transcripts": 3,
             "clean_worktree": true,
             "grade_error": null,
@@ -1097,7 +1097,7 @@ mod tests {
             "droska_exit_code": 0,
             "passed": true,
             "duration_sec": 100.0,
-            "sim_tickets": 1,
+            "tickets": 1,
             "transcripts": 3,
             "clean_worktree": false,
             "grade_error": null,
@@ -1125,8 +1125,8 @@ mod tests {
         use std::process::Command;
         use droska_protocol::{
             ActivityNodeItem, MikadoAction, MikadoAddPrerequisitesArgs, MikadoCreateGoalArgs,
-            MikadoOutput, MikadoPrerequisiteSpec, MikadoStartExperimentArgs, Role, SimAction,
-            SimMarkExecutedArgs, SimMarkRevertedArgs, SimRequestRevertArgs, SimStatus,
+            MikadoOutput, MikadoPrerequisiteSpec, MikadoStartExperimentArgs, Role, TicketAction,
+            TicketMarkExecutedArgs, TicketMarkRevertedArgs, TicketRequestRevertArgs, TicketStatus,
         };
         use droska_tools::mikado;
 
@@ -1177,7 +1177,7 @@ mod tests {
                 subject: "Naive edit".to_owned(),
                 rationale: "Try direct edit".to_owned(),
                 predicted_outcome: "Passes".to_owned(),
-                tool_call: Some(droska_protocol::SimToolCall {
+                tool_call: Some(droska_protocol::TicketToolCall {
                     tool: "edit_file".to_owned(),
                     args: serde_json::json!({}),
                 }),
@@ -1189,21 +1189,21 @@ mod tests {
             MikadoOutput::StartExperiment(e) => e,
             other => panic!("expected StartExperiment, got {other:?}"),
         };
-        let sim1 = exp1.ticket.id;
-        sim::dispatch(
+        let ticket1 = exp1.ticket.id;
+        ticket::dispatch(
             Role::ToolExecutor,
-            &SimAction::MarkExecuted(SimMarkExecutedArgs {
+            &TicketAction::MarkExecuted(TicketMarkExecutedArgs {
                 root: root_str.clone(),
-                id: sim1.clone(),
+                id: ticket1.clone(),
                 execution_summary: "ran edit".to_owned(),
             }),
         )
         .unwrap();
-        sim::dispatch(
+        ticket::dispatch(
             Role::Verifier,
-            &SimAction::RequestRevert(SimRequestRevertArgs {
+            &TicketAction::RequestRevert(TicketRequestRevertArgs {
                 root: root_str.clone(),
-                id: sim1.clone(),
+                id: ticket1.clone(),
                 observed_outcome: "failed".to_owned(),
                 failure_hypothesis: "missing helper".to_owned(),
             }),
@@ -1226,11 +1226,11 @@ mod tests {
             MikadoOutput::AddPrerequisites(g) => g,
             other => panic!("expected AddPrerequisites, got {other:?}"),
         };
-        sim::dispatch(
+        ticket::dispatch(
             Role::ToolExecutor,
-            &SimAction::MarkReverted(SimMarkRevertedArgs {
+            &TicketAction::MarkReverted(TicketMarkRevertedArgs {
                 root: root_str.clone(),
-                id: sim1.clone(),
+                id: ticket1.clone(),
                 revert_summary: "Reverted naive edit.".to_owned(),
             }),
         )
@@ -1251,7 +1251,7 @@ mod tests {
                 subject: "Create helper".to_owned(),
                 rationale: "Need helper".to_owned(),
                 predicted_outcome: "Helper works".to_owned(),
-                tool_call: Some(droska_protocol::SimToolCall {
+                tool_call: Some(droska_protocol::TicketToolCall {
                     tool: "edit_file".to_owned(),
                     args: serde_json::json!({}),
                 }),
@@ -1263,11 +1263,11 @@ mod tests {
             MikadoOutput::StartExperiment(e) => e,
             other => panic!("expected StartExperiment, got {other:?}"),
         };
-        assert_eq!(exp2.ticket.status, SimStatus::Open);
+        assert_eq!(exp2.ticket.status, TicketStatus::Open);
 
         fs::write(
             run_dir.join("logs").join("HumanEval_0.droska.log"),
-            "[requester] creating SIM ticket\n",
+            "[requester] creating ticket\n",
         )
         .unwrap();
         fs::write(
@@ -1286,18 +1286,18 @@ mod tests {
         assert_eq!(resp.live_phase.as_deref(), Some("Requester"));
         let g = resp.graph.expect("graph should be populated");
         assert_eq!(g.goals.len(), 1);
-        let ActivityNodeItem::Sim(sim_edge) = &g.goals[0].items[0] else {
-            panic!("expected first item to be Sim edge");
+        let ActivityNodeItem::Ticket(ticket_edge) = &g.goals[0].items[0] else {
+            panic!("expected first item to be Ticket edge");
         };
-        assert_eq!(sim_edge.id, sim1);
-        assert_eq!(sim_edge.tool.as_deref(), Some("edit_file"));
-        assert_eq!(sim_edge.discovered_nodes.len(), 1);
-        assert_eq!(sim_edge.discovered_nodes[0].id, child_id);
-        let ActivityNodeItem::Sim(child_sim) = &sim_edge.discovered_nodes[0].items[0] else {
-            panic!("expected child SIM edge");
+        assert_eq!(ticket_edge.id, ticket1);
+        assert_eq!(ticket_edge.tool.as_deref(), Some("edit_file"));
+        assert_eq!(ticket_edge.discovered_nodes.len(), 1);
+        assert_eq!(ticket_edge.discovered_nodes[0].id, child_id);
+        let ActivityNodeItem::Ticket(child_ticket) = &ticket_edge.discovered_nodes[0].items[0] else {
+            panic!("expected child ticket edge");
         };
-        assert_eq!(child_sim.id, exp2.ticket.id);
-        assert_eq!(child_sim.status, SimStatus::Open);
+        assert_eq!(child_ticket.id, exp2.ticket.id);
+        assert_eq!(child_ticket.status, TicketStatus::Open);
 
         let _ = fs::remove_dir_all(&repo);
     }
@@ -1330,7 +1330,7 @@ mod tests {
                 "entry_point": "a",
                 "passed": true,
                 "duration_sec": 10.0,
-                "sim_tickets": 1,
+                "tickets": 1,
                 "transcripts": 2
             })
             .to_string()

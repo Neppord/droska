@@ -196,7 +196,7 @@ pub fn ToolsView(
     view! {
         <main class="workspace">
             <aside class="sidebar">
-                <div class="sim-list-meta">"Tool Catalog"</div>
+                <div class="ticket-list-meta">"Tool Catalog"</div>
                 <div class="entry-list tools-catalog">
                     {move || match catalog_state.get() {
                         CatalogState::Loading => view! {
@@ -230,7 +230,7 @@ pub fn ToolsView(
                                 };
                                 let tags = tool.tags.clone();
                                 let allowed_tools = tool.allowed_tools.clone();
-                                let req_sim = tool.requires_sim_ticket;
+                                let req_ticket = tool.requires_ticket;
                                 let selectable_mode = match name.as_str() {
                                     "grep" => Some(RunnerMode::Grep),
                                     "recursive_grep" => Some(RunnerMode::RecursiveGrep),
@@ -267,7 +267,7 @@ pub fn ToolsView(
                                                             "tool-badge tool-badge-ro",
                                                         ),
                                                         ToolTag::Write => (
-                                                            if req_sim { "write (SIM)" } else { "write" },
+                                                            if req_ticket { "write (ticket)" } else { "write" },
                                                             "tool-badge tool-badge-write",
                                                         ),
                                                     };
@@ -306,7 +306,7 @@ pub fn ToolsView(
                                 if mode.get() == RunnerMode::Bash {
                                     "Read & Write — runs as human role"
                                 } else {
-                                    "No SIM ticket required"
+                                    "No ticket required"
                                 }
                             }}
                         </span>
@@ -400,7 +400,7 @@ pub fn ToolsView(
                                             <div class="reader-empty">
                                                 <div class="empty-title">"Execute a shell command as Human"</div>
                                                 <div class="empty-subtitle">
-                                                    "Commands run directly in the selected working directory without a SIM ticket."
+                                                    "Commands run directly in the selected working directory without a ticket."
                                                 </div>
                                             </div>
                                         }

@@ -1,7 +1,7 @@
 use droska_protocol::{
     AppContext, EvalChallengeLog, EvalRunDetail, EvalRunsList, MikadoAction,
     MikadoExecutionStatus, MikadoOutput, MikadoRequest, MikadoResponse, MikadoResult, Role,
-    SimAction, SimExecutionStatus, SimOutput, SimRequest, SimResponse, SimResult, ToolCall,
+    TicketAction, TicketExecutionStatus, TicketOutput, TicketRequest, TicketResponse, TicketResult, ToolCall,
     ToolCatalog, ToolOutput, ToolRequest, ToolResponse, ToolResult,
 };
 use gloo_net::http::Request;
@@ -84,20 +84,20 @@ pub async fn invoke_tool(call: ToolCall) -> Result<ToolOutput, String> {
     }
 }
 
-pub async fn invoke_sim(action: SimAction) -> Result<SimOutput, String> {
-    let req = SimRequest {
+pub async fn invoke_ticket(action: TicketAction) -> Result<TicketOutput, String> {
+    let req = TicketRequest {
         role: Role::Human,
         action,
     };
-    let resp = send_post_json(Request::post("/api/sim").json(&req), "SIM").await?;
+    let resp = send_post_json(Request::post("/api/ticket").json(&req), "ticket").await?;
     let parsed = resp
-        .json::<SimResponse>()
+        .json::<TicketResponse>()
         .await
-        .map_err(|err| format!("invalid SIM response: {err}"))?;
+        .map_err(|err| format!("invalid ticket response: {err}"))?;
 
     match parsed.result {
-        SimResult::Ok { output } => Ok(output),
-        SimResult::Err { error } => Err(error.message),
+        TicketResult::Ok { output } => Ok(output),
+        TicketResult::Err { error } => Err(error.message),
     }
 }
 
@@ -130,8 +130,8 @@ fn encode_path_segment(raw: &str) -> String {
     out
 }
 
-pub async fn fetch_sim_execution(id: &str) -> Result<SimExecutionStatus, String> {
-    let url = format!("/api/sim/executions/{}", encode_path_segment(id));
+pub async fn fetch_ticket_execution(id: &str) -> Result<TicketExecutionStatus, String> {
+    let url = format!("/api/ticket/executions/{}", encode_path_segment(id));
     let resp = Request::get(&url)
         .send()
         .await
@@ -141,7 +141,7 @@ pub async fn fetch_sim_execution(id: &str) -> Result<SimExecutionStatus, String>
         return Err(format!("HTTP {} {}", resp.status(), resp.status_text()));
     }
 
-    resp.json::<SimExecutionStatus>()
+    resp.json::<TicketExecutionStatus>()
         .await
         .map_err(|err| format!("invalid execution status payload: {err}"))
 }

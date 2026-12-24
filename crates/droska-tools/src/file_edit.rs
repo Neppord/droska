@@ -111,7 +111,7 @@ mod tests {
             std::process::id()
         ));
         fs::create_dir_all(root.join(".git")).unwrap();
-        fs::create_dir_all(root.join(".sim")).unwrap();
+        fs::create_dir_all(root.join(".tickets")).unwrap();
         fs::create_dir_all(&outside).unwrap();
 
         // Relative write resolves inside cwd.
@@ -151,17 +151,17 @@ mod tests {
         .unwrap_err();
         assert_eq!(git_err.code, ToolErrorCode::PermissionDenied);
 
-        // .sim writes rejected for non-Human roles.
-        let sim_err = write_file_in(
+        // .tickets writes rejected for non-Human roles.
+        let ticket_err = write_file_in(
             &WriteFileArgs {
-                path: ".sim/ticket.md".to_owned(),
+                path: ".tickets/ticket.md".to_owned(),
                 content: "bad".to_owned(),
             },
             Role::ToolExecutor,
             Some(&root),
         )
         .unwrap_err();
-        assert_eq!(sim_err.code, ToolErrorCode::PermissionDenied);
+        assert_eq!(ticket_err.code, ToolErrorCode::PermissionDenied);
 
         // Escape outside cwd rejected for non-Human roles.
         let esc_err = write_file_in(

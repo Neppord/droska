@@ -2,7 +2,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 
-use droska_protocol::{SimToolCall, ToolError, ToolErrorCode};
+use droska_protocol::{TicketToolCall, ToolError, ToolErrorCode};
 use serde::Deserialize;
 
 use crate::create_wizard_tool::resolve_wizards_root;
@@ -12,7 +12,7 @@ use crate::map_io_error;
 pub const DROSKA_CONFIG_FILE_NAME: &str = ".droska.yml";
 
 /// Built-in namespaces accepted in `.droska.yml` even when a namespace has no tools registered yet.
-pub const BUILTIN_NAMESPACES: &[&str] = &["rust", "python", "sim"];
+pub const BUILTIN_NAMESPACES: &[&str] = &["rust", "python", "ticket"];
 
 /// Default number of fast in-place Requester revisions permitted after a review gate failure.
 pub const DEFAULT_MAX_GATE_REVISIONS: usize = 2;
@@ -21,7 +21,7 @@ fn default_empty_args() -> serde_json::Value {
     serde_json::json!({})
 }
 
-/// Deterministic read-only check executed after a SIM write tool before invoking the Verifier.
+/// Deterministic read-only check executed after a write tool before invoking the Verifier.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReviewGateConfig {
@@ -37,8 +37,8 @@ impl ReviewGateConfig {
         self.max_revisions.unwrap_or(DEFAULT_MAX_GATE_REVISIONS)
     }
 
-    pub fn to_sim_tool_call(&self) -> SimToolCall {
-        SimToolCall {
+    pub fn to_ticket_tool_call(&self) -> TicketToolCall {
+        TicketToolCall {
             tool: self.tool.clone(),
             args: self.args.clone(),
         }

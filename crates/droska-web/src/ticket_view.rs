@@ -2,9 +2,9 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use droska_protocol::{
-    Actor, Role, SimAction, SimExecutionStatus, SimGetArgs, SimKeepArgs, SimListArgs,
-    SimListOutput, SimMarkExecutedArgs, SimMarkRevertedArgs, SimOpenArgs, SimOutput,
-    SimRequestRevertArgs, SimStatus, SimTicket, SimToolCall, SimWorkPhase, ToolBackendKind,
+    Actor, Role, TicketAction, TicketExecutionStatus, TicketGetArgs, TicketKeepArgs, TicketListArgs,
+    TicketListOutput, TicketMarkExecutedArgs, TicketMarkRevertedArgs, TicketOpenArgs, TicketOutput,
+    TicketRequestRevertArgs, TicketStatus, Ticket, TicketToolCall, TicketWorkPhase, ToolBackendKind,
     ToolDescriptor,
 };
 use leptos::prelude::*;
@@ -15,19 +15,19 @@ use crate::tool_form::{
     FieldValue, build_args_json, initial_values, parse_tool_params, render_param_field,
 };
 
-fn ticket_is_event_loop_active(ticket: &SimTicket) -> bool {
-    (ticket.status == SimStatus::Open && ticket.tool_call.is_some())
+fn ticket_is_event_loop_active(ticket: &Ticket) -> bool {
+    (ticket.status == TicketStatus::Open && ticket.tool_call.is_some())
         || matches!(
             ticket.status,
-            SimStatus::GateFailed | SimStatus::AwaitingVerification | SimStatus::RevertRequested
+            TicketStatus::GateFailed | TicketStatus::AwaitingVerification | TicketStatus::RevertRequested
         )
 }
 
 #[derive(Clone, Copy)]
 struct ExecPollCtx {
     exec_poll_gen: RwSignal<u64>,
-    exec_status: RwSignal<SimExecutionStatus>,
-    pane_mode: RwSignal<SimPaneMode>,
+    exec_status: RwSignal<TicketExecutionStatus>,
+    pane_mode: RwSignal<TicketPaneMode>,
     ticket_req_id: RwSignal<u64>,
     on_refresh_list: Callback<String>,
 }
@@ -43,7 +43,7 @@ fn spawn_execution_poll_step(
         if ctx.exec_poll_gen.try_get_untracked() != Some(poll_gen) {
             return;
         }
-        let status = match api::fetch_sim_execution(&id).await {
+        let status = match api::fetch_ticket_execution(&id).await {
             Ok(s) => s,
             Err(_) if idle_retries_left > 0 => {
                 set_timeout(
@@ -68,7 +68,7 @@ fn spawn_execution_poll_step(
             return;
         }
         match status {
-            SimExecutionStatus::Running { .. } => {
+            TicketExecutionStatus::Running { .. } => {
                 let _ = ctx.exec_status.try_set(status);
                 set_timeout(
                     move || {
@@ -79,7 +79,7 @@ fn spawn_execution_poll_step(
                     Duration::from_millis(1500),
                 );
             }
-            SimExecutionStatus::Completed { .. } => {
+            TicketExecutionStatus::Completed { .. } => {
                 let _ = ctx.exec_status.try_set(status);
                 ctx.on_refresh_list.run(root.clone());
 
@@ -88,7 +88,7 @@ fn spawn_execution_poll_step(
                 };
                 let req_id = prev_req + 1;
                 let _ = ctx.ticket_req_id.try_set(req_id);
-                if let Ok(SimOutput::Get(ticket)) = api::invoke_sim(SimAction::Get(SimGetArgs {
+                if let Ok(TicketOutput::Get(ticket)) = api::invoke_ticket(TicketAction::Get(TicketGetArgs {
                     root: root.clone(),
                     id: id.clone(),
                 }))
@@ -97,7 +97,7 @@ fn spawn_execution_poll_step(
                     && ctx.ticket_req_id.try_get_untracked() == Some(req_id)
                 {
                     let still_active = ticket_is_event_loop_active(&ticket);
-                    let _ = ctx.pane_mode.try_set(SimPaneMode::Ticket(Box::new(ticket)));
+                    let _ = ctx.pane_mode.try_set(TicketPaneMode::Ticket(Box::new(ticket)));
                     if still_active {
                         set_timeout(
                             move || {
@@ -110,7 +110,7 @@ fn spawn_execution_poll_step(
                     }
                 }
             }
-            SimExecutionStatus::Idle if idle_retries_left > 0 => {
+            TicketExecutionStatus::Idle if idle_retries_left > 0 => {
                 let _ = ctx.exec_status.try_set(status);
                 set_timeout(
                     move || {
@@ -127,7 +127,7 @@ fn spawn_execution_poll_step(
                     Duration::from_millis(500),
                 );
             }
-            SimExecutionStatus::Failed { .. } | SimExecutionStatus::Idle => {
+            TicketExecutionStatus::Failed { .. } | TicketExecutionStatus::Idle => {
                 let _ = ctx.exec_status.try_set(status);
             }
         }
@@ -175,36 +175,36 @@ impl TransitionFields {
 }
 
 #[derive(Clone)]
-enum SimListState {
+enum TicketListState {
     Loading,
-    Loaded(SimListOutput),
+    Loaded(TicketListOutput),
     Error(String),
 }
 
 #[derive(Clone)]
-enum SimPaneMode {
+enum TicketPaneMode {
     Empty,
     NewTicket,
     LoadingTicket(String),
-    Ticket(Box<SimTicket>),
+    Ticket(Box<Ticket>),
     TicketError(String),
 }
 
 #[component]
-pub fn SimView(
-    sim_root: RwSignal<String>,
+pub fn TicketView(
+    ticket_root: RwSignal<String>,
     browsed_dir: RwSignal<String>,
     on_open_raw_file: Callback<String>,
 ) -> impl IntoView {
-    let sim_root_input = RwSignal::new(sim_root.get_untracked());
-    let status_filter = RwSignal::new(None::<SimStatus>);
+    let ticket_root_input = RwSignal::new(ticket_root.get_untracked());
+    let status_filter = RwSignal::new(None::<TicketStatus>);
     let subject_filter = RwSignal::new(None::<String>);
     let query_input = RwSignal::new(String::new());
 
-    let list_state = RwSignal::new(SimListState::Loading);
+    let list_state = RwSignal::new(TicketListState::Loading);
     let list_req_id = RwSignal::new(0u64);
 
-    let pane_mode = RwSignal::new(SimPaneMode::Empty);
+    let pane_mode = RwSignal::new(TicketPaneMode::Empty);
     let ticket_req_id = RwSignal::new(0u64);
 
     let new_subject = RwSignal::new(String::new());
@@ -218,7 +218,7 @@ pub fn SimView(
 
     let available_tools = RwSignal::new(Vec::<ToolDescriptor>::new());
     let tools_error = RwSignal::new(None::<String>);
-    let exec_status = RwSignal::new(SimExecutionStatus::Idle);
+    let exec_status = RwSignal::new(TicketExecutionStatus::Idle);
     let exec_poll_gen = RwSignal::new(0u64);
 
     on_cleanup(move || {
@@ -246,7 +246,7 @@ pub fn SimView(
 
         let req_id = list_req_id.get_untracked() + 1;
         list_req_id.set(req_id);
-        list_state.set(SimListState::Loading);
+        list_state.set(TicketListState::Loading);
 
         let status = status_filter.get_untracked();
         let subject = subject_filter
@@ -259,7 +259,7 @@ pub fn SimView(
         };
 
         spawn_local(async move {
-            let result = api::invoke_sim(SimAction::List(SimListArgs {
+            let result = api::invoke_ticket(TicketAction::List(TicketListArgs {
                 root: trimmed,
                 status,
                 subject,
@@ -273,17 +273,17 @@ pub fn SimView(
             }
 
             match result {
-                Ok(SimOutput::List(output)) => {
-                    let _ = sim_root_input.try_set(output.root.clone());
-                    let _ = list_state.try_set(SimListState::Loaded(output));
+                Ok(TicketOutput::List(output)) => {
+                    let _ = ticket_root_input.try_set(output.root.clone());
+                    let _ = list_state.try_set(TicketListState::Loaded(output));
                 }
                 Ok(_) => {
-                    let _ = list_state.try_set(SimListState::Error(
-                        "unexpected SIM response".to_owned(),
+                    let _ = list_state.try_set(TicketListState::Error(
+                        "unexpected ticket response".to_owned(),
                     ));
                 }
                 Err(message) => {
-                    let _ = list_state.try_set(SimListState::Error(message));
+                    let _ = list_state.try_set(TicketListState::Error(message));
                 }
             }
         });
@@ -307,7 +307,7 @@ pub fn SimView(
     };
 
     let open_ticket = move |id: String| {
-        let root = sim_root.get_untracked();
+        let root = ticket_root.get_untracked();
         if root.trim().is_empty() {
             return;
         }
@@ -315,12 +315,12 @@ pub fn SimView(
         let req_id = ticket_req_id.get_untracked() + 1;
         ticket_req_id.set(req_id);
         exec_poll_gen.update(|g| *g += 1);
-        exec_status.set(SimExecutionStatus::Idle);
+        exec_status.set(TicketExecutionStatus::Idle);
         fields.reset();
-        pane_mode.set(SimPaneMode::LoadingTicket(id.clone()));
+        pane_mode.set(TicketPaneMode::LoadingTicket(id.clone()));
 
         spawn_local(async move {
-            let result = api::invoke_sim(SimAction::Get(SimGetArgs {
+            let result = api::invoke_ticket(TicketAction::Get(TicketGetArgs {
                 root: root.clone(),
                 id,
             }))
@@ -331,62 +331,62 @@ pub fn SimView(
             }
 
             match result {
-                Ok(SimOutput::Get(ticket)) => {
+                Ok(TicketOutput::Get(ticket)) => {
                     let should_poll = ticket_is_event_loop_active(&ticket);
                     let ticket_id = ticket.id.clone();
-                    let _ = pane_mode.try_set(SimPaneMode::Ticket(Box::new(ticket)));
+                    let _ = pane_mode.try_set(TicketPaneMode::Ticket(Box::new(ticket)));
                     if should_poll {
                         poll_execution(root, ticket_id, 6);
                     }
                 }
                 Ok(_) => {
-                    let _ = pane_mode.try_set(SimPaneMode::TicketError(
-                        "unexpected SIM response".to_owned(),
+                    let _ = pane_mode.try_set(TicketPaneMode::TicketError(
+                        "unexpected ticket response".to_owned(),
                     ));
                 }
                 Err(message) => {
-                    let _ = pane_mode.try_set(SimPaneMode::TicketError(message));
+                    let _ = pane_mode.try_set(TicketPaneMode::TicketError(message));
                 }
             }
         });
     };
 
     Effect::new(move |_| {
-        let root = sim_root.get();
+        let root = ticket_root.get();
         if !root.trim().is_empty() {
-            sim_root_input.set(root.clone());
+            ticket_root_input.set(root.clone());
             load_list(root);
         }
     });
 
     let on_root_submit = move |ev: leptos::ev::SubmitEvent| {
         ev.prevent_default();
-        let target = sim_root_input.get_untracked().trim().to_owned();
+        let target = ticket_root_input.get_untracked().trim().to_owned();
         if target.is_empty() {
             return;
         }
         exec_poll_gen.update(|g| *g += 1);
-        pane_mode.set(SimPaneMode::Empty);
-        if target == sim_root.get_untracked() {
+        pane_mode.set(TicketPaneMode::Empty);
+        if target == ticket_root.get_untracked() {
             load_list(target);
         } else {
-            sim_root.set(target);
+            ticket_root.set(target);
         }
     };
 
     let on_use_browsed = move |_| {
         let dir = browsed_dir.get_untracked();
-        if !dir.is_empty() && dir != sim_root.get_untracked() {
+        if !dir.is_empty() && dir != ticket_root.get_untracked() {
             exec_poll_gen.update(|g| *g += 1);
-            pane_mode.set(SimPaneMode::Empty);
-            sim_root.set(dir);
+            pane_mode.set(TicketPaneMode::Empty);
+            ticket_root.set(dir);
         }
     };
 
     let on_start_new_ticket = move |_| {
         exec_poll_gen.update(|g| *g += 1);
         new_form_error.set(None);
-        pane_mode.set(SimPaneMode::NewTicket);
+        pane_mode.set(TicketPaneMode::NewTicket);
     };
 
     let on_tool_change = move |ev: leptos::ev::Event| {
@@ -398,7 +398,7 @@ pub fn SimView(
             new_tool_values.set(initial_values(
                 &desc.name,
                 &params,
-                &sim_root.get_untracked(),
+                &ticket_root.get_untracked(),
             ));
         } else {
             new_tool_values.set(BTreeMap::new());
@@ -411,7 +411,7 @@ pub fn SimView(
             return;
         }
 
-        let root = sim_root.get_untracked();
+        let root = ticket_root.get_untracked();
         let subject = new_subject.get_untracked();
         let rationale = new_rationale.get_untracked();
         let predicted_outcome = new_predicted_outcome.get_untracked();
@@ -435,7 +435,7 @@ pub fn SimView(
                     return;
                 }
             };
-            Some(SimToolCall {
+            Some(TicketToolCall {
                 tool: tool_name,
                 args,
             })
@@ -458,7 +458,7 @@ pub fn SimView(
         new_submitting.set(true);
 
         spawn_local(async move {
-            let result = api::invoke_sim(SimAction::Open(SimOpenArgs {
+            let result = api::invoke_ticket(TicketAction::Open(TicketOpenArgs {
                 root: root.clone(),
                 subject,
                 rationale,
@@ -472,7 +472,7 @@ pub fn SimView(
             let _ = new_submitting.try_set(false);
 
             match result {
-                Ok(SimOutput::Open(ticket)) => {
+                Ok(TicketOutput::Open(ticket)) => {
                     let _ = new_subject.try_set(String::new());
                     let _ = new_rationale.try_set(String::new());
                     let _ = new_tool_name.try_set(String::new());
@@ -481,14 +481,14 @@ pub fn SimView(
                     let _ = new_custom_parents.try_set(String::new());
                     let should_poll = ticket_is_event_loop_active(&ticket);
                     let ticket_id = ticket.id.clone();
-                    let _ = pane_mode.try_set(SimPaneMode::Ticket(Box::new(ticket)));
+                    let _ = pane_mode.try_set(TicketPaneMode::Ticket(Box::new(ticket)));
                     load_list(root.clone());
                     if should_poll {
                         poll_execution(root, ticket_id, 6);
                     }
                 }
                 Ok(_) => {
-                    let _ = new_form_error.try_set(Some("unexpected SIM response".to_owned()));
+                    let _ = new_form_error.try_set(Some("unexpected ticket response".to_owned()));
                 }
                 Err(message) => {
                     let _ = new_form_error.try_set(Some(message));
@@ -498,13 +498,13 @@ pub fn SimView(
     };
 
     let selected_ticket_id = move || match pane_mode.get() {
-        SimPaneMode::Ticket(ticket) => Some(ticket.id),
-        SimPaneMode::LoadingTicket(id) => Some(id),
+        TicketPaneMode::Ticket(ticket) => Some(ticket.id),
+        TicketPaneMode::LoadingTicket(id) => Some(id),
         _ => None,
     };
 
     view! {
-        <div class="sim-toolbar">
+        <div class="ticket-toolbar">
             <form class="path-form" on:submit=on_root_submit>
                 <span class="toolbar-label">"Repo"</span>
                 <input
@@ -512,8 +512,8 @@ pub fn SimView(
                     class="path-input"
                     placeholder="/path/to/repo"
                     spellcheck="false"
-                    prop:value=move || sim_root_input.get()
-                    on:input=move |ev| sim_root_input.set(event_target_value(&ev))
+                    prop:value=move || ticket_root_input.get()
+                    on:input=move |ev| ticket_root_input.set(event_target_value(&ev))
                 />
                 <button type="submit" class="nav-btn">"Load"</button>
             </form>
@@ -521,10 +521,10 @@ pub fn SimView(
             <button
                 type="button"
                 class="nav-btn"
-                title="Point SIM at the directory currently open in Files"
+                title="Point ticket at the directory currently open in Files"
                 disabled=move || {
                     let dir = browsed_dir.get();
-                    dir.is_empty() || dir == sim_root.get()
+                    dir.is_empty() || dir == ticket_root.get()
                 }
                 on:click=on_use_browsed
             >
@@ -536,13 +536,13 @@ pub fn SimView(
                 class="nav-btn primary-btn"
                 on:click=on_start_new_ticket
             >
-                "+ New SIM Ticket"
+                "+ New ticket Ticket"
             </button>
         </div>
 
         <main class="workspace">
             <aside class="sidebar">
-                <div class="sim-filters">
+                <div class="ticket-filters">
                     <input
                         type="text"
                         class="filter-input"
@@ -551,19 +551,19 @@ pub fn SimView(
                         prop:value=move || query_input.get()
                         on:input=move |ev| {
                             query_input.set(event_target_value(&ev));
-                            load_list(sim_root.get_untracked());
+                            load_list(ticket_root.get_untracked());
                         }
                     />
 
                     <div class="status-pills">
                         {[
                             (None, "All"),
-                            (Some(SimStatus::Open), "Open"),
-                            (Some(SimStatus::GateFailed), "Gate Failed"),
-                            (Some(SimStatus::AwaitingVerification), "Verify"),
-                            (Some(SimStatus::RevertRequested), "Revert Req"),
-                            (Some(SimStatus::Kept), "Kept"),
-                            (Some(SimStatus::Reverted), "Reverted"),
+                            (Some(TicketStatus::Open), "Open"),
+                            (Some(TicketStatus::GateFailed), "Gate Failed"),
+                            (Some(TicketStatus::AwaitingVerification), "Verify"),
+                            (Some(TicketStatus::RevertRequested), "Revert Req"),
+                            (Some(TicketStatus::Kept), "Kept"),
+                            (Some(TicketStatus::Reverted), "Reverted"),
                         ]
                         .into_iter()
                         .map(|(status_opt, label)| {
@@ -579,7 +579,7 @@ pub fn SimView(
                                     }
                                     on:click=move |_| {
                                         status_filter.set(status_opt);
-                                        load_list(sim_root.get_untracked());
+                                        load_list(ticket_root.get_untracked());
                                     }
                                 >
                                     {label}
@@ -590,7 +590,7 @@ pub fn SimView(
                     </div>
 
                     {move || match list_state.get() {
-                        SimListState::Loaded(out) if !out.subjects.is_empty() => {
+                        TicketListState::Loaded(out) if !out.subjects.is_empty() => {
                             let chips = out
                                 .subjects
                                 .into_iter()
@@ -619,7 +619,7 @@ pub fn SimView(
                                                     Some(subj_click.clone())
                                                 };
                                                 subject_filter.set(next);
-                                                load_list(sim_root.get_untracked());
+                                                load_list(ticket_root.get_untracked());
                                             }
                                         >
                                             {label}
@@ -635,18 +635,18 @@ pub fn SimView(
 
                 <div class="entry-list">
                     {move || match list_state.get() {
-                        SimListState::Loading => view! {
-                            <div class="sidebar-status">"Loading SIM tickets…"</div>
+                        TicketListState::Loading => view! {
+                            <div class="sidebar-status">"Loading tickets…"</div>
                         }
                         .into_any(),
-                        SimListState::Error(message) => view! {
+                        TicketListState::Error(message) => view! {
                             <div class="sidebar-error">
-                                <div class="error-title">"Cannot load .sim/"</div>
+                                <div class="error-title">"Cannot load .tickets/"</div>
                                 <div class="error-msg">{message}</div>
                             </div>
                         }
                         .into_any(),
-                        SimListState::Loaded(output) => {
+                        TicketListState::Loaded(output) => {
                             let shown = output.tickets.len();
                             let total = output.total_tickets;
                             let tips_count = output.tips.len();
@@ -659,7 +659,7 @@ pub fn SimView(
                                 view! {
                                     <div class="sidebar-status">
                                         {if total == 0 {
-                                            "No .sim/ tickets yet"
+                                            "No .tickets/ tickets yet"
                                         } else {
                                             "No tickets match current filters"
                                         }}
@@ -716,7 +716,7 @@ pub fn SimView(
 
                             view! {
                                 <>
-                                    <div class="sim-list-meta">{summary}</div>
+                                    <div class="ticket-list-meta">{summary}</div>
                                     {rows}
                                 </>
                             }
@@ -728,9 +728,9 @@ pub fn SimView(
 
             <section class="reader-pane">
                 {move || match pane_mode.get() {
-                    SimPaneMode::Empty => view! {
+                    TicketPaneMode::Empty => view! {
                         <div class="reader-empty">
-                            <div class="empty-title">"Select a SIM ticket or create one"</div>
+                            <div class="empty-title">"Select a ticket or create one"</div>
                             <div class="empty-subtitle">
                                 "Open a ticket before an edit action, then close and archive it with the observed outcome."
                             </div>
@@ -738,25 +738,25 @@ pub fn SimView(
                     }
                     .into_any(),
 
-                    SimPaneMode::LoadingTicket(id) => view! {
+                    TicketPaneMode::LoadingTicket(id) => view! {
                         <div class="reader-header">
                             <div class="file-path">{id}</div>
                         </div>
-                        <div class="reader-state">"Loading SIM ticket…"</div>
+                        <div class="reader-state">"Loading ticket…"</div>
                     }
                     .into_any(),
 
-                    SimPaneMode::TicketError(message) => view! {
+                    TicketPaneMode::TicketError(message) => view! {
                         <div class="reader-error">
-                            <div class="error-title">"Cannot load SIM ticket"</div>
+                            <div class="error-title">"Cannot load ticket"</div>
                             <div class="error-msg">{message}</div>
                         </div>
                     }
                     .into_any(),
 
-                    SimPaneMode::NewTicket => {
+                    TicketPaneMode::NewTicket => {
                         let current_tips = match list_state.get() {
-                            SimListState::Loaded(out) => out.tips,
+                            TicketListState::Loaded(out) => out.tips,
                             _ => Vec::new(),
                         };
                         let tips_summary = if current_tips.is_empty() {
@@ -765,7 +765,7 @@ pub fn SimView(
                             format!("Auto-link current tips: {}", current_tips.join(", "))
                         };
                         let subject_options = match list_state.get() {
-                            SimListState::Loaded(out) => out
+                            TicketListState::Loaded(out) => out
                                 .subjects
                                 .into_iter()
                                 .map(|c| view! { <option value=c.subject /> })
@@ -775,14 +775,14 @@ pub fn SimView(
 
                         view! {
                             <div class="reader-header">
-                                <div class="file-path">"New SIM Ticket"</div>
+                                <div class="file-path">"New ticket Ticket"</div>
                                 <div class="file-badges">
                                     <button
                                         type="button"
                                         class="nav-btn pager-btn"
                                         on:click=move |_| {
                                             exec_poll_gen.update(|g| *g += 1);
-                                            pane_mode.set(SimPaneMode::Empty);
+                                            pane_mode.set(TicketPaneMode::Empty);
                                         }
                                     >
                                         "Cancel"
@@ -790,24 +790,24 @@ pub fn SimView(
                                 </div>
                             </div>
 
-                            <form class="sim-detail sim-form" on:submit=on_create_ticket>
-                                <div class="sim-lineage-hint">{tips_summary}</div>
+                            <form class="ticket-detail ticket-form" on:submit=on_create_ticket>
+                                <div class="ticket-lineage-hint">{tips_summary}</div>
 
-                                <label class="sim-field">
-                                    <span class="sim-field-label">"Subject"</span>
+                                <label class="ticket-field">
+                                    <span class="ticket-field-label">"Subject"</span>
                                     <input
                                         type="text"
                                         class="path-input"
-                                        list="sim-subjects"
+                                        list="ticket-subjects"
                                         placeholder="e.g. Add an empty AGENTS.md file"
                                         prop:value=move || new_subject.get()
                                         on:input=move |ev| new_subject.set(event_target_value(&ev))
                                     />
-                                    <datalist id="sim-subjects">{subject_options}</datalist>
+                                    <datalist id="ticket-subjects">{subject_options}</datalist>
                                 </label>
 
-                                <label class="sim-field">
-                                    <span class="sim-field-label">"Custom Parent IDs (optional, comma-separated)"</span>
+                                <label class="ticket-field">
+                                    <span class="ticket-field-label">"Custom Parent IDs (optional, comma-separated)"</span>
                                     <input
                                         type="text"
                                         class="path-input"
@@ -818,10 +818,10 @@ pub fn SimView(
                                     />
                                 </label>
 
-                                <label class="sim-field">
-                                    <span class="sim-field-label">"Rationale"</span>
+                                <label class="ticket-field">
+                                    <span class="ticket-field-label">"Rationale"</span>
                                     <textarea
-                                        class="sim-textarea"
+                                        class="ticket-textarea"
                                         rows="4"
                                         placeholder="Why is this change needed?"
                                         prop:value=move || new_rationale.get()
@@ -829,10 +829,10 @@ pub fn SimView(
                                     ></textarea>
                                 </label>
 
-                                <label class="sim-field">
-                                    <span class="sim-field-label">"Tool (optional)"</span>
+                                <label class="ticket-field">
+                                    <span class="ticket-field-label">"Tool (optional)"</span>
                                     <select
-                                        class="path-input sim-select"
+                                        class="path-input ticket-select"
                                         prop:value=move || new_tool_name.get()
                                         on:change=on_tool_change
                                     >
@@ -875,16 +875,16 @@ pub fn SimView(
                                     });
 
                                     Some(view! {
-                                        <div class="sim-tool-args-box">
-                                            <div class="sim-tool-meta">
-                                                <div class="sim-tool-meta-desc">{desc.description}</div>
+                                        <div class="ticket-tool-args-box">
+                                            <div class="ticket-tool-meta">
+                                                <div class="ticket-tool-meta-desc">{desc.description}</div>
                                                 {allowed_via.map(|via| view! {
                                                     <span class="tool-badge tool-badge-via">{via}</span>
                                                 })}
                                             </div>
                                             {if params.is_empty() {
                                                 view! {
-                                                    <div class="sim-arg-help">"This tool takes no parameters."</div>
+                                                    <div class="ticket-arg-help">"This tool takes no parameters."</div>
                                                 }
                                                 .into_any()
                                             } else {
@@ -898,10 +898,10 @@ pub fn SimView(
                                     })
                                 }}
 
-                                <label class="sim-field">
-                                    <span class="sim-field-label">"Predicted Outcome"</span>
+                                <label class="ticket-field">
+                                    <span class="ticket-field-label">"Predicted Outcome"</span>
                                     <textarea
-                                        class="sim-textarea"
+                                        class="ticket-textarea"
                                         rows="4"
                                         placeholder="Which checks, files, or failure modes do you expect to change?"
                                         prop:value=move || new_predicted_outcome.get()
@@ -913,7 +913,7 @@ pub fn SimView(
                                     <div class="inline-error">{err}</div>
                                 })}
 
-                                <div class="sim-form-actions">
+                                <div class="ticket-form-actions">
                                     <button
                                         type="submit"
                                         class="nav-btn primary-btn"
@@ -927,7 +927,7 @@ pub fn SimView(
                         .into_any()
                     }
 
-                    SimPaneMode::Ticket(ticket) => {
+                    TicketPaneMode::Ticket(ticket) => {
                         let status_cls = status_badge_class(ticket.status);
                         let status_text = status_label(ticket.status);
                         let actor_label = actor_name(ticket.actor);
@@ -982,8 +982,8 @@ pub fn SimView(
                         let reverted_by = ticket.reverted_by.map(actor_name);
                         let closed_at = ticket.closed_at.clone();
                         let closed_by = match status {
-                            SimStatus::Kept => verified_by,
-                            SimStatus::Reverted => reverted_by,
+                            TicketStatus::Kept => verified_by,
+                            TicketStatus::Reverted => reverted_by,
                             _ => None,
                         };
                         let model = ticket.model.clone();
@@ -998,18 +998,18 @@ pub fn SimView(
                         let revert_summary = ticket.revert_summary.clone();
                         let woot_prompt = woot_handoff_hint(status);
 
-                        let run_transition = move |action: SimAction| {
+                        let run_transition = move |action: TicketAction| {
                             if fields.submitting.get_untracked() {
                                 return;
                             }
-                            let root = sim_root.get_untracked();
+                            let root = ticket_root.get_untracked();
                             let req_id = ticket_req_id.get_untracked() + 1;
                             ticket_req_id.set(req_id);
                             fields.error.set(None);
                             fields.submitting.set(true);
 
                             spawn_local(async move {
-                                let result = api::invoke_sim(action).await;
+                                let result = api::invoke_ticket(action).await;
                                 let _ = fields.submitting.try_set(false);
                                 if ticket_req_id.try_get_untracked() != Some(req_id) {
                                     return;
@@ -1017,18 +1017,18 @@ pub fn SimView(
 
                                 match result {
                                     Ok(
-                                        SimOutput::MarkExecuted(updated)
-                                        | SimOutput::Keep(updated)
-                                        | SimOutput::RequestRevert(updated)
-                                        | SimOutput::MarkReverted(updated),
+                                        TicketOutput::MarkExecuted(updated)
+                                        | TicketOutput::Keep(updated)
+                                        | TicketOutput::RequestRevert(updated)
+                                        | TicketOutput::MarkReverted(updated),
                                     ) => {
                                         fields.reset();
                                         let _ = exec_poll_gen.try_update(|g| *g += 1);
-                                        let _ = exec_status.try_set(SimExecutionStatus::Idle);
+                                        let _ = exec_status.try_set(TicketExecutionStatus::Idle);
                                         let should_poll = ticket_is_event_loop_active(&updated);
                                         let updated_id = updated.id.clone();
                                         let _ = pane_mode
-                                            .try_set(SimPaneMode::Ticket(Box::new(updated)));
+                                            .try_set(TicketPaneMode::Ticket(Box::new(updated)));
                                         load_list(root.clone());
                                         if should_poll {
                                             poll_execution(root, updated_id, 6);
@@ -1037,7 +1037,7 @@ pub fn SimView(
                                     Ok(_) => {
                                         let _ = fields
                                             .error
-                                            .try_set(Some("unexpected SIM response".to_owned()));
+                                            .try_set(Some("unexpected ticket response".to_owned()));
                                     }
                                     Err(message) => {
                                         let _ = fields.error.try_set(Some(message));
@@ -1048,8 +1048,8 @@ pub fn SimView(
 
                         let on_exec_submit = move |ev: leptos::ev::SubmitEvent| {
                             ev.prevent_default();
-                            run_transition(SimAction::MarkExecuted(SimMarkExecutedArgs {
-                                root: sim_root.get_untracked(),
+                            run_transition(TicketAction::MarkExecuted(TicketMarkExecutedArgs {
+                                root: ticket_root.get_untracked(),
                                 id: ticket_id_exec.clone(),
                                 execution_summary: fields.exec_summary.get_untracked(),
                             }));
@@ -1057,20 +1057,20 @@ pub fn SimView(
 
                         let on_verify_submit = move |ev: leptos::ev::SubmitEvent| {
                             ev.prevent_default();
-                            let root = sim_root.get_untracked();
+                            let root = ticket_root.get_untracked();
                             let id = ticket_id_verify.clone();
                             let observed_outcome = fields.verify_observed.get_untracked();
                             match fields.verify_decision.get_untracked() {
                                 VerifyDecision::Keep => {
-                                    run_transition(SimAction::Keep(SimKeepArgs {
+                                    run_transition(TicketAction::Keep(TicketKeepArgs {
                                         root,
                                         id,
                                         observed_outcome,
                                     }));
                                 }
                                 VerifyDecision::RequestRevert => {
-                                    run_transition(SimAction::RequestRevert(
-                                        SimRequestRevertArgs {
+                                    run_transition(TicketAction::RequestRevert(
+                                        TicketRequestRevertArgs {
                                             root,
                                             id,
                                             observed_outcome,
@@ -1085,8 +1085,8 @@ pub fn SimView(
 
                         let on_revert_submit = move |ev: leptos::ev::SubmitEvent| {
                             ev.prevent_default();
-                            run_transition(SimAction::MarkReverted(SimMarkRevertedArgs {
-                                root: sim_root.get_untracked(),
+                            run_transition(TicketAction::MarkReverted(TicketMarkRevertedArgs {
+                                root: ticket_root.get_untracked(),
                                 id: ticket_id_revert.clone(),
                                 revert_summary: fields.revert_summary.get_untracked(),
                             }));
@@ -1167,28 +1167,28 @@ pub fn SimView(
                                 </div>
                             </div>
 
-                            <div class="sim-detail">
+                            <div class="ticket-detail">
                                 {woot_prompt.map(|hint| view! {
                                     <div class="woot-banner">{hint}</div>
                                 })}
 
                                 {move || {
-                                    if matches!(status, SimStatus::Kept | SimStatus::Reverted) {
+                                    if matches!(status, TicketStatus::Kept | TicketStatus::Reverted) {
                                         return None;
                                     }
                                     match exec_status.get() {
-                                        SimExecutionStatus::Running { phase, label } => {
+                                        TicketExecutionStatus::Running { phase, label } => {
                                             let msg = match phase {
-                                                SimWorkPhase::ExecutingTool => {
+                                                TicketWorkPhase::ExecutingTool => {
                                                     format!("Executing tool: {label}…")
                                                 }
-                                                SimWorkPhase::RevisingTicket => {
+                                                TicketWorkPhase::RevisingTicket => {
                                                     format!("Revising ticket: {label}…")
                                                 }
-                                                SimWorkPhase::Verifying => {
+                                                TicketWorkPhase::Verifying => {
                                                     format!("Verifying: {label}…")
                                                 }
-                                                SimWorkPhase::Reverting => {
+                                                TicketWorkPhase::Reverting => {
                                                     format!("Reverting: {label}…")
                                                 }
                                             };
@@ -1199,22 +1199,22 @@ pub fn SimView(
                                                 .into_any(),
                                             )
                                         }
-                                        SimExecutionStatus::Failed {
+                                        TicketExecutionStatus::Failed {
                                             phase,
                                             label,
                                             error,
                                         } => {
                                             let msg = match phase {
-                                                SimWorkPhase::ExecutingTool => {
+                                                TicketWorkPhase::ExecutingTool => {
                                                     format!("Tool execution failed ({label}): {error}")
                                                 }
-                                                SimWorkPhase::RevisingTicket => {
+                                                TicketWorkPhase::RevisingTicket => {
                                                     format!("Gate revision failed ({label}): {error}")
                                                 }
-                                                SimWorkPhase::Verifying => {
+                                                TicketWorkPhase::Verifying => {
                                                     format!("Review failed ({label}): {error}")
                                                 }
-                                                SimWorkPhase::Reverting => {
+                                                TicketWorkPhase::Reverting => {
                                                     format!("Revert failed ({label}): {error}")
                                                 }
                                             };
@@ -1225,27 +1225,27 @@ pub fn SimView(
                                                 .into_any(),
                                             )
                                         }
-                                        SimExecutionStatus::Idle
-                                        | SimExecutionStatus::Completed { .. } => None,
+                                        TicketExecutionStatus::Idle
+                                        | TicketExecutionStatus::Completed { .. } => None,
                                     }
                                 }}
 
-                                <section class="sim-section">
-                                    <h3 class="sim-section-title">"Subject"</h3>
-                                    <div class="sim-cause-value">{ticket.subject}</div>
+                                <section class="ticket-section">
+                                    <h3 class="ticket-section-title">"Subject"</h3>
+                                    <div class="ticket-cause-value">{ticket.subject}</div>
                                 </section>
 
-                                <section class="sim-section">
-                                    <h3 class="sim-section-title">"Rationale"</h3>
-                                    <pre class="sim-prose">{ticket.rationale}</pre>
+                                <section class="ticket-section">
+                                    <h3 class="ticket-section-title">"Rationale"</h3>
+                                    <pre class="ticket-prose">{ticket.rationale}</pre>
                                 </section>
 
                                 {tool_call.map(|tc| {
                                     let body = serde_json::to_string_pretty(&tc).unwrap_or(tc.tool);
                                     view! {
-                                        <section class="sim-section">
-                                            <h3 class="sim-section-title">"Tool Call"</h3>
-                                            <pre class="sim-prose">{body}</pre>
+                                        <section class="ticket-section">
+                                            <h3 class="ticket-section-title">"Tool Call"</h3>
+                                            <pre class="ticket-prose">{body}</pre>
                                         </section>
                                     }
                                 })}
@@ -1256,60 +1256,60 @@ pub fn SimView(
                                         "Review Gate ({gate_revisions}/{max_gate_revisions} revisions used)"
                                     );
                                     view! {
-                                        <section class="sim-section">
-                                            <h3 class="sim-section-title">{heading}</h3>
-                                            <pre class="sim-prose">{body}</pre>
+                                        <section class="ticket-section">
+                                            <h3 class="ticket-section-title">{heading}</h3>
+                                            <pre class="ticket-prose">{body}</pre>
                                         </section>
                                     }
                                 })}
 
-                                <section class="sim-section">
-                                    <h3 class="sim-section-title">"Predicted Outcome"</h3>
-                                    <pre class="sim-prose">{ticket.predicted_outcome}</pre>
+                                <section class="ticket-section">
+                                    <h3 class="ticket-section-title">"Predicted Outcome"</h3>
+                                    <pre class="ticket-prose">{ticket.predicted_outcome}</pre>
                                 </section>
 
                                 {last_gate_failure.map(|gf| view! {
-                                    <section class="sim-section">
-                                        <h3 class="sim-section-title">"Gate Failure"</h3>
-                                        <pre class="sim-prose">{gf}</pre>
+                                    <section class="ticket-section">
+                                        <h3 class="ticket-section-title">"Gate Failure"</h3>
+                                        <pre class="ticket-prose">{gf}</pre>
                                     </section>
                                 })}
 
                                 {execution_summary.map(|summary| view! {
-                                    <section class="sim-section">
-                                        <h3 class="sim-section-title">"Execution Summary"</h3>
-                                        <pre class="sim-prose">{summary}</pre>
+                                    <section class="ticket-section">
+                                        <h3 class="ticket-section-title">"Execution Summary"</h3>
+                                        <pre class="ticket-prose">{summary}</pre>
                                     </section>
                                 })}
 
                                 {observed.map(|obs| view! {
-                                    <section class="sim-section">
-                                        <h3 class="sim-section-title">"Observed Outcome"</h3>
-                                        <pre class="sim-prose">{obs}</pre>
+                                    <section class="ticket-section">
+                                        <h3 class="ticket-section-title">"Observed Outcome"</h3>
+                                        <pre class="ticket-prose">{obs}</pre>
                                     </section>
                                 })}
 
                                 {failure_hypothesis.map(|hypothesis| view! {
-                                    <section class="sim-section">
-                                        <h3 class="sim-section-title">"Failure Hypothesis"</h3>
-                                        <pre class="sim-prose">{hypothesis}</pre>
+                                    <section class="ticket-section">
+                                        <h3 class="ticket-section-title">"Failure Hypothesis"</h3>
+                                        <pre class="ticket-prose">{hypothesis}</pre>
                                     </section>
                                 })}
 
                                 {revert_summary.map(|summary| view! {
-                                    <section class="sim-section">
-                                        <h3 class="sim-section-title">"Revert Summary"</h3>
-                                        <pre class="sim-prose">{summary}</pre>
+                                    <section class="ticket-section">
+                                        <h3 class="ticket-section-title">"Revert Summary"</h3>
+                                        <pre class="ticket-prose">{summary}</pre>
                                     </section>
                                 })}
 
                                 {match status {
-                                    SimStatus::Open => view! {
-                                        <section class="sim-section">
-                                            <h3 class="sim-section-title">"Tool Wizard · Mark Executed"</h3>
-                                            <form class="sim-form" on:submit=on_exec_submit>
+                                    TicketStatus::Open => view! {
+                                        <section class="ticket-section">
+                                            <h3 class="ticket-section-title">"Tool Wizard · Mark Executed"</h3>
+                                            <form class="ticket-form" on:submit=on_exec_submit>
                                                 <textarea
-                                                    class="sim-textarea"
+                                                    class="ticket-textarea"
                                                     rows="4"
                                                     placeholder="Summarize what the tool or wizard executed…"
                                                     prop:value=move || fields.exec_summary.get()
@@ -1320,7 +1320,7 @@ pub fn SimView(
                                                 {move || fields.error.get().map(|err| view! {
                                                     <div class="inline-error">{err}</div>
                                                 })}
-                                                <div class="sim-form-actions">
+                                                <div class="ticket-form-actions">
                                                     <button
                                                         type="submit"
                                                         class="nav-btn primary-btn"
@@ -1339,12 +1339,12 @@ pub fn SimView(
                                         </section>
                                     }
                                     .into_any(),
-                                    SimStatus::AwaitingVerification => view! {
-                                        <section class="sim-section">
-                                            <h3 class="sim-section-title">"Verifier · Inspect Outcome"</h3>
-                                            <form class="sim-form" on:submit=on_verify_submit>
+                                    TicketStatus::AwaitingVerification => view! {
+                                        <section class="ticket-section">
+                                            <h3 class="ticket-section-title">"Verifier · Inspect Outcome"</h3>
+                                            <form class="ticket-form" on:submit=on_verify_submit>
                                                 <div class="verdict-row">
-                                                    <span class="sim-field-label">"Decision"</span>
+                                                    <span class="ticket-field-label">"Decision"</span>
                                                     <div class="status-pills">
                                                         {[
                                                             (VerifyDecision::Keep, "Keep"),
@@ -1373,7 +1373,7 @@ pub fn SimView(
                                                 </div>
 
                                                 <textarea
-                                                    class="sim-textarea"
+                                                    class="ticket-textarea"
                                                     rows="4"
                                                     placeholder="Record what actually happened after execution…"
                                                     prop:value=move || fields.verify_observed.get()
@@ -1383,10 +1383,10 @@ pub fn SimView(
                                                 ></textarea>
 
                                                 {move || (fields.verify_decision.get() == VerifyDecision::RequestRevert).then(|| view! {
-                                                    <label class="sim-field">
-                                                        <span class="sim-field-label">"Failure Hypothesis"</span>
+                                                    <label class="ticket-field">
+                                                        <span class="ticket-field-label">"Failure Hypothesis"</span>
                                                         <textarea
-                                                            class="sim-textarea"
+                                                            class="ticket-textarea"
                                                             rows="3"
                                                             placeholder="Why did the execution fail its prediction or require reverting?"
                                                             prop:value=move || fields.verify_hypothesis.get()
@@ -1401,7 +1401,7 @@ pub fn SimView(
                                                     <div class="inline-error">{err}</div>
                                                 })}
 
-                                                <div class="sim-form-actions">
+                                                <div class="ticket-form-actions">
                                                     <button
                                                         type="submit"
                                                         class="nav-btn primary-btn"
@@ -1422,12 +1422,12 @@ pub fn SimView(
                                         </section>
                                     }
                                     .into_any(),
-                                    SimStatus::RevertRequested => view! {
-                                        <section class="sim-section">
-                                            <h3 class="sim-section-title">"Tool Wizard · Confirm Revert"</h3>
-                                            <form class="sim-form" on:submit=on_revert_submit>
+                                    TicketStatus::RevertRequested => view! {
+                                        <section class="ticket-section">
+                                            <h3 class="ticket-section-title">"Tool Wizard · Confirm Revert"</h3>
+                                            <form class="ticket-form" on:submit=on_revert_submit>
                                                 <textarea
-                                                    class="sim-textarea"
+                                                    class="ticket-textarea"
                                                     rows="3"
                                                     placeholder="Describe how the change was reverted…"
                                                     prop:value=move || fields.revert_summary.get()
@@ -1438,7 +1438,7 @@ pub fn SimView(
                                                 {move || fields.error.get().map(|err| view! {
                                                     <div class="inline-error">{err}</div>
                                                 })}
-                                                <div class="sim-form-actions">
+                                                <div class="ticket-form-actions">
                                                     <button
                                                         type="submit"
                                                         class="nav-btn primary-btn"
@@ -1457,8 +1457,8 @@ pub fn SimView(
                                         </section>
                                     }
                                     .into_any(),
-                                    SimStatus::GateFailed => ().into_any(),
-                                    SimStatus::Kept | SimStatus::Reverted => ().into_any(),
+                                    TicketStatus::GateFailed => ().into_any(),
+                                    TicketStatus::Kept | TicketStatus::Reverted => ().into_any(),
                                 }}
                             </div>
                         }
@@ -1477,42 +1477,42 @@ fn actor_name(actor: Actor) -> &'static str {
     }
 }
 
-fn woot_handoff_hint(status: SimStatus) -> Option<&'static str> {
+fn woot_handoff_hint(status: TicketStatus) -> Option<&'static str> {
     match status {
-        SimStatus::Open => {
+        TicketStatus::Open => {
             Some("Baton: Tool Wizard — execute the planned edit and record an Execution Summary.")
         }
-        SimStatus::GateFailed => {
+        TicketStatus::GateFailed => {
             Some("Baton: Requester — fix the tool call after review gate failure or escalate to prerequisites.")
         }
-        SimStatus::AwaitingVerification => {
+        TicketStatus::AwaitingVerification => {
             Some("Baton: Verifier — check observed outcome against Predicted Outcome.")
         }
-        SimStatus::RevertRequested => {
+        TicketStatus::RevertRequested => {
             Some("Baton: Tool Wizard — revert the change and confirm revert completion.")
         }
-        SimStatus::Kept | SimStatus::Reverted => None,
+        TicketStatus::Kept | TicketStatus::Reverted => None,
     }
 }
 
-fn status_badge_class(status: SimStatus) -> &'static str {
+fn status_badge_class(status: TicketStatus) -> &'static str {
     match status {
-        SimStatus::Open => "status-badge status-open",
-        SimStatus::GateFailed => "status-badge status-revert-req",
-        SimStatus::AwaitingVerification => "status-badge status-verify",
-        SimStatus::RevertRequested => "status-badge status-revert-req",
-        SimStatus::Kept => "status-badge status-kept",
-        SimStatus::Reverted => "status-badge status-reverted",
+        TicketStatus::Open => "status-badge status-open",
+        TicketStatus::GateFailed => "status-badge status-revert-req",
+        TicketStatus::AwaitingVerification => "status-badge status-verify",
+        TicketStatus::RevertRequested => "status-badge status-revert-req",
+        TicketStatus::Kept => "status-badge status-kept",
+        TicketStatus::Reverted => "status-badge status-reverted",
     }
 }
 
-fn status_label(status: SimStatus) -> &'static str {
+fn status_label(status: TicketStatus) -> &'static str {
     match status {
-        SimStatus::Open => "open",
-        SimStatus::GateFailed => "gate failed",
-        SimStatus::AwaitingVerification => "verify",
-        SimStatus::RevertRequested => "revert req",
-        SimStatus::Kept => "kept",
-        SimStatus::Reverted => "reverted",
+        TicketStatus::Open => "open",
+        TicketStatus::GateFailed => "gate failed",
+        TicketStatus::AwaitingVerification => "verify",
+        TicketStatus::RevertRequested => "revert req",
+        TicketStatus::Kept => "kept",
+        TicketStatus::Reverted => "reverted",
     }
 }

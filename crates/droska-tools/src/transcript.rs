@@ -11,7 +11,7 @@ use droska_protocol::{
 use jiff::Timestamp;
 
 use crate::frontmatter::{generate_timestamp_hex_id, validate_slug_id};
-use crate::{map_io_error, resolve_non_empty_path, sim_git};
+use crate::{map_io_error, resolve_non_empty_path, ticket_git};
 
 pub const TRANSCRIPTS_REL_DIR: &str = ".droska/transcripts";
 pub const DEFAULT_MAX_SEARCH_RESULTS: usize = 20;
@@ -42,7 +42,7 @@ pub fn record_transcript(
     transcript: &ConversationTranscript,
 ) -> Result<TranscriptRecordOutput, ToolError> {
     validate_transcript_id(&transcript.id)?;
-    let repo_root = sim_git::resolve_git_root(root)?;
+    let repo_root = ticket_git::resolve_git_root(root)?;
     let _lock = crate::repo_lock::lock_repo(&repo_root)?;
     let dir = repo_root.join(TRANSCRIPTS_REL_DIR);
     fs::create_dir_all(&dir).map_err(|err| map_io_error(err, &dir))?;
@@ -74,7 +74,7 @@ pub fn record_transcript(
         return Err(map_io_error(err, &file_path));
     }
 
-    let commit_sha = match sim_git::commit_transcript(
+    let commit_sha = match ticket_git::commit_transcript(
         &repo_root,
         &transcript.id,
         role_slug(transcript.role),
@@ -83,7 +83,7 @@ pub fn record_transcript(
     ) {
         Ok(sha) => sha,
         Err(err) => {
-            let _ = sim_git::unstage_path(&repo_root, &rel_path);
+            let _ = ticket_git::unstage_path(&repo_root, &rel_path);
             let _ = fs::remove_file(&file_path);
             return Err(err);
         }
@@ -107,7 +107,7 @@ pub fn load_transcript(path: &Path) -> Result<ConversationTranscript, ToolError>
 
 /// Load all recorded transcripts from `<repo_root>/.droska/transcripts/`, sorted by ID.
 pub fn list_transcripts(root: &Path) -> Result<Vec<ConversationTranscript>, ToolError> {
-    let repo_root = sim_git::resolve_git_root(root)?;
+    let repo_root = ticket_git::resolve_git_root(root)?;
     let dir = repo_root.join(TRANSCRIPTS_REL_DIR);
     if !dir.exists() {
         return Ok(Vec::new());
@@ -174,7 +174,7 @@ fn message_searchable_text(msg: &TranscriptMessage) -> String {
 pub fn get_transcript(args: &GetTranscriptArgs) -> Result<GetTranscriptOutput, ToolError> {
     validate_transcript_id(&args.transcript_id)?;
     let root_path = resolve_non_empty_path(&args.root)?;
-    let repo_root = sim_git::resolve_git_root(&root_path)?;
+    let repo_root = ticket_git::resolve_git_root(&root_path)?;
     let file_path = repo_root
         .join(TRANSCRIPTS_REL_DIR)
         .join(format!("{}.json", args.transcript_id));
@@ -198,7 +198,7 @@ pub fn search_transcripts(
     args: &SearchTranscriptsArgs,
 ) -> Result<SearchTranscriptsOutput, ToolError> {
     let root_path = resolve_non_empty_path(&args.root)?;
-    let repo_root = sim_git::resolve_git_root(&root_path)?;
+    let repo_root = ticket_git::resolve_git_root(&root_path)?;
     let all = list_transcripts(&repo_root)?;
     let total_transcripts = all.len();
     let max_results = args.max_results.unwrap_or(DEFAULT_MAX_SEARCH_RESULTS).max(1);
@@ -223,8 +223,8 @@ pub fn search_transcripts(
         {
             continue;
         }
-        if let Some(ref tid) = args.sim_ticket_id
-            && t.sim_ticket_id.as_deref() != Some(tid.as_str())
+        if let Some(ref tid) = args.ticket_id
+            && t.ticket_id.as_deref() != Some(tid.as_str())
         {
             continue;
         }
@@ -288,7 +288,7 @@ pub fn search_transcripts(
                     phase: t.phase.clone(),
                     mikado_goal_id: t.mikado_goal_id.clone(),
                     mikado_node_id: t.mikado_node_id.clone(),
-                    sim_ticket_id: t.sim_ticket_id.clone(),
+                    ticket_id: t.ticket_id.clone(),
                     outcome: t.outcome,
                     started_at: t.started_at.clone(),
                     message_index,
@@ -313,12 +313,12 @@ mod tests {
     use std::process::Command;
 
     use droska_protocol::{
-        SimAction, SimMarkExecutedArgs, SimMarkRevertedArgs, SimOpenArgs, SimOutput,
-        SimRequestRevertArgs, TranscriptMessage, TranscriptMessageRole, TranscriptOutcome,
+        TicketAction, TicketMarkExecutedArgs, TicketMarkRevertedArgs, TicketOpenArgs, TicketOutput,
+        TicketRequestRevertArgs, TranscriptMessage, TranscriptMessageRole, TranscriptOutcome,
     };
 
     use super::*;
-    use crate::sim;
+    use crate::ticket;
 
     fn init_temp_git(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -356,7 +356,7 @@ mod tests {
             phase: "execute_wizard".to_owned(),
             mikado_goal_id: Some("goal-1".to_owned()),
             mikado_node_id: Some("node-1".to_owned()),
-            sim_ticket_id: ticket_id.map(str::to_owned),
+            ticket_id: ticket_id.map(str::to_owned),
             model: Some("Qwen/Qwen4-35B-A3B".to_owned()),
             temperature: serde_json::Number::from_f64(0.0),
             max_tokens: Some(512),
@@ -399,7 +399,7 @@ mod tests {
         let t = sample_transcript("20261218T200000Z-abc123", None);
         let out = record_transcript(&dir, &t).unwrap();
         assert!(!out.commit_sha.is_empty());
-        assert_eq!(sim::worktree_status(&dir).unwrap(), "");
+        assert_eq!(ticket::worktree_status(&dir).unwrap(), "");
 
         let loaded = list_transcripts(&dir).unwrap();
         assert_eq!(loaded, vec![t]);
@@ -407,13 +407,13 @@ mod tests {
     }
 
     #[test]
-    fn transcript_survives_sim_revert() {
+    fn transcript_survives_ticket_revert() {
         let dir = init_temp_git("revert");
         let root = dir.to_string_lossy().into_owned();
 
-        let opened = match sim::dispatch(
+        let opened = match ticket::dispatch(
             Role::Requester,
-            &SimAction::Open(SimOpenArgs {
+            &TicketAction::Open(TicketOpenArgs {
                 root: root.clone(),
                 subject: "Try risky change".to_owned(),
                 rationale: "Test revert preservation".to_owned(),
@@ -425,16 +425,16 @@ mod tests {
         )
         .unwrap()
         {
-            SimOutput::Open(t) => t,
+            TicketOutput::Open(t) => t,
             other => panic!("unexpected: {other:?}"),
         };
 
         // Simulate wizard editing a file, marking executed, then verifier recording a transcript
         // before requesting and applying a revert.
         fs::write(dir.join("hello.txt"), "broken\n").unwrap();
-        sim::dispatch(
+        ticket::dispatch(
             Role::ToolExecutor,
-            &SimAction::MarkExecuted(SimMarkExecutedArgs {
+            &TicketAction::MarkExecuted(TicketMarkExecutedArgs {
                 root: root.clone(),
                 id: opened.id.clone(),
                 execution_summary: "Wrote broken content".to_owned(),
@@ -445,9 +445,9 @@ mod tests {
         let t = sample_transcript("20261218T200001Z-def456", Some(&opened.id));
         record_transcript(&dir, &t).unwrap();
 
-        sim::dispatch(
+        ticket::dispatch(
             Role::Verifier,
-            &SimAction::RequestRevert(SimRequestRevertArgs {
+            &TicketAction::RequestRevert(TicketRequestRevertArgs {
                 root: root.clone(),
                 id: opened.id.clone(),
                 observed_outcome: "Content was broken".to_owned(),
@@ -456,9 +456,9 @@ mod tests {
         )
         .unwrap();
 
-        sim::dispatch(
+        ticket::dispatch(
             Role::ToolExecutor,
-            &SimAction::MarkReverted(SimMarkRevertedArgs {
+            &TicketAction::MarkReverted(TicketMarkRevertedArgs {
                 root: root.clone(),
                 id: opened.id.clone(),
                 revert_summary: "Reverted broken edit".to_owned(),
@@ -468,7 +468,7 @@ mod tests {
 
         // Code edit was reverted, worktree is clean, and the transcript survived!
         assert_eq!(fs::read_to_string(dir.join("hello.txt")).unwrap(), "initial\n");
-        assert_eq!(sim::worktree_status(&dir).unwrap(), "");
+        assert_eq!(ticket::worktree_status(&dir).unwrap(), "");
         let loaded = list_transcripts(&dir).unwrap();
         assert_eq!(loaded, vec![t]);
         let _ = fs::remove_dir_all(&dir);
@@ -479,8 +479,8 @@ mod tests {
         let dir = init_temp_git("search");
         let root = dir.to_string_lossy().into_owned();
 
-        let t1 = sample_transcript("20261218T200001Z-111111", Some("sim-1"));
-        let mut t2 = sample_transcript("20261218T200002Z-222222", Some("sim-2"));
+        let t1 = sample_transcript("20261218T200001Z-111111", Some("ticket-1"));
+        let mut t2 = sample_transcript("20261218T200002Z-222222", Some("ticket-2"));
         t2.role = Role::Verifier;
         t2.outcome = TranscriptOutcome::Failed;
         t2.error = Some("compilation failed on borrow checker".to_owned());
@@ -498,7 +498,7 @@ mod tests {
                     query: Some("borrow checker".to_owned()),
                     mikado_goal_id: None,
                     mikado_node_id: None,
-                    sim_ticket_id: None,
+                    ticket_id: None,
                     role: None,
                     outcome: Some(TranscriptOutcome::Failed),
                     max_results: Some(10),
@@ -522,7 +522,7 @@ mod tests {
             query: None,
             mikado_goal_id: None,
             mikado_node_id: None,
-            sim_ticket_id: None,
+            ticket_id: None,
             role: None,
             outcome: None,
             max_results: Some(1),

@@ -5,8 +5,8 @@ use droska_protocol::{
     MikadoAction, MikadoAddPrerequisitesArgs, MikadoCreateGoalArgs, MikadoExecutionStatus,
     MikadoGetArgs, MikadoGoalGraph, MikadoListArgs, MikadoListOutput, MikadoLoopState, MikadoNode,
     MikadoNodeStatus, MikadoOutput, MikadoPrerequisiteSpec, MikadoSelectNodeArgs,
-    MikadoStartExperimentArgs, MikadoWorkPhase, Role, SimAction, SimExecutionStatus, SimGetArgs,
-    SimOutput, SimTicket, SimToolCall, SimWorkPhase, ToolBackendKind, ToolDescriptor,
+    MikadoStartExperimentArgs, MikadoWorkPhase, Role, TicketAction, TicketExecutionStatus, TicketGetArgs,
+    TicketOutput, Ticket, TicketToolCall, TicketWorkPhase, ToolBackendKind, ToolDescriptor,
 };
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -114,26 +114,26 @@ fn focus_node_for_state(state: &MikadoLoopState, goal_id: &str) -> String {
     }
 }
 
-fn work_phase_label(phase: SimWorkPhase) -> &'static str {
+fn work_phase_label(phase: TicketWorkPhase) -> &'static str {
     match phase {
-        SimWorkPhase::ExecutingTool => "Executing tool",
-        SimWorkPhase::RevisingTicket => "Revising ticket",
-        SimWorkPhase::Verifying => "Verifying",
-        SimWorkPhase::Reverting => "Reverting",
+        TicketWorkPhase::ExecutingTool => "Executing tool",
+        TicketWorkPhase::RevisingTicket => "Revising ticket",
+        TicketWorkPhase::Verifying => "Verifying",
+        TicketWorkPhase::Reverting => "Reverting",
     }
 }
 
 #[derive(Clone, Copy)]
 struct PollCtx {
     poll_gen: RwSignal<u64>,
-    exec_status: RwSignal<SimExecutionStatus>,
+    exec_status: RwSignal<TicketExecutionStatus>,
     mikado_exec_status: RwSignal<MikadoExecutionStatus>,
     pane_mode: RwSignal<MikadoPaneMode>,
     selected_node_id: RwSignal<Option<String>>,
     exp_subject: RwSignal<String>,
     exp_rationale: RwSignal<String>,
     exp_predicted: RwSignal<String>,
-    failed_ticket: RwSignal<Option<SimTicket>>,
+    failed_ticket: RwSignal<Option<Ticket>>,
     list_state: RwSignal<MikadoListState>,
 }
 
@@ -153,9 +153,9 @@ fn prefill_experiment_for_node(node: &MikadoNode, ctx: PollCtx) {
     let _ = ctx.exp_predicted.try_set(String::new());
 }
 
-fn spawn_failed_ticket_fetch(root: String, ticket_id: String, failed_ticket: RwSignal<Option<SimTicket>>) {
+fn spawn_failed_ticket_fetch(root: String, ticket_id: String, failed_ticket: RwSignal<Option<Ticket>>) {
     spawn_local(async move {
-        if let Ok(SimOutput::Get(ticket)) = api::invoke_sim(SimAction::Get(SimGetArgs {
+        if let Ok(TicketOutput::Get(ticket)) = api::invoke_ticket(TicketAction::Get(TicketGetArgs {
             root,
             id: ticket_id,
         }))
@@ -178,7 +178,7 @@ fn refresh_goal_list(root: String, list_state: RwSignal<MikadoListState>) {
 
 fn apply_polled_transition(gen_val: u64, root: String, graph: MikadoGoalGraph, ctx: PollCtx) {
     let _ = ctx.mikado_exec_status.try_set(MikadoExecutionStatus::Idle);
-    let _ = ctx.exec_status.try_set(SimExecutionStatus::Idle);
+    let _ = ctx.exec_status.try_set(TicketExecutionStatus::Idle);
     let _ = ctx.failed_ticket.try_set(None);
 
     match &graph.loop_state {
@@ -196,10 +196,10 @@ fn apply_polled_transition(gen_val: u64, root: String, graph: MikadoGoalGraph, c
         MikadoLoopState::Experimenting {
             goal_id,
             node_id,
-            sim_ticket_id,
+            ticket_id,
         } => {
             let g_id = goal_id.clone();
-            let s_id = sim_ticket_id.clone();
+            let s_id = ticket_id.clone();
             let _ = ctx.selected_node_id.try_set(Some(node_id.clone()));
             let _ = ctx.pane_mode.try_set(MikadoPaneMode::Goal(Box::new(graph)));
             refresh_goal_list(root.clone(), ctx.list_state);
@@ -208,11 +208,11 @@ fn apply_polled_transition(gen_val: u64, root: String, graph: MikadoGoalGraph, c
         MikadoLoopState::DiscoveringPrerequisites {
             goal_id,
             node_id,
-            failed_sim_ticket_id,
+            failed_ticket_id,
         } => {
             let g_id = goal_id.clone();
             let n_id = node_id.clone();
-            let f_id = failed_sim_ticket_id.clone();
+            let f_id = failed_ticket_id.clone();
             let _ = ctx.selected_node_id.try_set(Some(n_id.clone()));
             spawn_failed_ticket_fetch(root.clone(), f_id.clone(), ctx.failed_ticket);
             let _ = ctx.pane_mode.try_set(MikadoPaneMode::Goal(Box::new(graph)));
@@ -232,14 +232,14 @@ fn spawn_experiment_poll_step(
     gen_val: u64,
     root: String,
     goal_id: String,
-    sim_ticket_id: String,
+    ticket_id: String,
     ctx: PollCtx,
 ) {
     spawn_local(async move {
         if ctx.poll_gen.try_get_untracked() != Some(gen_val) {
             return;
         }
-        if let Ok(status) = api::fetch_sim_execution(&sim_ticket_id).await {
+        if let Ok(status) = api::fetch_ticket_execution(&ticket_id).await {
             if ctx.poll_gen.try_get_untracked() != Some(gen_val) {
                 return;
             }
@@ -257,10 +257,10 @@ fn spawn_experiment_poll_step(
             }
             match &graph.loop_state {
                 MikadoLoopState::Experimenting {
-                    sim_ticket_id: next_sim_id,
+                    ticket_id: next_ticket_id,
                     ..
                 } => {
-                    let next_sim = next_sim_id.clone();
+                    let next_sim = next_ticket_id.clone();
                     let _ = ctx.pane_mode.try_set(MikadoPaneMode::Goal(Box::new(graph)));
                     set_timeout(
                         move || {
@@ -394,10 +394,10 @@ fn spawn_discovery_poll_step(
         match &graph.loop_state {
             MikadoLoopState::DiscoveringPrerequisites {
                 node_id,
-                failed_sim_ticket_id,
+                failed_ticket_id,
                 ..
             } if node_id == &expected_node_id
-                && failed_sim_ticket_id == &expected_failed_ticket_id =>
+                && failed_ticket_id == &expected_failed_ticket_id =>
             {
                 if let Some(status) = exec {
                     let _ = ctx.mikado_exec_status.try_set(status.clone());
@@ -455,21 +455,21 @@ fn spawn_discovery_poll_step(
 
 #[component]
 pub fn MikadoView(
-    sim_root: RwSignal<String>,
+    ticket_root: RwSignal<String>,
     browsed_dir: RwSignal<String>,
     on_open_raw_file: Callback<String>,
-    on_open_sim_tab: Callback<()>,
+    on_open_tickets_tab: Callback<()>,
 ) -> impl IntoView {
-    let root_input = RwSignal::new(sim_root.get_untracked());
+    let root_input = RwSignal::new(ticket_root.get_untracked());
     let list_state = RwSignal::new(MikadoListState::Loading);
     let pane_mode = RwSignal::new(MikadoPaneMode::Empty);
     let selected_node_id = RwSignal::new(None::<String>);
     let list_req_id = RwSignal::new(0u64);
     let goal_req_id = RwSignal::new(0u64);
     let poll_gen = RwSignal::new(0u64);
-    let exec_status = RwSignal::new(SimExecutionStatus::Idle);
+    let exec_status = RwSignal::new(TicketExecutionStatus::Idle);
     let mikado_exec_status = RwSignal::new(MikadoExecutionStatus::Idle);
-    let failed_ticket = RwSignal::new(None::<SimTicket>);
+    let failed_ticket = RwSignal::new(None::<Ticket>);
 
     // Available write tools for starting experiments
     let available_tools = RwSignal::new(Vec::<ToolDescriptor>::new());
@@ -545,7 +545,7 @@ pub fn MikadoView(
         match &graph.loop_state {
             MikadoLoopState::Planning { goal_id, node_id } => {
                 let _ = failed_ticket.try_set(None);
-                let _ = exec_status.try_set(SimExecutionStatus::Idle);
+                let _ = exec_status.try_set(TicketExecutionStatus::Idle);
                 let _ = mikado_exec_status.try_set(MikadoExecutionStatus::Idle);
                 if let Some(node) = graph.nodes.iter().find(|n| &n.id == node_id) {
                     prefill_experiment_for_node(node, poll_ctx);
@@ -561,32 +561,32 @@ pub fn MikadoView(
             }
             MikadoLoopState::Experimenting {
                 goal_id,
-                sim_ticket_id,
+                ticket_id,
                 ..
             } => {
                 let _ = failed_ticket.try_set(None);
-                let _ = exec_status.try_set(SimExecutionStatus::Idle);
+                let _ = exec_status.try_set(TicketExecutionStatus::Idle);
                 let _ = mikado_exec_status.try_set(MikadoExecutionStatus::Idle);
                 spawn_experiment_poll_step(
                     next_gen,
                     root,
                     goal_id.clone(),
-                    sim_ticket_id.clone(),
+                    ticket_id.clone(),
                     poll_ctx,
                 );
             }
             MikadoLoopState::DiscoveringPrerequisites {
                 goal_id,
                 node_id,
-                failed_sim_ticket_id,
+                failed_ticket_id,
             } => {
                 let _ = failed_ticket.try_set(None);
-                let _ = exec_status.try_set(SimExecutionStatus::Idle);
+                let _ = exec_status.try_set(TicketExecutionStatus::Idle);
                 let _ = mikado_exec_status.try_set(MikadoExecutionStatus::Idle);
                 let _ = prereq_rows.try_set(vec![new_prereq_row()]);
                 spawn_failed_ticket_fetch(
                     root.clone(),
-                    failed_sim_ticket_id.clone(),
+                    failed_ticket_id.clone(),
                     failed_ticket,
                 );
                 spawn_discovery_poll_step(
@@ -594,14 +594,14 @@ pub fn MikadoView(
                     root,
                     goal_id.clone(),
                     node_id.clone(),
-                    failed_sim_ticket_id.clone(),
+                    failed_ticket_id.clone(),
                     6,
                     poll_ctx,
                 );
             }
             MikadoLoopState::Completed { .. } | MikadoLoopState::Idle => {
                 let _ = failed_ticket.try_set(None);
-                let _ = exec_status.try_set(SimExecutionStatus::Idle);
+                let _ = exec_status.try_set(TicketExecutionStatus::Idle);
                 let _ = mikado_exec_status.try_set(MikadoExecutionStatus::Idle);
             }
         }
@@ -658,8 +658,8 @@ pub fn MikadoView(
             match res {
                 Ok(MikadoOutput::List(out)) => {
                     let resolved_root = out.root.clone();
-                    if sim_root.try_get_untracked().as_deref() != Some(resolved_root.as_str()) {
-                        let _ = sim_root.try_set(resolved_root.clone());
+                    if ticket_root.try_get_untracked().as_deref() != Some(resolved_root.as_str()) {
+                        let _ = ticket_root.try_set(resolved_root.clone());
                     }
                     if root_input.try_get_untracked().as_deref() != Some(resolved_root.as_str()) {
                         let _ = root_input.try_set(resolved_root.clone());
@@ -697,7 +697,7 @@ pub fn MikadoView(
     };
 
     Effect::new(move |_| {
-        let root = sim_root.get();
+        let root = ticket_root.get();
         if !root.trim().is_empty() && root_input.get_untracked().trim().is_empty() {
             root_input.set(root.clone());
         }
@@ -724,7 +724,7 @@ pub fn MikadoView(
             let _ = poll_gen.try_update(|g| *g += 1);
             pane_mode.set(MikadoPaneMode::Empty);
             selected_node_id.set(None);
-            sim_root.set(next);
+            ticket_root.set(next);
         }
     };
 
@@ -735,7 +735,7 @@ pub fn MikadoView(
             root_input.set(dir.clone());
             pane_mode.set(MikadoPaneMode::Empty);
             selected_node_id.set(None);
-            sim_root.set(dir);
+            ticket_root.set(dir);
         }
     };
 
@@ -750,7 +750,7 @@ pub fn MikadoView(
         if new_goal_submitting.get_untracked() {
             return;
         }
-        let root = sim_root.get_untracked();
+        let root = ticket_root.get_untracked();
         let description = new_goal_desc.get_untracked();
 
         new_goal_error.set(None);
@@ -789,7 +789,7 @@ pub fn MikadoView(
             exp_tool_values.set(initial_values(
                 &desc.name,
                 &params,
-                &sim_root.get_untracked(),
+                &ticket_root.get_untracked(),
             ));
         } else {
             exp_tool_values.set(BTreeMap::new());
@@ -797,8 +797,8 @@ pub fn MikadoView(
     };
 
     view! {
-        <div class="sim-layout">
-            <div class="sim-toolbar">
+        <div class="ticket-layout">
+            <div class="ticket-toolbar">
                 <span class="toolbar-label">"Repo"</span>
                 <form class="path-form" on:submit=on_repo_submit>
                     <input
@@ -817,7 +817,7 @@ pub fn MikadoView(
                     title="Load Mikado graph for current Files directory"
                     disabled=move || {
                         let b = browsed_dir.get();
-                        b.trim().is_empty() || b == sim_root.get()
+                        b.trim().is_empty() || b == ticket_root.get()
                     }
                     on:click=on_use_browsed
                 >
@@ -841,9 +841,9 @@ pub fn MikadoView(
             </div>
 
             <main class="workspace">
-                <aside class="sidebar sim-sidebar">
+                <aside class="sidebar ticket-sidebar">
                     <div class="mikado-sidebar-section">
-                        <div class="sim-list-meta">"Mikado Goals"</div>
+                        <div class="ticket-list-meta">"Mikado Goals"</div>
                         <div class="mikado-goals-list">
                             {move || match list_state.get() {
                                 MikadoListState::Loading => view! {
@@ -962,7 +962,7 @@ pub fn MikadoView(
 
                             view! {
                                 <div class="mikado-tree-section">
-                                    <div class="sim-list-meta">"Prerequisite Tree"</div>
+                                    <div class="ticket-list-meta">"Prerequisite Tree"</div>
                                     <div class="entry-list">{tree_views}</div>
                                 </div>
                             }
@@ -995,7 +995,7 @@ pub fn MikadoView(
                         }
                         .into_any(),
                         MikadoPaneMode::NewGoal => view! {
-                            <div class="sim-detail">
+                            <div class="ticket-detail">
                                 <div class="viewer-header">
                                     <div class="viewer-title">
                                         <span class="viewer-path">"Create Mikado Goal"</span>
@@ -1005,7 +1005,7 @@ pub fn MikadoView(
                                             type="button"
                                             class="nav-btn"
                                             on:click=move |_| {
-                                                let root = sim_root.get_untracked();
+                                                let root = ticket_root.get_untracked();
                                                 load_goals(root, true);
                                             }
                                         >
@@ -1014,11 +1014,11 @@ pub fn MikadoView(
                                     </div>
                                 </div>
 
-                                <form class="sim-form" on:submit=on_create_goal>
-                                    <label class="sim-field">
-                                        <span class="sim-field-label">"Goal Description"</span>
+                                <form class="ticket-form" on:submit=on_create_goal>
+                                    <label class="ticket-field">
+                                        <span class="ticket-field-label">"Goal Description"</span>
                                         <textarea
-                                            class="sim-textarea"
+                                            class="ticket-textarea"
                                             rows="4"
                                             placeholder="Describe what the Mikado Goal should achieve"
                                             prop:value=move || new_goal_desc.get()
@@ -1068,17 +1068,17 @@ pub fn MikadoView(
                                 }
                                 MikadoLoopState::Experimenting {
                                     node_id,
-                                    sim_ticket_id,
+                                    ticket_id,
                                     ..
                                 } => format!(
-                                    "Outer Loop: Experimenting on {node_id} via SIM ticket {sim_ticket_id}"
+                                    "Outer Loop: Experimenting on {node_id} via ticket {ticket_id}"
                                 ),
                                 MikadoLoopState::DiscoveringPrerequisites {
                                     node_id,
-                                    failed_sim_ticket_id,
+                                    failed_ticket_id,
                                     ..
                                 } => format!(
-                                    "Outer Loop: Discovering Prerequisites for {node_id} (SIM {failed_sim_ticket_id} reverted)"
+                                    "Outer Loop: Discovering Prerequisites for {node_id} (ticket {failed_ticket_id} reverted)"
                                 ),
                                 MikadoLoopState::Completed { goal_id } => {
                                     format!("Outer Loop: Goal {goal_id} Completed")
@@ -1090,8 +1090,8 @@ pub fn MikadoView(
                             let node_file = node.file_path.clone();
                             let parent_btn = node.parent_id.clone();
 
-                            let sim_ticket_chips = node
-                                .sim_tickets
+                            let ticket_chips = node
+                                .tickets
                                 .iter()
                                 .map(|tid| {
                                     let tid_txt = tid.clone();
@@ -1099,7 +1099,7 @@ pub fn MikadoView(
                                         <button
                                             type="button"
                                             class="dag-chip"
-                                            on:click=move |_| on_open_sim_tab.run(())
+                                            on:click=move |_| on_open_tickets_tab.run(())
                                         >
                                             {tid_txt}
                                         </button>
@@ -1130,9 +1130,9 @@ pub fn MikadoView(
                                 &graph_val.loop_state,
                                 MikadoLoopState::Completed { .. }
                             );
-                            let active_exp_sim_id = match &graph_val.loop_state {
-                                MikadoLoopState::Experimenting { sim_ticket_id, .. } => {
-                                    Some(sim_ticket_id.clone())
+                            let active_exp_ticket_id = match &graph_val.loop_state {
+                                MikadoLoopState::Experimenting { ticket_id, .. } => {
+                                    Some(ticket_id.clone())
                                 }
                                 _ => None,
                             };
@@ -1141,7 +1141,7 @@ pub fn MikadoView(
                                                            parent_submit: String,
                                                            submit_label: &'static str| {
                                 view! {
-                                    <div class="sim-form">
+                                    <div class="ticket-form">
                                         <For
                                             each=move || prereq_rows.get()
                                             key=|row| row.id
@@ -1149,8 +1149,8 @@ pub fn MikadoView(
                                                 let row_id = row.id;
                                                 view! {
                                                     <div class="mikado-prereq-row">
-                                                        <div class="sim-arg-header">
-                                                            <span class="sim-field-label">
+                                                        <div class="ticket-arg-header">
+                                                            <span class="ticket-field-label">
                                                                 {move || {
                                                                     let pos = prereq_rows.with(|list| {
                                                                         list.iter().position(|r| r.id == row_id)
@@ -1175,7 +1175,7 @@ pub fn MikadoView(
                                                             })}
                                                         </div>
                                                         <textarea
-                                                            class="sim-textarea"
+                                                            class="ticket-textarea"
                                                             rows="3"
                                                             placeholder="Prerequisite description"
                                                             prop:value=move || row.description.get()
@@ -1212,7 +1212,7 @@ pub fn MikadoView(
                                                             description: r.description.get_untracked(),
                                                         })
                                                         .collect();
-                                                    let root = sim_root.get_untracked();
+                                                    let root = ticket_root.get_untracked();
                                                     let gid = goal_submit.clone();
                                                     let pid = parent_submit.clone();
                                                     action_error.set(None);
@@ -1257,7 +1257,7 @@ pub fn MikadoView(
                             };
 
                             view! {
-                                <div class="sim-detail">
+                                <div class="ticket-detail">
                                     <div class="woot-banner mikado-state-banner">
                                         <span class=state_cls>{state_txt}</span>
                                         <span>{banner_msg}</span>
@@ -1265,9 +1265,9 @@ pub fn MikadoView(
                                             <button
                                                 type="button"
                                                 class="nav-btn"
-                                                on:click=move |_| on_open_sim_tab.run(())
+                                                on:click=move |_| on_open_tickets_tab.run(())
                                             >
-                                                "Open SIM Tab"
+                                                "Open ticket Tab"
                                             </button>
                                         })}
                                     </div>
@@ -1299,38 +1299,38 @@ pub fn MikadoView(
                                         </div>
                                     </div>
 
-                                    <div class="sim-section">
-                                        <h3 class="sim-section-title">"Description"</h3>
-                                        <pre class="sim-prose">{node.description}</pre>
+                                    <div class="ticket-section">
+                                        <h3 class="ticket-section-title">"Description"</h3>
+                                        <pre class="ticket-prose">{node.description}</pre>
                                     </div>
 
-                                    {(!node.sim_tickets.is_empty()).then(|| view! {
-                                        <div class="sim-section">
-                                            <h3 class="sim-section-title">"Linked SIM Tickets"</h3>
+                                    {(!node.tickets.is_empty()).then(|| view! {
+                                        <div class="ticket-section">
+                                            <h3 class="ticket-section-title">"Linked ticket Tickets"</h3>
                                             <div class="dag-group">
-                                                {sim_ticket_chips}
+                                                {ticket_chips}
                                             </div>
                                         </div>
                                     })}
 
                                     {is_experimenting.then(|| {
-                                        let sim_id_label = active_exp_sim_id.unwrap_or_default();
+                                        let ticket_id_label = active_exp_ticket_id.unwrap_or_default();
                                         view! {
-                                            <div class="sim-section">
-                                                <h3 class="sim-section-title">"Experiment Running"</h3>
+                                            <div class="ticket-section">
+                                                <h3 class="ticket-section-title">"Experiment Running"</h3>
                                                 <div class="woot-banner">
                                                     {move || match exec_status.get() {
-                                                        SimExecutionStatus::Running { phase, label } => {
-                                                            format!("{} {} (SIM {})…", work_phase_label(phase), label, sim_id_label)
+                                                        TicketExecutionStatus::Running { phase, label } => {
+                                                            format!("{} {} (ticket {})…", work_phase_label(phase), label, ticket_id_label)
                                                         }
-                                                        SimExecutionStatus::Completed { phase, label } => {
-                                                            format!("Completed: {} {} (SIM {}); syncing Mikado…", work_phase_label(phase), label, sim_id_label)
+                                                        TicketExecutionStatus::Completed { phase, label } => {
+                                                            format!("Completed: {} {} (ticket {}); syncing Mikado…", work_phase_label(phase), label, ticket_id_label)
                                                         }
-                                                        SimExecutionStatus::Failed { phase, label, error } => {
-                                                            format!("Failed in {} {} (SIM {}): {error}", work_phase_label(phase), label, sim_id_label)
+                                                        TicketExecutionStatus::Failed { phase, label, error } => {
+                                                            format!("Failed in {} {} (ticket {}): {error}", work_phase_label(phase), label, ticket_id_label)
                                                         }
-                                                        SimExecutionStatus::Idle => {
-                                                            format!("Waiting on SIM ticket {sim_id_label}…")
+                                                        TicketExecutionStatus::Idle => {
+                                                            format!("Waiting on ticket {ticket_id_label}…")
                                                         }
                                                     }}
                                                 </div>
@@ -1342,15 +1342,15 @@ pub fn MikadoView(
                                         let g_sel = goal_id_for_actions.clone();
                                         let n_sel = node_id_for_actions.clone();
                                         view! {
-                                            <div class="sim-section">
-                                                <h3 class="sim-section-title">"Focus Ready Leaf"</h3>
+                                            <div class="ticket-section">
+                                                <h3 class="ticket-section-title">"Focus Ready Leaf"</h3>
                                                 <div class="verdict-row">
                                                     <button
                                                         type="button"
                                                         class="nav-btn go-btn"
                                                         disabled=move || action_submitting.get()
                                                         on:click=move |_| {
-                                                            let root = sim_root.get_untracked();
+                                                            let root = ticket_root.get_untracked();
                                                             let gid = g_sel.clone();
                                                             let nid = n_sel.clone();
                                                             action_error.set(None);
@@ -1422,10 +1422,10 @@ pub fn MikadoView(
                                                         return;
                                                     }
                                                 };
-                                                Some(SimToolCall { tool: tool_name, args })
+                                                Some(TicketToolCall { tool: tool_name, args })
                                             };
 
-                                            let root = sim_root.get_untracked();
+                                            let root = ticket_root.get_untracked();
                                             let gid = g_exp.clone();
                                             let nid = n_exp.clone();
                                             let subject = exp_subject.get_untracked();
@@ -1471,11 +1471,11 @@ pub fn MikadoView(
                                         let g_proactive = goal_id_for_actions.clone();
                                         let n_proactive = node_id_for_actions.clone();
                                         view! {
-                                            <div class="sim-section">
-                                                <h3 class="sim-section-title">"Start Experiment (SIM Ticket)"</h3>
+                                            <div class="ticket-section">
+                                                <h3 class="ticket-section-title">"Start Experiment (ticket Ticket)"</h3>
                                                 {move || match mikado_exec_status.get() {
                                                     MikadoExecutionStatus::CreatingTicket { .. } => view! {
-                                                        <div class="woot-banner">"Agent (Requester) is creating a SIM ticket…"</div>
+                                                        <div class="woot-banner">"Agent (Requester) is creating a ticket…"</div>
                                                     }
                                                     .into_any(),
                                                     MikadoExecutionStatus::Failed {
@@ -1483,14 +1483,14 @@ pub fn MikadoView(
                                                         error,
                                                         ..
                                                     } => view! {
-                                                        <div class="inline-error">{format!("Automatic SIM ticket creation failed: {error}")}</div>
+                                                        <div class="inline-error">{format!("Automatic ticket creation failed: {error}")}</div>
                                                     }
                                                     .into_any(),
                                                     _ => ().into_any(),
                                                 }}
-                                                <form class="sim-form" on:submit=on_start_exp>
-                                                    <label class="sim-field">
-                                                        <span class="sim-field-label">"Subject"</span>
+                                                <form class="ticket-form" on:submit=on_start_exp>
+                                                    <label class="ticket-field">
+                                                        <span class="ticket-field-label">"Subject"</span>
                                                         <input
                                                             type="text"
                                                             class="path-input"
@@ -1498,19 +1498,19 @@ pub fn MikadoView(
                                                             on:input=move |ev| exp_subject.set(event_target_value(&ev))
                                                         />
                                                     </label>
-                                                    <label class="sim-field">
-                                                        <span class="sim-field-label">"Rationale"</span>
+                                                    <label class="ticket-field">
+                                                        <span class="ticket-field-label">"Rationale"</span>
                                                         <textarea
-                                                            class="sim-textarea"
+                                                            class="ticket-textarea"
                                                             rows="3"
                                                             prop:value=move || exp_rationale.get()
                                                             on:input=move |ev| exp_rationale.set(event_target_value(&ev))
                                                         ></textarea>
                                                     </label>
-                                                    <label class="sim-field">
-                                                        <span class="sim-field-label">"Tool (optional)"</span>
+                                                    <label class="ticket-field">
+                                                        <span class="ticket-field-label">"Tool (optional)"</span>
                                                         <select
-                                                            class="path-input sim-select"
+                                                            class="path-input ticket-select"
                                                             prop:value=move || exp_tool_name.get()
                                                             on:change=on_tool_change
                                                         >
@@ -1541,13 +1541,13 @@ pub fn MikadoView(
                                                         let desc = tools.into_iter().find(|t| t.name == selected)?;
                                                         let params = parse_tool_params(&desc.parameters);
                                                         Some(view! {
-                                                            <div class="sim-tool-args-box">
-                                                                <div class="sim-tool-meta">
-                                                                    <div class="sim-tool-meta-desc">{desc.description}</div>
+                                                            <div class="ticket-tool-args-box">
+                                                                <div class="ticket-tool-meta">
+                                                                    <div class="ticket-tool-meta-desc">{desc.description}</div>
                                                                 </div>
                                                                 {if params.is_empty() {
                                                                     view! {
-                                                                        <div class="sim-arg-help">"This tool takes no parameters."</div>
+                                                                        <div class="ticket-arg-help">"This tool takes no parameters."</div>
                                                                     }
                                                                     .into_any()
                                                                 } else {
@@ -1560,10 +1560,10 @@ pub fn MikadoView(
                                                             </div>
                                                         })
                                                     }}
-                                                    <label class="sim-field">
-                                                        <span class="sim-field-label">"Predicted Outcome"</span>
+                                                    <label class="ticket-field">
+                                                        <span class="ticket-field-label">"Predicted Outcome"</span>
                                                         <textarea
-                                                            class="sim-textarea"
+                                                            class="ticket-textarea"
                                                             rows="2"
                                                             prop:value=move || exp_predicted.get()
                                                             on:input=move |ev| exp_predicted.set(event_target_value(&ev))
@@ -1600,7 +1600,7 @@ pub fn MikadoView(
                                                             render_prereq_form(g_id, n_id, "Add Prerequisites");
                                                         view! {
                                                             <div class="mikado-proactive-box">
-                                                                <h4 class="sim-section-title">"Proactive Decomposition"</h4>
+                                                                <h4 class="ticket-section-title">"Proactive Decomposition"</h4>
                                                                 {prereq_section}
                                                             </div>
                                                         }
@@ -1617,8 +1617,8 @@ pub fn MikadoView(
                                             "Submit Prerequisites",
                                         );
                                         view! {
-                                            <div class="sim-section">
-                                                <h3 class="sim-section-title">"Discovering Prerequisites (Reverted Experiment)"</h3>
+                                            <div class="ticket-section">
+                                                <h3 class="ticket-section-title">"Discovering Prerequisites (Reverted Experiment)"</h3>
                                                 {move || match mikado_exec_status.get() {
                                                     MikadoExecutionStatus::DiscoveringPrerequisites { .. } => view! {
                                                         <div class="woot-banner">"Agent (Requester) is investigating the reverted experiment and discovering prerequisites…"</div>
@@ -1636,20 +1636,20 @@ pub fn MikadoView(
                                                 }}
                                                 {move || match failed_ticket.get() {
                                                     Some(t) => view! {
-                                                        <div class="mikado-failed-sim">
-                                                            <div class="sim-field">
-                                                                <span class="sim-field-label">"Observed Outcome"</span>
-                                                                <pre class="sim-prose">{t.observed_outcome.unwrap_or_else(|| "—".to_owned())}</pre>
+                                                        <div class="mikado-failed-ticket">
+                                                            <div class="ticket-field">
+                                                                <span class="ticket-field-label">"Observed Outcome"</span>
+                                                                <pre class="ticket-prose">{t.observed_outcome.unwrap_or_else(|| "—".to_owned())}</pre>
                                                             </div>
-                                                            <div class="sim-field">
-                                                                <span class="sim-field-label">"Failure Hypothesis"</span>
-                                                                <pre class="sim-prose">{t.failure_hypothesis.unwrap_or_else(|| "—".to_owned())}</pre>
+                                                            <div class="ticket-field">
+                                                                <span class="ticket-field-label">"Failure Hypothesis"</span>
+                                                                <pre class="ticket-prose">{t.failure_hypothesis.unwrap_or_else(|| "—".to_owned())}</pre>
                                                             </div>
                                                         </div>
                                                     }
                                                     .into_any(),
                                                     None => view! {
-                                                        <div class="sim-arg-help">"Loading reverted SIM ticket details…"</div>
+                                                        <div class="ticket-arg-help">"Loading reverted ticket details…"</div>
                                                     }
                                                     .into_any(),
                                                 }}
@@ -1659,9 +1659,9 @@ pub fn MikadoView(
                                     })}
 
                                     {is_completed.then(|| view! {
-                                        <div class="sim-section">
-                                            <h3 class="sim-section-title">"Goal Completed"</h3>
-                                            <div class="sim-prose">
+                                        <div class="ticket-section">
+                                            <h3 class="ticket-section-title">"Goal Completed"</h3>
+                                            <div class="ticket-prose">
                                                 {format!("All {} node(s) in this Mikado goal are Done. You can create a new Goal from the toolbar.", graph_val.nodes.len())}
                                             </div>
                                         </div>
@@ -1695,13 +1695,13 @@ mod tests {
             id: id.to_owned(),
             goal_id: "goal".to_owned(),
             parent_id: parent_id.map(str::to_owned),
-            discovered_by_sim_ticket: None,
+            discovered_by_ticket: None,
             children: children.iter().map(|s| (*s).to_owned()).collect(),
             status: MikadoNodeStatus::Pending,
             description: description.to_owned(),
-            active_sim_ticket: None,
-            last_reverted_sim_ticket: None,
-            sim_tickets: vec![],
+            active_ticket: None,
+            last_reverted_ticket: None,
+            tickets: vec![],
             is_ready_leaf: children.is_empty(),
             file_path: format!("/repo/.mikado/{id}.md"),
             created_at: "2026-12-15T18:30:00Z".to_owned(),

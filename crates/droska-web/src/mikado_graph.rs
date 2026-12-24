@@ -1,13 +1,13 @@
 use droska_protocol::{
-    ActivityMikadoNode, ActivityNodeItem, ActivitySimEdge, ActivityStepStatus,
-    ActivityTranscriptStep, MikadoActivityGraph, MikadoNodeStatus, SimStatus,
+    ActivityMikadoNode, ActivityNodeItem, ActivityTicketEdge, ActivityStepStatus,
+    ActivityTranscriptStep, MikadoActivityGraph, MikadoNodeStatus, TicketStatus,
 };
 use leptos::prelude::*;
 
 const MIKADO_W: f64 = 228.0;
 const MIKADO_H: f64 = 68.0;
-const SIM_W: f64 = 204.0;
-const SIM_H: f64 = 52.0;
+const TICKET_W: f64 = 204.0;
+const TICKET_H: f64 = 52.0;
 const TR_W: f64 = 186.0;
 const TR_H: f64 = 34.0;
 const H_GAP: f64 = 24.0;
@@ -24,11 +24,11 @@ pub enum EdgeStyle {
 }
 
 impl EdgeStyle {
-    fn from_sim_status(status: SimStatus) -> Self {
+    fn from_ticket_status(status: TicketStatus) -> Self {
         match status {
-            SimStatus::Kept => Self::Kept,
-            SimStatus::RevertRequested | SimStatus::Reverted => Self::Reverted,
-            SimStatus::Open | SimStatus::GateFailed | SimStatus::AwaitingVerification => {
+            TicketStatus::Kept => Self::Kept,
+            TicketStatus::RevertRequested | TicketStatus::Reverted => Self::Reverted,
+            TicketStatus::Open | TicketStatus::GateFailed | TicketStatus::AwaitingVerification => {
                 Self::Active
             }
         }
@@ -62,12 +62,12 @@ pub enum LayoutNodeKind {
         description: String,
         node_id: String,
     },
-    Sim {
-        status: SimStatus,
+    Ticket {
+        status: TicketStatus,
         subject: String,
         tool: Option<String>,
         transcripts: Vec<ActivityTranscriptStep>,
-        sim_id: String,
+        ticket_id: String,
     },
     Transcript {
         step: ActivityTranscriptStep,
@@ -100,7 +100,7 @@ pub struct GraphLayout {
     pub nodes: Vec<LayoutNode>,
     pub edges: Vec<LayoutEdge>,
     pub node_count: usize,
-    pub sim_count: usize,
+    pub ticket_count: usize,
     pub goal_count: usize,
 }
 
@@ -134,27 +134,27 @@ fn mikado_status_label(node: &ActivityMikadoNode) -> String {
     }
 }
 
-fn build_sim_tree(edge: &ActivitySimEdge) -> TreeItem {
-    let style = EdgeStyle::from_sim_status(edge.status);
+fn build_ticket_tree(edge: &ActivityTicketEdge) -> TreeItem {
+    let style = EdgeStyle::from_ticket_status(edge.status);
     let children = edge
         .discovered_nodes
         .iter()
         .map(|n| build_mikado_tree(n, style))
         .collect();
     TreeItem {
-        id: format!("sim:{}", edge.id),
-        w: SIM_W,
-        h: SIM_H,
-        kind: LayoutNodeKind::Sim {
+        id: format!("ticket:{}", edge.id),
+        w: TICKET_W,
+        h: TICKET_H,
+        kind: LayoutNodeKind::Ticket {
             status: edge.status,
             subject: edge.subject.clone(),
             tool: edge.tool.clone(),
             transcripts: edge.transcripts.clone(),
-            sim_id: edge.id.clone(),
+            ticket_id: edge.id.clone(),
         },
         incoming_edge: style,
         children,
-        subtree_w: SIM_W,
+        subtree_w: TICKET_W,
     }
 }
 
@@ -175,7 +175,7 @@ fn build_mikado_tree(node: &ActivityMikadoNode, incoming_edge: EdgeStyle) -> Tre
         .items
         .iter()
         .map(|item| match item {
-            ActivityNodeItem::Sim(sim) => build_sim_tree(sim),
+            ActivityNodeItem::Ticket(ticket) => build_ticket_tree(ticket),
             ActivityNodeItem::Transcript(tr) => build_transcript_tree(tr),
             ActivityNodeItem::ChildNode(child) => build_mikado_tree(child, EdgeStyle::Neutral),
         })
@@ -266,8 +266,8 @@ pub fn layout_activity_graph(graph: &MikadoActivityGraph) -> GraphLayout {
     for g in &graph.goals {
         roots.push(build_mikado_tree(g, EdgeStyle::Neutral));
     }
-    for s in &graph.orphan_sims {
-        roots.push(build_sim_tree(s));
+    for s in &graph.orphan_tickets {
+        roots.push(build_ticket_tree(s));
     }
     for t in &graph.orphan_transcripts {
         roots.push(build_transcript_tree(t));
@@ -300,9 +300,9 @@ pub fn layout_activity_graph(graph: &MikadoActivityGraph) -> GraphLayout {
         .iter()
         .filter(|n| matches!(n.kind, LayoutNodeKind::Mikado { .. }))
         .count();
-    let sim_count = nodes
+    let ticket_count = nodes
         .iter()
-        .filter(|n| matches!(n.kind, LayoutNodeKind::Sim { .. }))
+        .filter(|n| matches!(n.kind, LayoutNodeKind::Ticket { .. }))
         .count();
 
     GraphLayout {
@@ -311,7 +311,7 @@ pub fn layout_activity_graph(graph: &MikadoActivityGraph) -> GraphLayout {
         nodes,
         edges,
         node_count,
-        sim_count,
+        ticket_count,
         goal_count: graph.goals.len(),
     }
 }
@@ -371,33 +371,33 @@ fn wrap_two_lines(text: &str, max_chars: usize) -> (String, Option<String>) {
     }
 }
 
-fn sim_icon(status: SimStatus) -> &'static str {
+fn ticket_icon(status: TicketStatus) -> &'static str {
     match status {
-        SimStatus::Open => "📝",
-        SimStatus::GateFailed => "🔧",
-        SimStatus::AwaitingVerification => "⏳",
-        SimStatus::Kept => "✅",
-        SimStatus::RevertRequested | SimStatus::Reverted => "↩️",
+        TicketStatus::Open => "📝",
+        TicketStatus::GateFailed => "🔧",
+        TicketStatus::AwaitingVerification => "⏳",
+        TicketStatus::Kept => "✅",
+        TicketStatus::RevertRequested | TicketStatus::Reverted => "↩️",
     }
 }
 
-fn sim_status_label(status: SimStatus) -> &'static str {
+fn ticket_status_label(status: TicketStatus) -> &'static str {
     match status {
-        SimStatus::Open => "open",
-        SimStatus::GateFailed => "gate failed",
-        SimStatus::AwaitingVerification => "verifying",
-        SimStatus::Kept => "kept",
-        SimStatus::RevertRequested => "reverting",
-        SimStatus::Reverted => "reverted",
+        TicketStatus::Open => "open",
+        TicketStatus::GateFailed => "gate failed",
+        TicketStatus::AwaitingVerification => "verifying",
+        TicketStatus::Kept => "kept",
+        TicketStatus::RevertRequested => "reverting",
+        TicketStatus::Reverted => "reverted",
     }
 }
 
-fn sim_css_class(status: SimStatus) -> &'static str {
+fn ticket_css_class(status: TicketStatus) -> &'static str {
     match status {
-        SimStatus::Kept => "mgraph-node-sim mgraph-sim-kept",
-        SimStatus::RevertRequested | SimStatus::Reverted => "mgraph-node-sim mgraph-sim-reverted",
-        SimStatus::Open | SimStatus::GateFailed | SimStatus::AwaitingVerification => {
-            "mgraph-node-sim mgraph-sim-active"
+        TicketStatus::Kept => "mgraph-node-ticket mgraph-ticket-kept",
+        TicketStatus::RevertRequested | TicketStatus::Reverted => "mgraph-node-ticket mgraph-ticket-reverted",
+        TicketStatus::Open | TicketStatus::GateFailed | TicketStatus::AwaitingVerification => {
+            "mgraph-node-ticket mgraph-ticket-active"
         }
     }
 }
@@ -452,7 +452,7 @@ pub fn MikadoGraphSvg(
                     })}
                     <span class="eval-muted">
                         {move || layout_memo.with(|l| match l {
-                            Some(x) => format!("{} goal · {} nodes · {} SIM", x.goal_count, x.node_count, x.sim_count),
+                            Some(x) => format!("{} goal · {} nodes · {} ticket", x.goal_count, x.node_count, x.ticket_count),
                             None => "No graph yet".to_owned(),
                         })}
                     </span>
@@ -529,7 +529,7 @@ pub fn MikadoGraphSvg(
                                 height=svg_h
                                 viewBox=vb
                                 role="img"
-                                aria-label="Mikado dependency and SIM experiment graph"
+                                aria-label="Mikado dependency and ticket experiment graph"
                             >
                                 <defs>
                                     <marker id="mgraph-arrow-neutral" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
@@ -610,17 +610,17 @@ pub fn MikadoGraphSvg(
                                                     </g>
                                                 }.into_any()
                                             }
-                                            LayoutNodeKind::Sim {
+                                            LayoutNodeKind::Ticket {
                                                 status,
                                                 subject,
                                                 tool,
                                                 transcripts,
                                                 ..
                                             } => {
-                                                let cls = sim_css_class(status);
+                                                let cls = ticket_css_class(status);
                                                 let header = match &tool {
-                                                    Some(t) => format!("{} [sim] {t}", sim_icon(status)),
-                                                    None => format!("{} [sim] {}", sim_icon(status), sim_status_label(status)),
+                                                    Some(t) => format!("{} [ticket] {t}", ticket_icon(status)),
+                                                    None => format!("{} [ticket] {}", ticket_icon(status), ticket_status_label(status)),
                                                 };
                                                 let subj = truncate_chars(&subject, 29);
                                                 let dots: Vec<_> = transcripts.iter().take(12).enumerate().collect();
@@ -685,10 +685,10 @@ pub fn MikadoGraphSvg(
                                         <span class="eval-mono">{format!("{kind} · {status_label} · {node_id}")}</span>
                                     }.into_any()
                                 }
-                                LayoutNodeKind::Sim { status, tool, sim_id, .. } => {
+                                LayoutNodeKind::Ticket { status, tool, ticket_id, .. } => {
                                     let t = tool.as_deref().unwrap_or("none");
                                     view! {
-                                        <span class="eval-mono">{format!("SIM · {} · tool={t} · {sim_id}", sim_status_label(*status))}</span>
+                                        <span class="eval-mono">{format!("ticket · {} · tool={t} · {ticket_id}", ticket_status_label(*status))}</span>
                                     }.into_any()
                                 }
                                 LayoutNodeKind::Transcript { step } => {
@@ -709,7 +709,7 @@ pub fn MikadoGraphSvg(
                             LayoutNodeKind::Mikado { description, .. } => view! {
                                 <div class="mgraph-detail-text">{description}</div>
                             }.into_any(),
-                            LayoutNodeKind::Sim { subject, transcripts, .. } => view! {
+                            LayoutNodeKind::Ticket { subject, transcripts, .. } => view! {
                                 <div class="mgraph-detail-text">{subject}</div>
                                 {(!transcripts.is_empty()).then(|| view! {
                                     <div class="mgraph-detail-steps">
@@ -749,9 +749,9 @@ mod tests {
                 completed: false,
                 description: "Implement parser cleanly".to_owned(),
                 items: vec![
-                    ActivityNodeItem::Sim(ActivitySimEdge {
-                        id: "sim-1".to_owned(),
-                        status: SimStatus::Reverted,
+                    ActivityNodeItem::Ticket(ActivityTicketEdge {
+                        id: "ticket-1".to_owned(),
+                        status: TicketStatus::Reverted,
                         subject: "Naive single edit".to_owned(),
                         tool: Some("edit_file".to_owned()),
                         transcripts: vec![ActivityTranscriptStep {
@@ -770,9 +770,9 @@ mod tests {
                                 loop_state_label: None,
                                 completed: true,
                                 description: "Add lexer helper".to_owned(),
-                                items: vec![ActivityNodeItem::Sim(ActivitySimEdge {
-                                    id: "sim-2".to_owned(),
-                                    status: SimStatus::Kept,
+                                items: vec![ActivityNodeItem::Ticket(ActivityTicketEdge {
+                                    id: "ticket-2".to_owned(),
+                                    status: TicketStatus::Kept,
                                     subject: "Write lexer".to_owned(),
                                     tool: Some("edit_file".to_owned()),
                                     transcripts: Vec::new(),
@@ -790,9 +790,9 @@ mod tests {
                             },
                         ],
                     }),
-                    ActivityNodeItem::Sim(ActivitySimEdge {
-                        id: "sim-3".to_owned(),
-                        status: SimStatus::Open,
+                    ActivityNodeItem::Ticket(ActivityTicketEdge {
+                        id: "ticket-3".to_owned(),
+                        status: TicketStatus::Open,
                         subject: "Retry root goal".to_owned(),
                         tool: Some("edit_file".to_owned()),
                         transcripts: Vec::new(),
@@ -800,18 +800,18 @@ mod tests {
                     }),
                 ],
             }],
-            orphan_sims: Vec::new(),
+            orphan_tickets: Vec::new(),
             orphan_transcripts: Vec::new(),
         }
     }
 
     #[test]
-    fn layout_activity_graph_places_nodes_without_overlap_and_links_sim_edges() {
+    fn layout_activity_graph_places_nodes_without_overlap_and_links_ticket_edges() {
         let layout = layout_activity_graph(&sample_graph());
         assert!(layout.width > 0.0 && layout.height > 0.0);
         assert_eq!(layout.goal_count, 1);
         assert_eq!(layout.node_count, 3);
-        assert_eq!(layout.sim_count, 3);
+        assert_eq!(layout.ticket_count, 3);
         assert_eq!(layout.edges.len(), 5);
 
         for (i, a) in layout.nodes.iter().enumerate() {
@@ -829,7 +829,7 @@ mod tests {
 
         let by_id = |id: &str| layout.nodes.iter().find(|n| n.id == id).unwrap();
         let goal = by_id("node:goal-1");
-        let sim1 = by_id("sim:sim-1");
+        let ticket1 = by_id("ticket:ticket-1");
         let child_a = by_id("node:child-a");
         let child_b = by_id("node:child-b");
 
@@ -837,14 +837,14 @@ mod tests {
             e.style == EdgeStyle::Reverted
                 && (e.x1 - (goal.x + goal.w / 2.0)).abs() < 0.01
                 && (e.y1 - (goal.y + goal.h)).abs() < 0.01
-                && (e.x2 - (sim1.x + sim1.w / 2.0)).abs() < 0.01
-                && (e.y2 - sim1.y).abs() < 0.01
+                && (e.x2 - (ticket1.x + ticket1.w / 2.0)).abs() < 0.01
+                && (e.y2 - ticket1.y).abs() < 0.01
         }));
         for child in [child_a, child_b] {
             assert!(layout.edges.iter().any(|e| {
                 e.style == EdgeStyle::Reverted
-                    && (e.x1 - (sim1.x + sim1.w / 2.0)).abs() < 0.01
-                    && (e.y1 - (sim1.y + sim1.h)).abs() < 0.01
+                    && (e.x1 - (ticket1.x + ticket1.w / 2.0)).abs() < 0.01
+                    && (e.y1 - (ticket1.y + ticket1.h)).abs() < 0.01
                     && (e.x2 - (child.x + child.w / 2.0)).abs() < 0.01
                     && (e.y2 - child.y).abs() < 0.01
             }));

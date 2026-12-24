@@ -56,7 +56,7 @@ fn invalid_data(file_path: &Path, message: impl std::fmt::Display) -> ToolError 
 }
 
 pub(crate) fn resolve_wizards_root(root: &Path) -> PathBuf {
-    crate::sim::resolve_git_root(root).unwrap_or_else(|_| root.to_path_buf())
+    crate::ticket::resolve_git_root(root).unwrap_or_else(|_| root.to_path_buf())
 }
 
 fn validate_wizard_name_syntax(raw_name: &str) -> Result<String, ToolError> {
@@ -489,7 +489,7 @@ mod tests {
             .expect("create_single_shot_wizard_tool must auto-reload into registry");
         assert_eq!(desc.backend, ToolBackendKind::SingleShotWizard);
         assert_eq!(desc.tags, vec![ToolTag::Read, ToolTag::Write]);
-        assert!(desc.requires_sim_ticket);
+        assert!(desc.requires_ticket);
         assert_eq!(
             reg.wizard_spec("rename_file").unwrap().instructions,
             "Move `from` to `to` using mv."
@@ -735,7 +735,7 @@ Line 2 with \x07 bell and `backticks`."
             desc.allowed_tools,
             vec!["list_dir", "read_file", "grep", "bash"]
         );
-        assert!(desc.requires_sim_ticket);
+        assert!(desc.requires_ticket);
         assert!(
             unrelated.descriptor("example_cli_wizard").is_none(),
             "built-in registry without repo reload must remain isolated"

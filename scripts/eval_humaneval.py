@@ -39,7 +39,7 @@ TASK_DROSKA_CONFIG = (
     "  - read_file\n"
     "  - edit_file\n"
     "  - write_file\n"
-    "  - sim\n"
+    "  - ticket\n"
     "  - python\n"
     "review_gate:\n"
     "  tool: python__run_doctests\n"
@@ -323,7 +323,7 @@ def run_task(
                 droska_error = error_lines[-1][:400]
 
         grade_passed, grade_error = grade_solution(task_dir, problem, slug)
-        sim_tickets = count_files(task_dir / ".sim", ".md")
+        tickets = count_files(task_dir / ".tickets", ".md")
         transcripts = count_files(task_dir / ".droska" / "transcripts", ".json")
         status_proc = subprocess.run(
             ["git", "-C", str(task_dir), "status", "--porcelain"],
@@ -344,7 +344,7 @@ def run_task(
         "droska_exit_code": droska_exit_code,
         "passed": passed,
         "duration_sec": duration_sec,
-        "sim_tickets": sim_tickets,
+        "tickets": tickets,
         "transcripts": transcripts,
         "clean_worktree": clean_worktree,
         "grade_error": grade_error,
@@ -368,7 +368,7 @@ def print_result(rec: dict) -> None:
     tag = "PASS" if rec["passed"] else "FAIL"
     print(
         f"[{tag}] {rec['task_id']} ({rec['entry_point']}) in {rec['duration_sec']:.1f}s "
-        f"| droska_rc={rec['droska_exit_code']} | sim={rec['sim_tickets']} "
+        f"| droska_rc={rec['droska_exit_code']} | tickets={rec['tickets']} "
         f"| transcripts={rec['transcripts']}",
         flush=True,
     )
@@ -380,13 +380,13 @@ def print_summary(selected: list[dict], records: dict[str, dict]) -> None:
     passed = sum(1 for r in ordered if r["passed"])
     pct = (100.0 * passed / total) if total else 0.0
     avg_sec = (sum(r["duration_sec"] for r in ordered) / total) if total else 0.0
-    total_sim = sum(r["sim_tickets"] for r in ordered)
+    total_tickets = sum(r["tickets"] for r in ordered)
     total_tr = sum(r["transcripts"] for r in ordered)
 
     print("\n=== HumanEval Summary ===")
     print(
         f"pass@1 = {passed}/{total} ({pct:.1f}%) | avg_duration={avg_sec:.1f}s "
-        f"| total_sim={total_sim} | total_transcripts={total_tr}"
+        f"| total_tickets={total_tickets} | total_transcripts={total_tr}"
     )
     failures = [r for r in ordered if not r["passed"]]
     if failures:

@@ -1498,7 +1498,7 @@ mod tests {
 
     #[test]
     fn parse_tool_call_body_rejects_invalid_function_and_parameter_names() {
-        let html_attrs = "<function=sim__edit_file sim_subject=\"foo\" path=\"a.py\">\n</function>";
+        let html_attrs = "<function=ticket__edit_file ticket_subject=\"foo\" path=\"a.py\">\n</function>";
         assert!(matches!(
             parse_tool_call_body(html_attrs),
             Err(InferError::Tokenizer(_))
@@ -1521,19 +1521,19 @@ mod tests {
         assert_eq!(tc.name, "rust__rename_symbol");
         assert_eq!(tc.arguments, serde_json::json!({ "my-param.v1": 42 }));
 
-        let raw_json_body = "<function=sim__edit_file>\n{\"sim_subject\": \"x\"}\n</function>";
+        let raw_json_body = "<function=ticket__edit_file>\n{\"ticket_subject\": \"x\"}\n</function>";
         assert!(matches!(
             parse_tool_call_body(raw_json_body),
             Err(InferError::Tokenizer(_))
         ));
 
-        let stray_after = "<function=sim__edit_file>\n<parameter=path>a.py</parameter>\nrationale>\nhi\n</parameter>\n</function>";
+        let stray_after = "<function=ticket__edit_file>\n<parameter=path>a.py</parameter>\nrationale>\nhi\n</parameter>\n</function>";
         assert!(matches!(
             parse_tool_call_body(stray_after),
             Err(InferError::Tokenizer(_))
         ));
 
-        let stray_before = "<function=sim__edit_file>\n<path>a.py</path><parameter=a>1</parameter>\n</function>";
+        let stray_before = "<function=ticket__edit_file>\n<path>a.py</path><parameter=a>1</parameter>\n</function>";
         assert!(matches!(
             parse_tool_call_body(stray_before),
             Err(InferError::Tokenizer(_))
@@ -1550,11 +1550,11 @@ mod tests {
         let tools = vec![serde_json::json!({
             "type": "function",
             "function": {
-                "name": "sim__edit_file",
+                "name": "ticket__edit_file",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "sim_subject": { "type": "string" },
+                        "ticket_subject": { "type": "string" },
                         "old_text": { "type": "string" },
                         "new_text": { "type": "string" },
                         "replace_all": { "type": "boolean" },
@@ -1565,8 +1565,8 @@ mod tests {
             }
         })];
 
-        let multiline = "<function=sim__edit_file>\n\
-            <parameter=sim_subject>\nImplement has_close_elements\n</parameter>\n\
+        let multiline = "<function=ticket__edit_file>\n\
+            <parameter=ticket_subject>\nImplement has_close_elements\n</parameter>\n\
             <parameter=old_text>\n    \"\"\"Docstring\"\"\"\n    pass\n</parameter>\n\
             <parameter=new_text>\n    \"\"\"Docstring\"\"\"\n    return False\n</parameter>\n\
             <parameter=replace_all>\nfalse\n</parameter>\n\
@@ -1574,8 +1574,8 @@ mod tests {
             <parameter=note>\nnull\n</parameter>\n\
             </function>\n";
         let tc = parse_tool_call_body_with_tools(multiline, &tools).unwrap();
-        assert_eq!(tc.name, "sim__edit_file");
-        assert_eq!(tc.arguments["sim_subject"], serde_json::json!("Implement has_close_elements"));
+        assert_eq!(tc.name, "ticket__edit_file");
+        assert_eq!(tc.arguments["ticket_subject"], serde_json::json!("Implement has_close_elements"));
         assert_eq!(
             tc.arguments["old_text"],
             serde_json::json!("    \"\"\"Docstring\"\"\"\n    pass")
@@ -1590,7 +1590,7 @@ mod tests {
 
         for raw_json_like in ["\"hello\"", "{}", "[]", "true", "42"] {
             let xml = format!(
-                "<function=sim__edit_file>\n<parameter=old_text>\n{raw_json_like}\n</parameter>\n<parameter=note>\n{raw_json_like}\n</parameter>\n</function>"
+                "<function=ticket__edit_file>\n<parameter=old_text>\n{raw_json_like}\n</parameter>\n<parameter=note>\n{raw_json_like}\n</parameter>\n</function>"
             );
             let parsed = parse_tool_call_body_with_tools(&xml, &tools).unwrap();
             assert_eq!(parsed.arguments["old_text"], serde_json::Value::String(raw_json_like.to_owned()));

@@ -4,10 +4,10 @@ use droska_protocol::{
     Actor, CreateWizardToolArgs, MikadoAction, MikadoAddPrerequisitesArgs, MikadoGetArgs,
     MikadoGoalGraph, MikadoLoopState, MikadoNode, MikadoNodeStatus, MikadoOutput,
     MikadoPrerequisiteSpec, MikadoStartExperimentArgs, MikadoStartExperimentOutput, Role,
-    SimAction, SimEscalateGateFailureArgs, SimGetArgs, SimOutput, SimReviseArgs, SimStatus,
-    SimTicket, SimToolCall, ToolDescriptor, ToolErrorCode, TranscriptOutcome,
+    TicketAction, TicketEscalateGateFailureArgs, TicketGetArgs, TicketOutput, TicketReviseArgs, TicketStatus,
+    Ticket, TicketToolCall, ToolDescriptor, ToolErrorCode, TranscriptOutcome,
 };
-use droska_tools::{ToolRegistry, mikado, sim};
+use droska_tools::{ToolRegistry, mikado, ticket};
 
 use crate::backend::{
     ChatBackend, ToolResultMessage, format_missing_param_prefix_lines,
@@ -24,33 +24,33 @@ pub const REQUESTER_MAX_INSPECTION_TURNS: usize = 10;
 const MAX_NO_TOOL_NUDGES: usize = 2;
 const MAX_TOOL_OUTPUT_BYTES: usize = 24 * 1024;
 
-const SIM_TOOL_PREFIX: &str = "sim__";
-const SIM_FIELD_SUBJECT: &str = "sim_subject";
-const SIM_FIELD_RATIONALE: &str = "sim_rationale";
-const SIM_FIELD_PREDICTED_OUTCOME: &str = "sim_predicted_outcome";
+const TICKET_TOOL_PREFIX: &str = "ticket__";
+const TICKET_FIELD_SUBJECT: &str = "ticket_subject";
+const TICKET_FIELD_RATIONALE: &str = "ticket_rationale";
+const TICKET_FIELD_PREDICTED_OUTCOME: &str = "ticket_predicted_outcome";
 const ADD_PREREQUISITE_TOOL_NAME: &str = "add_prerequisite";
 
-fn sim_tool_name(tool: &str) -> String {
-    format!("{SIM_TOOL_PREFIX}{tool}")
+fn ticket_tool_name(tool: &str) -> String {
+    format!("{TICKET_TOOL_PREFIX}{tool}")
 }
 
-fn strip_sim_tool_prefix(name: &str) -> Option<&str> {
-    name.strip_prefix(SIM_TOOL_PREFIX)
+fn strip_ticket_tool_prefix(name: &str) -> Option<&str> {
+    name.strip_prefix(TICKET_TOOL_PREFIX)
 }
 
 pub const REQUESTER_SYSTEM_PROMPT: &str = "\
 You are the `Requester` for a droska Mikado leaf node. \
-Create a single naive SIM experiment ticket that directly attempts to solve the active Mikado node. \
-Do NOT try to break the work into a plan beforehand: inspect what you need using your available read-only workspace tools, then emit strictly ONE `sim__<tool>` terminal tool call (for example `sim__edit_file` or `sim__write_file`), passing `sim_subject`, `sim_rationale`, `sim_predicted_outcome`, and the tool's own parameters directly as top-level arguments. \
-Keep inspection brief (you have a strict inspection turn budget; typically 2-5 read turns suffice): do not audit droska's internal engine files when the tool schemas already define the contract — a SIM ticket is a fast, reversible experiment, so emit a `sim__<tool>` call promptly once you have enough context. \
-Write `sim_predicted_outcome` strictly as the desired successful end state for this Mikado node (for example, that the change compiles and `cargo test` passes) — NEVER hedge with 'either succeeds or surfaces compiler errors', because the Verifier uses `predicted_outcome` to decide whether to `keep` or `revert` the commit. \
-Raw `bash` is strictly forbidden — pick a named `sim__<tool>` matching the edit, or define a missing tool using `sim__create_single_shot_wizard_tool` (single-command atomic edit; `allowed_tools` must include `bash`) or `sim__create_multi_shot_wizard_tool` (multi-step tool that inspects workspace state and runs multiple allowed tools) when available. \
-Never mix read-only workspace tool calls and a `sim__<tool>` call in the same turn.";
+Create a single naive ticket experiment ticket that directly attempts to solve the active Mikado node. \
+Do NOT try to break the work into a plan beforehand: inspect what you need using your available read-only workspace tools, then emit strictly ONE `ticket__<tool>` terminal tool call (for example `ticket__edit_file` or `ticket__write_file`), passing `ticket_subject`, `ticket_rationale`, `ticket_predicted_outcome`, and the tool's own parameters directly as top-level arguments. \
+Keep inspection brief (you have a strict inspection turn budget; typically 2-5 read turns suffice): do not audit droska's internal engine files when the tool schemas already define the contract — a ticket is a fast, reversible experiment, so emit a `ticket__<tool>` call promptly once you have enough context. \
+Write `ticket_predicted_outcome` strictly as the desired successful end state for this Mikado node (for example, that the change compiles and `cargo test` passes) — NEVER hedge with 'either succeeds or surfaces compiler errors', because the Verifier uses `predicted_outcome` to decide whether to `keep` or `revert` the commit. \
+Raw `bash` is strictly forbidden — pick a named `ticket__<tool>` matching the edit, or define a missing tool using `ticket__create_single_shot_wizard_tool` (single-command atomic edit; `allowed_tools` must include `bash`) or `ticket__create_multi_shot_wizard_tool` (multi-step tool that inspects workspace state and runs multiple allowed tools) when available. \
+Never mix read-only workspace tool calls and a `ticket__<tool>` call in the same turn.";
 
 pub const PREREQUISITE_DISCOVERY_SYSTEM_PROMPT: &str = "\
-You are the `Requester` for a droska Mikado node whose direct SIM experiment failed. \
-Inspect the failed SIM ticket (especially Observed Outcome, Failure Hypothesis, and Action Diff) and investigate the repository using your available read-only workspace tools. \
-When the failed SIM ticket is in revert_requested status, the failed experiment's workspace changes are still on disk so you can inspect them directly before droska reverts them. \
+You are the `Requester` for a droska Mikado node whose direct ticket experiment failed. \
+Inspect the failed ticket (especially Observed Outcome, Failure Hypothesis, and Action Diff) and investigate the repository using your available read-only workspace tools. \
+When the failed ticket is in revert_requested status, the failed experiment's workspace changes are still on disk so you can inspect them directly before droska reverts them. \
 Follow the Mikado Method strictly: emit ONLY the direct, empirically observed blocker(s) revealed by this failed experiment. \
 Do NOT decompose the work into a speculative upfront step-by-step recipe or sequential multi-step plan (where step 2 depends on step 1, step 3 depends on step 2, etc.) — if a prerequisite itself turns out to have sub-blockers, those will be discovered when droska attempts that prerequisite. \
 Prefer a single `add_prerequisite` call when one cause blocked the experiment; emit multiple parallel `add_prerequisite` calls in the same turn ONLY when the failure directly surfaced multiple independent blockers (for example, distinct compiler/test failures in separate callers). \
@@ -59,17 +59,17 @@ Keep inspection brief (you have a strict inspection turn budget) and emit `add_p
 Do not repeat already-completed prerequisites, and never mix workspace tool calls and `add_prerequisite` in the same turn.";
 
 pub const GATE_REVISION_SYSTEM_PROMPT: &str = "\
-You are the `Requester` for a droska SIM ticket whose deterministic review gate failed before reaching the Verifier. \
+You are the `Requester` for a droska ticket whose deterministic review gate failed before reaching the Verifier. \
 The failed attempt was already discarded so the working tree is clean at the ticket's base commit. \
 Inspect the gate failure output and attempted diff carefully: \
-- If it is a typo or direct implementation bug, fix it in-place by calling strictly ONE `sim__<tool>` call (with `sim_subject`, `sim_rationale`, `sim_predicted_outcome`, and the tool's top-level parameters). \
+- If it is a typo or direct implementation bug, fix it in-place by calling strictly ONE `ticket__<tool>` call (with `ticket_subject`, `ticket_rationale`, `ticket_predicted_outcome`, and the tool's top-level parameters). \
 - If the failure reveals a genuine missing prerequisite outside this ticket (when `add_prerequisite` is available), emit one `add_prerequisite` call (or multiple parallel `add_prerequisite` calls ONLY for independent blockers) instead. \
-Raw `bash` is strictly forbidden, never mix read-only workspace tool calls with the terminal call in the same turn, and never mix `sim__<tool>` with `add_prerequisite` in the same turn.";
+Raw `bash` is strictly forbidden, never mix read-only workspace tool calls with the terminal call in the same turn, and never mix `ticket__<tool>` with `add_prerequisite` in the same turn.";
 
-/// Outcome produced when revising a gate-failed SIM ticket.
+/// Outcome produced when revising a gate-failed ticket.
 #[derive(Debug, Clone)]
 pub enum GateRevisionOutcome {
-    Revised { ticket: Box<SimTicket> },
+    Revised { ticket: Box<Ticket> },
     Escalated { added_count: usize },
 }
 
@@ -88,8 +88,8 @@ struct TicketProposal {
     predicted_outcome: String,
 }
 
-/// Return all non-`bash` write tools a `Requester` may attach to a SIM experiment ticket.
-pub fn allowed_sim_write_tools(registry: &ToolRegistry) -> Vec<ToolDescriptor> {
+/// Return all non-`bash` write tools a `Requester` may attach to a ticket experiment ticket.
+pub fn allowed_ticket_write_tools(registry: &ToolRegistry) -> Vec<ToolDescriptor> {
     registry
         .descriptors_for_role(Role::ToolExecutor)
         .into_iter()
@@ -105,7 +105,7 @@ fn read_only_requester_tool_schemas(registry: &ToolRegistry) -> Vec<serde_json::
         .collect()
 }
 
-fn build_sim_tool_schema(desc: &ToolDescriptor) -> serde_json::Value {
+fn build_ticket_tool_schema(desc: &ToolDescriptor) -> serde_json::Value {
     let mut props = desc
         .parameters
         .get("properties")
@@ -113,21 +113,21 @@ fn build_sim_tool_schema(desc: &ToolDescriptor) -> serde_json::Value {
         .cloned()
         .unwrap_or_default();
     props.insert(
-        SIM_FIELD_SUBJECT.to_owned(),
+        TICKET_FIELD_SUBJECT.to_owned(),
         serde_json::json!({
             "type": "string",
-            "description": "Concise imperative summary of the SIM ticket."
+            "description": "Concise imperative summary of the ticket."
         }),
     );
     props.insert(
-        SIM_FIELD_RATIONALE.to_owned(),
+        TICKET_FIELD_RATIONALE.to_owned(),
         serde_json::json!({
             "type": "string",
             "description": "Why this single edit should solve the active Mikado node."
         }),
     );
     props.insert(
-        SIM_FIELD_PREDICTED_OUTCOME.to_owned(),
+        TICKET_FIELD_PREDICTED_OUTCOME.to_owned(),
         serde_json::json!({
             "type": "string",
             "description": "Concrete verifiable desired successful end state expected after the edit succeeds."
@@ -135,9 +135,9 @@ fn build_sim_tool_schema(desc: &ToolDescriptor) -> serde_json::Value {
     );
 
     let mut required = vec![
-        SIM_FIELD_SUBJECT.to_owned(),
-        SIM_FIELD_RATIONALE.to_owned(),
-        SIM_FIELD_PREDICTED_OUTCOME.to_owned(),
+        TICKET_FIELD_SUBJECT.to_owned(),
+        TICKET_FIELD_RATIONALE.to_owned(),
+        TICKET_FIELD_PREDICTED_OUTCOME.to_owned(),
     ];
     if let Some(req_arr) = desc.parameters.get("required").and_then(|v| v.as_array()) {
         for req_name in req_arr.iter().filter_map(|v| v.as_str()) {
@@ -150,9 +150,9 @@ fn build_sim_tool_schema(desc: &ToolDescriptor) -> serde_json::Value {
     serde_json::json!({
         "type": "function",
         "function": {
-            "name": sim_tool_name(&desc.name),
+            "name": ticket_tool_name(&desc.name),
             "description": format!(
-                "Terminal SIM experiment action: execute `{}` — {}",
+                "Terminal ticket experiment action: execute `{}` — {}",
                 desc.name, desc.description
             ),
             "parameters": {
@@ -164,11 +164,11 @@ fn build_sim_tool_schema(desc: &ToolDescriptor) -> serde_json::Value {
     })
 }
 
-/// Build the tool schemas exposed to the `Requester` (read-only tools + flat `sim__<tool>` write tools).
+/// Build the tool schemas exposed to the `Requester` (read-only tools + flat `ticket__<tool>` write tools).
 pub fn requester_tool_schemas(registry: &ToolRegistry) -> Vec<serde_json::Value> {
     let mut tools = read_only_requester_tool_schemas(registry);
-    for desc in allowed_sim_write_tools(registry) {
-        tools.push(build_sim_tool_schema(&desc));
+    for desc in allowed_ticket_write_tools(registry) {
+        tools.push(build_ticket_tool_schema(&desc));
     }
     tools
 }
@@ -280,29 +280,29 @@ pub fn build_requester_user_prompt(
         String::new()
     };
 
-    let sim_tool_names: Vec<String> = write_tools
+    let ticket_tool_names: Vec<String> = write_tools
         .iter()
-        .map(|desc| format!("`{}`", sim_tool_name(&desc.name)))
+        .map(|desc| format!("`{}`", ticket_tool_name(&desc.name)))
         .collect();
 
     format!(
         "Working directory: {root}{lineage}\n\
          Active Node ({}):\n{}{done_block}{registered_block}\n\n\
-         Available SIM Experiment Tools: {}",
+         Available Ticket Experiment Tools: {}",
         node.id,
         node.description,
-        sim_tool_names.join(", ")
+        ticket_tool_names.join(", ")
     )
 }
 
-/// Build the user prompt for discovering Mikado prerequisites after a SIM experiment fails.
+/// Build the user prompt for discovering Mikado prerequisites after a ticket experiment fails.
 pub fn build_prerequisite_discovery_user_prompt(
     root: &str,
     graph: &MikadoGoalGraph,
     node: &MikadoNode,
-    failed_ticket: &SimTicket,
+    failed_ticket: &Ticket,
     write_tools: &[ToolDescriptor],
-    action_diff: Option<&sim::ActionDiff>,
+    action_diff: Option<&ticket::ActionDiff>,
 ) -> String {
     let lineage = format_goal_lineage(graph, node);
 
@@ -342,7 +342,7 @@ pub fn build_prerequisite_discovery_user_prompt(
         None => "Tool Call: (none)".to_owned(),
     };
 
-    let status_line = if failed_ticket.status == SimStatus::RevertRequested {
+    let status_line = if failed_ticket.status == TicketStatus::RevertRequested {
         format!(
             "Status: {:?} (failed experiment changes are still live on disk and will be reverted after prerequisites are added)",
             failed_ticket.status
@@ -389,8 +389,8 @@ pub fn build_prerequisite_discovery_user_prompt(
     format!(
         "Working directory: {root}{lineage}\n\
          Blocked Node ({}):\n{}{existing_block}\n\n\
-         Failed SIM Experiment Details:\n{}\n\n\
-         Available Non-Bash Write Tools for Future Leaf SIM Tickets (note: `create_single_shot_wizard_tool` defines a single-shot wizard tool and `create_multi_shot_wizard_tool` defines a multi-shot wizard tool):\n{}",
+         Failed Ticket Experiment Details:\n{}\n\n\
+         Available Non-Bash Write Tools for Future Leaf ticket Tickets (note: `create_single_shot_wizard_tool` defines a single-shot wizard tool and `create_multi_shot_wizard_tool` defines a multi-shot wizard tool):\n{}",
         node.id,
         node.description,
         ticket_details.join("\n"),
@@ -451,20 +451,20 @@ fn parse_and_validate_ticket_proposal(
     write_tools: &[ToolDescriptor],
     registry: &ToolRegistry,
 ) -> Result<TicketProposal, String> {
-    let allowed_sim_list: Vec<String> = write_tools
+    let allowed_ticket_list: Vec<String> = write_tools
         .iter()
-        .map(|d| sim_tool_name(&d.name))
+        .map(|d| ticket_tool_name(&d.name))
         .collect();
-    let tool = strip_sim_tool_prefix(&call.name).ok_or_else(|| {
+    let tool = strip_ticket_tool_prefix(&call.name).ok_or_else(|| {
         format!(
-            "expected a `{SIM_TOOL_PREFIX}<tool>` call; choose one of: {}",
-            allowed_sim_list.join(", ")
+            "expected a `{TICKET_TOOL_PREFIX}<tool>` call; choose one of: {}",
+            allowed_ticket_list.join(", ")
         )
     })?;
     if tool == "bash" {
         return Err(format!(
-            "tool 'bash' is not permitted for SIM tickets; choose one of: {}",
-            allowed_sim_list.join(", ")
+            "tool 'bash' is not permitted for tickets; choose one of: {}",
+            allowed_ticket_list.join(", ")
         ));
     }
 
@@ -474,7 +474,7 @@ fn parse_and_validate_ticket_proposal(
         .ok_or_else(|| {
             format!(
                 "unknown or disallowed tool '{tool}'; choose one of: {}",
-                allowed_sim_list.join(", ")
+                allowed_ticket_list.join(", ")
             )
         })?;
 
@@ -483,14 +483,14 @@ fn parse_and_validate_ticket_proposal(
         .as_object()
         .ok_or_else(|| format!("{} arguments must be a JSON object", call.name))?;
 
-    let subject = require_field(obj, &call.name, SIM_FIELD_SUBJECT)?;
-    let rationale = require_field(obj, &call.name, SIM_FIELD_RATIONALE)?;
-    let predicted_outcome = require_field(obj, &call.name, SIM_FIELD_PREDICTED_OUTCOME)?;
+    let subject = require_field(obj, &call.name, TICKET_FIELD_SUBJECT)?;
+    let rationale = require_field(obj, &call.name, TICKET_FIELD_RATIONALE)?;
+    let predicted_outcome = require_field(obj, &call.name, TICKET_FIELD_PREDICTED_OUTCOME)?;
 
     let mut inner_args = obj.clone();
-    inner_args.remove(SIM_FIELD_SUBJECT);
-    inner_args.remove(SIM_FIELD_RATIONALE);
-    inner_args.remove(SIM_FIELD_PREDICTED_OUTCOME);
+    inner_args.remove(TICKET_FIELD_SUBJECT);
+    inner_args.remove(TICKET_FIELD_RATIONALE);
+    inner_args.remove(TICKET_FIELD_PREDICTED_OUTCOME);
 
     if let Some(required) = desc.parameters.get("required").and_then(|v| v.as_array()) {
         let props = desc.parameters.get("properties").and_then(|v| v.as_object());
@@ -808,7 +808,7 @@ fn run_terminal_requester_turns<T>(
 }
 
 fn require_clean_requester_root(repo_root: &Path) -> Result<String, AgentError> {
-    let dirty = sim::worktree_status(repo_root)?;
+    let dirty = ticket::worktree_status(repo_root)?;
     if !dirty.is_empty() {
         return Err(AgentError::ContractViolation(format!(
             "working tree is dirty before starting requester:\n{dirty}"
@@ -830,7 +830,7 @@ fn load_requester_goal_and_node(root_str: &str, goal_id: &str) -> Result<MikadoG
     }
 }
 
-/// Drive a single Mikado SIM-ticket creation cycle using an explicit [`ChatBackend`].
+/// Drive a single Mikado ticket creation cycle using an explicit [`ChatBackend`].
 pub fn run_requester_with_backend(
     registry: &ToolRegistry,
     root: &Path,
@@ -839,7 +839,7 @@ pub fn run_requester_with_backend(
     backend: &mut dyn ChatBackend,
     on_chunk: &mut dyn FnMut(&str),
 ) -> Result<MikadoStartExperimentOutput, AgentError> {
-    let repo_root = sim::resolve_git_root(root)?;
+    let repo_root = ticket::resolve_git_root(root)?;
     let _lock = droska_tools::repo_lock::lock_repo(&repo_root)?;
     let root_str = require_clean_requester_root(&repo_root)?;
     let graph = load_requester_goal_and_node(&root_str, goal_id)?;
@@ -866,7 +866,7 @@ pub fn run_requester_with_backend(
             ))
         })?;
 
-    let write_tools = allowed_sim_write_tools(registry);
+    let write_tools = allowed_ticket_write_tools(registry);
     if write_tools.is_empty() {
         return Err(AgentError::ContractViolation(
             "no non-bash write tools are available for Requester".to_owned(),
@@ -887,13 +887,13 @@ pub fn run_requester_with_backend(
             system_prompt: REQUESTER_SYSTEM_PROMPT,
             user_prompt: &user_prompt,
             schemas: &schemas,
-            terminal_matcher: TerminalToolMatcher::Prefix(SIM_TOOL_PREFIX),
-            terminal_label: "sim__<tool>",
+            terminal_matcher: TerminalToolMatcher::Prefix(TICKET_TOOL_PREFIX),
+            terminal_label: "ticket__<tool>",
         },
         |calls| {
             if calls.len() != 1 {
                 return Err(TerminalValidationError::Contract(format!(
-                    "Requester emitted {} sim__<tool> calls in one turn; expected strictly 1",
+                    "Requester emitted {} ticket__<tool> calls in one turn; expected strictly 1",
                     calls.len()
                 )));
             }
@@ -919,7 +919,7 @@ pub fn run_requester_with_backend(
             node_id: node_id.to_owned(),
             subject: proposal.subject,
             rationale: proposal.rationale,
-            tool_call: Some(SimToolCall {
+            tool_call: Some(TicketToolCall {
                 tool: proposal.tool,
                 args: proposal.args,
             }),
@@ -936,29 +936,29 @@ pub fn run_requester_with_backend(
     };
 
     recorder
-        .with_sim_ticket(Some(started.ticket.id.clone()))
+        .with_ticket(Some(started.ticket.id.clone()))
         .finish_and_record(&repo_root, TranscriptOutcome::Succeeded, None);
 
     if started.ticket.actor != Actor::Agent {
         return Err(AgentError::ContractViolation(
-            "opened SIM ticket did not record agent requester actor".to_owned(),
+            "opened ticket did not record agent requester actor".to_owned(),
         ));
     }
 
     Ok(started)
 }
 
-/// Drive a single Mikado prerequisite-discovery cycle after a SIM revert using an explicit [`ReviewBackend`].
+/// Drive a single Mikado prerequisite-discovery cycle after a ticket revert using an explicit [`ReviewBackend`].
 pub fn run_prerequisite_discovery_with_backend(
     registry: &ToolRegistry,
     root: &Path,
     goal_id: &str,
     node_id: &str,
-    failed_sim_ticket_id: &str,
+    failed_ticket_id: &str,
     backend: &mut dyn ChatBackend,
     on_chunk: &mut dyn FnMut(&str),
 ) -> Result<PrerequisiteDiscoveryOutput, AgentError> {
-    let repo_root = sim::resolve_git_root(root)?;
+    let repo_root = ticket::resolve_git_root(root)?;
     let _lock = droska_tools::repo_lock::lock_repo(&repo_root)?;
     let root_str = require_clean_requester_root(&repo_root)?;
     let graph = load_requester_goal_and_node(&root_str, goal_id)?;
@@ -967,13 +967,13 @@ pub fn run_prerequisite_discovery_with_backend(
         MikadoLoopState::DiscoveringPrerequisites {
             goal_id: active_goal,
             node_id: active_node,
-            failed_sim_ticket_id: active_failed_ticket,
+            failed_ticket_id: active_failed_ticket,
         } if active_goal == goal_id
             && active_node == node_id
-            && active_failed_ticket == failed_sim_ticket_id => {}
+            && active_failed_ticket == failed_ticket_id => {}
         other => {
             return Err(AgentError::ContractViolation(format!(
-                "Mikado goal {goal_id} is in state {other:?}; expected DiscoveringPrerequisites for node {node_id} and SIM ticket {failed_sim_ticket_id}"
+                "Mikado goal {goal_id} is in state {other:?}; expected DiscoveringPrerequisites for node {node_id} and ticket {failed_ticket_id}"
             )));
         }
     }
@@ -988,30 +988,30 @@ pub fn run_prerequisite_discovery_with_backend(
             ))
         })?;
 
-    let failed_ticket = match sim::dispatch(
+    let failed_ticket = match ticket::dispatch(
         Role::Requester,
-        &SimAction::Get(SimGetArgs {
+        &TicketAction::Get(TicketGetArgs {
             root: root_str.clone(),
-            id: failed_sim_ticket_id.to_owned(),
+            id: failed_ticket_id.to_owned(),
         }),
     )? {
-        SimOutput::Get(t) => t,
-        other => unreachable!("unexpected SIM Get output: {other:?}"),
+        TicketOutput::Get(t) => t,
+        other => unreachable!("unexpected ticket Get output: {other:?}"),
     };
     if !matches!(
         failed_ticket.status,
-        SimStatus::RevertRequested | SimStatus::Reverted
+        TicketStatus::RevertRequested | TicketStatus::Reverted
     ) {
         return Err(AgentError::ContractViolation(format!(
-            "SIM ticket {failed_sim_ticket_id} is in status {:?}; expected RevertRequested or Reverted",
+            "ticket {failed_ticket_id} is in status {:?}; expected RevertRequested or Reverted",
             failed_ticket.status
         )));
     }
 
-    let live_diff = (failed_ticket.status == SimStatus::RevertRequested)
-        .then(|| sim::action_diff(&repo_root, failed_sim_ticket_id).ok())
+    let live_diff = (failed_ticket.status == TicketStatus::RevertRequested)
+        .then(|| ticket::action_diff(&repo_root, failed_ticket_id).ok())
         .flatten();
-    let write_tools = allowed_sim_write_tools(registry);
+    let write_tools = allowed_ticket_write_tools(registry);
     let schemas = prerequisite_discovery_tool_schemas(registry);
     let user_prompt = build_prerequisite_discovery_user_prompt(
         &root_str,
@@ -1023,7 +1023,7 @@ pub fn run_prerequisite_discovery_with_backend(
     );
     let mut recorder = TranscriptRecorder::new(Role::Requester, "discover_prerequisites")
         .with_mikado(Some(goal_id.to_owned()), Some(node_id.to_owned()))
-        .with_sim_ticket(Some(failed_sim_ticket_id.to_owned()))
+        .with_ticket(Some(failed_ticket_id.to_owned()))
         .with_tools(schemas.clone());
     let prerequisites = match run_terminal_requester_turns(
         registry,
@@ -1081,7 +1081,7 @@ enum GateRevisionProposal {
     Escalate(Vec<MikadoPrerequisiteSpec>),
 }
 
-/// Drive one fast in-place revision turn for a `gate_failed` SIM ticket (allowing Mikado escalation when linked).
+/// Drive one fast in-place revision turn for a `gate_failed` ticket (allowing Mikado escalation when linked).
 pub fn run_gate_revision_with_backend(
     registry: &ToolRegistry,
     root: &Path,
@@ -1089,23 +1089,23 @@ pub fn run_gate_revision_with_backend(
     backend: &mut dyn ChatBackend,
     on_chunk: &mut dyn FnMut(&str),
 ) -> Result<GateRevisionOutcome, AgentError> {
-    let repo_root = sim::resolve_git_root(root)?;
+    let repo_root = ticket::resolve_git_root(root)?;
     let _lock = droska_tools::repo_lock::lock_repo(&repo_root)?;
     let root_str = require_clean_requester_root(&repo_root)?;
 
-    let ticket = match sim::dispatch(
+    let ticket = match ticket::dispatch(
         Role::Requester,
-        &SimAction::Get(SimGetArgs {
+        &TicketAction::Get(TicketGetArgs {
             root: root_str.clone(),
             id: ticket_id.to_owned(),
         }),
     )? {
-        SimOutput::Get(t) => t,
-        other => unreachable!("unexpected SIM Get output: {other:?}"),
+        TicketOutput::Get(t) => t,
+        other => unreachable!("unexpected ticket Get output: {other:?}"),
     };
-    if ticket.status != SimStatus::GateFailed {
+    if ticket.status != TicketStatus::GateFailed {
         return Err(AgentError::ContractViolation(format!(
-            "SIM ticket {ticket_id} is in status {:?}; expected GateFailed",
+            "ticket {ticket_id} is in status {:?}; expected GateFailed",
             ticket.status
         )));
     }
@@ -1122,9 +1122,9 @@ pub fn run_gate_revision_with_backend(
             if let MikadoLoopState::Experimenting {
                 goal_id,
                 node_id,
-                sim_ticket_id,
+                ticket_id: goal_ticket_id,
             } = goal.loop_state
-                && sim_ticket_id == ticket_id
+                && goal_ticket_id == ticket_id
             {
                 Some((goal_id, node_id))
             } else {
@@ -1134,7 +1134,7 @@ pub fn run_gate_revision_with_backend(
         _ => None,
     });
 
-    let write_tools = allowed_sim_write_tools(registry);
+    let write_tools = allowed_ticket_write_tools(registry);
     let mut schemas = requester_tool_schemas(registry);
     let (matcher, terminal_label, mikado_section) = if let Some((ref gid, ref nid)) = mikado_ctx {
         schemas.push(add_prerequisite_schema());
@@ -1146,14 +1146,14 @@ pub fn run_gate_revision_with_backend(
             .map(|n| n.description.clone())
             .unwrap_or_default();
         (
-            TerminalToolMatcher::PrefixOrExact(SIM_TOOL_PREFIX, ADD_PREREQUISITE_TOOL_NAME),
-            "sim__<tool> or add_prerequisite",
+            TerminalToolMatcher::PrefixOrExact(TICKET_TOOL_PREFIX, ADD_PREREQUISITE_TOOL_NAME),
+            "ticket__<tool> or add_prerequisite",
             format!("\n## Active Mikado Node Objective\n\n{node_desc}\n"),
         )
     } else {
         (
-            TerminalToolMatcher::Prefix(SIM_TOOL_PREFIX),
-            "sim__<tool>",
+            TerminalToolMatcher::Prefix(TICKET_TOOL_PREFIX),
+            "ticket__<tool>",
             String::new(),
         )
     };
@@ -1169,7 +1169,7 @@ pub fn run_gate_revision_with_backend(
         .unwrap_or("(no gate output recorded)");
     let user_prompt = format!(
         "Repository root: {root_str}\n\
-         SIM ticket: {} (subject: {})\n\
+         ticket: {} (subject: {})\n\
          Review gate revision attempt: {}/{}\n\
          {mikado_section}\n\
          ## Previous Tool Call\n\n```json\n{prev_tc}\n```\n\n\
@@ -1188,7 +1188,7 @@ pub fn run_gate_revision_with_backend(
             mikado_ctx.as_ref().map(|(g, _)| g.clone()),
             mikado_ctx.as_ref().map(|(_, n)| n.clone()),
         )
-        .with_sim_ticket(Some(ticket.id.clone()))
+        .with_ticket(Some(ticket.id.clone()))
         .with_tools(schemas.clone());
 
     let allow_escalate = mikado_ctx.is_some();
@@ -1213,11 +1213,11 @@ pub fn run_gate_revision_with_backend(
                     .map_err(TerminalValidationError::InvalidInput)
             } else if prereq_count > 0 {
                 Err(TerminalValidationError::Contract(
-                    "Requester cannot mix sim__<tool> and add_prerequisite in one turn".to_owned(),
+                    "Requester cannot mix ticket__<tool> and add_prerequisite in one turn".to_owned(),
                 ))
             } else if calls.len() != 1 {
                 Err(TerminalValidationError::Contract(format!(
-                    "Requester emitted {} sim__<tool> calls in one turn; expected strictly 1",
+                    "Requester emitted {} ticket__<tool> calls in one turn; expected strictly 1",
                     calls.len()
                 )))
             } else {
@@ -1239,21 +1239,21 @@ pub fn run_gate_revision_with_backend(
 
     match decision {
         GateRevisionProposal::Revise(proposal) => {
-            let revised = match sim::dispatch(
+            let revised = match ticket::dispatch(
                 Role::Requester,
-                &SimAction::Revise(SimReviseArgs {
+                &TicketAction::Revise(TicketReviseArgs {
                     root: root_str,
                     id: ticket_id.to_owned(),
                     subject: Some(proposal.subject),
                     rationale: Some(proposal.rationale),
-                    tool_call: SimToolCall {
+                    tool_call: TicketToolCall {
                         tool: proposal.tool,
                         args: proposal.args,
                     },
                     predicted_outcome: Some(proposal.predicted_outcome),
                 }),
             ) {
-                Ok(SimOutput::Revise(t)) => t,
+                Ok(TicketOutput::Revise(t)) => t,
                 Ok(other) => unreachable!("unexpected Revise output: {other:?}"),
                 Err(err) => {
                     recorder.finish_and_record(
@@ -1277,9 +1277,9 @@ pub fn run_gate_revision_with_backend(
                 .map(|p| p.description.as_str())
                 .collect::<Vec<_>>()
                 .join("; ");
-            if let Err(err) = sim::dispatch(
+            if let Err(err) = ticket::dispatch(
                 Role::Requester,
-                &SimAction::EscalateGateFailure(SimEscalateGateFailureArgs {
+                &TicketAction::EscalateGateFailure(TicketEscalateGateFailureArgs {
                     root: root_str.clone(),
                     id: ticket_id.to_owned(),
                     failure_hypothesis,
@@ -1323,7 +1323,7 @@ pub fn run_gate_revision_with_backend(
     }
 }
 
-/// Runtime requester interface invoked by the server event loop during Mikado `Planning`, `DiscoveringPrerequisites`, and SIM gate revisions.
+/// Runtime requester interface invoked by the server event loop during Mikado `Planning`, `DiscoveringPrerequisites`, and ticket gate revisions.
 pub trait MikadoRequester: Send + Sync {
     fn create_experiment_ticket(
         &self,
@@ -1337,7 +1337,7 @@ pub trait MikadoRequester: Send + Sync {
         root: &Path,
         goal_id: &str,
         node_id: &str,
-        failed_sim_ticket_id: &str,
+        failed_ticket_id: &str,
     ) -> Result<PrerequisiteDiscoveryOutput, AgentError>;
 
     fn revise_gate_failed_ticket(
@@ -1346,7 +1346,7 @@ pub trait MikadoRequester: Send + Sync {
         ticket_id: &str,
     ) -> Result<GateRevisionOutcome, AgentError> {
         Err(AgentError::ContractViolation(format!(
-            "Requester does not support revising gate-failed SIM ticket {ticket_id}"
+            "Requester does not support revising gate-failed ticket {ticket_id}"
         )))
     }
 }
@@ -1361,8 +1361,8 @@ mod tests {
 
     use droska_infer::tokenizer::{ParsedAssistantResponse, ToolCall as InferToolCall};
     use droska_protocol::{
-        MikadoCreateGoalArgs, SimMarkExecutedArgs, SimMarkRevertedArgs, SimRequestRevertArgs,
-        SimStatus,
+        MikadoCreateGoalArgs, TicketMarkExecutedArgs, TicketMarkRevertedArgs, TicketRequestRevertArgs,
+        TicketStatus,
     };
 
     use super::*;
@@ -1489,34 +1489,34 @@ mod tests {
         for ro in ["grep", "list_dir", "read_file", "recursive_grep"] {
             assert!(names.contains(&ro), "missing read-only tool {ro}");
         }
-        assert!(names.contains(&"sim__create_single_shot_wizard_tool"));
-        assert!(names.contains(&"sim__create_multi_shot_wizard_tool"));
-        assert!(names.contains(&"sim__delete_lines"));
-        assert!(names.contains(&"sim__touch_file"));
-        assert!(names.contains(&"sim__edit_file"));
+        assert!(names.contains(&"ticket__create_single_shot_wizard_tool"));
+        assert!(names.contains(&"ticket__create_multi_shot_wizard_tool"));
+        assert!(names.contains(&"ticket__delete_lines"));
+        assert!(names.contains(&"ticket__touch_file"));
+        assert!(names.contains(&"ticket__edit_file"));
         assert!(!names.contains(&"bash"));
-        assert!(!names.contains(&"sim__bash"));
+        assert!(!names.contains(&"ticket__bash"));
         assert!(!names.contains(&"edit_file"));
 
         let touch_schema = schemas
             .iter()
-            .find(|s| s["function"]["name"] == "sim__touch_file")
+            .find(|s| s["function"]["name"] == "ticket__touch_file")
             .unwrap();
         let props = touch_schema["function"]["parameters"]["properties"]
             .as_object()
             .unwrap();
-        assert!(props.contains_key("sim_subject"));
-        assert!(props.contains_key("sim_rationale"));
-        assert!(props.contains_key("sim_predicted_outcome"));
+        assert!(props.contains_key("ticket_subject"));
+        assert!(props.contains_key("ticket_rationale"));
+        assert!(props.contains_key("ticket_predicted_outcome"));
         assert!(props.contains_key("path"));
         assert_eq!(
             touch_schema["function"]["parameters"]["required"],
-            serde_json::json!(["sim_subject", "sim_rationale", "sim_predicted_outcome", "path"])
+            serde_json::json!(["ticket_subject", "ticket_rationale", "ticket_predicted_outcome", "path"])
         );
     }
 
     #[test]
-    fn requester_inspects_read_only_and_opens_sim_ticket_for_mikado_goal() {
+    fn requester_inspects_read_only_and_opens_ticket_for_mikado_goal() {
         let dir = temp_git_repo("open-ticket");
         let root = dir.to_string_lossy().into_owned();
         let goal = match mikado::dispatch(
@@ -1541,11 +1541,11 @@ mod tests {
                 }),
             ),
             resp_call(
-                "sim__touch_file",
+                "ticket__touch_file",
                 serde_json::json!({
-                    "sim_subject": "Create empty AGENTS.md",
-                    "sim_rationale": "Attempt solving Mikado goal directly via touch_file.",
-                    "sim_predicted_outcome": "AGENTS.md exists as an empty file.",
+                    "ticket_subject": "Create empty AGENTS.md",
+                    "ticket_rationale": "Attempt solving Mikado goal directly via touch_file.",
+                    "ticket_predicted_outcome": "AGENTS.md exists as an empty file.",
                     "path": "AGENTS.md"
                 }),
             ),
@@ -1561,7 +1561,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(out.ticket.status, SimStatus::Open);
+        assert_eq!(out.ticket.status, TicketStatus::Open);
         assert_eq!(out.ticket.actor, Actor::Agent);
         let tc = out.ticket.tool_call.as_ref().unwrap();
         assert_eq!(tc.tool, "touch_file");
@@ -1571,7 +1571,7 @@ mod tests {
             MikadoLoopState::Experimenting {
                 goal_id: goal.goal_id.clone(),
                 node_id: goal.goal_id,
-                sim_ticket_id: out.ticket.id,
+                ticket_id: out.ticket.id,
             }
         );
         assert!(backend.seen_tool_outputs[0].contains("line1"));
@@ -1613,11 +1613,11 @@ mod tests {
             })
             .collect();
         turns.push(resp_call(
-            "sim__touch_file",
+            "ticket__touch_file",
             serde_json::json!({
-                "sim_subject": "Create empty AGENTS.md",
-                "sim_rationale": "Finish cleanly after inspection budget refusal.",
-                "sim_predicted_outcome": "AGENTS.md exists as an empty file.",
+                "ticket_subject": "Create empty AGENTS.md",
+                "ticket_rationale": "Finish cleanly after inspection budget refusal.",
+                "ticket_predicted_outcome": "AGENTS.md exists as an empty file.",
                 "path": "AGENTS.md"
             }),
         ));
@@ -1634,7 +1634,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(out.ticket.status, SimStatus::Open);
+        assert_eq!(out.ticket.status, TicketStatus::Open);
         assert_eq!(
             backend.seen_tool_outputs.len(),
             REQUESTER_MAX_INSPECTION_TURNS + 1
@@ -1676,11 +1676,11 @@ mod tests {
         let reg = ToolRegistry::with_builtin_tools(None);
         let mut backend = ScriptedRequesterBackend::new(vec![
             resp_call(
-                "sim__create_multi_shot_wizard_tool",
+                "ticket__create_multi_shot_wizard_tool",
                 serde_json::json!({
-                    "sim_subject": "Create CLI option wizard with bad allowed_tools",
-                    "sim_rationale": "Test validation before opening ticket.",
-                    "sim_predicted_outcome": "Wizard module created.",
+                    "ticket_subject": "Create CLI option wizard with bad allowed_tools",
+                    "ticket_rationale": "Test validation before opening ticket.",
+                    "ticket_predicted_outcome": "Wizard module created.",
                     "name": "add_cli_flag",
                     "description": "Add a flag to droska CLI.",
                     "parameters": {
@@ -1693,11 +1693,11 @@ mod tests {
                 }),
             ),
             resp_call(
-                "sim__create_multi_shot_wizard_tool",
+                "ticket__create_multi_shot_wizard_tool",
                 serde_json::json!({
-                    "sim_subject": "Create CLI option wizard",
-                    "sim_rationale": "Use valid allowed_tools.",
-                    "sim_predicted_outcome": "Wizard module add_cli_flag.rs is created.",
+                    "ticket_subject": "Create CLI option wizard",
+                    "ticket_rationale": "Use valid allowed_tools.",
+                    "ticket_predicted_outcome": "Wizard module add_cli_flag.rs is created.",
                     "name": "add_cli_flag",
                     "description": "Add a flag to droska CLI.",
                     "parameters": {
@@ -1756,22 +1756,22 @@ mod tests {
         let reg = ToolRegistry::with_builtin_tools(None);
         let mut backend = ScriptedRequesterBackend::new(vec![
             resp_call(
-                "sim__bash",
+                "ticket__bash",
                 serde_json::json!({
-                    "sim_subject": "Delete line via bash",
-                    "sim_rationale": "Try raw bash.",
-                    "sim_predicted_outcome": "Line 2 removed",
+                    "ticket_subject": "Delete line via bash",
+                    "ticket_rationale": "Try raw bash.",
+                    "ticket_predicted_outcome": "Line 2 removed",
                     "command": "sed -i '2d' notes.txt",
                     "cwd": ".",
                     "timeout_ms": 5000
                 }),
             ),
             resp_call(
-                "sim__delete_lines",
+                "ticket__delete_lines",
                 serde_json::json!({
-                    "sim_subject": "Delete line 2 in notes.txt",
-                    "sim_rationale": "Use delete_lines Wizard tool instead of bash.",
-                    "sim_predicted_outcome": "Line 2 is removed from notes.txt",
+                    "ticket_subject": "Delete line 2 in notes.txt",
+                    "ticket_rationale": "Use delete_lines Wizard tool instead of bash.",
+                    "ticket_predicted_outcome": "Line 2 is removed from notes.txt",
                     "path": "notes.txt",
                     "start_line": 2,
                     "end_line": 2
@@ -1816,11 +1816,11 @@ mod tests {
         let bad_turns = (0..DEFAULT_REQUESTER_MAX_TURNS)
             .map(|_| {
                 resp_call(
-                    "sim__delete_lines",
+                    "ticket__delete_lines",
                     serde_json::json!({
-                        "sim_subject": "Incomplete args",
-                        "sim_rationale": "Missing end_line.",
-                        "sim_predicted_outcome": "Fails validation",
+                        "ticket_subject": "Incomplete args",
+                        "ticket_rationale": "Missing end_line.",
+                        "ticket_predicted_outcome": "Fails validation",
                         "path": "notes.txt",
                         "start_line": 1
                     }),
@@ -1888,7 +1888,7 @@ mod tests {
                 node_id: goal.goal_id.clone(),
                 subject: "Directly create goal.txt".to_owned(),
                 rationale: "Attempt goal directly via touch_file.".to_owned(),
-                tool_call: Some(SimToolCall {
+                tool_call: Some(TicketToolCall {
                     tool: "touch_file".to_owned(),
                     args: serde_json::json!({ "path": "goal.txt" }),
                 }),
@@ -1901,32 +1901,32 @@ mod tests {
             MikadoOutput::StartExperiment(out) => out,
             other => panic!("expected StartExperiment, got {other:?}"),
         };
-        let sim_id = started.ticket.id;
+        let ticket_id = started.ticket.id;
 
-        let _ = sim::dispatch(
+        let _ = ticket::dispatch(
             Role::ToolExecutor,
-            &SimAction::MarkExecuted(SimMarkExecutedArgs {
+            &TicketAction::MarkExecuted(TicketMarkExecutedArgs {
                 root: root.clone(),
-                id: sim_id.clone(),
+                id: ticket_id.clone(),
                 execution_summary: "Ran touch_file goal.txt".to_owned(),
             }),
         )
         .unwrap();
-        let _ = sim::dispatch(
+        let _ = ticket::dispatch(
             Role::Verifier,
-            &SimAction::RequestRevert(SimRequestRevertArgs {
+            &TicketAction::RequestRevert(TicketRequestRevertArgs {
                 root: root.clone(),
-                id: sim_id.clone(),
+                id: ticket_id.clone(),
                 observed_outcome: "Verification failed because prereq_a.txt and prereq_b.txt do not exist.".to_owned(),
                 failure_hypothesis: "Create prereq_a.txt and prereq_b.txt as prerequisites first.".to_owned(),
             }),
         )
         .unwrap();
-        let _ = sim::dispatch(
+        let _ = ticket::dispatch(
             Role::ToolExecutor,
-            &SimAction::MarkReverted(SimMarkRevertedArgs {
+            &TicketAction::MarkReverted(TicketMarkRevertedArgs {
                 root,
-                id: sim_id.clone(),
+                id: ticket_id.clone(),
                 revert_summary: "Reverted direct goal.txt attempt.".to_owned(),
             }),
         )
@@ -1938,7 +1938,7 @@ mod tests {
             MikadoLoopState::DiscoveringPrerequisites {
                 goal_id: goal.goal_id.clone(),
                 node_id: goal.goal_id.clone(),
-                failed_sim_ticket_id: sim_id.clone(),
+                failed_ticket_id: ticket_id.clone(),
             }
         );
 
@@ -1954,7 +1954,7 @@ mod tests {
             MikadoOutput::Get(g) => g,
             other => panic!("expected Get, got {other:?}"),
         };
-        (refreshed, sim_id)
+        (refreshed, ticket_id)
     }
 
     #[test]
@@ -1972,7 +1972,7 @@ mod tests {
         assert!(names.contains(&"add_prerequisite"));
         assert!(!names.contains(&"add_prerequisites"));
         assert!(!names.contains(&"bash"));
-        assert!(!names.iter().any(|n| n.starts_with("sim__")));
+        assert!(!names.iter().any(|n| n.starts_with("ticket__")));
 
         let add_schema = schemas
             .iter()
@@ -1992,7 +1992,7 @@ mod tests {
     #[test]
     fn prerequisite_discovery_reads_reverted_ticket_and_adds_mikado_nodes() {
         let dir = temp_git_repo("discover-prereqs");
-        let (goal, sim_id) = setup_discovering_goal(&dir);
+        let (goal, ticket_id) = setup_discovering_goal(&dir);
         let reg = ToolRegistry::with_builtin_tools(None);
         let mut backend = ScriptedRequesterBackend::new(vec![
             resp_call(
@@ -2024,7 +2024,7 @@ mod tests {
             &dir,
             &goal.goal_id,
             &goal.goal_id,
-            &sim_id,
+            &ticket_id,
             &mut backend,
             &mut |_| {},
         )
@@ -2080,7 +2080,7 @@ mod tests {
     #[test]
     fn prerequisite_discovery_rejects_blank_description_and_self_corrects() {
         let dir = temp_git_repo("discover-self-correct");
-        let (goal, sim_id) = setup_discovering_goal(&dir);
+        let (goal, ticket_id) = setup_discovering_goal(&dir);
         let reg = ToolRegistry::with_builtin_tools(None);
         let mut backend = ScriptedRequesterBackend::new(vec![
             resp_call(
@@ -2102,7 +2102,7 @@ mod tests {
             &dir,
             &goal.goal_id,
             &goal.goal_id,
-            &sim_id,
+            &ticket_id,
             &mut backend,
             &mut |_| {},
         )
@@ -2174,11 +2174,11 @@ mod tests {
                 tool_calls: Vec::new(),
             },
             resp_call(
-                "sim__touch_file",
+                "ticket__touch_file",
                 serde_json::json!({
-                    "sim_subject": "Create AGENTS.md",
-                    "sim_rationale": "Direct attempt via touch_file.",
-                    "sim_predicted_outcome": "AGENTS.md exists cleanly.",
+                    "ticket_subject": "Create AGENTS.md",
+                    "ticket_rationale": "Direct attempt via touch_file.",
+                    "ticket_predicted_outcome": "AGENTS.md exists cleanly.",
                     "path": "AGENTS.md"
                 }),
             ),
@@ -2195,7 +2195,7 @@ mod tests {
         .unwrap();
         assert_eq!(out.ticket.subject, "Create AGENTS.md");
         assert_eq!(backend.seen_user_prompts.len(), 2);
-        assert!(backend.seen_user_prompts[1].contains("sim__<tool>"));
+        assert!(backend.seen_user_prompts[1].contains("ticket__<tool>"));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2224,7 +2224,7 @@ mod tests {
                 node_id: goal.goal_id.clone(),
                 subject: "Try feature".to_owned(),
                 rationale: "Leave broken file for inspection.".to_owned(),
-                tool_call: Some(SimToolCall {
+                tool_call: Some(TicketToolCall {
                     tool: "touch_file".to_owned(),
                     args: serde_json::json!({ "path": "broken_draft.txt" }),
                 }),
@@ -2237,24 +2237,24 @@ mod tests {
             MikadoOutput::StartExperiment(out) => out,
             other => panic!("expected StartExperiment, got {other:?}"),
         };
-        let sim_id = started.ticket.id;
+        let ticket_id = started.ticket.id;
 
         fs::write(dir.join("broken_draft.txt"), "compile error marker\n").unwrap();
-        sim::commit_action(&dir, &sim_id).unwrap();
-        sim::dispatch(
+        ticket::commit_action(&dir, &ticket_id).unwrap();
+        ticket::dispatch(
             Role::ToolExecutor,
-            &SimAction::MarkExecuted(SimMarkExecutedArgs {
+            &TicketAction::MarkExecuted(TicketMarkExecutedArgs {
                 root: root.clone(),
-                id: sim_id.clone(),
+                id: ticket_id.clone(),
                 execution_summary: "Wrote broken_draft.txt".to_owned(),
             }),
         )
         .unwrap();
-        sim::dispatch(
+        ticket::dispatch(
             Role::Verifier,
-            &SimAction::RequestRevert(SimRequestRevertArgs {
+            &TicketAction::RequestRevert(TicketRequestRevertArgs {
                 root,
-                id: sim_id.clone(),
+                id: ticket_id.clone(),
                 observed_outcome: "Failed with compile error".to_owned(),
                 failure_hypothesis: "Missing prerequisite".to_owned(),
             }),
@@ -2283,7 +2283,7 @@ mod tests {
             &dir,
             &goal.goal_id,
             &goal.goal_id,
-            &sim_id,
+            &ticket_id,
             &mut backend,
             &mut |_| {},
         )
@@ -2317,13 +2317,13 @@ mod tests {
 
         let reg = ToolRegistry::with_builtin_tools(None);
         let mut backend = ScriptedRequesterBackend::new(vec![
-            resp_call("open_sim_ticet", serde_json::json!({})),
+            resp_call("open_ticket_ticet", serde_json::json!({})),
             resp_call(
-                "sim__touch_file",
+                "ticket__touch_file",
                 serde_json::json!({
-                    "sim_subject": "Create empty AGENTS.md",
-                    "sim_rationale": "Retry with exact tool name from hint.",
-                    "sim_predicted_outcome": "AGENTS.md exists.",
+                    "ticket_subject": "Create empty AGENTS.md",
+                    "ticket_rationale": "Retry with exact tool name from hint.",
+                    "ticket_predicted_outcome": "AGENTS.md exists.",
                     "path": "AGENTS.md"
                 }),
             ),
@@ -2339,10 +2339,10 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(out.ticket.status, SimStatus::Open);
-        assert!(backend.seen_tool_outputs[0].contains("sim__touch_file"));
-        assert!(backend.seen_tool_outputs[0].contains("<function=sim__edit_file>"));
-        assert!(backend.seen_tool_outputs[0].contains("<parameter=sim_subject>"));
+        assert_eq!(out.ticket.status, TicketStatus::Open);
+        assert!(backend.seen_tool_outputs[0].contains("ticket__touch_file"));
+        assert!(backend.seen_tool_outputs[0].contains("<function=ticket__edit_file>"));
+        assert!(backend.seen_tool_outputs[0].contains("<parameter=ticket_subject>"));
         assert!(backend.seen_tool_outputs[0].contains("<parameter=old_text>"));
         assert!(backend.seen_tool_outputs[0].contains("</parameter>"));
 
@@ -2354,7 +2354,7 @@ mod tests {
         let dir = temp_git_repo("droska-yml-req");
         fs::write(
             dir.join(".droska.yml"),
-            "tools:\n  - list_dir\n  - read_file\n  - edit_file\n  - write_file\n  - sim\n  - python\n",
+            "tools:\n  - list_dir\n  - read_file\n  - edit_file\n  - write_file\n  - ticket\n  - python\n",
         )
         .unwrap();
         for git_args in [
@@ -2396,11 +2396,11 @@ mod tests {
                 "list_dir",
                 "python__run_doctests",
                 "read_file",
-                "sim__edit_file",
-                "sim__write_file"
+                "ticket__edit_file",
+                "ticket__write_file"
             ]
         );
-        let write_names: Vec<String> = allowed_sim_write_tools(&reg)
+        let write_names: Vec<String> = allowed_ticket_write_tools(&reg)
             .into_iter()
             .map(|d| d.name)
             .collect();
@@ -2409,11 +2409,11 @@ mod tests {
         let mut backend = ScriptedRequesterBackend::new(vec![
             resp_call("rust__diagnostics", serde_json::json!({ "root": dir.to_string_lossy() })),
             resp_call(
-                "sim__edit_file",
+                "ticket__edit_file",
                 serde_json::json!({
-                    "sim_subject": "Edit solution.py",
-                    "sim_rationale": "Direct edit.",
-                    "sim_predicted_outcome": "README updated.",
+                    "ticket_subject": "Edit solution.py",
+                    "ticket_rationale": "Direct edit.",
+                    "ticket_predicted_outcome": "README updated.",
                     "path": "README.md",
                     "old_text": "hello",
                     "new_text": "world"
@@ -2429,18 +2429,18 @@ mod tests {
             &mut |_| {},
         )
         .unwrap();
-        assert_eq!(out.ticket.status, SimStatus::Open);
+        assert_eq!(out.ticket.status, TicketStatus::Open);
         assert!(!backend.seen_user_prompts[0].contains("rust__diagnostics"));
         assert!(!backend.seen_user_prompts[0].contains("All Registered Tools"));
-        assert!(backend.seen_tool_outputs[0].contains("sim__edit_file"));
+        assert!(backend.seen_tool_outputs[0].contains("ticket__edit_file"));
         assert!(backend.seen_tool_outputs[0].contains("not_found") || backend.seen_tool_outputs[0].contains("unknown tool"));
 
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn requester_rejects_multiple_sim_calls_in_one_turn() {
-        let dir = temp_git_repo("multi-sim-calls");
+    fn requester_rejects_multiple_ticket_calls_in_one_turn() {
+        let dir = temp_git_repo("multi-ticket-calls");
         let root = dir.to_string_lossy().into_owned();
         let goal = match mikado::dispatch(
             Role::Human,
@@ -2462,21 +2462,21 @@ mod tests {
             tool_calls: vec![
                 InferToolCall {
                     id: None,
-                    name: "sim__touch_file".to_owned(),
+                    name: "ticket__touch_file".to_owned(),
                     arguments: serde_json::json!({
-                        "sim_subject": "First",
-                        "sim_rationale": "First call.",
-                        "sim_predicted_outcome": "a created.",
+                        "ticket_subject": "First",
+                        "ticket_rationale": "First call.",
+                        "ticket_predicted_outcome": "a created.",
                         "path": "a.txt"
                     }),
                 },
                 InferToolCall {
                     id: None,
-                    name: "sim__write_file".to_owned(),
+                    name: "ticket__write_file".to_owned(),
                     arguments: serde_json::json!({
-                        "sim_subject": "Second",
-                        "sim_rationale": "Second call.",
-                        "sim_predicted_outcome": "b created.",
+                        "ticket_subject": "Second",
+                        "ticket_rationale": "Second call.",
+                        "ticket_predicted_outcome": "b created.",
                         "path": "b.txt",
                         "content": "hi"
                     }),
@@ -2493,14 +2493,14 @@ mod tests {
             &mut |_| {},
         )
         .unwrap_err();
-        assert!(err.to_string().contains("emitted 2 sim__<tool> calls"));
+        assert!(err.to_string().contains("emitted 2 ticket__<tool> calls"));
 
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn requester_rejects_mixing_read_and_sim_call_in_one_turn() {
-        let dir = temp_git_repo("mixed-read-sim");
+    fn requester_rejects_mixing_read_and_ticket_call_in_one_turn() {
+        let dir = temp_git_repo("mixed-read-ticket");
         let root = dir.to_string_lossy().into_owned();
         let goal = match mikado::dispatch(
             Role::Human,
@@ -2529,11 +2529,11 @@ mod tests {
                 },
                 InferToolCall {
                     id: None,
-                    name: "sim__touch_file".to_owned(),
+                    name: "ticket__touch_file".to_owned(),
                     arguments: serde_json::json!({
-                        "sim_subject": "Create AGENTS.md",
-                        "sim_rationale": "Mixed call.",
-                        "sim_predicted_outcome": "AGENTS.md created.",
+                        "ticket_subject": "Create AGENTS.md",
+                        "ticket_rationale": "Mixed call.",
+                        "ticket_predicted_outcome": "AGENTS.md created.",
                         "path": "AGENTS.md"
                     }),
                 },
@@ -2549,7 +2549,7 @@ mod tests {
             &mut |_| {},
         )
         .unwrap_err();
-        assert!(err.to_string().contains("cannot mix read-only tool calls with sim__<tool>"));
+        assert!(err.to_string().contains("cannot mix read-only tool calls with ticket__<tool>"));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2574,15 +2574,15 @@ mod tests {
         let reg = ToolRegistry::with_builtin_tools(None);
         let mut backend = ScriptedRequesterBackend::new(vec![
             resp_call(
-                concat!("open_sim_", "ticket"),
+                concat!("open_ticket_", "ticket"),
                 serde_json::json!({ "subject": "Legacy call" }),
             ),
             resp_call(
-                "sim__touch_file",
+                "ticket__touch_file",
                 serde_json::json!({
-                    "sim_subject": "Create empty AGENTS.md",
-                    "sim_rationale": "Retry using flat sim__touch_file.",
-                    "sim_predicted_outcome": "AGENTS.md exists.",
+                    "ticket_subject": "Create empty AGENTS.md",
+                    "ticket_rationale": "Retry using flat ticket__touch_file.",
+                    "ticket_predicted_outcome": "AGENTS.md exists.",
                     "path": "AGENTS.md"
                 }),
             ),
@@ -2598,9 +2598,9 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(out.ticket.status, SimStatus::Open);
-        assert!(backend.seen_tool_outputs[0].contains("sim__edit_file"));
-        assert!(backend.seen_tool_outputs[0].contains("sim__touch_file"));
+        assert_eq!(out.ticket.status, TicketStatus::Open);
+        assert!(backend.seen_tool_outputs[0].contains("ticket__edit_file"));
+        assert!(backend.seen_tool_outputs[0].contains("ticket__touch_file"));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2629,7 +2629,7 @@ mod tests {
                 node_id: goal.goal_id.clone(),
                 subject: "Edit solution.py".to_owned(),
                 rationale: "Initial attempt.".to_owned(),
-                tool_call: Some(SimToolCall {
+                tool_call: Some(TicketToolCall {
                     tool: "edit_file".to_owned(),
                     args: serde_json::json!({"path": "solution.py", "old_text": "a", "new_text": "b"}),
                 }),
@@ -2643,10 +2643,10 @@ mod tests {
             other => panic!("expected StartExperiment, got {other:?}"),
         };
 
-        // Case 1: in-place revision via sim__edit_file.
-        sim::dispatch(
+        // Case 1: in-place revision via ticket__edit_file.
+        ticket::dispatch(
             Role::ToolExecutor,
-            &SimAction::MarkGateFailed(droska_protocol::SimMarkGateFailedArgs {
+            &TicketAction::MarkGateFailed(droska_protocol::TicketMarkGateFailedArgs {
                 root: root.clone(),
                 id: exp.ticket.id.clone(),
                 gate_failure: "expected 2 got 3".to_owned(),
@@ -2655,11 +2655,11 @@ mod tests {
         .unwrap();
         let reg = ToolRegistry::with_builtin_tools(None);
         let mut backend = ScriptedRequesterBackend::new(vec![resp_call(
-            "sim__edit_file",
+            "ticket__edit_file",
             serde_json::json!({
-                "sim_subject": "Fix off-by-one",
-                "sim_rationale": "Change +2 to +1.",
-                "sim_predicted_outcome": "Doctests pass.",
+                "ticket_subject": "Fix off-by-one",
+                "ticket_rationale": "Change +2 to +1.",
+                "ticket_predicted_outcome": "Doctests pass.",
                 "path": "solution.py",
                 "old_text": "a",
                 "new_text": "c"
@@ -2675,17 +2675,17 @@ mod tests {
         .unwrap();
         match out {
             GateRevisionOutcome::Revised { ticket } => {
-                assert_eq!(ticket.status, SimStatus::Open);
+                assert_eq!(ticket.status, TicketStatus::Open);
                 assert_eq!(ticket.gate_revisions, 1);
                 assert_eq!(ticket.tool_call.unwrap().args["new_text"], "c");
             }
             other => panic!("expected Revised, got {other:?}"),
         }
 
-        // Case 2: mixing sim__edit_file and add_prerequisite is a contract violation.
-        sim::dispatch(
+        // Case 2: mixing ticket__edit_file and add_prerequisite is a contract violation.
+        ticket::dispatch(
             Role::ToolExecutor,
-            &SimAction::MarkGateFailed(droska_protocol::SimMarkGateFailedArgs {
+            &TicketAction::MarkGateFailed(droska_protocol::TicketMarkGateFailedArgs {
                 root: root.clone(),
                 id: exp.ticket.id.clone(),
                 gate_failure: "missing helper module".to_owned(),
@@ -2698,11 +2698,11 @@ mod tests {
             tool_calls: vec![
                 InferToolCall {
                     id: None,
-                    name: "sim__edit_file".to_owned(),
+                    name: "ticket__edit_file".to_owned(),
                     arguments: serde_json::json!({
-                        "sim_subject": "x",
-                        "sim_rationale": "y",
-                        "sim_predicted_outcome": "z",
+                        "ticket_subject": "x",
+                        "ticket_rationale": "y",
+                        "ticket_predicted_outcome": "z",
                         "path": "a.txt",
                         "old_text": "a",
                         "new_text": "b"
@@ -2747,19 +2747,19 @@ mod tests {
             GateRevisionOutcome::Escalated { added_count } => assert_eq!(added_count, 1),
             other => panic!("expected Escalated, got {other:?}"),
         }
-        let reloaded_ticket = match sim::dispatch(
+        let reloaded_ticket = match ticket::dispatch(
             Role::Human,
-            &SimAction::Get(SimGetArgs {
+            &TicketAction::Get(TicketGetArgs {
                 root: root.clone(),
                 id: exp.ticket.id,
             }),
         )
         .unwrap()
         {
-            SimOutput::Get(t) => t,
+            TicketOutput::Get(t) => t,
             other => panic!("expected Get, got {other:?}"),
         };
-        assert_eq!(reloaded_ticket.status, SimStatus::Reverted);
+        assert_eq!(reloaded_ticket.status, TicketStatus::Reverted);
         let graph = load_requester_goal_and_node(&root, &goal.goal_id).unwrap();
         assert_eq!(graph.nodes.len(), 2);
 

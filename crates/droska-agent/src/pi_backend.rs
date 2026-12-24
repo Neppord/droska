@@ -2,7 +2,7 @@
 //!
 //! Invokes `pi --mode json --print --no-session --no-tools --no-mcp` so `pi` acts purely as an
 //! LLM engine using whatever provider/auth/model is configured in `pi`, while Droska retains full
-//! control over tool execution, role gating, and SIM reverts.
+//! control over tool execution, role gating, and ticket reverts.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, Command, Stdio};

@@ -13,7 +13,7 @@ use droska_infer::tokenizer::{
 use droska_protocol::{
     MikadoStartExperimentOutput, ToolBackendKind, ToolDescriptor, ToolError,
 };
-use droska_tools::{ToolRegistry, WizardExecutor, WizardToolRequest, sim};
+use droska_tools::{ToolRegistry, WizardExecutor, WizardToolRequest, ticket};
 use serde_json::{Map, Value};
 
 use crate::error::AgentError;
@@ -24,7 +24,7 @@ use crate::requester::{
     run_gate_revision_with_backend, run_prerequisite_discovery_with_backend,
     run_requester_with_backend,
 };
-use crate::verifier::{VerificationOutcome, SimVerifier, run_verifier_for_event_loop_with_backend};
+use crate::verifier::{VerificationOutcome, TicketVerifier, run_verifier_for_event_loop_with_backend};
 use crate::shared_model::SharedQwen4;
 use crate::executor::{
     agent_err_to_tool_err, execute_multi_shot_wizard_tool_with_backend,
@@ -171,7 +171,7 @@ fn select_example_schemas<'a>(hint_text: &str, schemas: &'a [Value]) -> Vec<&'a 
     };
 
     let mut picked = Vec::new();
-    for preferred in ["sim__edit_file", "sim__write_file"] {
+    for preferred in ["ticket__edit_file", "ticket__write_file"] {
         if let Some(s) = find_by_name(preferred) {
             picked.push(s);
         }
@@ -180,13 +180,13 @@ fn select_example_schemas<'a>(hint_text: &str, schemas: &'a [Value]) -> Vec<&'a 
         return picked;
     }
 
-    let sim_tools: Vec<&Value> = schemas
+    let ticket_tools: Vec<&Value> = schemas
         .iter()
-        .filter(|s| schema_tool_info(s).is_some_and(|info| info.name.starts_with("sim__")))
+        .filter(|s| schema_tool_info(s).is_some_and(|info| info.name.starts_with("ticket__")))
         .take(2)
         .collect();
-    if !sim_tools.is_empty() {
-        return sim_tools;
+    if !ticket_tools.is_empty() {
+        return ticket_tools;
     }
 
     for preferred in ["keep", "revert"] {
@@ -1361,7 +1361,7 @@ impl WizardExecutor for AgentWizardExecutor {
     }
 }
 
-/// Unified [`SimVerifier`] backed by a [`BackendProvider`] and the shared workspace [`ToolRegistry`].
+/// Unified [`TicketVerifier`] backed by a [`BackendProvider`] and the shared workspace [`ToolRegistry`].
 pub struct AgentVerifierRunner {
     provider: BackendProvider,
     registry: Arc<ToolRegistry>,
@@ -1373,9 +1373,9 @@ impl AgentVerifierRunner {
     }
 }
 
-impl SimVerifier for AgentVerifierRunner {
+impl TicketVerifier for AgentVerifierRunner {
     fn verify_ticket(&self, root: &Path, ticket_id: &str) -> Result<VerificationOutcome, AgentError> {
-        let repo_root = sim::resolve_git_root(root)?;
+        let repo_root = ticket::resolve_git_root(root)?;
         let label = self.provider.log_tag("verifier");
         match self.provider.model_hint() {
             Some(model) => eprintln!(
@@ -1443,15 +1443,15 @@ impl MikadoRequester for AgentRequesterRunner {
         goal_id: &str,
         node_id: &str,
     ) -> Result<MikadoStartExperimentOutput, AgentError> {
-        let repo_root = sim::resolve_git_root(root)?;
+        let repo_root = ticket::resolve_git_root(root)?;
         let label = self.provider.log_tag("requester");
         match self.provider.model_hint() {
             Some(model) => eprintln!(
-                "[{label}] creating SIM ticket for Mikado {goal_id}/{node_id} ({model}) in {}",
+                "[{label}] creating ticket for Mikado {goal_id}/{node_id} ({model}) in {}",
                 repo_root.display()
             ),
             None => eprintln!(
-                "[{label}] creating SIM ticket for Mikado {goal_id}/{node_id} in {}",
+                "[{label}] creating ticket for Mikado {goal_id}/{node_id} in {}",
                 repo_root.display()
             ),
         }
@@ -1467,7 +1467,7 @@ impl MikadoRequester for AgentRequesterRunner {
             )
         })?;
         eprintln!(
-            "[{label}] opened SIM ticket {} for Mikado {goal_id}/{node_id}",
+            "[{label}] opened ticket {} for Mikado {goal_id}/{node_id}",
             out.ticket.id
         );
         Ok(out)
@@ -1478,17 +1478,17 @@ impl MikadoRequester for AgentRequesterRunner {
         root: &Path,
         goal_id: &str,
         node_id: &str,
-        failed_sim_ticket_id: &str,
+        failed_ticket_id: &str,
     ) -> Result<PrerequisiteDiscoveryOutput, AgentError> {
-        let repo_root = sim::resolve_git_root(root)?;
+        let repo_root = ticket::resolve_git_root(root)?;
         let label = self.provider.log_tag("requester");
         match self.provider.model_hint() {
             Some(model) => eprintln!(
-                "[{label}] discovering prerequisites for Mikado {goal_id}/{node_id} after SIM revert {failed_sim_ticket_id} ({model}) in {}",
+                "[{label}] discovering prerequisites for Mikado {goal_id}/{node_id} after ticket revert {failed_ticket_id} ({model}) in {}",
                 repo_root.display()
             ),
             None => eprintln!(
-                "[{label}] discovering prerequisites for Mikado {goal_id}/{node_id} after SIM revert {failed_sim_ticket_id} in {}",
+                "[{label}] discovering prerequisites for Mikado {goal_id}/{node_id} after ticket revert {failed_ticket_id} in {}",
                 repo_root.display()
             ),
         }
@@ -1499,7 +1499,7 @@ impl MikadoRequester for AgentRequesterRunner {
                 &repo_root,
                 goal_id,
                 node_id,
-                failed_sim_ticket_id,
+                failed_ticket_id,
                 backend,
                 on_chunk,
             )
@@ -1516,15 +1516,15 @@ impl MikadoRequester for AgentRequesterRunner {
         root: &Path,
         ticket_id: &str,
     ) -> Result<GateRevisionOutcome, AgentError> {
-        let repo_root = sim::resolve_git_root(root)?;
+        let repo_root = ticket::resolve_git_root(root)?;
         let label = self.provider.log_tag("requester");
         match self.provider.model_hint() {
             Some(model) => eprintln!(
-                "[{label}] revising gate-failed SIM ticket {ticket_id} ({model}) in {}",
+                "[{label}] revising gate-failed ticket {ticket_id} ({model}) in {}",
                 repo_root.display()
             ),
             None => eprintln!(
-                "[{label}] revising gate-failed SIM ticket {ticket_id} in {}",
+                "[{label}] revising gate-failed ticket {ticket_id} in {}",
                 repo_root.display()
             ),
         }
@@ -1533,11 +1533,11 @@ impl MikadoRequester for AgentRequesterRunner {
         })?;
         match &out {
             GateRevisionOutcome::Revised { ticket } => eprintln!(
-                "[{label}] revised SIM ticket {} (attempt {}/{})",
+                "[{label}] revised ticket {} (attempt {}/{})",
                 ticket.id, ticket.gate_revisions, ticket.max_gate_revisions
             ),
             GateRevisionOutcome::Escalated { added_count } => eprintln!(
-                "[{label}] escalated gate-failed SIM ticket {ticket_id} into {added_count} prerequisite(s)"
+                "[{label}] escalated gate-failed ticket {ticket_id} into {added_count} prerequisite(s)"
             ),
         }
         Ok(out)
@@ -1742,22 +1742,22 @@ mod tests {
             serde_json::json!({
                 "type": "function",
                 "function": {
-                    "name": "sim__edit_file",
+                    "name": "ticket__edit_file",
                     "parameters": {
                         "type": "object",
                         "properties": {
-                            "sim_subject": { "type": "string" },
-                            "sim_rationale": { "type": "string" },
-                            "sim_predicted_outcome": { "type": "string" },
+                            "ticket_subject": { "type": "string" },
+                            "ticket_rationale": { "type": "string" },
+                            "ticket_predicted_outcome": { "type": "string" },
                             "path": { "type": "string" },
                             "old_text": { "type": "string" },
                             "new_text": { "type": "string" },
                             "replace_all": { "type": "boolean" }
                         },
                         "required": [
-                            "sim_subject",
-                            "sim_rationale",
-                            "sim_predicted_outcome",
+                            "ticket_subject",
+                            "ticket_rationale",
+                            "ticket_predicted_outcome",
                             "path",
                             "old_text",
                             "new_text"
@@ -1796,14 +1796,14 @@ mod tests {
         assert_eq!(corrections.len(), 1);
         assert!(corrections[0].contains("STOP — INVALID TOOL CALL XML"));
         assert!(corrections[0].contains("bad xml"));
-        assert!(corrections[0].contains("sim__edit_file"));
+        assert!(corrections[0].contains("ticket__edit_file"));
         assert!(!corrections[0].contains("<tool_call>"));
         assert!(!corrections[0].contains("</tool_call>"));
-        assert!(corrections[0].contains("<function=sim__edit_file>"));
+        assert!(corrections[0].contains("<function=ticket__edit_file>"));
         for param in [
-            "sim_subject",
-            "sim_rationale",
-            "sim_predicted_outcome",
+            "ticket_subject",
+            "ticket_rationale",
+            "ticket_predicted_outcome",
             "path",
             "old_text",
             "new_text",
@@ -1818,26 +1818,26 @@ mod tests {
     }
 
     #[test]
-    fn loud_hints_include_all_required_sim_edit_params_on_hallucinated_patch_tag() {
+    fn loud_hints_include_all_required_ticket_edit_params_on_hallucinated_patch_tag() {
         let tools = vec![serde_json::json!({
             "type": "function",
             "function": {
-                "name": "sim__edit_file",
+                "name": "ticket__edit_file",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "sim_subject": { "type": "string" },
-                        "sim_rationale": { "type": "string" },
-                        "sim_predicted_outcome": { "type": "string" },
+                        "ticket_subject": { "type": "string" },
+                        "ticket_rationale": { "type": "string" },
+                        "ticket_predicted_outcome": { "type": "string" },
                         "path": { "type": "string" },
                         "old_text": { "type": "string" },
                         "new_text": { "type": "string" },
                         "replace_all": { "type": "boolean" }
                     },
                     "required": [
-                        "sim_subject",
-                        "sim_rationale",
-                        "sim_predicted_outcome",
+                        "ticket_subject",
+                        "ticket_rationale",
+                        "ticket_predicted_outcome",
                         "path",
                         "old_text",
                         "new_text"
@@ -1846,12 +1846,12 @@ mod tests {
             }
         })];
         let xml_msg = format_malformed_xml_retry_message(
-            "invalid parameter name in <parameter=...>: \"sim_patch=@@ -5,6 +5,6 @@\"",
+            "invalid parameter name in <parameter=...>: \"ticket_patch=@@ -5,6 +5,6 @@\"",
             &tools,
         );
         let schema_msg =
-            format_tool_schema_correction_hint("sim__edit_file", &serde_json::json!({}), &tools);
-        let unknown_msg = unknown_tool_hint("sim__patch_file", &tools);
+            format_tool_schema_correction_hint("ticket__edit_file", &serde_json::json!({}), &tools);
+        let unknown_msg = unknown_tool_hint("ticket__patch_file", &tools);
 
         for msg in [&xml_msg, &schema_msg, &unknown_msg] {
             assert!(
@@ -1862,20 +1862,20 @@ mod tests {
                 !msg.contains("<tool_call>") && !msg.contains("</tool_call>"),
                 "must not embed <tool_call> blocks in:\n{msg}"
             );
-            for bad in ["sim_patch", "sim_hunk", "sim_diff_text", "sim__patch_file"] {
+            for bad in ["ticket_patch", "ticket_hunk", "ticket_diff_text", "ticket__patch_file"] {
                 assert!(
                     !msg.contains(bad),
                     "bad token {bad} must not appear in:\n{msg}"
                 );
             }
             assert!(
-                msg.contains("<function=sim__edit_file>"),
-                "expected <function=sim__edit_file> tag in:\n{msg}"
+                msg.contains("<function=ticket__edit_file>"),
+                "expected <function=ticket__edit_file> tag in:\n{msg}"
             );
             for param in [
-                "sim_subject",
-                "sim_rationale",
-                "sim_predicted_outcome",
+                "ticket_subject",
+                "ticket_rationale",
+                "ticket_predicted_outcome",
                 "path",
                 "old_text",
                 "new_text",
@@ -1892,7 +1892,7 @@ mod tests {
         }
         assert!(xml_msg.contains("invalid parameter name in <parameter=...>"));
         assert!(xml_msg.contains("Optional: `replace_all`"));
-        assert!(schema_msg.contains("REJECTED — `sim__edit_file` was not executed"));
+        assert!(schema_msg.contains("REJECTED — `ticket__edit_file` was not executed"));
         assert!(unknown_msg.contains("Unknown tool was not executed"));
     }
 
@@ -1902,20 +1902,20 @@ mod tests {
             serde_json::json!({
                 "type": "function",
                 "function": {
-                    "name": "sim__write_file",
+                    "name": "ticket__write_file",
                     "parameters": {
                         "type": "object",
                         "properties": {
-                            "sim_subject": { "type": "string" },
-                            "sim_rationale": { "type": "string" },
-                            "sim_predicted_outcome": { "type": "string" },
+                            "ticket_subject": { "type": "string" },
+                            "ticket_rationale": { "type": "string" },
+                            "ticket_predicted_outcome": { "type": "string" },
                             "path": { "type": "string" },
                             "content": { "type": "string" }
                         },
                         "required": [
-                            "sim_subject",
-                            "sim_rationale",
-                            "sim_predicted_outcome",
+                            "ticket_subject",
+                            "ticket_rationale",
+                            "ticket_predicted_outcome",
                             "path",
                             "content"
                         ]
@@ -1925,14 +1925,14 @@ mod tests {
             serde_json::json!({
                 "type": "function",
                 "function": {
-                    "name": "sim__edit_file",
+                    "name": "ticket__edit_file",
                     "parameters": {
                         "type": "object",
                         "properties": {
-                            "sim_subject": { "type": "string" },
+                            "ticket_subject": { "type": "string" },
                             "path": { "type": "string" }
                         },
-                        "required": ["sim_subject", "path"]
+                        "required": ["ticket_subject", "path"]
                     }
                 }
             }),
@@ -1959,16 +1959,16 @@ mod tests {
             "path": "solution.py",
             "content": "pass"
         });
-        let lines = format_missing_param_prefix_lines("sim__write_file", &bad_args, &tools);
+        let lines = format_missing_param_prefix_lines("ticket__write_file", &bad_args, &tools);
         assert_eq!(
             lines,
             vec![
-                "prefix `sim_` missing for parameter `sim_subject`",
-                "prefix `sim_` missing for parameter `sim_rationale`",
-                "prefix `sim_` missing for parameter `sim_predicted_outcome`",
+                "prefix `ticket_` missing for parameter `ticket_subject`",
+                "prefix `ticket_` missing for parameter `ticket_rationale`",
+                "prefix `ticket_` missing for parameter `ticket_predicted_outcome`",
             ]
         );
-        let hint = format_tool_schema_correction_hint("sim__write_file", &bad_args, &tools);
+        let hint = format_tool_schema_correction_hint("ticket__write_file", &bad_args, &tools);
         for line in &lines {
             assert!(hint.contains(line), "missing {line} in:\n{hint}");
         }
@@ -1979,15 +1979,15 @@ mod tests {
         let tool_diag = missing_tool_prefix_diagnostic("edit_file", &tools);
         assert_eq!(
             tool_diag,
-            Some(("sim__".to_owned(), "sim__edit_file".to_owned()))
+            Some(("ticket__".to_owned(), "ticket__edit_file".to_owned()))
         );
         let tool_hint = unknown_tool_hint("edit_file", &tools);
-        assert!(tool_hint.contains("prefix `sim__` missing for tool `sim__edit_file`"));
+        assert!(tool_hint.contains("prefix `ticket__` missing for tool `ticket__edit_file`"));
         assert!(!tool_hint.contains("`edit_file`"));
 
         let schema_tool_hint =
             format_tool_schema_correction_hint("edit_file", &serde_json::json!({}), &tools);
-        assert!(schema_tool_hint.contains("prefix `sim__` missing for tool `sim__edit_file`"));
+        assert!(schema_tool_hint.contains("prefix `ticket__` missing for tool `ticket__edit_file`"));
         assert!(!schema_tool_hint.contains("`edit_file`"));
 
         assert_eq!(missing_tool_prefix_diagnostic("run_tests", &tools), None);
@@ -2059,14 +2059,14 @@ mod tests {
         let tools = vec![serde_json::json!({
             "type": "function",
             "function": {
-                "name": "sim__edit_file",
+                "name": "ticket__edit_file",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "sim_subject": { "type": "string" },
+                        "ticket_subject": { "type": "string" },
                         "path": { "type": "string" }
                     },
-                    "required": ["sim_subject", "path"]
+                    "required": ["ticket_subject", "path"]
                 }
             }
         })];
@@ -2110,10 +2110,10 @@ mod tests {
         assert_eq!(corrections.len(), 1);
         assert!(corrections[0].contains("STOP — REPETITION LOOP ABORTED"));
         assert!(corrections[0].contains("repetition loop"));
-        assert!(corrections[0].contains("sim__edit_file"));
+        assert!(corrections[0].contains("ticket__edit_file"));
         assert!(!corrections[0].contains("<tool_call>"));
         assert!(!corrections[0].contains("</tool_call>"));
-        assert!(corrections[0].contains("<function=sim__edit_file>"));
+        assert!(corrections[0].contains("<function=ticket__edit_file>"));
         assert_eq!(resp.content.as_deref(), Some("recovered"));
     }
 

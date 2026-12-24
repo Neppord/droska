@@ -192,7 +192,7 @@ fn insert_registered_tool(
         ToolImplementation::SingleShotWizard(_) => ToolBackendKind::SingleShotWizard,
         ToolImplementation::MultiShotWizard(_) => ToolBackendKind::MultiShotWizard,
     };
-    let requires_sim_ticket = canonical_tags.contains(&ToolTag::Write);
+    let requires_ticket = canonical_tags.contains(&ToolTag::Write);
 
     let namespace = name
         .split_once("__")
@@ -206,7 +206,7 @@ fn insert_registered_tool(
         tags: canonical_tags,
         backend,
         allowed_tools,
-        requires_sim_ticket,
+        requires_ticket,
     };
 
     tools.insert(
@@ -588,7 +588,7 @@ impl ToolRegistry {
         if !bypass_role_gate && !is_allowed_descriptor(effective_role, &registered.descriptor) {
             let message = if registered.descriptor.is_write() {
                 format!(
-                    "role {effective_role:?} is not permitted to invoke write tool '{tool_name}' (requires write mode / SIM ticket)"
+                    "role {effective_role:?} is not permitted to invoke write tool '{tool_name}' (requires write mode / ticket)"
                 )
             } else {
                 format!("role {effective_role:?} is not permitted to invoke tool '{tool_name}'")
@@ -796,7 +796,7 @@ impl ToolRegistry {
 
         self.register_rust(
             "search_transcripts",
-            "Search recorded agent conversation transcripts in .droska/transcripts/ by text query and optional Mikado goal/node, SIM ticket, role, or outcome filters.",
+            "Search recorded agent conversation transcripts in .droska/transcripts/ by text query and optional Mikado goal/node, ticket, role, or outcome filters.",
             serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -804,7 +804,7 @@ impl ToolRegistry {
                     "query": { "type": ["string", "null"], "description": "Case-insensitive substring to search across messages, reasoning, tool calls, and errors." },
                     "mikado_goal_id": { "type": ["string", "null"], "description": "Filter by Mikado goal ID." },
                     "mikado_node_id": { "type": ["string", "null"], "description": "Filter by Mikado node ID." },
-                    "sim_ticket_id": { "type": ["string", "null"], "description": "Filter by SIM ticket ID." },
+                    "ticket_id": { "type": ["string", "null"], "description": "Filter by ticket ID." },
                     "role": { "type": ["string", "null"], "enum": ["human", "requester", "tool_executor", "verifier", null], "description": "Filter by agent role." },
                     "outcome": { "type": ["string", "null"], "enum": ["succeeded", "failed", null], "description": "Filter by transcript outcome." },
                     "max_results": { "type": ["integer", "null"], "minimum": 1, "description": "Maximum number of hits to return (default 20)." }
@@ -880,7 +880,7 @@ impl ToolRegistry {
 
         self.register_rust(
             "edit_file",
-            "Perform exact text replacement in an existing UTF-8 file (write mode / SIM execution only).",
+            "Perform exact text replacement in an existing UTF-8 file (write mode / ticket execution only).",
             serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -897,7 +897,7 @@ impl ToolRegistry {
 
         self.register_rust(
             "write_file",
-            "Create or overwrite a UTF-8 text file, creating parent directories if needed (write mode / SIM execution only).",
+            "Create or overwrite a UTF-8 text file, creating parent directories if needed (write mode / ticket execution only).",
             serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -973,7 +973,7 @@ impl ToolRegistry {
 
         self.register_rust(
             "rust__rename_symbol",
-            "Semantically rename a Rust symbol across the workspace at (file, line, col) using rust-analyzer LSP (write mode / SIM execution only).",
+            "Semantically rename a Rust symbol across the workspace at (file, line, col) using rust-analyzer LSP (write mode / ticket execution only).",
             serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -996,7 +996,7 @@ impl ToolRegistry {
 
         self.register_rust(
             "bash",
-            "Execute a shell command in the workspace (write mode / SIM execution only).",
+            "Execute a shell command in the workspace (write mode / ticket execution only).",
             serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -1230,42 +1230,42 @@ mod tests {
         assert_eq!(ro_wiz.tags, vec![ToolTag::Read]);
         assert_eq!(ro_wiz.allowed_tools, vec!["grep"]);
         assert!(ro_wiz.is_read_only());
-        assert!(!ro_wiz.requires_sim_ticket);
+        assert!(!ro_wiz.requires_ticket);
 
         let wr_wiz = reg.descriptor("custom_write_wizard").unwrap();
         assert_eq!(wr_wiz.backend, ToolBackendKind::SingleShotWizard);
         assert_eq!(wr_wiz.tags, vec![ToolTag::Read, ToolTag::Write]);
         assert_eq!(wr_wiz.allowed_tools, vec!["bash"]);
         assert!(wr_wiz.is_write());
-        assert!(wr_wiz.requires_sim_ticket);
+        assert!(wr_wiz.requires_ticket);
 
         let touch_desc = reg.descriptor("touch_file").unwrap();
         assert_eq!(touch_desc.backend, ToolBackendKind::SingleShotWizard);
         assert_eq!(touch_desc.tags, vec![ToolTag::Read, ToolTag::Write]);
         assert_eq!(touch_desc.allowed_tools, vec!["bash"]);
         assert!(touch_desc.is_write());
-        assert!(touch_desc.requires_sim_ticket);
+        assert!(touch_desc.requires_ticket);
 
         let delete_desc = reg.descriptor("delete_lines").unwrap();
         assert_eq!(delete_desc.backend, ToolBackendKind::SingleShotWizard);
         assert_eq!(delete_desc.tags, vec![ToolTag::Read, ToolTag::Write]);
         assert_eq!(delete_desc.allowed_tools, vec!["bash"]);
         assert!(delete_desc.is_write());
-        assert!(delete_desc.requires_sim_ticket);
+        assert!(delete_desc.requires_ticket);
 
         let create_single_desc = reg.descriptor("create_single_shot_wizard_tool").unwrap();
         assert_eq!(create_single_desc.backend, ToolBackendKind::Rust);
         assert_eq!(create_single_desc.tags, vec![ToolTag::Read, ToolTag::Write]);
         assert!(!create_single_desc.is_read_only());
         assert!(create_single_desc.is_write());
-        assert!(create_single_desc.requires_sim_ticket);
+        assert!(create_single_desc.requires_ticket);
 
         let create_multi_desc = reg.descriptor("create_multi_shot_wizard_tool").unwrap();
         assert_eq!(create_multi_desc.backend, ToolBackendKind::Rust);
         assert_eq!(create_multi_desc.tags, vec![ToolTag::Read, ToolTag::Write]);
         assert!(!create_multi_desc.is_read_only());
         assert!(create_multi_desc.is_write());
-        assert!(create_multi_desc.requires_sim_ticket);
+        assert!(create_multi_desc.requires_ticket);
 
         let ro_list: Vec<String> = reg
             .read_only_descriptors()
@@ -1282,7 +1282,7 @@ mod tests {
         assert!(!ro_list.contains(&"create_single_shot_wizard_tool".to_owned()));
         assert!(!ro_list.contains(&"create_multi_shot_wizard_tool".to_owned()));
 
-        // Read-only Rust & Wizard tools automatically work for Human, Requester, Verifier without SIM ticket
+        // Read-only Rust & Wizard tools automatically work for Human, Requester, Verifier without a ticket
         for role in [Role::Human, Role::Requester, Role::Verifier] {
             let out_rust = reg
                 .invoke_json(role, "custom_ro_rust", serde_json::json!({"x": 1}))
@@ -1410,24 +1410,24 @@ mod tests {
                 "missing core built-in tool: {core_builtin}"
             );
         }
-        assert!(!names.iter().any(|name| name.starts_with("sim_")));
+        assert!(!names.iter().any(|name| name.starts_with("ticket_")));
         assert!(!names.iter().any(|name| name.starts_with("mikado_")));
 
         let create_desc = reg.descriptor("create_single_shot_wizard_tool").unwrap();
         assert_eq!(create_desc.backend, ToolBackendKind::Rust);
         assert_eq!(create_desc.tags, vec![ToolTag::Read, ToolTag::Write]);
-        assert!(create_desc.requires_sim_ticket);
+        assert!(create_desc.requires_ticket);
 
         for name in ["grep", "recursive_grep"] {
             let desc = reg.descriptor(name).unwrap();
             assert_eq!(desc.backend, ToolBackendKind::Rust);
             assert_eq!(desc.tags, vec![ToolTag::Read]);
             assert!(desc.is_read_only());
-            assert!(!desc.requires_sim_ticket);
+            assert!(!desc.requires_ticket);
         }
         let bash_desc = reg.descriptor("bash").unwrap();
         assert_eq!(bash_desc.tags, vec![ToolTag::Read, ToolTag::Write]);
-        assert!(bash_desc.requires_sim_ticket);
+        assert!(bash_desc.requires_ticket);
 
         let dir_str = dir.to_string_lossy().into_owned();
         let flat_out: GrepOutput = match reg
@@ -1592,7 +1592,7 @@ mod tests {
         assert_eq!(desc.backend, ToolBackendKind::MultiShotWizard);
         assert_eq!(desc.tags, vec![ToolTag::Read, ToolTag::Write]);
         assert_eq!(desc.allowed_tools, vec!["read_file", "bash"]);
-        assert!(desc.requires_sim_ticket);
+        assert!(desc.requires_ticket);
         assert!(reg.wizard_spec("inspect_then_edit").is_some());
 
         // Allowed subtool works via invoke_allowed_subtool even though ToolExecutor cannot directly invoke read_file.
@@ -1728,10 +1728,10 @@ mod tests {
         reg.reload_repo_config(&dir).unwrap();
         assert_eq!(reg.descriptors().len(), all_count);
 
-        // Exact tools + reserved sim/python namespaces hide rust__*, grep, bash, and wizard promoters.
+        // Exact tools + reserved ticket/python namespaces hide rust__*, grep, bash, and wizard promoters.
         std::fs::write(
             dir.join(".droska.yml"),
-            "tools:\n  - list_dir\n  - read_file\n  - edit_file\n  - write_file\n  - sim\n  - python\n",
+            "tools:\n  - list_dir\n  - read_file\n  - edit_file\n  - write_file\n  - ticket\n  - python\n",
         )
         .unwrap();
         reg.reload_repo_config(&dir).unwrap();

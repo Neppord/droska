@@ -9,7 +9,7 @@ use crate::api;
 use crate::eval_view::EvalView;
 use crate::format::{LINE_PAGE_SIZE, breadcrumbs, format_bytes};
 use crate::mikado_view::MikadoView;
-use crate::sim_view::SimView;
+use crate::ticket_view::TicketView;
 use crate::tools_view::ToolsView;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -17,7 +17,7 @@ enum ActiveTab {
     Files,
     Tools,
     Mikado,
-    Sim,
+    Tickets,
     Eval,
 }
 
@@ -39,7 +39,7 @@ enum FileState {
 #[component]
 pub fn App() -> impl IntoView {
     let active_tab = RwSignal::new(ActiveTab::Files);
-    let sim_root = RwSignal::new(String::new());
+    let ticket_root = RwSignal::new(String::new());
 
     let home_dir = RwSignal::new(None::<String>);
     let current_dir = RwSignal::new(String::new());
@@ -127,7 +127,7 @@ pub fn App() -> impl IntoView {
     spawn_local(async move {
         match api::fetch_context().await {
             Ok(ctx) => {
-                sim_root.set(ctx.initial_dir.clone());
+                ticket_root.set(ctx.initial_dir.clone());
                 home_dir.set(ctx.home_dir);
                 open_dir(ctx.initial_dir, show_hidden.get_untracked());
             }
@@ -149,8 +149,8 @@ pub fn App() -> impl IntoView {
         open_file(file_path, Some(start), Some(end));
     });
 
-    let on_open_sim_tab = Callback::new(move |()| {
-        active_tab.set(ActiveTab::Sim);
+    let on_open_tickets_tab = Callback::new(move |()| {
+        active_tab.set(ActiveTab::Tickets);
     });
 
     let up_target = move || match dir_state.get() {
@@ -230,15 +230,15 @@ pub fn App() -> impl IntoView {
                         type="button"
                         role="tab"
                         class=move || {
-                            if active_tab.get() == ActiveTab::Sim {
+                            if active_tab.get() == ActiveTab::Tickets {
                                 "mode-tab active"
                             } else {
                                 "mode-tab"
                             }
                         }
-                        on:click=move |_| active_tab.set(ActiveTab::Sim)
+                        on:click=move |_| active_tab.set(ActiveTab::Tickets)
                     >
-                        "SIM"
+                        "Tickets"
                     </button>
                     <button
                         type="button"
@@ -320,16 +320,16 @@ pub fn App() -> impl IntoView {
                 .into_any(),
                 ActiveTab::Mikado => view! {
                     <MikadoView
-                        sim_root=sim_root
+                        ticket_root=ticket_root
                         browsed_dir=current_dir
                         on_open_raw_file=on_open_raw_file
-                        on_open_sim_tab=on_open_sim_tab
+                        on_open_tickets_tab=on_open_tickets_tab
                     />
                 }
                 .into_any(),
-                ActiveTab::Sim => view! {
-                    <SimView
-                        sim_root=sim_root
+                ActiveTab::Tickets => view! {
+                    <TicketView
+                        ticket_root=ticket_root
                         browsed_dir=current_dir
                         on_open_raw_file=on_open_raw_file
                     />
@@ -878,7 +878,7 @@ mod tests {
     }
 
     #[test]
-    fn topbar_renders_files_tools_and_sim_tabs() {
+    fn topbar_renders_files_tools_and_ticket_tabs() {
         let html = render_app_html();
         let topbar = extract_element(&html, "<header class=\"topbar\"", "</header>")
             .expect("topbar should render");
@@ -896,7 +896,7 @@ mod tests {
         assert!(text.contains("Files"), "missing Files tab: {text}");
         assert!(text.contains("Tools"), "missing Tools tab: {text}");
         assert!(text.contains("Mikado"), "missing Mikado tab: {text}");
-        assert!(text.contains("SIM"), "missing SIM tab: {text}");
+        assert!(text.contains("Tickets"), "missing Tickets tab: {text}");
         assert!(text.contains("Eval"), "missing Eval tab: {text}");
     }
 }

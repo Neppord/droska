@@ -4,11 +4,11 @@ use std::sync::Arc;
 use droska_infer::tokenizer::ReasoningEffort;
 use droska_protocol::{
     Actor, MikadoAction, MikadoGetArgs, MikadoListArgs, MikadoLoopState, MikadoOutput, Role,
-    SimAction, SimGetArgs, SimKeepArgs, SimListArgs, SimOutput, SimRequestRevertArgs, SimStatus,
-    SimTicket, ToolErrorCode, TranscriptOutcome,
+    TicketAction, TicketGetArgs, TicketKeepArgs, TicketListArgs, TicketOutput, TicketRequestRevertArgs, TicketStatus,
+    Ticket, ToolErrorCode, TranscriptOutcome,
 };
 use droska_tools::mikado;
-use droska_tools::sim::{self, ActionDiff};
+use droska_tools::ticket::{self, ActionDiff};
 use droska_tools::{DEFAULT_BASH_TIMEOUT_MS, ToolRegistry};
 
 use crate::backend::{
@@ -30,15 +30,15 @@ const MAX_DIFF_BYTES: usize = 16 * 1024;
 const MAX_TOOL_OUTPUT_BYTES: usize = 24 * 1024;
 
 pub const VERIFIER_SYSTEM_PROMPT: &str = "\
-You are the Verifier for a droska SIM ticket. \
-Inspect the SIM ticket, execution summary, and git action diff, then verify whether the Predicted Outcome actually holds cleanly with no unintended side effects. \
+You are the Verifier for a droska ticket. \
+Inspect the ticket, execution summary, and git action diff, then verify whether the Predicted Outcome actually holds cleanly with no unintended side effects. \
 You have read-only workspace tools as well as `bash` to run tests or the application under development. Prefer dedicated read-only test/diagnostic tools in your tool list when available instead of spelling out long `bash` commands. \
 CRITICAL: Keep the source directory clean — do NOT create, edit, delete, or commit tracked or non-gitignored files. If any source or non-ignored file is left dirty or git HEAD changes when review finishes, the review and ticket are invalidated and reverted automatically. \
-When an **Active Mikado Node Objective** is provided, emitting `keep` marks that Mikado node **Done**. Emit `keep` ONLY if BOTH the SIM ticket's `Predicted Outcome` holds cleanly AND the **Active Mikado Node Objective** itself is completely satisfied — do NOT `keep` a narrowed/partial change that leaves required parts of that node undone (for example, removing a module declaration while leaving a file that the node requires removed on disk). If the Active Mikado Node Objective is only partially satisfied, emit `revert` with a concrete `failure_hypothesis` explaining what remains unsatisfied so the Requester can discover the missing prerequisite. When the active node is a prerequisite child of a larger Goal, judge completion against the **Active Mikado Node Objective**, not the overarching Goal. \
+When an **Active Mikado Node Objective** is provided, emitting `keep` marks that Mikado node **Done**. Emit `keep` ONLY if BOTH the ticket's `Predicted Outcome` holds cleanly AND the **Active Mikado Node Objective** itself is completely satisfied — do NOT `keep` a narrowed/partial change that leaves required parts of that node undone (for example, removing a module declaration while leaving a file that the node requires removed on disk). If the Active Mikado Node Objective is only partially satisfied, emit `revert` with a concrete `failure_hypothesis` explaining what remains unsatisfied so the Requester can discover the missing prerequisite. When the active node is a prerequisite child of a larger Goal, judge completion against the **Active Mikado Node Objective**, not the overarching Goal. \
 Keep verification focused (you have a strict tool turn budget) and emit `keep` or `revert` as soon as you have verified the Predicted Outcome. \
 When you finish verifying, emit strictly one verdict tool call: `keep` (if the predicted outcome holds cleanly) or `revert` (if it failed or had side effects).";
 
-/// Active Mikado node context attached to a SIM ticket being verified.
+/// Active Mikado node context attached to a ticket being verified.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MikadoVerificationContext {
     pub goal_id: String,
@@ -60,29 +60,29 @@ pub struct VerifierConfig {
     pub temperature: Option<f32>,
 }
 
-/// Outcome produced after verifying one `awaiting_verification` SIM ticket.
+/// Outcome produced after verifying one `awaiting_verification` ticket.
 #[derive(Debug, Clone)]
 pub enum VerificationOutcome {
     Kept {
-        ticket: SimTicket,
+        ticket: Ticket,
         turns: usize,
     },
     RevertRequested {
-        ticket: SimTicket,
+        ticket: Ticket,
         turns: usize,
     },
     InvalidatedAndRevertRequested {
-        ticket: SimTicket,
+        ticket: Ticket,
         dirty_status: String,
         turns: usize,
     },
     Reverted {
-        ticket: SimTicket,
+        ticket: Ticket,
         revert_summary: String,
         turns: usize,
     },
     InvalidatedAndReverted {
-        ticket: SimTicket,
+        ticket: Ticket,
         dirty_status: String,
         revert_summary: String,
         turns: usize,
@@ -114,7 +114,7 @@ pub fn verifier_tool_schemas(registry: &ToolRegistry) -> Vec<serde_json::Value> 
                     },
                     "cwd": {
                         "type": "string",
-                        "description": "Optional working directory (defaults to the SIM root)."
+                        "description": "Optional working directory (defaults to the ticket root)."
                     }
                 },
                 "required": ["command"]
@@ -126,7 +126,7 @@ pub fn verifier_tool_schemas(registry: &ToolRegistry) -> Vec<serde_json::Value> 
         "type": "function",
         "function": {
             "name": "keep",
-            "description": "Terminal verdict: accept the executed SIM ticket because its Predicted Outcome was verified cleanly.",
+            "description": "Terminal verdict: accept the executed ticket because its Predicted Outcome was verified cleanly.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -144,7 +144,7 @@ pub fn verifier_tool_schemas(registry: &ToolRegistry) -> Vec<serde_json::Value> 
         "type": "function",
         "function": {
             "name": "revert",
-            "description": "Terminal verdict: reject the executed SIM ticket and revert its action commit.",
+            "description": "Terminal verdict: reject the executed ticket and revert its action commit.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -191,9 +191,9 @@ fn resolve_active_mikado_context(
         if let MikadoLoopState::Experimenting {
             goal_id,
             node_id,
-            sim_ticket_id,
+            ticket_id: goal_ticket_id,
         } = goal.loop_state
-            && sim_ticket_id == ticket_id
+            && goal_ticket_id == ticket_id
         {
             Some((goal_id, node_id))
         } else {
@@ -251,10 +251,10 @@ fn resolve_active_mikado_context(
     }))
 }
 
-/// Build the user prompt delivering the SIM ticket, execution summary, and git action diff.
+/// Build the user prompt delivering the ticket, execution summary, and git action diff.
 pub fn build_verifier_user_prompt(
     root: &str,
-    ticket: &SimTicket,
+    ticket: &Ticket,
     diff: &ActionDiff,
     mikado: Option<&MikadoVerificationContext>,
 ) -> String {
@@ -376,19 +376,19 @@ fn parse_verdict_call(call: &droska_infer::tokenizer::ToolCall) -> Result<Option
     }
 }
 
-fn select_verify_ticket(root: &str, ticket_id: Option<&str>) -> Result<SimTicket, AgentError> {
+fn select_verify_ticket(root: &str, ticket_id: Option<&str>) -> Result<Ticket, AgentError> {
     if let Some(id) = ticket_id {
-        let ticket = match sim::dispatch(
+        let ticket = match ticket::dispatch(
             Role::Verifier,
-            &SimAction::Get(SimGetArgs {
+            &TicketAction::Get(TicketGetArgs {
                 root: root.to_owned(),
                 id: id.to_owned(),
             }),
         )? {
-            SimOutput::Get(t) => t,
+            TicketOutput::Get(t) => t,
             other => unreachable!("unexpected Get output: {other:?}"),
         };
-        if ticket.status != SimStatus::AwaitingVerification {
+        if ticket.status != TicketStatus::AwaitingVerification {
             return Err(AgentError::ContractViolation(format!(
                 "ticket {} has status {:?}; Verifier handles only awaiting_verification",
                 ticket.id, ticket.status
@@ -397,18 +397,18 @@ fn select_verify_ticket(root: &str, ticket_id: Option<&str>) -> Result<SimTicket
         return Ok(ticket);
     }
 
-    match sim::dispatch(
+    match ticket::dispatch(
         Role::Verifier,
-        &SimAction::List(SimListArgs {
+        &TicketAction::List(TicketListArgs {
             root: root.to_owned(),
-            status: Some(SimStatus::AwaitingVerification),
+            status: Some(TicketStatus::AwaitingVerification),
             subject: None,
             actor: None,
             query: None,
         }),
     )? {
-        SimOutput::List(out) => out.tickets.into_iter().next().ok_or_else(|| {
-            AgentError::InvalidArgs("no awaiting_verification SIM tickets found".to_owned())
+        TicketOutput::List(out) => out.tickets.into_iter().next().ok_or_else(|| {
+            AgentError::InvalidArgs("no awaiting_verification tickets found".to_owned())
         }),
         other => unreachable!("unexpected List output: {other:?}"),
     }
@@ -417,22 +417,22 @@ fn select_verify_ticket(root: &str, ticket_id: Option<&str>) -> Result<SimTicket
 struct PreparedReview {
     repo_root: PathBuf,
     root_str: String,
-    ticket: SimTicket,
+    ticket: Ticket,
     diff: ActionDiff,
     mikado: Option<MikadoVerificationContext>,
 }
 
 fn prepare_review_inputs(root: &Path, ticket_id: Option<&str>) -> Result<PreparedReview, AgentError> {
     let root_str = root.to_string_lossy().into_owned();
-    let repo_root = sim::resolve_git_root(root)?;
+    let repo_root = ticket::resolve_git_root(root)?;
     let ticket = select_verify_ticket(&root_str, ticket_id)?;
-    let dirty = sim::worktree_status(&repo_root)?;
+    let dirty = ticket::worktree_status(&repo_root)?;
     if !dirty.is_empty() {
         return Err(AgentError::ContractViolation(format!(
             "working tree is dirty before starting review:\n{dirty}"
         )));
     }
-    let diff = sim::action_diff(&repo_root, &ticket.id)?;
+    let diff = ticket::action_diff(&repo_root, &ticket.id)?;
     let mikado = resolve_active_mikado_context(&root_str, &ticket.id)?;
     Ok(PreparedReview {
         repo_root,
@@ -746,26 +746,26 @@ fn invalidate_and_revert(
     turns: usize,
     auto_finalize_revert: bool,
 ) -> Result<VerificationOutcome, AgentError> {
-    // Restore clean worktree before recording revert request so subsequent git/SIM operations succeed.
-    sim::reset_worktree(repo_root)?;
+    // Restore clean worktree before recording revert request so subsequent git/ticket operations succeed.
+    ticket::reset_worktree(repo_root)?;
 
     let observed_outcome = format!(
         "Review invalidated: source directory was modified during review:\n{dirty_status}"
     );
     let failure_hypothesis =
-        "Review execution mutated tracked or untracked workspace files outside .gitignore, invalidating the review and SIM ticket."
+        "Review execution mutated tracked or untracked workspace files outside .gitignore, invalidating the review and ticket."
             .to_owned();
 
-    let requested = match sim::dispatch(
+    let requested = match ticket::dispatch(
         Role::Verifier,
-        &SimAction::RequestRevert(SimRequestRevertArgs {
+        &TicketAction::RequestRevert(TicketRequestRevertArgs {
             root: root_str.to_owned(),
             id: ticket_id.to_owned(),
             observed_outcome,
             failure_hypothesis,
         }),
     )? {
-        SimOutput::RequestRevert(t) => t,
+        TicketOutput::RequestRevert(t) => t,
         other => unreachable!("unexpected RequestRevert output: {other:?}"),
     };
 
@@ -801,8 +801,8 @@ fn drive_review_with_prepared(
             prepared.mikado.as_ref().map(|m| m.goal_id.clone()),
             prepared.mikado.as_ref().map(|m| m.node_id.clone()),
         )
-        .with_sim_ticket(Some(ticket.id.clone()));
-    let head_before = sim::head_sha(repo_root)?;
+        .with_ticket(Some(ticket.id.clone()));
+    let head_before = ticket::head_sha(repo_root)?;
     let (verdict_res, turns) = run_verifier_turns(
         registry,
         prepared,
@@ -812,11 +812,11 @@ fn drive_review_with_prepared(
     );
 
     // Always inspect git status and HEAD after review execution before accepting any verdict.
-    let head_after = sim::head_sha(repo_root)?;
-    let dirty_after = sim::worktree_status(repo_root)?;
+    let head_after = ticket::head_sha(repo_root)?;
+    let dirty_after = ticket::worktree_status(repo_root)?;
     if head_after != head_before || !dirty_after.is_empty() {
         let reason = if head_after != head_before {
-            let _ = sim::reset_to_commit(repo_root, &head_before);
+            let _ = ticket::reset_to_commit(repo_root, &head_before);
             format!(
                 "git HEAD moved during review ({head_before} -> {head_after}){}",
                 if dirty_after.is_empty() {
@@ -853,15 +853,15 @@ fn drive_review_with_prepared(
     };
     let res: Result<VerificationOutcome, AgentError> = (|| match verdict {
         Verdict::Keep { observed_outcome } => {
-            let kept = match sim::dispatch(
+            let kept = match ticket::dispatch(
                 Role::Verifier,
-                &SimAction::Keep(SimKeepArgs {
+                &TicketAction::Keep(TicketKeepArgs {
                     root: root_str.to_owned(),
                     id: ticket.id.clone(),
                     observed_outcome,
                 }),
             )? {
-                SimOutput::Keep(t) => t,
+                TicketOutput::Keep(t) => t,
                 other => unreachable!("unexpected Keep output: {other:?}"),
             };
             Ok(VerificationOutcome::Kept {
@@ -873,16 +873,16 @@ fn drive_review_with_prepared(
             observed_outcome,
             failure_hypothesis,
         } => {
-            let requested = match sim::dispatch(
+            let requested = match ticket::dispatch(
                 Role::Verifier,
-                &SimAction::RequestRevert(SimRequestRevertArgs {
+                &TicketAction::RequestRevert(TicketRequestRevertArgs {
                     root: root_str.to_owned(),
                     id: ticket.id.clone(),
                     observed_outcome,
                     failure_hypothesis,
                 }),
             )? {
-                SimOutput::RequestRevert(t) => t,
+                TicketOutput::RequestRevert(t) => t,
                 other => unreachable!("unexpected RequestRevert output: {other:?}"),
             };
             if auto_finalize_revert {
@@ -939,7 +939,7 @@ fn run_verifier_with_backend_opts(
     on_chunk: &mut dyn FnMut(&str),
     auto_finalize_revert: bool,
 ) -> Result<VerificationOutcome, AgentError> {
-    let repo_root = sim::resolve_git_root(root)?;
+    let repo_root = ticket::resolve_git_root(root)?;
     let _lock = droska_tools::repo_lock::lock_repo(&repo_root)?;
     let prepared = prepare_review_inputs(&repo_root, ticket_id)?;
     let outcome = drive_review_with_prepared(
@@ -959,7 +959,7 @@ fn run_verifier_with_backend_opts(
 }
 
 /// Runtime reviewer interface invoked by the server event loop for `awaiting_verification` tickets.
-pub trait SimVerifier: Send + Sync {
+pub trait TicketVerifier: Send + Sync {
     fn verify_ticket(&self, root: &Path, ticket_id: &str) -> Result<VerificationOutcome, AgentError>;
 }
 
@@ -968,7 +968,7 @@ pub fn run_verifier(
     cfg: &VerifierConfig,
     on_chunk: &mut dyn FnMut(&str),
 ) -> Result<VerificationOutcome, AgentError> {
-    let repo_root = sim::resolve_git_root(&cfg.root)?;
+    let repo_root = ticket::resolve_git_root(&cfg.root)?;
     let _lock = droska_tools::repo_lock::lock_repo(&repo_root)?;
     let prepared = prepare_review_inputs(&repo_root, cfg.ticket_id.as_deref())?;
     let provider = match &cfg.openai {
@@ -1033,7 +1033,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use droska_infer::tokenizer::{ParsedAssistantResponse, ToolCall as InferToolCall};
-    use droska_protocol::{SimOpenArgs, SimToolCall};
+    use droska_protocol::{TicketOpenArgs, TicketToolCall};
 
     use super::*;
     use crate::executor::run_executor_with_backend;
@@ -1159,7 +1159,7 @@ mod tests {
         }
     }
 
-    fn init_executed_repo(label: &str, bash_command: &str) -> (PathBuf, String, String, SimTicket) {
+    fn init_executed_repo(label: &str, bash_command: &str) -> (PathBuf, String, String, Ticket) {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
             "droska-review-{label}-{}-{id}",
@@ -1213,13 +1213,13 @@ mod tests {
             .unwrap();
         let base_sha = String::from_utf8_lossy(&base_out.stdout).trim().to_owned();
 
-        let opened = match sim::dispatch(
+        let opened = match ticket::dispatch(
             Role::Requester,
-            &SimAction::Open(SimOpenArgs {
+            &TicketAction::Open(TicketOpenArgs {
                 root: root.clone(),
                 subject: "Replace world with droska in hello.txt".to_owned(),
                 rationale: "Greeting should say hello droska.".to_owned(),
-                tool_call: Some(SimToolCall {
+                tool_call: Some(TicketToolCall {
                     tool: "bash".to_owned(),
                     args: serde_json::json!({
                         "command": bash_command,
@@ -1234,7 +1234,7 @@ mod tests {
         )
         .unwrap()
         {
-            SimOutput::Open(t) => t,
+            TicketOutput::Open(t) => t,
             other => panic!("expected Open, got {other:?}"),
         };
 
@@ -1278,7 +1278,7 @@ mod tests {
         match outcome {
             VerificationOutcome::Kept { ticket: kept, turns } => {
                 assert_eq!(turns, 3);
-                assert_eq!(kept.status, SimStatus::Kept);
+                assert_eq!(kept.status, TicketStatus::Kept);
                 assert_eq!(kept.verified_by, Some(Actor::Agent));
             }
             other => panic!("expected Kept, got {other:?}"),
@@ -1298,7 +1298,7 @@ mod tests {
             fs::read_to_string(dir.join("hello.txt")).unwrap(),
             "hello droska\n"
         );
-        assert_eq!(sim::worktree_status(&dir).unwrap(), "");
+        assert_eq!(ticket::worktree_status(&dir).unwrap(), "");
 
         // Verify C1 + 3 fixups autosquash into 1 commit
         let log_out = Command::new("git")
@@ -1373,7 +1373,7 @@ mod tests {
                 turns,
             } => {
                 assert_eq!(turns, 2);
-                assert_eq!(reverted.status, SimStatus::Reverted);
+                assert_eq!(reverted.status, TicketStatus::Reverted);
                 assert!(revert_summary.contains("hello.txt"));
                 assert_eq!(
                     reverted.failure_hypothesis.as_deref(),
@@ -1387,16 +1387,16 @@ mod tests {
             fs::read_to_string(dir.join("hello.txt")).unwrap(),
             "hello world\n"
         );
-        let reloaded = match sim::dispatch(
+        let reloaded = match ticket::dispatch(
             Role::Verifier,
-            &SimAction::Get(SimGetArgs {
+            &TicketAction::Get(TicketGetArgs {
                 root,
                 id: ticket.id,
             }),
         )
         .unwrap()
         {
-            SimOutput::Get(t) => t,
+            TicketOutput::Get(t) => t,
             other => panic!("expected Get, got {other:?}"),
         };
         assert!(reloaded.execution_summary.is_some());
@@ -1411,8 +1411,8 @@ mod tests {
             .output()
             .unwrap();
         let log_str = String::from_utf8_lossy(&log_out.stdout);
-        assert!(!log_str.contains("Droska-Sim-Phase: action"));
-        assert!(log_str.contains("Droska-Sim-Phase: reverted"));
+        assert!(!log_str.contains("Droska-Ticket-Phase: action"));
+        assert!(log_str.contains("Droska-Ticket-Phase: reverted"));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1445,7 +1445,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(turns, 2);
-                assert_eq!(reverted.status, SimStatus::Reverted);
+                assert_eq!(reverted.status, TicketStatus::Reverted);
                 assert!(dirty_status.contains("stray.txt"));
                 assert!(dirty_status.contains("hello.txt"));
                 assert!(
@@ -1464,7 +1464,7 @@ mod tests {
             "hello world\n"
         );
         assert!(!dir.join("stray.txt").exists());
-        assert_eq!(sim::worktree_status(&dir).unwrap(), "");
+        assert_eq!(ticket::worktree_status(&dir).unwrap(), "");
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1491,10 +1491,10 @@ mod tests {
                 .unwrap();
         assert!(matches!(
             outcome,
-            VerificationOutcome::Kept { ticket: kept, turns: 2 } if kept.status == SimStatus::Kept
+            VerificationOutcome::Kept { ticket: kept, turns: 2 } if kept.status == TicketStatus::Kept
         ));
         assert!(dir.join("target/check/out.log").is_file());
-        assert_eq!(sim::worktree_status(&dir).unwrap(), "");
+        assert_eq!(ticket::worktree_status(&dir).unwrap(), "");
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1528,7 +1528,7 @@ mod tests {
                 .unwrap();
         match outcome {
             VerificationOutcome::Kept { ticket: kept, turns } => {
-                assert_eq!(kept.status, SimStatus::Kept);
+                assert_eq!(kept.status, TicketStatus::Kept);
                 assert_eq!(turns, VERIFIER_MAX_TOOL_TURNS + 2);
             }
             other => panic!("expected Kept, got {other:?}"),
@@ -1756,7 +1756,7 @@ mod tests {
                 node_id: goal.goal_id.clone(),
                 subject: "Write note.txt instead of deleting legacy.txt".to_owned(),
                 rationale: "Narrowed ticket leaving legacy.txt on disk.".to_owned(),
-                tool_call: Some(SimToolCall {
+                tool_call: Some(TicketToolCall {
                     tool: "bash".to_owned(),
                     args: serde_json::json!({
                         "command": "printf 'note\\n' > note.txt",
@@ -1890,7 +1890,7 @@ mod tests {
                 node_id: child_id.clone(),
                 subject: "Create prereq.txt".to_owned(),
                 rationale: "Satisfy prerequisite node.".to_owned(),
-                tool_call: Some(SimToolCall {
+                tool_call: Some(TicketToolCall {
                     tool: "bash".to_owned(),
                     args: serde_json::json!({
                         "command": "printf 'cfg\\n' > prereq.txt",
@@ -1959,7 +1959,7 @@ mod tests {
         );
         fs::write(
             dir.join(".droska.yml"),
-            "tools:\n  - list_dir\n  - read_file\n  - edit_file\n  - write_file\n  - sim\n  - python\n",
+            "tools:\n  - list_dir\n  - read_file\n  - edit_file\n  - write_file\n  - ticket\n  - python\n",
         )
         .unwrap();
         let reg = ToolRegistry::with_builtin_tools_for_repo(&dir, None).unwrap();

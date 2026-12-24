@@ -1,3 +1,6 @@
+//! Ticket storage and lifecycle state machine implementing the Self-Improvement Memory (SIM)
+//! protocol described by Google DeepMind / Google Cloud AI.
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
@@ -5,24 +8,24 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use droska_protocol::{
-    Actor, Role, SimAction, SimEscalateGateFailureArgs, SimGetArgs, SimKeepArgs, SimListArgs,
-    SimListOutput, SimMarkExecutedArgs, SimMarkGateFailedArgs, SimMarkRevertedArgs, SimOpenArgs,
-    SimOutput, SimRequestRevertArgs, SimReviseArgs, SimStatus, SimSubjectSummary, SimTicket,
-    SimToolCall, ToolError, ToolErrorCode,
+    Actor, Role, TicketAction, TicketEscalateGateFailureArgs, TicketGetArgs, TicketKeepArgs, TicketListArgs,
+    TicketListOutput, TicketMarkExecutedArgs, TicketMarkGateFailedArgs, TicketMarkRevertedArgs, TicketOpenArgs,
+    TicketOutput, TicketRequestRevertArgs, TicketReviseArgs, TicketStatus, TicketSubjectSummary, Ticket,
+    TicketToolCall, ToolError, ToolErrorCode,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::frontmatter::{
     generate_timestamp_hex_id, serialize_yaml_frontmatter, split_frontmatter, validate_slug_id,
 };
-use crate::{map_io_error, resolve_non_empty_path, sim_git};
+use crate::{map_io_error, resolve_non_empty_path, ticket_git};
 
-pub use crate::sim_git::{
+pub use crate::ticket_git::{
     ActionCommitInfo, ActionDiff, action_diff, commit_action, commit_action_since, head_sha,
     reset_to_commit, reset_worktree, resolve_git_root, uncommitted_diff, worktree_status,
 };
 
-const SIM_DIR_NAME: &str = ".sim";
+const TICKETS_DIR_NAME: &str = ".tickets";
 const HEADING_RATIONALE: &str = "## Rationale";
 const LEGACY_HEADING_PLANNED: &str = "## Planned Edit & Rationale";
 const HEADING_TOOL_CALL: &str = "## Tool Call";
@@ -40,11 +43,11 @@ fn is_zero(v: &usize) -> bool {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct SimFrontmatter {
+struct TicketFrontmatter {
     id: String,
     #[serde(default)]
     parents: Vec<String>,
-    status: SimStatus,
+    status: TicketStatus,
     #[serde(alias = "root_cause")]
     subject: String,
     actor: Actor,
@@ -72,10 +75,10 @@ struct SimFrontmatter {
 #[derive(Debug, Clone)]
 struct StoredTicket {
     file_path: PathBuf,
-    frontmatter: SimFrontmatter,
+    frontmatter: TicketFrontmatter,
     rationale: String,
-    tool_call: Option<SimToolCall>,
-    review_gate: Option<SimToolCall>,
+    tool_call: Option<TicketToolCall>,
+    review_gate: Option<TicketToolCall>,
     predicted_outcome: String,
     last_gate_failure: Option<String>,
     execution_summary: Option<String>,
@@ -85,13 +88,13 @@ struct StoredTicket {
 }
 
 impl StoredTicket {
-    fn to_sim_ticket(&self, children_map: &HashMap<String, Vec<String>>) -> SimTicket {
+    fn to_ticket(&self, children_map: &HashMap<String, Vec<String>>) -> Ticket {
         let children = children_map
             .get(&self.frontmatter.id)
             .cloned()
             .unwrap_or_default();
         let is_tip = children.is_empty();
-        SimTicket {
+        Ticket {
             id: self.frontmatter.id.clone(),
             file_path: self.file_path.to_string_lossy().into_owned(),
             parents: self.frontmatter.parents.clone(),
@@ -124,42 +127,42 @@ impl StoredTicket {
 }
 
 /// Return whether `role` is authorized to execute `action`.
-pub fn is_allowed(role: Role, action: &SimAction) -> bool {
+pub fn is_allowed(role: Role, action: &TicketAction) -> bool {
     match role {
         Role::Human => true,
         Role::Requester => matches!(
             action,
-            SimAction::Open(_)
-                | SimAction::Revise(_)
-                | SimAction::EscalateGateFailure(_)
-                | SimAction::Get(_)
-                | SimAction::List(_)
+            TicketAction::Open(_)
+                | TicketAction::Revise(_)
+                | TicketAction::EscalateGateFailure(_)
+                | TicketAction::Get(_)
+                | TicketAction::List(_)
         ),
         Role::ToolExecutor => matches!(
             action,
-            SimAction::MarkExecuted(_)
-                | SimAction::MarkGateFailed(_)
-                | SimAction::MarkReverted(_)
-                | SimAction::Get(_)
-                | SimAction::List(_)
+            TicketAction::MarkExecuted(_)
+                | TicketAction::MarkGateFailed(_)
+                | TicketAction::MarkReverted(_)
+                | TicketAction::Get(_)
+                | TicketAction::List(_)
         ),
         Role::Verifier => matches!(
             action,
-            SimAction::Keep(_)
-                | SimAction::RequestRevert(_)
-                | SimAction::Get(_)
-                | SimAction::List(_)
+            TicketAction::Keep(_)
+                | TicketAction::RequestRevert(_)
+                | TicketAction::Get(_)
+                | TicketAction::List(_)
         ),
     }
 }
 
-/// Dispatch a role-gated SIM runtime action outside the agent tool registry.
-pub fn dispatch(role: Role, action: &SimAction) -> Result<SimOutput, ToolError> {
+/// Dispatch a role-gated ticket runtime action outside the agent tool registry.
+pub fn dispatch(role: Role, action: &TicketAction) -> Result<TicketOutput, ToolError> {
     if !is_allowed(role, action) {
         return Err(ToolError {
             code: ToolErrorCode::PermissionDenied,
             message: format!(
-                "role {:?} is not permitted to perform SIM action {}",
+                "role {:?} is not permitted to perform ticket action {}",
                 role,
                 action.name()
             ),
@@ -168,33 +171,33 @@ pub fn dispatch(role: Role, action: &SimAction) -> Result<SimOutput, ToolError> 
 
     let actor = role.actor();
     match action {
-        SimAction::Open(args) => sim_open(actor, args).map(SimOutput::Open),
-        SimAction::MarkGateFailed(args) => {
-            sim_mark_gate_failed(actor, args).map(SimOutput::MarkGateFailed)
+        TicketAction::Open(args) => ticket_open(actor, args).map(TicketOutput::Open),
+        TicketAction::MarkGateFailed(args) => {
+            ticket_mark_gate_failed(actor, args).map(TicketOutput::MarkGateFailed)
         }
-        SimAction::Revise(args) => sim_revise(actor, args).map(SimOutput::Revise),
-        SimAction::EscalateGateFailure(args) => {
-            sim_escalate_gate_failure(actor, args).map(SimOutput::EscalateGateFailure)
+        TicketAction::Revise(args) => ticket_revise(actor, args).map(TicketOutput::Revise),
+        TicketAction::EscalateGateFailure(args) => {
+            ticket_escalate_gate_failure(actor, args).map(TicketOutput::EscalateGateFailure)
         }
-        SimAction::MarkExecuted(args) => sim_mark_executed(actor, args).map(SimOutput::MarkExecuted),
-        SimAction::Keep(args) => sim_keep(actor, args).map(SimOutput::Keep),
-        SimAction::RequestRevert(args) => {
-            sim_request_revert(actor, args).map(SimOutput::RequestRevert)
+        TicketAction::MarkExecuted(args) => ticket_mark_executed(actor, args).map(TicketOutput::MarkExecuted),
+        TicketAction::Keep(args) => ticket_keep(actor, args).map(TicketOutput::Keep),
+        TicketAction::RequestRevert(args) => {
+            ticket_request_revert(actor, args).map(TicketOutput::RequestRevert)
         }
-        SimAction::MarkReverted(args) => sim_mark_reverted(actor, args).map(SimOutput::MarkReverted),
-        SimAction::Get(args) => sim_get(args).map(SimOutput::Get),
-        SimAction::List(args) => sim_list(args).map(SimOutput::List),
+        TicketAction::MarkReverted(args) => ticket_mark_reverted(actor, args).map(TicketOutput::MarkReverted),
+        TicketAction::Get(args) => ticket_get(args).map(TicketOutput::Get),
+        TicketAction::List(args) => ticket_list(args).map(TicketOutput::List),
     }
 }
 
-pub fn sim_open(actor: Actor, args: &SimOpenArgs) -> Result<SimTicket, ToolError> {
+pub fn ticket_open(actor: Actor, args: &TicketOpenArgs) -> Result<Ticket, ToolError> {
     let subject = require_non_blank("subject", &args.subject)?;
     let rationale = require_non_blank("rationale", &args.rationale)?;
     let predicted_outcome = require_non_blank("predicted_outcome", &args.predicted_outcome)?;
     let tool_call = match &args.tool_call {
         Some(tc) => {
             let tool = require_non_blank("tool_call.tool", &tc.tool)?;
-            Some(SimToolCall {
+            Some(TicketToolCall {
                 tool,
                 args: tc.args.clone(),
             })
@@ -209,19 +212,19 @@ pub fn sim_open(actor: Actor, args: &SimOpenArgs) -> Result<SimTicket, ToolError
         .map(str::to_owned);
 
     let requested_root = resolve_repo_root(&args.root)?;
-    let repo_root = sim_git::resolve_git_root(&requested_root)?;
+    let repo_root = ticket_git::resolve_git_root(&requested_root)?;
     let _lock = crate::repo_lock::lock_repo(&repo_root)?;
     let _state_lock = crate::repo_lock::lock_state(&repo_root)?;
-    sim_git::require_clean_worktree(&repo_root, "opening a SIM ticket")?;
+    ticket_git::require_clean_worktree(&repo_root, "opening a ticket")?;
 
-    let sim_dir = repo_root.join(SIM_DIR_NAME);
-    let existing = load_all_tickets(&sim_dir)?;
+    let tickets_dir = repo_root.join(TICKETS_DIR_NAME);
+    let existing = load_all_tickets(&tickets_dir)?;
     let (_, tips) = build_dag(&existing);
     let (review_gate, max_gate_revisions) = crate::repo_config::load_repo_config(&repo_root)?
         .and_then(|c| c.review_gate)
         .map(|g| {
             let max_rev = g.resolved_max_revisions();
-            (Some(g.to_sim_tool_call()), max_rev)
+            (Some(g.to_ticket_tool_call()), max_rev)
         })
         .unwrap_or((None, 0));
 
@@ -246,7 +249,7 @@ pub fn sim_open(actor: Actor, args: &SimOpenArgs) -> Result<SimTicket, ToolError
                 if !known.contains(id) {
                     return Err(ToolError {
                         code: ToolErrorCode::NotFound,
-                        message: format!("parent SIM ticket not found: {id}"),
+                        message: format!("parent ticket not found: {id}"),
                     });
                 }
                 resolved.push(id.to_owned());
@@ -255,7 +258,7 @@ pub fn sim_open(actor: Actor, args: &SimOpenArgs) -> Result<SimTicket, ToolError
         }
     };
 
-    fs::create_dir_all(&sim_dir).map_err(|err| map_io_error(err, &sim_dir))?;
+    fs::create_dir_all(&tickets_dir).map_err(|err| map_io_error(err, &tickets_dir))?;
 
     let now = jiff::Timestamp::now();
     let id_ts = now.strftime("%Y%m%dT%H%M%SZ").to_string();
@@ -263,14 +266,14 @@ pub fn sim_open(actor: Actor, args: &SimOpenArgs) -> Result<SimTicket, ToolError
 
     for _ in 0..MAX_ID_ATTEMPTS {
         let id = generate_timestamp_hex_id(&id_ts, "ticket")?;
-        let file_path = sim_dir.join(format!("{id}.md"));
+        let file_path = tickets_dir.join(format!("{id}.md"));
 
         let stored = StoredTicket {
             file_path: file_path.clone(),
-            frontmatter: SimFrontmatter {
+            frontmatter: TicketFrontmatter {
                 id: id.clone(),
                 parents: parents.clone(),
-                status: SimStatus::Open,
+                status: TicketStatus::Open,
                 subject: subject.clone(),
                 actor,
                 model: model.clone(),
@@ -305,19 +308,19 @@ pub fn sim_open(actor: Actor, args: &SimOpenArgs) -> Result<SimTicket, ToolError
                 file.write_all(rendered.as_bytes())
                     .and_then(|()| file.sync_all())
                     .map_err(|err| map_io_error(err, &file_path))?;
-                if let Err(err) = sim_git::commit_open(&repo_root, &id, &subject, &rationale) {
-                    let rel_sim_path = format!("{SIM_DIR_NAME}/{id}.md");
-                    let _ = sim_git::unstage_path(&repo_root, &rel_sim_path);
+                if let Err(err) = ticket_git::commit_open(&repo_root, &id, &subject, &rationale) {
+                    let rel_ticket_path = format!("{TICKETS_DIR_NAME}/{id}.md");
+                    let _ = ticket_git::unstage_path(&repo_root, &rel_ticket_path);
                     let _ = fs::remove_file(&file_path);
                     return Err(err);
                 }
-                return Ok(SimTicket {
+                return Ok(Ticket {
                     id,
                     file_path: file_path.to_string_lossy().into_owned(),
                     parents,
                     children: Vec::new(),
                     is_tip: true,
-                    status: SimStatus::Open,
+                    status: TicketStatus::Open,
                     subject,
                     actor,
                     model,
@@ -348,13 +351,13 @@ pub fn sim_open(actor: Actor, args: &SimOpenArgs) -> Result<SimTicket, ToolError
 
     Err(ToolError {
         code: ToolErrorCode::IoError,
-        message: "failed to allocate a unique SIM ticket id".to_owned(),
+        message: "failed to allocate a unique ticket id".to_owned(),
     })
 }
 
 struct LoadedTicket {
     repo_root: PathBuf,
-    sim_dir: PathBuf,
+    tickets_dir: PathBuf,
     children_map: HashMap<String, Vec<String>>,
     ticket: StoredTicket,
 }
@@ -364,9 +367,9 @@ fn load_ticket_for_transition(root: &str, raw_id: &str) -> Result<LoadedTicket, 
     validate_ticket_id(id)?;
 
     let requested_root = resolve_repo_root(root)?;
-    let repo_root = sim_git::resolve_git_root(&requested_root)?;
-    let sim_dir = repo_root.join(SIM_DIR_NAME);
-    let tickets = load_all_tickets(&sim_dir)?;
+    let repo_root = ticket_git::resolve_git_root(&requested_root)?;
+    let tickets_dir = repo_root.join(TICKETS_DIR_NAME);
+    let tickets = load_all_tickets(&tickets_dir)?;
     let (children_map, _) = build_dag(&tickets);
 
     let ticket = tickets
@@ -374,23 +377,23 @@ fn load_ticket_for_transition(root: &str, raw_id: &str) -> Result<LoadedTicket, 
         .find(|t| t.frontmatter.id == id)
         .ok_or_else(|| ToolError {
             code: ToolErrorCode::NotFound,
-            message: format!("SIM ticket not found: {id}"),
+            message: format!("ticket not found: {id}"),
         })?;
 
     Ok(LoadedTicket {
         repo_root,
-        sim_dir,
+        tickets_dir,
         children_map,
         ticket,
     })
 }
 
-fn expect_status(ticket: &StoredTicket, expected: SimStatus, action: &str) -> Result<(), ToolError> {
+fn expect_status(ticket: &StoredTicket, expected: TicketStatus, action: &str) -> Result<(), ToolError> {
     if ticket.frontmatter.status != expected {
         return Err(ToolError {
             code: ToolErrorCode::Conflict,
             message: format!(
-                "SIM ticket {} cannot {action} from status {:?} (expected {:?})",
+                "ticket {} cannot {action} from status {:?} (expected {:?})",
                 ticket.frontmatter.id, ticket.frontmatter.status, expected
             ),
         });
@@ -405,14 +408,14 @@ pub(crate) fn now_utc() -> String {
 }
 
 pub(crate) fn write_rendered_atomic(
-    sim_dir: &Path,
+    tickets_dir: &Path,
     id: &str,
     file_path: &Path,
     rendered: &str,
 ) -> Result<(), ToolError> {
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = sim_dir.join(format!(".{id}.tmp.{}.{seq}", std::process::id()));
+    let tmp_path = tickets_dir.join(format!(".{id}.tmp.{}.{seq}", std::process::id()));
     let write_res = (|| -> std::io::Result<()> {
         let mut tmp_file = OpenOptions::new()
             .write(true)
@@ -432,54 +435,54 @@ pub(crate) fn write_rendered_atomic(
     Ok(())
 }
 
-fn write_ticket_atomic(sim_dir: &Path, ticket: &StoredTicket) -> Result<(), ToolError> {
+fn write_ticket_atomic(tickets_dir: &Path, ticket: &StoredTicket) -> Result<(), ToolError> {
     let rendered = render_ticket_markdown(ticket)?;
     write_rendered_atomic(
-        sim_dir,
+        tickets_dir,
         &ticket.frontmatter.id,
         &ticket.file_path,
         &rendered,
     )
 }
 
-pub fn sim_mark_gate_failed(
+pub fn ticket_mark_gate_failed(
     _actor: Actor,
-    args: &SimMarkGateFailedArgs,
-) -> Result<SimTicket, ToolError> {
+    args: &TicketMarkGateFailedArgs,
+) -> Result<Ticket, ToolError> {
     let gate_failure = require_non_blank("gate_failure", &args.gate_failure)?;
     let requested_root = resolve_repo_root(&args.root)?;
-    let repo_root = sim_git::resolve_git_root(&requested_root)?;
+    let repo_root = ticket_git::resolve_git_root(&requested_root)?;
     let _lock = crate::repo_lock::lock_repo(&repo_root)?;
     let _state_lock = crate::repo_lock::lock_state(&repo_root)?;
     let mut loaded = load_ticket_for_transition(&args.root, &args.id)?;
-    expect_status(&loaded.ticket, SimStatus::Open, "sim_mark_gate_failed")?;
-    sim_git::require_clean_worktree(&loaded.repo_root, "marking SIM ticket gate_failed")?;
+    expect_status(&loaded.ticket, TicketStatus::Open, "ticket_mark_gate_failed")?;
+    ticket_git::require_clean_worktree(&loaded.repo_root, "marking ticket gate_failed")?;
 
     let id = loaded.ticket.frontmatter.id.clone();
-    let open_commit = sim_git::find_open_commit(&loaded.repo_root, &id)?;
+    let open_commit = ticket_git::find_open_commit(&loaded.repo_root, &id)?;
 
-    loaded.ticket.frontmatter.status = SimStatus::GateFailed;
+    loaded.ticket.frontmatter.status = TicketStatus::GateFailed;
     loaded.ticket.last_gate_failure = Some(gate_failure);
 
-    write_ticket_atomic(&loaded.sim_dir, &loaded.ticket)?;
-    let rel_sim_path = format!(".sim/{id}.md");
-    sim_git::stage_path(&loaded.repo_root, &rel_sim_path)?;
-    sim_git::commit_fixup(&loaded.repo_root, &open_commit, &id, "gate_failed", false, &[])?;
-    Ok(loaded.ticket.to_sim_ticket(&loaded.children_map))
+    write_ticket_atomic(&loaded.tickets_dir, &loaded.ticket)?;
+    let rel_ticket_path = format!(".tickets/{id}.md");
+    ticket_git::stage_path(&loaded.repo_root, &rel_ticket_path)?;
+    ticket_git::commit_fixup(&loaded.repo_root, &open_commit, &id, "gate_failed", false, &[])?;
+    Ok(loaded.ticket.to_ticket(&loaded.children_map))
 }
 
-pub fn sim_revise(_actor: Actor, args: &SimReviseArgs) -> Result<SimTicket, ToolError> {
+pub fn ticket_revise(_actor: Actor, args: &TicketReviseArgs) -> Result<Ticket, ToolError> {
     let tool = require_non_blank("tool_call.tool", &args.tool_call.tool)?;
     let requested_root = resolve_repo_root(&args.root)?;
-    let repo_root = sim_git::resolve_git_root(&requested_root)?;
+    let repo_root = ticket_git::resolve_git_root(&requested_root)?;
     let _lock = crate::repo_lock::lock_repo(&repo_root)?;
     let _state_lock = crate::repo_lock::lock_state(&repo_root)?;
     let mut loaded = load_ticket_for_transition(&args.root, &args.id)?;
-    expect_status(&loaded.ticket, SimStatus::GateFailed, "sim_revise")?;
-    sim_git::require_clean_worktree(&loaded.repo_root, "revising a SIM ticket")?;
+    expect_status(&loaded.ticket, TicketStatus::GateFailed, "ticket_revise")?;
+    ticket_git::require_clean_worktree(&loaded.repo_root, "revising a ticket")?;
 
     let id = loaded.ticket.frontmatter.id.clone();
-    let open_commit = sim_git::find_open_commit(&loaded.repo_root, &id)?;
+    let open_commit = ticket_git::find_open_commit(&loaded.repo_root, &id)?;
 
     if let Some(subj) = args.subject.as_deref() {
         loaded.ticket.frontmatter.subject = require_non_blank("subject", subj)?;
@@ -490,50 +493,50 @@ pub fn sim_revise(_actor: Actor, args: &SimReviseArgs) -> Result<SimTicket, Tool
     if let Some(pred) = args.predicted_outcome.as_deref() {
         loaded.ticket.predicted_outcome = require_non_blank("predicted_outcome", pred)?;
     }
-    loaded.ticket.tool_call = Some(SimToolCall {
+    loaded.ticket.tool_call = Some(TicketToolCall {
         tool,
         args: args.tool_call.args.clone(),
     });
-    loaded.ticket.frontmatter.status = SimStatus::Open;
+    loaded.ticket.frontmatter.status = TicketStatus::Open;
     loaded.ticket.frontmatter.gate_revisions += 1;
     loaded.ticket.last_gate_failure = None;
 
-    write_ticket_atomic(&loaded.sim_dir, &loaded.ticket)?;
-    let rel_sim_path = format!(".sim/{id}.md");
-    sim_git::stage_path(&loaded.repo_root, &rel_sim_path)?;
-    sim_git::commit_fixup(&loaded.repo_root, &open_commit, &id, "revised", false, &[])?;
-    Ok(loaded.ticket.to_sim_ticket(&loaded.children_map))
+    write_ticket_atomic(&loaded.tickets_dir, &loaded.ticket)?;
+    let rel_ticket_path = format!(".tickets/{id}.md");
+    ticket_git::stage_path(&loaded.repo_root, &rel_ticket_path)?;
+    ticket_git::commit_fixup(&loaded.repo_root, &open_commit, &id, "revised", false, &[])?;
+    Ok(loaded.ticket.to_ticket(&loaded.children_map))
 }
 
-pub fn sim_escalate_gate_failure(
+pub fn ticket_escalate_gate_failure(
     actor: Actor,
-    args: &SimEscalateGateFailureArgs,
-) -> Result<SimTicket, ToolError> {
+    args: &TicketEscalateGateFailureArgs,
+) -> Result<Ticket, ToolError> {
     let failure_hypothesis = require_non_blank("failure_hypothesis", &args.failure_hypothesis)?;
     let requested_root = resolve_repo_root(&args.root)?;
-    let repo_root = sim_git::resolve_git_root(&requested_root)?;
+    let repo_root = ticket_git::resolve_git_root(&requested_root)?;
     let _lock = crate::repo_lock::lock_repo(&repo_root)?;
     let _state_lock = crate::repo_lock::lock_state(&repo_root)?;
     let mut loaded = load_ticket_for_transition(&args.root, &args.id)?;
     expect_status(
         &loaded.ticket,
-        SimStatus::GateFailed,
-        "sim_escalate_gate_failure",
+        TicketStatus::GateFailed,
+        "ticket_escalate_gate_failure",
     )?;
-    sim_git::require_clean_worktree(
+    ticket_git::require_clean_worktree(
         &loaded.repo_root,
-        "escalating a gate-failed SIM ticket",
+        "escalating a gate-failed ticket",
     )?;
 
     let id = loaded.ticket.frontmatter.id.clone();
-    let open_commit = sim_git::find_open_commit(&loaded.repo_root, &id)?;
+    let open_commit = ticket_git::find_open_commit(&loaded.repo_root, &id)?;
     let gate_failure = loaded
         .ticket
         .last_gate_failure
         .take()
         .unwrap_or_else(|| "Review gate failed.".to_owned());
 
-    loaded.ticket.frontmatter.status = SimStatus::Reverted;
+    loaded.ticket.frontmatter.status = TicketStatus::Reverted;
     loaded.ticket.frontmatter.reverted_by = Some(actor);
     loaded.ticket.frontmatter.closed_at = Some(now_utc());
     loaded.ticket.observed_outcome = Some(gate_failure);
@@ -541,175 +544,175 @@ pub fn sim_escalate_gate_failure(
     loaded.ticket.revert_summary =
         Some("Worktree already clean after review gate failure.".to_owned());
 
-    write_ticket_atomic(&loaded.sim_dir, &loaded.ticket)?;
-    let rel_sim_path = format!(".sim/{id}.md");
-    sim_git::stage_path(&loaded.repo_root, &rel_sim_path)?;
-    sim_git::commit_fixup(&loaded.repo_root, &open_commit, &id, "reverted", false, &[])?;
-    Ok(loaded.ticket.to_sim_ticket(&loaded.children_map))
+    write_ticket_atomic(&loaded.tickets_dir, &loaded.ticket)?;
+    let rel_ticket_path = format!(".tickets/{id}.md");
+    ticket_git::stage_path(&loaded.repo_root, &rel_ticket_path)?;
+    ticket_git::commit_fixup(&loaded.repo_root, &open_commit, &id, "reverted", false, &[])?;
+    Ok(loaded.ticket.to_ticket(&loaded.children_map))
 }
 
-pub fn sim_mark_executed(actor: Actor, args: &SimMarkExecutedArgs) -> Result<SimTicket, ToolError> {
+pub fn ticket_mark_executed(actor: Actor, args: &TicketMarkExecutedArgs) -> Result<Ticket, ToolError> {
     let summary = require_non_blank("execution_summary", &args.execution_summary)?;
     let requested_root = resolve_repo_root(&args.root)?;
-    let repo_root = sim_git::resolve_git_root(&requested_root)?;
+    let repo_root = ticket_git::resolve_git_root(&requested_root)?;
     let _lock = crate::repo_lock::lock_repo(&repo_root)?;
     let _state_lock = crate::repo_lock::lock_state(&repo_root)?;
     let mut loaded = load_ticket_for_transition(&args.root, &args.id)?;
-    expect_status(&loaded.ticket, SimStatus::Open, "sim_mark_executed")?;
+    expect_status(&loaded.ticket, TicketStatus::Open, "ticket_mark_executed")?;
 
     let id = loaded.ticket.frontmatter.id.clone();
-    let open_commit = sim_git::find_open_commit(&loaded.repo_root, &id)?;
-    let commits = sim_git::ticket_commits_since(&loaded.repo_root, &open_commit)?;
+    let open_commit = ticket_git::find_open_commit(&loaded.repo_root, &id)?;
+    let commits = ticket_git::ticket_commits_since(&loaded.repo_root, &open_commit)?;
     let has_action_commit = commits.iter().any(|c| {
         c.ticket_id.as_deref() == Some(id.as_str()) && c.phase.as_deref() == Some("action")
     });
     if !has_action_commit {
-        sim_git::commit_action(&loaded.repo_root, &id)?;
+        ticket_git::commit_action(&loaded.repo_root, &id)?;
     } else {
-        sim_git::require_clean_worktree(&loaded.repo_root, "marking SIM ticket executed")?;
+        ticket_git::require_clean_worktree(&loaded.repo_root, "marking ticket executed")?;
     }
 
-    loaded.ticket.frontmatter.status = SimStatus::AwaitingVerification;
+    loaded.ticket.frontmatter.status = TicketStatus::AwaitingVerification;
     loaded.ticket.frontmatter.executed_by = Some(actor);
     loaded.ticket.frontmatter.executed_at = Some(now_utc());
     loaded.ticket.execution_summary = Some(summary);
 
-    write_ticket_atomic(&loaded.sim_dir, &loaded.ticket)?;
-    let rel_sim_path = format!(".sim/{id}.md");
-    sim_git::stage_path(&loaded.repo_root, &rel_sim_path)?;
-    sim_git::commit_fixup(&loaded.repo_root, &open_commit, &id, "executed", false, &[])?;
-    Ok(loaded.ticket.to_sim_ticket(&loaded.children_map))
+    write_ticket_atomic(&loaded.tickets_dir, &loaded.ticket)?;
+    let rel_ticket_path = format!(".tickets/{id}.md");
+    ticket_git::stage_path(&loaded.repo_root, &rel_ticket_path)?;
+    ticket_git::commit_fixup(&loaded.repo_root, &open_commit, &id, "executed", false, &[])?;
+    Ok(loaded.ticket.to_ticket(&loaded.children_map))
 }
 
-pub fn sim_keep(actor: Actor, args: &SimKeepArgs) -> Result<SimTicket, ToolError> {
+pub fn ticket_keep(actor: Actor, args: &TicketKeepArgs) -> Result<Ticket, ToolError> {
     let observed_outcome = require_non_blank("observed_outcome", &args.observed_outcome)?;
     let requested_root = resolve_repo_root(&args.root)?;
-    let repo_root = sim_git::resolve_git_root(&requested_root)?;
+    let repo_root = ticket_git::resolve_git_root(&requested_root)?;
     let _lock = crate::repo_lock::lock_repo(&repo_root)?;
     let _state_lock = crate::repo_lock::lock_state(&repo_root)?;
     let mut loaded = load_ticket_for_transition(&args.root, &args.id)?;
     expect_status(
         &loaded.ticket,
-        SimStatus::AwaitingVerification,
-        "sim_keep",
+        TicketStatus::AwaitingVerification,
+        "ticket_keep",
     )?;
-    sim_git::require_clean_worktree(&loaded.repo_root, "keeping a SIM ticket")?;
+    ticket_git::require_clean_worktree(&loaded.repo_root, "keeping a ticket")?;
 
     let id = loaded.ticket.frontmatter.id.clone();
-    let open_commit = sim_git::find_open_commit(&loaded.repo_root, &id)?;
+    let open_commit = ticket_git::find_open_commit(&loaded.repo_root, &id)?;
 
-    loaded.ticket.frontmatter.status = SimStatus::Kept;
+    loaded.ticket.frontmatter.status = TicketStatus::Kept;
     loaded.ticket.frontmatter.verified_by = Some(actor);
     loaded.ticket.frontmatter.closed_at = Some(now_utc());
     loaded.ticket.observed_outcome = Some(observed_outcome);
 
-    write_ticket_atomic(&loaded.sim_dir, &loaded.ticket)?;
-    let rel_sim_path = format!(".sim/{id}.md");
-    sim_git::stage_path(&loaded.repo_root, &rel_sim_path)?;
-    sim_git::commit_fixup(&loaded.repo_root, &open_commit, &id, "kept", false, &[])?;
-    Ok(loaded.ticket.to_sim_ticket(&loaded.children_map))
+    write_ticket_atomic(&loaded.tickets_dir, &loaded.ticket)?;
+    let rel_ticket_path = format!(".tickets/{id}.md");
+    ticket_git::stage_path(&loaded.repo_root, &rel_ticket_path)?;
+    ticket_git::commit_fixup(&loaded.repo_root, &open_commit, &id, "kept", false, &[])?;
+    Ok(loaded.ticket.to_ticket(&loaded.children_map))
 }
 
-pub fn sim_request_revert(
+pub fn ticket_request_revert(
     actor: Actor,
-    args: &SimRequestRevertArgs,
-) -> Result<SimTicket, ToolError> {
+    args: &TicketRequestRevertArgs,
+) -> Result<Ticket, ToolError> {
     let observed_outcome = require_non_blank("observed_outcome", &args.observed_outcome)?;
     let failure_hypothesis = require_non_blank("failure_hypothesis", &args.failure_hypothesis)?;
     let requested_root = resolve_repo_root(&args.root)?;
-    let repo_root = sim_git::resolve_git_root(&requested_root)?;
+    let repo_root = ticket_git::resolve_git_root(&requested_root)?;
     let _lock = crate::repo_lock::lock_repo(&repo_root)?;
     let _state_lock = crate::repo_lock::lock_state(&repo_root)?;
     let mut loaded = load_ticket_for_transition(&args.root, &args.id)?;
     expect_status(
         &loaded.ticket,
-        SimStatus::AwaitingVerification,
-        "sim_request_revert",
+        TicketStatus::AwaitingVerification,
+        "ticket_request_revert",
     )?;
-    sim_git::require_clean_worktree(&loaded.repo_root, "requesting SIM ticket revert")?;
+    ticket_git::require_clean_worktree(&loaded.repo_root, "requesting ticket revert")?;
 
     let id = loaded.ticket.frontmatter.id.clone();
-    let open_commit = sim_git::find_open_commit(&loaded.repo_root, &id)?;
+    let open_commit = ticket_git::find_open_commit(&loaded.repo_root, &id)?;
 
-    loaded.ticket.frontmatter.status = SimStatus::RevertRequested;
+    loaded.ticket.frontmatter.status = TicketStatus::RevertRequested;
     loaded.ticket.frontmatter.verified_by = Some(actor);
     loaded.ticket.frontmatter.revert_requested_at = Some(now_utc());
     loaded.ticket.observed_outcome = Some(observed_outcome);
     loaded.ticket.failure_hypothesis = Some(failure_hypothesis);
 
-    write_ticket_atomic(&loaded.sim_dir, &loaded.ticket)?;
-    let rel_sim_path = format!(".sim/{id}.md");
-    sim_git::stage_path(&loaded.repo_root, &rel_sim_path)?;
-    sim_git::commit_fixup(
+    write_ticket_atomic(&loaded.tickets_dir, &loaded.ticket)?;
+    let rel_ticket_path = format!(".tickets/{id}.md");
+    ticket_git::stage_path(&loaded.repo_root, &rel_ticket_path)?;
+    ticket_git::commit_fixup(
         &loaded.repo_root,
         &open_commit,
         &id,
         "revert_requested",
         false,
-        &[&rel_sim_path],
+        &[&rel_ticket_path],
     )?;
-    Ok(loaded.ticket.to_sim_ticket(&loaded.children_map))
+    Ok(loaded.ticket.to_ticket(&loaded.children_map))
 }
 
-pub fn sim_mark_reverted(actor: Actor, args: &SimMarkRevertedArgs) -> Result<SimTicket, ToolError> {
+pub fn ticket_mark_reverted(actor: Actor, args: &TicketMarkRevertedArgs) -> Result<Ticket, ToolError> {
     let revert_summary = require_non_blank("revert_summary", &args.revert_summary)?;
     let requested_root = resolve_repo_root(&args.root)?;
-    let repo_root = sim_git::resolve_git_root(&requested_root)?;
+    let repo_root = ticket_git::resolve_git_root(&requested_root)?;
     let _lock = crate::repo_lock::lock_repo(&repo_root)?;
     let _state_lock = crate::repo_lock::lock_state(&repo_root)?;
     let mut loaded = load_ticket_for_transition(&args.root, &args.id)?;
     expect_status(
         &loaded.ticket,
-        SimStatus::RevertRequested,
-        "sim_mark_reverted",
+        TicketStatus::RevertRequested,
+        "ticket_mark_reverted",
     )?;
-    sim_git::require_clean_worktree(&loaded.repo_root, "marking SIM ticket reverted")?;
+    ticket_git::require_clean_worktree(&loaded.repo_root, "marking ticket reverted")?;
 
     let id = loaded.ticket.frontmatter.id.clone();
-    let open_commit = sim_git::find_open_commit(&loaded.repo_root, &id)?;
+    let open_commit = ticket_git::find_open_commit(&loaded.repo_root, &id)?;
 
-    loaded.ticket.frontmatter.status = SimStatus::Reverted;
+    loaded.ticket.frontmatter.status = TicketStatus::Reverted;
     loaded.ticket.frontmatter.reverted_by = Some(actor);
     loaded.ticket.frontmatter.closed_at = Some(now_utc());
     loaded.ticket.revert_summary = Some(revert_summary);
 
     let rendered = render_ticket_markdown(&loaded.ticket)?;
-    sim_git::reset_to_open_commit(&loaded.repo_root, &open_commit, &id)?;
-    write_rendered_atomic(&loaded.sim_dir, &id, &loaded.ticket.file_path, &rendered)?;
+    ticket_git::reset_to_open_commit(&loaded.repo_root, &open_commit, &id)?;
+    write_rendered_atomic(&loaded.tickets_dir, &id, &loaded.ticket.file_path, &rendered)?;
 
-    let rel_sim_path = format!(".sim/{id}.md");
-    sim_git::stage_path(&loaded.repo_root, &rel_sim_path)?;
-    sim_git::commit_fixup(&loaded.repo_root, &open_commit, &id, "reverted", false, &[])?;
-    Ok(loaded.ticket.to_sim_ticket(&loaded.children_map))
+    let rel_ticket_path = format!(".tickets/{id}.md");
+    ticket_git::stage_path(&loaded.repo_root, &rel_ticket_path)?;
+    ticket_git::commit_fixup(&loaded.repo_root, &open_commit, &id, "reverted", false, &[])?;
+    Ok(loaded.ticket.to_ticket(&loaded.children_map))
 }
 
-pub fn sim_get(args: &SimGetArgs) -> Result<SimTicket, ToolError> {
+pub fn ticket_get(args: &TicketGetArgs) -> Result<Ticket, ToolError> {
     let id = args.id.trim();
     validate_ticket_id(id)?;
 
     let requested_root = resolve_repo_root(&args.root)?;
-    let repo_root = sim_git::resolve_git_root(&requested_root).unwrap_or(requested_root);
+    let repo_root = ticket_git::resolve_git_root(&requested_root).unwrap_or(requested_root);
     let _state_lock = crate::repo_lock::try_lock_state_if_git(&repo_root);
-    let sim_dir = repo_root.join(SIM_DIR_NAME);
-    let tickets = load_all_tickets(&sim_dir)?;
+    let tickets_dir = repo_root.join(TICKETS_DIR_NAME);
+    let tickets = load_all_tickets(&tickets_dir)?;
     let (children_map, _) = build_dag(&tickets);
 
     tickets
         .iter()
         .find(|t| t.frontmatter.id == id)
-        .map(|t| t.to_sim_ticket(&children_map))
+        .map(|t| t.to_ticket(&children_map))
         .ok_or_else(|| ToolError {
             code: ToolErrorCode::NotFound,
-            message: format!("SIM ticket not found: {id}"),
+            message: format!("ticket not found: {id}"),
         })
 }
 
-pub fn sim_list(args: &SimListArgs) -> Result<SimListOutput, ToolError> {
+pub fn ticket_list(args: &TicketListArgs) -> Result<TicketListOutput, ToolError> {
     let requested_root = resolve_repo_root(&args.root)?;
-    let repo_root = sim_git::resolve_git_root(&requested_root).unwrap_or(requested_root);
+    let repo_root = ticket_git::resolve_git_root(&requested_root).unwrap_or(requested_root);
     let _state_lock = crate::repo_lock::try_lock_state_if_git(&repo_root);
-    let sim_dir = repo_root.join(SIM_DIR_NAME);
-    let all_tickets = load_all_tickets(&sim_dir)?;
+    let tickets_dir = repo_root.join(TICKETS_DIR_NAME);
+    let all_tickets = load_all_tickets(&tickets_dir)?;
     let total_tickets = all_tickets.len();
     let (children_map, tips) = build_dag(&all_tickets);
 
@@ -719,9 +722,9 @@ pub fn sim_list(args: &SimListArgs) -> Result<SimListOutput, ToolError> {
             .entry(ticket.frontmatter.subject.clone())
             .or_insert(0) += 1;
     }
-    let mut subjects: Vec<SimSubjectSummary> = subject_counts
+    let mut subjects: Vec<TicketSubjectSummary> = subject_counts
         .into_iter()
-        .map(|(subject, count)| SimSubjectSummary { subject, count })
+        .map(|(subject, count)| TicketSubjectSummary { subject, count })
         .collect();
     subjects.sort_by(|a, b| {
         b.count
@@ -743,7 +746,7 @@ pub fn sim_list(args: &SimListArgs) -> Result<SimListOutput, ToolError> {
         .filter(|s| !s.is_empty())
         .map(str::to_lowercase);
 
-    let mut tickets: Vec<SimTicket> = all_tickets
+    let mut tickets: Vec<Ticket> = all_tickets
         .iter()
         .filter(|ticket| {
             if let Some(status) = args.status
@@ -808,14 +811,14 @@ pub fn sim_list(args: &SimListArgs) -> Result<SimListOutput, ToolError> {
             }
             true
         })
-        .map(|ticket| ticket.to_sim_ticket(&children_map))
+        .map(|ticket| ticket.to_ticket(&children_map))
         .collect();
 
     tickets.sort_by(|a, b| b.id.cmp(&a.id));
 
-    Ok(SimListOutput {
+    Ok(TicketListOutput {
         root: repo_root.to_string_lossy().into_owned(),
-        sim_dir: sim_dir.to_string_lossy().into_owned(),
+        tickets_dir: tickets_dir.to_string_lossy().into_owned(),
         total_tickets,
         tips,
         subjects,
@@ -835,7 +838,7 @@ pub(crate) fn require_non_blank(field: &str, value: &str) -> Result<String, Tool
 }
 
 fn validate_ticket_id(id: &str) -> Result<(), ToolError> {
-    validate_slug_id(id, "SIM ticket")
+    validate_slug_id(id, "ticket")
 }
 
 pub(crate) fn resolve_repo_root(root: &str) -> Result<PathBuf, ToolError> {
@@ -850,16 +853,16 @@ pub(crate) fn resolve_repo_root(root: &str) -> Result<PathBuf, ToolError> {
     fs::canonicalize(&raw).map_err(|err| map_io_error(err, &raw))
 }
 
-fn load_all_tickets(sim_dir: &Path) -> Result<Vec<StoredTicket>, ToolError> {
-    if !sim_dir.exists() {
+fn load_all_tickets(tickets_dir: &Path) -> Result<Vec<StoredTicket>, ToolError> {
+    if !tickets_dir.exists() {
         return Ok(Vec::new());
     }
 
-    let read_dir = fs::read_dir(sim_dir).map_err(|err| map_io_error(err, sim_dir))?;
+    let read_dir = fs::read_dir(tickets_dir).map_err(|err| map_io_error(err, tickets_dir))?;
     let mut tickets = Vec::new();
 
     for entry_res in read_dir {
-        let entry = entry_res.map_err(|err| map_io_error(err, sim_dir))?;
+        let entry = entry_res.map_err(|err| map_io_error(err, tickets_dir))?;
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.starts_with('.') {
             continue;
@@ -907,7 +910,7 @@ fn build_dag(tickets: &[StoredTicket]) -> (HashMap<String, Vec<String>>, Vec<Str
 }
 
 fn render_ticket_markdown(ticket: &StoredTicket) -> Result<String, ToolError> {
-    let yaml = serialize_yaml_frontmatter(&ticket.frontmatter, "SIM")?;
+    let yaml = serialize_yaml_frontmatter(&ticket.frontmatter, "ticket")?;
 
     let mut out = String::new();
     out.push_str("---\n");
@@ -920,7 +923,7 @@ fn render_ticket_markdown(ticket: &StoredTicket) -> Result<String, ToolError> {
     if let Some(tc) = &ticket.tool_call {
         let tc_json = serde_json::to_string_pretty(tc).map_err(|err| ToolError {
             code: ToolErrorCode::IoError,
-            message: format!("failed to serialize SIM tool_call: {err}"),
+            message: format!("failed to serialize ticket tool_call: {err}"),
         })?;
         out.push('\n');
         out.push_str(HEADING_TOOL_CALL);
@@ -931,7 +934,7 @@ fn render_ticket_markdown(ticket: &StoredTicket) -> Result<String, ToolError> {
     if let Some(gate) = &ticket.review_gate {
         let gate_json = serde_json::to_string_pretty(gate).map_err(|err| ToolError {
             code: ToolErrorCode::IoError,
-            message: format!("failed to serialize SIM review_gate: {err}"),
+            message: format!("failed to serialize ticket review_gate: {err}"),
         })?;
         out.push('\n');
         out.push_str(HEADING_REVIEW_GATE);
@@ -1017,9 +1020,9 @@ fn parse_ticket_markdown(
 ) -> Result<StoredTicket, ToolError> {
     let (yaml_str, body_lines) = split_frontmatter(file_path, raw)?;
 
-    let frontmatter: SimFrontmatter = serde_saphyr::from_str(&yaml_str).map_err(|err| ToolError {
+    let frontmatter: TicketFrontmatter = serde_saphyr::from_str(&yaml_str).map_err(|err| ToolError {
         code: ToolErrorCode::InvalidData,
-        message: format!("{}: invalid SIM frontmatter: {err}", file_path.display()),
+        message: format!("{}: invalid ticket frontmatter: {err}", file_path.display()),
     })?;
 
     if frontmatter.id != expected_id {
@@ -1128,7 +1131,7 @@ fn parse_ticket_markdown(
                 return Err(ToolError {
                     code: ToolErrorCode::InvalidData,
                     message: format!(
-                        "{}: unexpected content before SIM headings",
+                        "{}: unexpected content before ticket headings",
                         file_path.display()
                     ),
                 });
@@ -1140,7 +1143,7 @@ fn parse_ticket_markdown(
     if !(saw_rationale && saw_predicted && saw_observed) {
         return Err(ToolError {
             code: ToolErrorCode::InvalidData,
-            message: format!("{}: missing required SIM Markdown sections", file_path.display()),
+            message: format!("{}: missing required ticket Markdown sections", file_path.display()),
         });
     }
 
@@ -1167,7 +1170,7 @@ fn parse_ticket_markdown(
         None
     } else {
         let inner = unwrap_json_code_fence(&tool_call_raw);
-        let tc: SimToolCall = serde_json::from_str(inner).map_err(|err| ToolError {
+        let tc: TicketToolCall = serde_json::from_str(inner).map_err(|err| ToolError {
             code: ToolErrorCode::InvalidData,
             message: format!("{}: invalid Tool Call JSON: {err}", file_path.display()),
         })?;
@@ -1178,7 +1181,7 @@ fn parse_ticket_markdown(
                 message: format!("{}: tool_call.tool must not be empty", file_path.display()),
             });
         }
-        Some(SimToolCall {
+        Some(TicketToolCall {
             tool: tool.to_owned(),
             args: tc.args,
         })
@@ -1195,7 +1198,7 @@ fn parse_ticket_markdown(
         None
     } else {
         let inner = unwrap_json_code_fence(&review_gate_raw);
-        let tc: SimToolCall = serde_json::from_str(inner).map_err(|err| ToolError {
+        let tc: TicketToolCall = serde_json::from_str(inner).map_err(|err| ToolError {
             code: ToolErrorCode::InvalidData,
             message: format!("{}: invalid Review Gate JSON: {err}", file_path.display()),
         })?;
@@ -1206,7 +1209,7 @@ fn parse_ticket_markdown(
                 message: format!("{}: review_gate.tool must not be empty", file_path.display()),
             });
         }
-        Some(SimToolCall {
+        Some(TicketToolCall {
             tool: tool.to_owned(),
             args: tc.args,
         })
@@ -1230,60 +1233,60 @@ fn parse_ticket_markdown(
     let has_revert = saw_revert || revert_summary.is_some();
 
     let invalid_reason = match frontmatter.status {
-        SimStatus::Open => {
+        TicketStatus::Open => {
             (has_gate_failure
                 || has_execution
                 || observed_outcome.is_some()
                 || has_hypothesis
                 || has_revert)
-                .then_some("open SIM ticket cannot contain gate failure, execution, observation, hypothesis, or revert sections")
+                .then_some("open ticket cannot contain gate failure, execution, observation, hypothesis, or revert sections")
         }
-        SimStatus::GateFailed => {
+        TicketStatus::GateFailed => {
             if last_gate_failure.is_none() {
-                Some("gate_failed SIM ticket must include Gate Failure")
+                Some("gate_failed ticket must include Gate Failure")
             } else if has_execution
                 || observed_outcome.is_some()
                 || has_hypothesis
                 || has_revert
             {
-                Some("gate_failed SIM ticket cannot contain execution, observation, hypothesis, or revert sections")
+                Some("gate_failed ticket cannot contain execution, observation, hypothesis, or revert sections")
             } else {
                 None
             }
         }
-        SimStatus::AwaitingVerification => {
+        TicketStatus::AwaitingVerification => {
             if execution_summary.is_none() {
-                Some("awaiting_verification SIM ticket must include Execution Summary")
+                Some("awaiting_verification ticket must include Execution Summary")
             } else if observed_outcome.is_some() || has_hypothesis || has_revert {
-                Some("awaiting_verification SIM ticket cannot contain observation, hypothesis, or revert sections")
+                Some("awaiting_verification ticket cannot contain observation, hypothesis, or revert sections")
             } else {
                 None
             }
         }
-        SimStatus::RevertRequested => {
+        TicketStatus::RevertRequested => {
             if execution_summary.is_none()
                 || observed_outcome.is_none()
                 || failure_hypothesis.is_none()
             {
-                Some("revert_requested SIM ticket must include Execution Summary, Observed Outcome, and Failure Hypothesis")
+                Some("revert_requested ticket must include Execution Summary, Observed Outcome, and Failure Hypothesis")
             } else if has_revert {
-                Some("revert_requested SIM ticket cannot contain Revert Summary")
+                Some("revert_requested ticket cannot contain Revert Summary")
             } else {
                 None
             }
         }
-        SimStatus::Kept => {
+        TicketStatus::Kept => {
             if observed_outcome.is_none() {
-                Some("kept SIM ticket must include Observed Outcome")
+                Some("kept ticket must include Observed Outcome")
             } else if has_hypothesis || has_revert {
-                Some("kept SIM ticket cannot include Failure Hypothesis or Revert Summary")
+                Some("kept ticket cannot include Failure Hypothesis or Revert Summary")
             } else {
                 None
             }
         }
-        SimStatus::Reverted => {
+        TicketStatus::Reverted => {
             if observed_outcome.is_none() || failure_hypothesis.is_none() {
-                Some("reverted SIM ticket must include Observed Outcome and Failure Hypothesis")
+                Some("reverted ticket must include Observed Outcome and Failure Hypothesis")
             } else {
                 None
             }
@@ -1326,7 +1329,7 @@ fn unwrap_json_code_fence(raw: &str) -> &str {
     trimmed
 }
 
-fn is_sim_heading(trimmed: &str) -> bool {
+fn is_ticket_heading(trimmed: &str) -> bool {
     matches!(
         trimmed,
         HEADING_RATIONALE
@@ -1357,7 +1360,7 @@ fn sanitize_markdown_section(text: &str) -> String {
             out.push(line.to_owned());
             continue;
         }
-        if is_sim_heading(line.trim()) {
+        if is_ticket_heading(line.trim()) {
             out.push(format!("\\{line}"));
         } else {
             out.push(line.to_owned());
@@ -1426,7 +1429,7 @@ mod tests {
         fn new(prefix: &str) -> Self {
             let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
             let path = std::env::temp_dir().join(format!(
-                "droska-sim-{prefix}-{}-{id}",
+                "droska-ticket-{prefix}-{}-{id}",
                 std::process::id()
             ));
             fs::create_dir_all(&path).unwrap();
@@ -1515,9 +1518,9 @@ mod tests {
     #[test]
     fn open_writes_valid_markdown_and_auto_links_parents() {
         let dir = TempDir::new("open-dag");
-        let t1 = sim_open(
+        let t1 = ticket_open(
             Actor::Human,
-            &SimOpenArgs {
+            &TicketOpenArgs {
                 root: dir.root(),
                 subject: "Add byte cap".to_owned(),
                 rationale: "Prevent large files from exhausting memory.".to_owned(),
@@ -1530,7 +1533,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(t1.parents, Vec::<String>::new());
-        assert_eq!(t1.status, SimStatus::Open);
+        assert_eq!(t1.status, TicketStatus::Open);
         assert_eq!(t1.actor, Actor::Human);
         assert!(t1.is_tip);
         assert_eq!(t1.id.len(), 23);
@@ -1544,9 +1547,9 @@ mod tests {
         assert!(disk.contains(HEADING_PREDICTED));
         assert!(disk.contains(HEADING_OBSERVED));
 
-        let t2 = sim_open(
+        let t2 = ticket_open(
             Actor::Agent,
-            &SimOpenArgs {
+            &TicketOpenArgs {
                 root: dir.root(),
                 subject: "Trim partial UTF-8 tail".to_owned(),
                 rationale: "Avoid emitting incomplete multi-byte sequences.".to_owned(),
@@ -1560,7 +1563,7 @@ mod tests {
         assert_eq!(t2.parents, vec![t1.id.clone()]);
         assert!(t2.is_tip);
 
-        let t1_reloaded = sim_get(&SimGetArgs {
+        let t1_reloaded = ticket_get(&TicketGetArgs {
             root: dir.root(),
             id: t1.id.clone(),
         })
@@ -1572,9 +1575,9 @@ mod tests {
     #[test]
     fn branch_and_merge_dag_links_all_current_tips() {
         let dir = TempDir::new("branch-merge");
-        let a = sim_open(
+        let a = ticket_open(
             Actor::Human,
-            &SimOpenArgs {
+            &TicketOpenArgs {
                 root: dir.root(),
                 subject: "Base change".to_owned(),
                 rationale: "Base rationale".to_owned(),
@@ -1586,9 +1589,9 @@ mod tests {
         )
         .unwrap();
 
-        let b = sim_open(
+        let b = ticket_open(
             Actor::Human,
-            &SimOpenArgs {
+            &TicketOpenArgs {
                 root: dir.root(),
                 subject: "Branch B".to_owned(),
                 rationale: "Branch B rationale".to_owned(),
@@ -1600,9 +1603,9 @@ mod tests {
         )
         .unwrap();
 
-        let c = sim_open(
+        let c = ticket_open(
             Actor::Agent,
-            &SimOpenArgs {
+            &TicketOpenArgs {
                 root: dir.root(),
                 subject: "Branch C".to_owned(),
                 rationale: "Branch C rationale".to_owned(),
@@ -1614,7 +1617,7 @@ mod tests {
         )
         .unwrap();
 
-        let list = sim_list(&SimListArgs {
+        let list = ticket_list(&TicketListArgs {
             root: dir.root(),
             status: None,
             subject: None,
@@ -1626,9 +1629,9 @@ mod tests {
         expected_tips.sort();
         assert_eq!(list.tips, expected_tips);
 
-        let d = sim_open(
+        let d = ticket_open(
             Actor::Human,
-            &SimOpenArgs {
+            &TicketOpenArgs {
                 root: dir.root(),
                 subject: "Merge B and C".to_owned(),
                 rationale: "Combine both branches".to_owned(),
@@ -1645,9 +1648,9 @@ mod tests {
     #[test]
     fn keep_workflow_transitions_and_rejects_invalid_states() {
         let dir = TempDir::new("keep-flow");
-        let t = sim_open(
+        let t = ticket_open(
             Actor::Human,
-            &SimOpenArgs {
+            &TicketOpenArgs {
                 root: dir.root(),
                 subject: "yaml: \"special\" #chars".to_owned(),
                 rationale: "## Details\n\nEdit parser".to_owned(),
@@ -1659,9 +1662,9 @@ mod tests {
         )
         .unwrap();
 
-        let premature_keep = sim_keep(
+        let premature_keep = ticket_keep(
             Actor::Agent,
-            &SimKeepArgs {
+            &TicketKeepArgs {
                 root: dir.root(),
                 id: t.id.clone(),
                 observed_outcome: "Cannot verify yet".to_owned(),
@@ -1670,16 +1673,16 @@ mod tests {
         .unwrap_err();
         assert_eq!(premature_keep.code, ToolErrorCode::Conflict);
 
-        let executed = sim_mark_executed(
+        let executed = ticket_mark_executed(
             Actor::Agent,
-            &SimMarkExecutedArgs {
+            &TicketMarkExecutedArgs {
                 root: dir.root(),
                 id: t.id.clone(),
                 execution_summary: "Updated parser bounds".to_owned(),
             },
         )
         .unwrap();
-        assert_eq!(executed.status, SimStatus::AwaitingVerification);
+        assert_eq!(executed.status, TicketStatus::AwaitingVerification);
         assert_eq!(executed.executed_by, Some(Actor::Agent));
         assert!(executed.executed_at.is_some());
         assert_eq!(
@@ -1687,9 +1690,9 @@ mod tests {
             Some("Updated parser bounds")
         );
 
-        let double_exec = sim_mark_executed(
+        let double_exec = ticket_mark_executed(
             Actor::Agent,
-            &SimMarkExecutedArgs {
+            &TicketMarkExecutedArgs {
                 root: dir.root(),
                 id: t.id.clone(),
                 execution_summary: "Again".to_owned(),
@@ -1698,9 +1701,9 @@ mod tests {
         .unwrap_err();
         assert_eq!(double_exec.code, ToolErrorCode::Conflict);
 
-        let kept = sim_keep(
+        let kept = ticket_keep(
             Actor::Human,
-            &SimKeepArgs {
+            &TicketKeepArgs {
                 root: dir.root(),
                 id: t.id.clone(),
                 observed_outcome: "All tests green".to_owned(),
@@ -1708,7 +1711,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(kept.status, SimStatus::Kept);
+        assert_eq!(kept.status, TicketStatus::Kept);
         assert_eq!(kept.verified_by, Some(Actor::Human));
         assert!(kept.closed_at.is_some());
         assert_eq!(kept.rationale, "## Details\n\nEdit parser");
@@ -1726,16 +1729,16 @@ mod tests {
         assert!(!kept_disk.contains(HEADING_FAILURE_HYPOTHESIS));
         assert!(!kept_disk.contains(HEADING_REVERT));
 
-        let reloaded = sim_get(&SimGetArgs {
+        let reloaded = ticket_get(&TicketGetArgs {
             root: dir.root(),
             id: t.id.clone(),
         })
         .unwrap();
         assert_eq!(reloaded, kept);
 
-        let conflict = sim_keep(
+        let conflict = ticket_keep(
             Actor::Agent,
-            &SimKeepArgs {
+            &TicketKeepArgs {
                 root: dir.root(),
                 id: t.id,
                 observed_outcome: "Try overwriting".to_owned(),
@@ -1749,9 +1752,9 @@ mod tests {
     fn revert_workflow_transitions_and_query_indexing() {
         let dir = TempDir::new("revert-flow");
 
-        let t = sim_open(
+        let t = ticket_open(
             Actor::Human,
-            &SimOpenArgs {
+            &TicketOpenArgs {
                 root: dir.root(),
                 subject: "Add render test".to_owned(),
                 rationale: "Cover tachys HTML harness rendering.".to_owned(),
@@ -1763,9 +1766,9 @@ mod tests {
         )
         .unwrap();
 
-        let early_revert_req = sim_request_revert(
+        let early_revert_req = ticket_request_revert(
             Actor::Agent,
-            &SimRequestRevertArgs {
+            &TicketRequestRevertArgs {
                 root: dir.root(),
                 id: t.id.clone(),
                 observed_outcome: "Not executed".to_owned(),
@@ -1775,9 +1778,9 @@ mod tests {
         .unwrap_err();
         assert_eq!(early_revert_req.code, ToolErrorCode::Conflict);
 
-        sim_mark_executed(
+        ticket_mark_executed(
             Actor::Agent,
-            &SimMarkExecutedArgs {
+            &TicketMarkExecutedArgs {
                 root: dir.root(),
                 id: t.id.clone(),
                 execution_summary: "Added test in app.rs".to_owned(),
@@ -1785,9 +1788,9 @@ mod tests {
         )
         .unwrap();
 
-        let early_mark_reverted = sim_mark_reverted(
+        let early_mark_reverted = ticket_mark_reverted(
             Actor::Agent,
-            &SimMarkRevertedArgs {
+            &TicketMarkRevertedArgs {
                 root: dir.root(),
                 id: t.id.clone(),
                 revert_summary: "Not requested yet".to_owned(),
@@ -1796,9 +1799,9 @@ mod tests {
         .unwrap_err();
         assert_eq!(early_mark_reverted.code, ToolErrorCode::Conflict);
 
-        let blank_hyp = sim_request_revert(
+        let blank_hyp = ticket_request_revert(
             Actor::Agent,
-            &SimRequestRevertArgs {
+            &TicketRequestRevertArgs {
                 root: dir.root(),
                 id: t.id.clone(),
                 observed_outcome: "Panicked".to_owned(),
@@ -1808,9 +1811,9 @@ mod tests {
         .unwrap_err();
         assert_eq!(blank_hyp.code, ToolErrorCode::InvalidInput);
 
-        let revert_req = sim_request_revert(
+        let revert_req = ticket_request_revert(
             Actor::Agent,
-            &SimRequestRevertArgs {
+            &TicketRequestRevertArgs {
                 root: dir.root(),
                 id: t.id.clone(),
                 observed_outcome: "Panicked in tachys".to_owned(),
@@ -1818,14 +1821,14 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(revert_req.status, SimStatus::RevertRequested);
+        assert_eq!(revert_req.status, TicketStatus::RevertRequested);
         assert_eq!(revert_req.verified_by, Some(Actor::Agent));
         assert!(revert_req.revert_requested_at.is_some());
         assert!(revert_req.closed_at.is_none());
 
-        let keep_after_req = sim_keep(
+        let keep_after_req = ticket_keep(
             Actor::Human,
-            &SimKeepArgs {
+            &TicketKeepArgs {
                 root: dir.root(),
                 id: t.id.clone(),
                 observed_outcome: "Keep anyway".to_owned(),
@@ -1834,16 +1837,16 @@ mod tests {
         .unwrap_err();
         assert_eq!(keep_after_req.code, ToolErrorCode::Conflict);
 
-        let reverted = sim_mark_reverted(
+        let reverted = ticket_mark_reverted(
             Actor::Agent,
-            &SimMarkRevertedArgs {
+            &TicketMarkRevertedArgs {
                 root: dir.root(),
                 id: t.id.clone(),
                 revert_summary: "Removed test block from app.rs".to_owned(),
             },
         )
         .unwrap();
-        assert_eq!(reverted.status, SimStatus::Reverted);
+        assert_eq!(reverted.status, TicketStatus::Reverted);
         assert_eq!(reverted.reverted_by, Some(Actor::Agent));
         assert!(reverted.closed_at.is_some());
         assert_eq!(
@@ -1856,7 +1859,7 @@ mod tests {
         assert!(disk.contains(HEADING_FAILURE_HYPOTHESIS));
         assert!(disk.contains(HEADING_REVERT));
 
-        let reloaded = sim_get(&SimGetArgs {
+        let reloaded = ticket_get(&TicketGetArgs {
             root: dir.root(),
             id: t.id.clone(),
         })
@@ -1864,7 +1867,7 @@ mod tests {
         assert_eq!(reloaded, reverted);
 
         for term in ["Added test in app.rs", "tachys ssr feature", "Removed test block"] {
-            let searched = sim_list(&SimListArgs {
+            let searched = ticket_list(&TicketListArgs {
                 root: dir.root(),
                 status: None,
                 subject: None,
@@ -1880,22 +1883,22 @@ mod tests {
     #[test]
     fn parses_legacy_pre_woot_tickets_and_tool_call_roundtrip() {
         let dir = TempDir::new("legacy");
-        let sim_dir = dir.path.join(".sim");
-        fs::create_dir_all(&sim_dir).unwrap();
+        let tickets_dir = dir.path.join(".tickets");
+        fs::create_dir_all(&tickets_dir).unwrap();
 
         fs::write(
-            sim_dir.join("20261214T205910Z-ef1f6e.md"),
+            tickets_dir.join("20261214T205910Z-ef1f6e.md"),
             "---\nid: 20261214T205910Z-ef1f6e\nparents: []\nstatus: kept\nroot_cause: legacy_kept\nactor: agent\nmodel: Orchestrator (Neon)\ncreated_at: \"2026-12-14T20:59:10Z\"\nclosed_at: \"2026-12-14T20:59:20Z\"\n---\n\n## Planned Edit & Rationale\n\nAdd dep\n\n## Predicted Outcome\n\nBuilds\n\n## Observed Outcome\n\nBuilt ok\n",
         )
         .unwrap();
 
         fs::write(
-            sim_dir.join("20261214T205924Z-1ecdfe.md"),
+            tickets_dir.join("20261214T205924Z-1ecdfe.md"),
             "---\nid: 20261214T205924Z-1ecdfe\nparents:\n- 20261214T205910Z-ef1f6e\nstatus: reverted\nroot_cause: legacy_rev\nactor: agent\ncreated_at: \"2026-12-14T20:59:24Z\"\nclosed_at: \"2026-12-14T21:00:50Z\"\n---\n\n## Planned Edit & Rationale\n\nAdd test\n\n## Predicted Outcome\n\nFails assertions\n\n## Observed Outcome\n\nPanicked\n\n## Failure Hypothesis\n\nMissing ssr\n",
         )
         .unwrap();
 
-        let listed = sim_list(&SimListArgs {
+        let listed = ticket_list(&TicketListArgs {
             root: dir.root(),
             status: None,
             subject: None,
@@ -1904,36 +1907,36 @@ mod tests {
         })
         .unwrap();
         assert_eq!(listed.total_tickets, 2);
-        let kept = sim_get(&SimGetArgs {
+        let kept = ticket_get(&TicketGetArgs {
             root: dir.root(),
             id: "20261214T205910Z-ef1f6e".to_owned(),
         })
         .unwrap();
-        assert_eq!(kept.status, SimStatus::Kept);
+        assert_eq!(kept.status, TicketStatus::Kept);
         assert_eq!(kept.subject, "legacy_kept");
         assert_eq!(kept.rationale, "Add dep");
         assert_eq!(kept.execution_summary, None);
 
-        let rev = sim_get(&SimGetArgs {
+        let rev = ticket_get(&TicketGetArgs {
             root: dir.root(),
             id: "20261214T205924Z-1ecdfe".to_owned(),
         })
         .unwrap();
-        assert_eq!(rev.status, SimStatus::Reverted);
+        assert_eq!(rev.status, TicketStatus::Reverted);
         assert_eq!(rev.subject, "legacy_rev");
         assert_eq!(rev.failure_hypothesis.as_deref(), Some("Missing ssr"));
         assert_eq!(rev.revert_summary, None);
 
-        dir.commit_all("commit legacy sim tickets");
+        dir.commit_all("commit legacy tickets");
 
-        let tc_ticket = sim_open(
+        let tc_ticket = ticket_open(
             Actor::Agent,
-            &SimOpenArgs {
+            &TicketOpenArgs {
                 root: dir.root(),
                 subject: "Add an empty AGENTS.md file".to_owned(),
                 rationale: "Place to put instructions for agents working in the repository."
                     .to_owned(),
-                tool_call: Some(SimToolCall {
+                tool_call: Some(TicketToolCall {
                     tool: "touch_file".to_owned(),
                     args: serde_json::json!({ "path": "AGENTS.md" }),
                 }),
@@ -1948,14 +1951,14 @@ mod tests {
         assert!(raw_tc.contains("## Rationale"));
         assert!(raw_tc.contains("## Tool Call"));
         assert!(raw_tc.contains("```json"));
-        let reloaded_tc = sim_get(&SimGetArgs {
+        let reloaded_tc = ticket_get(&TicketGetArgs {
             root: dir.root(),
             id: tc_ticket.id.clone(),
         })
         .unwrap();
         assert_eq!(reloaded_tc, tc_ticket);
 
-        let by_tool = sim_list(&SimListArgs {
+        let by_tool = ticket_list(&TicketListArgs {
             root: dir.root(),
             status: None,
             subject: None,
@@ -1970,7 +1973,7 @@ mod tests {
     #[test]
     fn list_handles_missing_dir_and_filters_research_queries() {
         let dir = TempDir::new("list-filter");
-        let empty = sim_list(&SimListArgs {
+        let empty = ticket_list(&TicketListArgs {
             root: dir.root(),
             status: None,
             subject: None,
@@ -1981,9 +1984,9 @@ mod tests {
         assert_eq!(empty.total_tickets, 0);
         assert!(empty.tickets.is_empty());
 
-        let t1 = sim_open(
+        let t1 = ticket_open(
             Actor::Human,
-            &SimOpenArgs {
+            &TicketOpenArgs {
                 root: dir.root(),
                 subject: "parser_bug".to_owned(),
                 rationale: "Handle CRLF".to_owned(),
@@ -1994,18 +1997,18 @@ mod tests {
             },
         )
         .unwrap();
-        sim_mark_executed(
+        ticket_mark_executed(
             Actor::Agent,
-            &SimMarkExecutedArgs {
+            &TicketMarkExecutedArgs {
                 root: dir.root(),
                 id: t1.id.clone(),
                 execution_summary: "Applied CRLF patch".to_owned(),
             },
         )
         .unwrap();
-        sim_request_revert(
+        ticket_request_revert(
             Actor::Agent,
-            &SimRequestRevertArgs {
+            &TicketRequestRevertArgs {
                 root: dir.root(),
                 id: t1.id.clone(),
                 observed_outcome: "Broke binary probe".to_owned(),
@@ -2013,9 +2016,9 @@ mod tests {
             },
         )
         .unwrap();
-        sim_mark_reverted(
+        ticket_mark_reverted(
             Actor::Agent,
-            &SimMarkRevertedArgs {
+            &TicketMarkRevertedArgs {
                 root: dir.root(),
                 id: t1.id.clone(),
                 revert_summary: "Reverted CRLF patch".to_owned(),
@@ -2023,9 +2026,9 @@ mod tests {
         )
         .unwrap();
 
-        let t2 = sim_open(
+        let t2 = ticket_open(
             Actor::Agent,
-            &SimOpenArgs {
+            &TicketOpenArgs {
                 root: dir.root(),
                 subject: "parser_bug".to_owned(),
                 rationale: "Strip CR at line end".to_owned(),
@@ -2037,9 +2040,9 @@ mod tests {
         )
         .unwrap();
 
-        let t3 = sim_open(
+        let t3 = ticket_open(
             Actor::Human,
-            &SimOpenArgs {
+            &TicketOpenArgs {
                 root: dir.root(),
                 subject: "ui_scroll".to_owned(),
                 rationale: "Sticky gutter".to_owned(),
@@ -2051,7 +2054,7 @@ mod tests {
         )
         .unwrap();
 
-        let all = sim_list(&SimListArgs {
+        let all = ticket_list(&TicketListArgs {
             root: dir.root(),
             status: None,
             subject: None,
@@ -2069,9 +2072,9 @@ mod tests {
             HashSet::from([t1.id.as_str(), t2.id.as_str(), t3.id.as_str()])
         );
 
-        let by_status = sim_list(&SimListArgs {
+        let by_status = ticket_list(&TicketListArgs {
             root: dir.root(),
-            status: Some(SimStatus::Reverted),
+            status: Some(TicketStatus::Reverted),
             subject: None,
             actor: None,
             query: None,
@@ -2080,7 +2083,7 @@ mod tests {
         assert_eq!(by_status.tickets.len(), 1);
         assert_eq!(by_status.tickets[0].id, t1.id);
 
-        let by_query = sim_list(&SimListArgs {
+        let by_query = ticket_list(&TicketListArgs {
             root: dir.root(),
             status: None,
             subject: Some("parser".to_owned()),
@@ -2096,9 +2099,9 @@ mod tests {
     fn validation_and_corrupt_file_errors() {
         let dir = TempDir::new("errors");
 
-        let blank = sim_open(
+        let blank = ticket_open(
             Actor::Human,
-            &SimOpenArgs {
+            &TicketOpenArgs {
                 root: dir.root(),
                 subject: "  ".to_owned(),
                 rationale: "x".to_owned(),
@@ -2111,9 +2114,9 @@ mod tests {
         .unwrap_err();
         assert_eq!(blank.code, ToolErrorCode::InvalidInput);
 
-        let missing_parent = sim_open(
+        let missing_parent = ticket_open(
             Actor::Human,
-            &SimOpenArgs {
+            &TicketOpenArgs {
                 root: dir.root(),
                 subject: "bug".to_owned(),
                 rationale: "x".to_owned(),
@@ -2126,16 +2129,16 @@ mod tests {
         .unwrap_err();
         assert_eq!(missing_parent.code, ToolErrorCode::NotFound);
 
-        let traversal = sim_get(&SimGetArgs {
+        let traversal = ticket_get(&TicketGetArgs {
             root: dir.root(),
             id: "../secret".to_owned(),
         })
         .unwrap_err();
         assert_eq!(traversal.code, ToolErrorCode::InvalidInput);
 
-        let missing = sim_mark_reverted(
+        let missing = ticket_mark_reverted(
             Actor::Agent,
-            &SimMarkRevertedArgs {
+            &TicketMarkRevertedArgs {
                 root: dir.root(),
                 id: "20261214T000000Z-abcdef".to_owned(),
                 revert_summary: "none".to_owned(),
@@ -2144,10 +2147,10 @@ mod tests {
         .unwrap_err();
         assert_eq!(missing.code, ToolErrorCode::NotFound);
 
-        let sim_dir = dir.path.join(".sim");
-        fs::create_dir_all(&sim_dir).unwrap();
-        fs::write(sim_dir.join("20261214T000000Z-bad000.md"), "not frontmatter").unwrap();
-        let corrupt = sim_list(&SimListArgs {
+        let tickets_dir = dir.path.join(".tickets");
+        fs::create_dir_all(&tickets_dir).unwrap();
+        fs::write(tickets_dir.join("20261214T000000Z-bad000.md"), "not frontmatter").unwrap();
+        let corrupt = ticket_list(&TicketListArgs {
             root: dir.root(),
             status: None,
             subject: None,
@@ -2161,9 +2164,9 @@ mod tests {
     #[test]
     fn execution_summary_fenced_headings_and_backticks_roundtrip() {
         let dir = TempDir::new("fenced-headings");
-        let opened = sim_open(
+        let opened = ticket_open(
             Actor::Agent,
-            &SimOpenArgs {
+            &TicketOpenArgs {
                 root: dir.root(),
                 subject: "Round-trip fenced execution output".to_owned(),
                 rationale: "Run script printing markdown headings and backticks".to_owned(),
@@ -2203,33 +2206,33 @@ Inside fenced output with ```triple``` backticks
 _(empty)_"
             .to_owned();
 
-        let executed = sim_mark_executed(
+        let executed = ticket_mark_executed(
             Actor::Agent,
-            &SimMarkExecutedArgs {
+            &TicketMarkExecutedArgs {
                 root: dir.root(),
                 id: opened.id.clone(),
                 execution_summary: execution_summary.clone(),
             },
         )
         .unwrap();
-        assert_eq!(executed.status, SimStatus::AwaitingVerification);
+        assert_eq!(executed.status, TicketStatus::AwaitingVerification);
         assert_eq!(executed.execution_summary.as_deref(), Some(execution_summary.as_str()));
         assert_eq!(executed.observed_outcome, None);
 
-        let reloaded = sim_get(&SimGetArgs {
+        let reloaded = ticket_get(&TicketGetArgs {
             root: dir.root(),
             id: opened.id,
         })
         .unwrap();
-        assert_eq!(reloaded.status, SimStatus::AwaitingVerification);
+        assert_eq!(reloaded.status, TicketStatus::AwaitingVerification);
         assert_eq!(reloaded.execution_summary.as_deref(), Some(execution_summary.as_str()));
         assert_eq!(reloaded.observed_outcome, None);
     }
 
     #[test]
-    fn workspace_sim_tickets_parse_cleanly() {
+    fn workspace_tickets_parse_cleanly() {
         let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let listed = sim_list(&SimListArgs {
+        let listed = ticket_list(&TicketListArgs {
             root: workspace_root.to_string_lossy().into_owned(),
             status: None,
             subject: None,
@@ -2249,12 +2252,12 @@ _(empty)_"
     }
 
     #[test]
-    fn dispatch_enforces_role_gating_across_sim_lifecycle() {
+    fn dispatch_enforces_role_gating_across_ticket_lifecycle() {
         let dir = TempDir::new("dispatch-roles");
-        let open = SimAction::Open(SimOpenArgs {
+        let open = TicketAction::Open(TicketOpenArgs {
             root: dir.root(),
-            subject: "Verify SIM role matrix".to_owned(),
-            rationale: "Ensure runtime SIM dispatch enforces requester/wizard/verifier roles."
+            subject: "Verify ticket role matrix".to_owned(),
+            rationale: "Ensure runtime ticket dispatch enforces requester/wizard/verifier roles."
                 .to_owned(),
             tool_call: None,
             predicted_outcome: "Disallowed transitions fail with PermissionDenied".to_owned(),
@@ -2272,11 +2275,11 @@ _(empty)_"
         );
 
         let opened = match dispatch(Role::Requester, &open).unwrap() {
-            SimOutput::Open(ticket) => ticket,
+            TicketOutput::Open(ticket) => ticket,
             other => panic!("expected Open output, got {other:?}"),
         };
 
-        let mark_exec = SimAction::MarkExecuted(SimMarkExecutedArgs {
+        let mark_exec = TicketAction::MarkExecuted(TicketMarkExecutedArgs {
             root: dir.root(),
             id: opened.id.clone(),
             execution_summary: "Wizard ran step".to_owned(),
@@ -2291,10 +2294,10 @@ _(empty)_"
         );
         assert!(matches!(
             dispatch(Role::ToolExecutor, &mark_exec).unwrap(),
-            SimOutput::MarkExecuted(_)
+            TicketOutput::MarkExecuted(_)
         ));
 
-        let keep = SimAction::Keep(SimKeepArgs {
+        let keep = TicketAction::Keep(TicketKeepArgs {
             root: dir.root(),
             id: opened.id.clone(),
             observed_outcome: "Verified outcome".to_owned(),
@@ -2308,12 +2311,12 @@ _(empty)_"
             ToolErrorCode::PermissionDenied
         );
         let kept = match dispatch(Role::Verifier, &keep).unwrap() {
-            SimOutput::Keep(ticket) => ticket,
+            TicketOutput::Keep(ticket) => ticket,
             other => panic!("expected Keep output, got {other:?}"),
         };
-        assert_eq!(kept.status, SimStatus::Kept);
+        assert_eq!(kept.status, TicketStatus::Kept);
 
-        let list = SimAction::List(SimListArgs {
+        let list = TicketAction::List(TicketListArgs {
             root: dir.root(),
             status: None,
             subject: None,
@@ -2327,13 +2330,13 @@ _(empty)_"
     }
 
     #[test]
-    fn sim_open_rejects_dirty_worktree_without_creating_ticket() {
+    fn ticket_open_rejects_dirty_worktree_without_creating_ticket() {
         let dir = TempDir::new("dirty-open");
         let tracked = dir.path.join("tracked.txt");
         fs::write(&tracked, "v1\n").unwrap();
         dir.commit_all("add tracked file");
 
-        let args = SimOpenArgs {
+        let args = TicketOpenArgs {
             root: dir.root(),
             subject: "Should fail when dirty".to_owned(),
             rationale: "Ensure dirty worktree blocks opening a ticket.".to_owned(),
@@ -2347,10 +2350,10 @@ _(empty)_"
         let untracked = dir.path.join("scratch.txt");
         fs::write(&untracked, "wip\n").unwrap();
         assert_eq!(
-            sim_open(Actor::Human, &args).unwrap_err().code,
+            ticket_open(Actor::Human, &args).unwrap_err().code,
             ToolErrorCode::Conflict
         );
-        assert!(!dir.path.join(".sim").exists());
+        assert!(!dir.path.join(".tickets").exists());
 
         // 2. Staged file
         assert!(
@@ -2363,12 +2366,12 @@ _(empty)_"
                 .success()
         );
         assert_eq!(
-            sim_open(Actor::Human, &args).unwrap_err().code,
+            ticket_open(Actor::Human, &args).unwrap_err().code,
             ToolErrorCode::Conflict
         );
-        assert!(!dir.path.join(".sim").exists());
+        assert!(!dir.path.join(".tickets").exists());
 
-        // 3. Stash uncommitted changes -> now clean, sim_open succeeds
+        // 3. Stash uncommitted changes -> now clean, ticket_open succeeds
         assert!(
             Command::new("git")
                 .arg("-C")
@@ -2378,17 +2381,17 @@ _(empty)_"
                 .unwrap()
                 .success()
         );
-        let opened = sim_open(Actor::Human, &args).unwrap();
+        let opened = ticket_open(Actor::Human, &args).unwrap();
         assert!(Path::new(&opened.file_path).is_file());
 
         // 4. Unstaged modification to tracked file
         fs::write(&tracked, "v2\n").unwrap();
         assert_eq!(
-            sim_open(Actor::Human, &args).unwrap_err().code,
+            ticket_open(Actor::Human, &args).unwrap_err().code,
             ToolErrorCode::Conflict
         );
         assert_eq!(
-            fs::read_dir(dir.path.join(".sim")).unwrap().count(),
+            fs::read_dir(dir.path.join(".tickets")).unwrap().count(),
             1
         );
     }
@@ -2401,9 +2404,9 @@ _(empty)_"
         keep_dir.commit_all("base");
         let base_keep = keep_dir.head_sha();
 
-        let opened = sim_open(
+        let opened = ticket_open(
             Actor::Agent,
-            &SimOpenArgs {
+            &TicketOpenArgs {
                 root: keep_dir.root(),
                 subject: "Update app.txt to after".to_owned(),
                 rationale: "Keep flow should preserve all changes in 1 autosquashed commit."
@@ -2420,18 +2423,18 @@ _(empty)_"
         let action_info = commit_action(&keep_dir.path, &opened.id).unwrap();
         assert!(action_info.diff_stat.contains("app.txt"));
 
-        sim_mark_executed(
+        ticket_mark_executed(
             Actor::Agent,
-            &SimMarkExecutedArgs {
+            &TicketMarkExecutedArgs {
                 root: keep_dir.root(),
                 id: opened.id.clone(),
                 execution_summary: "Updated app.txt".to_owned(),
             },
         )
         .unwrap();
-        sim_keep(
+        ticket_keep(
             Actor::Agent,
-            &SimKeepArgs {
+            &TicketKeepArgs {
                 root: keep_dir.root(),
                 id: opened.id.clone(),
                 observed_outcome: "app.txt contains after".to_owned(),
@@ -2479,12 +2482,12 @@ _(empty)_"
             fs::read_to_string(keep_dir.path.join("app.txt")).unwrap(),
             "after\n"
         );
-        let reloaded_keep = sim_get(&SimGetArgs {
+        let reloaded_keep = ticket_get(&TicketGetArgs {
             root: keep_dir.root(),
             id: opened.id,
         })
         .unwrap();
-        assert_eq!(reloaded_keep.status, SimStatus::Kept);
+        assert_eq!(reloaded_keep.status, TicketStatus::Kept);
 
         // Revert path: C1 -> C2 (action) -> C3 (executed) -> request_revert -> mark_reverted removes C2
         let rev_dir = TempDir::new("autosquash-revert");
@@ -2492,12 +2495,12 @@ _(empty)_"
         rev_dir.commit_all("base");
         let base_rev = rev_dir.head_sha();
 
-        let rev_open = sim_open(
+        let rev_open = ticket_open(
             Actor::Agent,
-            &SimOpenArgs {
+            &TicketOpenArgs {
                 root: rev_dir.root(),
                 subject: "Try broken edit to app.txt".to_owned(),
-                rationale: "Reverted edit must drop action commit and keep SIM record.".to_owned(),
+                rationale: "Reverted edit must drop action commit and keep ticket record.".to_owned(),
                 tool_call: None,
                 predicted_outcome: "Works".to_owned(),
                 parents: None,
@@ -2510,18 +2513,18 @@ _(empty)_"
         fs::write(rev_dir.path.join("extra.txt"), "stray\n").unwrap();
         commit_action(&rev_dir.path, &rev_open.id).unwrap();
 
-        sim_mark_executed(
+        ticket_mark_executed(
             Actor::Agent,
-            &SimMarkExecutedArgs {
+            &TicketMarkExecutedArgs {
                 root: rev_dir.root(),
                 id: rev_open.id.clone(),
                 execution_summary: "Wrote broken edit".to_owned(),
             },
         )
         .unwrap();
-        sim_request_revert(
+        ticket_request_revert(
             Actor::Agent,
-            &SimRequestRevertArgs {
+            &TicketRequestRevertArgs {
                 root: rev_dir.root(),
                 id: rev_open.id.clone(),
                 observed_outcome: "app.txt was broken".to_owned(),
@@ -2529,9 +2532,9 @@ _(empty)_"
             },
         )
         .unwrap();
-        sim_mark_reverted(
+        ticket_mark_reverted(
             Actor::Agent,
-            &SimMarkRevertedArgs {
+            &TicketMarkRevertedArgs {
                 root: rev_dir.root(),
                 id: rev_open.id.clone(),
                 revert_summary: "Dropped action commit".to_owned(),
@@ -2566,12 +2569,12 @@ _(empty)_"
             fs::read_to_string(rev_dir.path.join("app.txt")).unwrap(),
             "before\n"
         );
-        let reloaded_rev = sim_get(&SimGetArgs {
+        let reloaded_rev = ticket_get(&TicketGetArgs {
             root: rev_dir.root(),
             id: rev_open.id,
         })
         .unwrap();
-        assert_eq!(reloaded_rev.status, SimStatus::Reverted);
+        assert_eq!(reloaded_rev.status, TicketStatus::Reverted);
         assert_eq!(
             reloaded_rev.execution_summary.as_deref(),
             Some("Wrote broken edit")
@@ -2588,9 +2591,9 @@ _(empty)_"
         fs::write(dir.path.join("tracked.txt"), "before\n").unwrap();
         dir.commit_all("initial tracked");
 
-        let opened = sim_open(
+        let opened = ticket_open(
             Actor::Human,
-            &SimOpenArgs {
+            &TicketOpenArgs {
                 root: dir.root(),
                 subject: "Edit tracked after interleaved commit".to_owned(),
                 rationale: "Action diff and revert must preserve commits before action.".to_owned(),
@@ -2609,9 +2612,9 @@ _(empty)_"
         fs::write(dir.path.join("tracked.txt"), "after\n").unwrap();
         commit_action(&dir.path, &opened.id).unwrap();
 
-        sim_mark_executed(
+        ticket_mark_executed(
             Actor::Agent,
-            &SimMarkExecutedArgs {
+            &TicketMarkExecutedArgs {
                 root: dir.root(),
                 id: opened.id.clone(),
                 execution_summary: "Updated tracked.txt".to_owned(),
@@ -2625,9 +2628,9 @@ _(empty)_"
         assert!(diff.revert_diff_stat.contains("tracked.txt"));
         assert!(!diff.revert_diff_stat.contains("unrelated.txt"));
 
-        sim_request_revert(
+        ticket_request_revert(
             Actor::Human,
-            &SimRequestRevertArgs {
+            &TicketRequestRevertArgs {
                 root: dir.root(),
                 id: opened.id.clone(),
                 observed_outcome: "Reverting test edit".to_owned(),
@@ -2636,9 +2639,9 @@ _(empty)_"
         )
         .unwrap();
 
-        let reverted = sim_mark_reverted(
+        let reverted = ticket_mark_reverted(
             Actor::Agent,
-            &SimMarkRevertedArgs {
+            &TicketMarkRevertedArgs {
                 root: dir.root(),
                 id: opened.id.clone(),
                 revert_summary: diff.revert_diff_stat,
@@ -2646,7 +2649,7 @@ _(empty)_"
         )
         .unwrap();
 
-        assert_eq!(reverted.status, SimStatus::Reverted);
+        assert_eq!(reverted.status, TicketStatus::Reverted);
         assert_eq!(
             fs::read_to_string(dir.path.join("tracked.txt")).unwrap(),
             "before\n"
@@ -2657,12 +2660,12 @@ _(empty)_"
         );
         assert_eq!(worktree_status(&dir.path).unwrap(), "");
 
-        let reloaded = sim_get(&SimGetArgs {
+        let reloaded = ticket_get(&TicketGetArgs {
             root: dir.root(),
             id: opened.id,
         })
         .unwrap();
-        assert_eq!(reloaded.status, SimStatus::Reverted);
+        assert_eq!(reloaded.status, TicketStatus::Reverted);
     }
 
     #[test]
@@ -2673,9 +2676,9 @@ _(empty)_"
         fs::write(sub.join("f.txt"), "hi\n").unwrap();
         dir.commit_all("init");
 
-        let opened = sim_open(
+        let opened = ticket_open(
             Actor::Human,
-            &SimOpenArgs {
+            &TicketOpenArgs {
                 root: sub.to_string_lossy().into_owned(),
                 subject: "Edge markdown".to_owned(),
                 rationale: "Line before\n## Observed Outcome\nLine after".to_owned(),
@@ -2687,13 +2690,13 @@ _(empty)_"
         )
         .unwrap();
 
-        let fetched = sim_get(&SimGetArgs {
+        let fetched = ticket_get(&TicketGetArgs {
             root: sub.to_string_lossy().into_owned(),
             id: opened.id.clone(),
         })
         .unwrap();
         assert_eq!(fetched.id, opened.id);
-        let listed = sim_list(&SimListArgs {
+        let listed = ticket_list(&TicketListArgs {
             root: sub.to_string_lossy().into_owned(),
             query: None,
             status: None,
@@ -2703,9 +2706,9 @@ _(empty)_"
         .unwrap();
         assert_eq!(listed.tickets.len(), 1);
 
-        let executed = sim_mark_executed(
+        let executed = ticket_mark_executed(
             Actor::Agent,
-            &SimMarkExecutedArgs {
+            &TicketMarkExecutedArgs {
                 root: dir.root(),
                 id: opened.id.clone(),
                 execution_summary: "truncated bash output:\n```rust\nfn main() {".to_owned(),
@@ -2714,16 +2717,16 @@ _(empty)_"
         .unwrap();
         assert!(executed.execution_summary.as_deref().unwrap().contains("```"));
 
-        let kept = sim_keep(
+        let kept = ticket_keep(
             Actor::Human,
-            &SimKeepArgs {
+            &TicketKeepArgs {
                 root: dir.root(),
                 id: opened.id,
                 observed_outcome: "Still parses cleanly!".to_owned(),
             },
         )
         .unwrap();
-        assert_eq!(kept.status, SimStatus::Kept);
+        assert_eq!(kept.status, TicketStatus::Kept);
     }
 
     #[test]
@@ -2738,11 +2741,11 @@ _(empty)_"
 
         let opened = match dispatch(
             Role::Requester,
-            &SimAction::Open(SimOpenArgs {
+            &TicketAction::Open(TicketOpenArgs {
                 root: dir.root(),
                 subject: "Implement solution.py".to_owned(),
                 rationale: "Satisfy doctest.".to_owned(),
-                tool_call: Some(SimToolCall {
+                tool_call: Some(TicketToolCall {
                     tool: "edit_file".to_owned(),
                     args: serde_json::json!({"path": "solution.py", "old_text": "a", "new_text": "b"}),
                 }),
@@ -2753,7 +2756,7 @@ _(empty)_"
         )
         .unwrap()
         {
-            SimOutput::Open(t) => t,
+            TicketOutput::Open(t) => t,
             other => panic!("expected Open, got {other:?}"),
         };
         assert_eq!(
@@ -2767,7 +2770,7 @@ _(empty)_"
         assert_eq!(
             dispatch(
                 Role::Requester,
-                &SimAction::MarkGateFailed(SimMarkGateFailedArgs {
+                &TicketAction::MarkGateFailed(TicketMarkGateFailedArgs {
                     root: dir.root(),
                     id: opened.id.clone(),
                     gate_failure: "fail".to_owned(),
@@ -2780,7 +2783,7 @@ _(empty)_"
 
         let gate_failed = match dispatch(
             Role::ToolExecutor,
-            &SimAction::MarkGateFailed(SimMarkGateFailedArgs {
+            &TicketAction::MarkGateFailed(TicketMarkGateFailedArgs {
                 root: dir.root(),
                 id: opened.id.clone(),
                 gate_failure: "doctest failed: got 0 expected 1".to_owned(),
@@ -2788,10 +2791,10 @@ _(empty)_"
         )
         .unwrap()
         {
-            SimOutput::MarkGateFailed(t) => t,
+            TicketOutput::MarkGateFailed(t) => t,
             other => panic!("expected MarkGateFailed, got {other:?}"),
         };
-        assert_eq!(gate_failed.status, SimStatus::GateFailed);
+        assert_eq!(gate_failed.status, TicketStatus::GateFailed);
         assert_eq!(
             gate_failed.last_gate_failure.as_deref(),
             Some("doctest failed: got 0 expected 1")
@@ -2799,12 +2802,12 @@ _(empty)_"
         assert_eq!(
             dispatch(
                 Role::ToolExecutor,
-                &SimAction::Revise(SimReviseArgs {
+                &TicketAction::Revise(TicketReviseArgs {
                     root: dir.root(),
                     id: opened.id.clone(),
                     subject: None,
                     rationale: None,
-                    tool_call: SimToolCall {
+                    tool_call: TicketToolCall {
                         tool: "edit_file".to_owned(),
                         args: serde_json::json!({}),
                     },
@@ -2818,12 +2821,12 @@ _(empty)_"
 
         let revised = match dispatch(
             Role::Requester,
-            &SimAction::Revise(SimReviseArgs {
+            &TicketAction::Revise(TicketReviseArgs {
                 root: dir.root(),
                 id: opened.id.clone(),
                 subject: Some("Implement solution.py (fixed)".to_owned()),
                 rationale: None,
-                tool_call: SimToolCall {
+                tool_call: TicketToolCall {
                     tool: "edit_file".to_owned(),
                     args: serde_json::json!({"path": "solution.py", "old_text": "a", "new_text": "c"}),
                 },
@@ -2832,10 +2835,10 @@ _(empty)_"
         )
         .unwrap()
         {
-            SimOutput::Revise(t) => t,
+            TicketOutput::Revise(t) => t,
             other => panic!("expected Revise, got {other:?}"),
         };
-        assert_eq!(revised.status, SimStatus::Open);
+        assert_eq!(revised.status, TicketStatus::Open);
         assert_eq!(revised.gate_revisions, 1);
         assert_eq!(revised.last_gate_failure, None);
         assert_eq!(revised.subject, "Implement solution.py (fixed)");
@@ -2844,7 +2847,7 @@ _(empty)_"
         // Second gate failure then escalation to Reverted.
         dispatch(
             Role::ToolExecutor,
-            &SimAction::MarkGateFailed(SimMarkGateFailedArgs {
+            &TicketAction::MarkGateFailed(TicketMarkGateFailedArgs {
                 root: dir.root(),
                 id: opened.id.clone(),
                 gate_failure: "missing helper module".to_owned(),
@@ -2853,7 +2856,7 @@ _(empty)_"
         .unwrap();
         let escalated = match dispatch(
             Role::Requester,
-            &SimAction::EscalateGateFailure(SimEscalateGateFailureArgs {
+            &TicketAction::EscalateGateFailure(TicketEscalateGateFailureArgs {
                 root: dir.root(),
                 id: opened.id.clone(),
                 failure_hypothesis: "Need helper module first.".to_owned(),
@@ -2861,10 +2864,10 @@ _(empty)_"
         )
         .unwrap()
         {
-            SimOutput::EscalateGateFailure(t) => t,
+            TicketOutput::EscalateGateFailure(t) => t,
             other => panic!("expected EscalateGateFailure, got {other:?}"),
         };
-        assert_eq!(escalated.status, SimStatus::Reverted);
+        assert_eq!(escalated.status, TicketStatus::Reverted);
         assert_eq!(
             escalated.observed_outcome.as_deref(),
             Some("missing helper module")
@@ -2874,12 +2877,12 @@ _(empty)_"
             Some("Need helper module first.")
         );
         assert_eq!(escalated.last_gate_failure, None);
-        let reloaded = sim_get(&SimGetArgs {
+        let reloaded = ticket_get(&TicketGetArgs {
             root: dir.root(),
             id: opened.id,
         })
         .unwrap();
-        assert_eq!(reloaded.status, SimStatus::Reverted);
+        assert_eq!(reloaded.status, TicketStatus::Reverted);
         assert_eq!(reloaded.gate_revisions, 1);
     }
 }

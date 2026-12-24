@@ -40,11 +40,11 @@ Under `benchmarks/humaneval/runs/<run_name>/`:
 | Path | Purpose |
 |---|---|
 | `manifest.json` | Run metadata (`sandbox`, `target`, `jobs`, `max_ticks`, `task_timeout_sec`, task list). |
-| `results.jsonl` | One JSON line per completed task (`passed`, `duration_sec`, `sim_tickets`, `transcripts`, `clean_worktree`, `grade_error`, `droska_error`). Used for resume. |
+| `results.jsonl` | One JSON line per completed task (`passed`, `duration_sec`, `tickets`, `transcripts`, `clean_worktree`, `grade_error`, `droska_error`). Used for resume. |
 | `active/<slug>.json` | Live marker for running task (PID + start time). |
 | `active/<slug>.stats.d/stats.json` | Live atomic `pp`/`tg`/`queue`/`pld` stats mounted read-write into that task's container only. |
 | `logs/<slug>.droska.log` | Combined stdout/stderr from the solve container (`/workspace` paths). |
-| `repos/<slug>/` | Task git repo (`solution.py`, `.droska.yml`, `.mikado/`, `.sim/`, `.droska/transcripts/`). |
+| `repos/<slug>/` | Task git repo (`solution.py`, `.droska.yml`, `.mikado/`, `.tickets/`, `.droska/transcripts/`). |
 | `infer_server.log` | Stderr from host `droska-infer serve` or `droska proxy`. |
 
 ## 4. Troubleshooting

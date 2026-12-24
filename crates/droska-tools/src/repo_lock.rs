@@ -165,7 +165,7 @@ pub fn try_lock_repo_if_git(path: &Path) -> Option<RepoLockGuard> {
     lock_repo(path).ok()
 }
 
-/// Acquire the L2 (inner) short-lived metadata snapshot lock (`droska.state.lock`) for `.sim/` and `.mikado/`.
+/// Acquire the L2 (inner) short-lived metadata snapshot lock (`droska.state.lock`) for `.tickets/` and `.mikado/`.
 ///
 /// Lock ordering invariant: always acquire `lock_repo` (L1) BEFORE `lock_state` (L2).
 /// Pure metadata readers may acquire only `lock_state` without blocking behind long-running `lock_repo` holders.

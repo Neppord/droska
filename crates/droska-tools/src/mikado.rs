@@ -6,7 +6,7 @@ use droska_protocol::{
     MikadoAction, MikadoAddPrerequisitesArgs, MikadoCreateGoalArgs, MikadoGetArgs,
     MikadoGoalGraph, MikadoGoalSummary, MikadoListArgs, MikadoListOutput, MikadoLoopState,
     MikadoNode, MikadoNodeStatus, MikadoOutput, MikadoSelectNodeArgs, MikadoStartExperimentArgs,
-    MikadoStartExperimentOutput, Role, SimGetArgs, SimListArgs, SimOpenArgs, SimStatus, ToolError,
+    MikadoStartExperimentOutput, Role, TicketGetArgs, TicketListArgs, TicketOpenArgs, TicketStatus, ToolError,
     ToolErrorCode,
 };
 use serde::{Deserialize, Serialize};
@@ -14,19 +14,19 @@ use serde::{Deserialize, Serialize};
 use crate::frontmatter::{
     generate_timestamp_hex_id, serialize_yaml_frontmatter, split_frontmatter, validate_slug_id,
 };
-use crate::sim::{now_utc, require_non_blank, resolve_repo_root, trim_section_lines, write_rendered_atomic};
-use crate::{map_io_error, sim, sim_git};
+use crate::ticket::{now_utc, require_non_blank, resolve_repo_root, trim_section_lines, write_rendered_atomic};
+use crate::{map_io_error, ticket, ticket_git};
 
 const MIKADO_DIR_NAME: &str = ".mikado";
 const HEADING_DESCRIPTION: &str = "## Description";
 const MAX_ID_ATTEMPTS: usize = 8;
 
-/// Result returned when reconciling an active Mikado experiment against its SIM ticket.
+/// Result returned when reconciling an active Mikado experiment against its ticket.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MikadoSyncOutcome {
     pub goal_id: String,
     pub node_id: String,
-    pub sim_ticket_id: String,
+    pub ticket_id: String,
     pub loop_state: MikadoLoopState,
 }
 
@@ -37,16 +37,16 @@ struct MikadoFrontmatter {
     #[serde(default)]
     parent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    discovered_by_sim_ticket: Option<String>,
+    discovered_by_ticket: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     order: Option<u32>,
     status: MikadoNodeStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    active_sim_ticket: Option<String>,
+    active_ticket: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    last_reverted_sim_ticket: Option<String>,
+    last_reverted_ticket: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    sim_tickets: Vec<String>,
+    tickets: Vec<String>,
     created_at: String,
     updated_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -86,13 +86,13 @@ impl StoredNode {
             id: self.frontmatter.id.clone(),
             goal_id: self.frontmatter.goal_id.clone(),
             parent_id: self.frontmatter.parent_id.clone(),
-            discovered_by_sim_ticket: self.frontmatter.discovered_by_sim_ticket.clone(),
+            discovered_by_ticket: self.frontmatter.discovered_by_ticket.clone(),
             children,
             status: self.frontmatter.status,
             description: self.description.clone(),
-            active_sim_ticket: self.frontmatter.active_sim_ticket.clone(),
-            last_reverted_sim_ticket: self.frontmatter.last_reverted_sim_ticket.clone(),
-            sim_tickets: self.frontmatter.sim_tickets.clone(),
+            active_ticket: self.frontmatter.active_ticket.clone(),
+            last_reverted_ticket: self.frontmatter.last_reverted_ticket.clone(),
+            tickets: self.frontmatter.tickets.clone(),
             is_ready_leaf,
             file_path: self.file_path.to_string_lossy().into_owned(),
             created_at: self.frontmatter.created_at.clone(),
@@ -146,7 +146,7 @@ pub fn dispatch(role: Role, action: &MikadoAction) -> Result<MikadoOutput, ToolE
     }
 }
 
-/// Reconcile an active Mikado `Experimenting` node once its linked SIM ticket reaches `Kept` or `Reverted`.
+/// Reconcile an active Mikado `Experimenting` node once its linked ticket reaches `Kept` or `Reverted`.
 pub fn sync_active_experiment(repo_root: &Path) -> Result<Option<MikadoSyncOutcome>, ToolError> {
     let mikado_dir = repo_root.join(MIKADO_DIR_NAME);
     if !mikado_dir.exists() {
@@ -165,27 +165,27 @@ pub fn sync_active_experiment(repo_root: &Path) -> Result<Option<MikadoSyncOutco
 
     let node_id = nodes[exp_idx].frontmatter.id.clone();
     let goal_id = nodes[exp_idx].frontmatter.goal_id.clone();
-    let Some(sim_ticket_id) = nodes[exp_idx].frontmatter.active_sim_ticket.clone() else {
+    let Some(ticket_id) = nodes[exp_idx].frontmatter.active_ticket.clone() else {
         return Err(ToolError {
             code: ToolErrorCode::InvalidData,
-            message: format!("Mikado node {node_id} is experimenting without active_sim_ticket"),
+            message: format!("Mikado node {node_id} is experimenting without active_ticket"),
         });
     };
 
     let root_str = repo_root.to_string_lossy().into_owned();
-    let ticket = sim::sim_get(&SimGetArgs {
+    let ticket = ticket::ticket_get(&TicketGetArgs {
         root: root_str,
-        id: sim_ticket_id.clone(),
+        id: ticket_id.clone(),
     })?;
 
     match ticket.status {
-        SimStatus::Open | SimStatus::GateFailed | SimStatus::AwaitingVerification => Ok(None),
-        SimStatus::Kept => {
-            sim_git::require_clean_worktree(repo_root, "advancing Mikado node after SIM keep")?;
+        TicketStatus::Open | TicketStatus::GateFailed | TicketStatus::AwaitingVerification => Ok(None),
+        TicketStatus::Kept => {
+            ticket_git::require_clean_worktree(repo_root, "advancing Mikado node after ticket keep")?;
             let now = now_utc();
             nodes[exp_idx].frontmatter.status = MikadoNodeStatus::Done;
-            nodes[exp_idx].frontmatter.active_sim_ticket = None;
-            nodes[exp_idx].frontmatter.last_reverted_sim_ticket = None;
+            nodes[exp_idx].frontmatter.active_ticket = None;
+            nodes[exp_idx].frontmatter.last_reverted_ticket = None;
             nodes[exp_idx].frontmatter.completed_at = Some(now.clone());
             nodes[exp_idx].frontmatter.updated_at = now.clone();
 
@@ -202,13 +202,13 @@ pub fn sync_active_experiment(repo_root: &Path) -> Result<Option<MikadoSyncOutco
             let rel_paths = write_nodes_and_collect_rel(&mikado_dir, &nodes, &touched_indices)?;
             let rel_refs: Vec<&str> = rel_paths.iter().map(String::as_str).collect();
             let summary = commit_summary(&nodes[exp_idx].description).to_owned();
-            sim_git::commit_mikado(
+            ticket_git::commit_mikado(
                 repo_root,
                 &goal_id,
                 &node_id,
                 "advance_on_kept",
                 &format!("Mikado done: {summary}"),
-                &format!("SIM ticket {sim_ticket_id} kept."),
+                &format!("ticket {ticket_id} kept."),
                 &rel_refs,
             )?;
 
@@ -216,30 +216,30 @@ pub fn sync_active_experiment(repo_root: &Path) -> Result<Option<MikadoSyncOutco
             Ok(Some(MikadoSyncOutcome {
                 goal_id,
                 node_id,
-                sim_ticket_id,
+                ticket_id,
                 loop_state: graph.loop_state,
             }))
         }
-        SimStatus::RevertRequested | SimStatus::Reverted => {
-            sim_git::require_clean_worktree(
+        TicketStatus::RevertRequested | TicketStatus::Reverted => {
+            ticket_git::require_clean_worktree(
                 repo_root,
-                "marking Mikado node as needing prerequisites after SIM revert",
+                "marking Mikado node as needing prerequisites after ticket revert",
             )?;
             let now = now_utc();
             nodes[exp_idx].frontmatter.status = MikadoNodeStatus::NeedsPrerequisites;
-            nodes[exp_idx].frontmatter.active_sim_ticket = None;
-            nodes[exp_idx].frontmatter.last_reverted_sim_ticket = Some(sim_ticket_id.clone());
+            nodes[exp_idx].frontmatter.active_ticket = None;
+            nodes[exp_idx].frontmatter.last_reverted_ticket = Some(ticket_id.clone());
             nodes[exp_idx].frontmatter.updated_at = now;
 
             let rel_paths = write_nodes_and_collect_rel(&mikado_dir, &nodes, &[exp_idx])?;
             let rel_refs: Vec<&str> = rel_paths.iter().map(String::as_str).collect();
             let summary = commit_summary(&nodes[exp_idx].description).to_owned();
-            let commit_body = if ticket.status == SimStatus::RevertRequested {
-                format!("SIM ticket {sim_ticket_id} requested revert.")
+            let commit_body = if ticket.status == TicketStatus::RevertRequested {
+                format!("ticket {ticket_id} requested revert.")
             } else {
-                format!("SIM ticket {sim_ticket_id} reverted.")
+                format!("ticket {ticket_id} reverted.")
             };
-            sim_git::commit_mikado(
+            ticket_git::commit_mikado(
                 repo_root,
                 &goal_id,
                 &node_id,
@@ -253,7 +253,7 @@ pub fn sync_active_experiment(repo_root: &Path) -> Result<Option<MikadoSyncOutco
             Ok(Some(MikadoSyncOutcome {
                 goal_id,
                 node_id,
-                sim_ticket_id,
+                ticket_id,
                 loop_state: graph.loop_state,
             }))
         }
@@ -264,10 +264,10 @@ fn create_goal(args: &MikadoCreateGoalArgs) -> Result<MikadoGoalGraph, ToolError
     let description = require_non_blank("description", &args.description)?;
 
     let requested_root = resolve_repo_root(&args.root)?;
-    let repo_root = sim_git::resolve_git_root(&requested_root)?;
+    let repo_root = ticket_git::resolve_git_root(&requested_root)?;
     let _lock = crate::repo_lock::lock_repo(&repo_root)?;
     let _state_lock = crate::repo_lock::lock_state(&repo_root)?;
-    sim_git::require_clean_worktree(&repo_root, "creating a Mikado goal")?;
+    ticket_git::require_clean_worktree(&repo_root, "creating a Mikado goal")?;
 
     let mikado_dir = repo_root.join(MIKADO_DIR_NAME);
     let mut existing = load_all_nodes(&mikado_dir)?;
@@ -303,12 +303,12 @@ fn create_goal(args: &MikadoCreateGoalArgs) -> Result<MikadoGoalGraph, ToolError
             id: goal_id.clone(),
             goal_id: goal_id.clone(),
             parent_id: None,
-            discovered_by_sim_ticket: None,
+            discovered_by_ticket: None,
             order: None,
             status: MikadoNodeStatus::Active,
-            active_sim_ticket: None,
-            last_reverted_sim_ticket: None,
-            sim_tickets: Vec::new(),
+            active_ticket: None,
+            last_reverted_ticket: None,
+            tickets: Vec::new(),
             created_at: now.clone(),
             updated_at: now,
             completed_at: None,
@@ -321,7 +321,7 @@ fn create_goal(args: &MikadoCreateGoalArgs) -> Result<MikadoGoalGraph, ToolError
 
     let rel_path = format!("{MIKADO_DIR_NAME}/{goal_id}.md");
     let summary = commit_summary(&description);
-    if let Err(err) = sim_git::commit_mikado(
+    if let Err(err) = ticket_git::commit_mikado(
         &repo_root,
         &goal_id,
         &goal_id,
@@ -330,7 +330,7 @@ fn create_goal(args: &MikadoCreateGoalArgs) -> Result<MikadoGoalGraph, ToolError
         "",
         &[&rel_path],
     ) {
-        let _ = sim_git::unstage_path(&repo_root, &rel_path);
+        let _ = ticket_git::unstage_path(&repo_root, &rel_path);
         let _ = fs::remove_file(&node.file_path);
         return Err(err);
     }
@@ -353,10 +353,10 @@ fn start_experiment(
     let predicted_outcome = require_non_blank("predicted_outcome", &args.predicted_outcome)?;
 
     let requested_root = resolve_repo_root(&args.root)?;
-    let repo_root = sim_git::resolve_git_root(&requested_root)?;
+    let repo_root = ticket_git::resolve_git_root(&requested_root)?;
     let _lock = crate::repo_lock::lock_repo(&repo_root)?;
     let _state_lock = crate::repo_lock::lock_state(&repo_root)?;
-    sim_git::require_clean_worktree(&repo_root, "starting a Mikado experiment")?;
+    ticket_git::require_clean_worktree(&repo_root, "starting a Mikado experiment")?;
 
     let mikado_dir = repo_root.join(MIKADO_DIR_NAME);
     let mut nodes = load_all_nodes(&mikado_dir)?;
@@ -400,9 +400,9 @@ fn start_experiment(
         });
     }
 
-    let pending_reverts = sim::sim_list(&SimListArgs {
+    let pending_reverts = ticket::ticket_list(&TicketListArgs {
         root: repo_root.to_string_lossy().into_owned(),
-        status: Some(SimStatus::RevertRequested),
+        status: Some(TicketStatus::RevertRequested),
         actor: None,
         subject: None,
         query: None,
@@ -411,17 +411,17 @@ fn start_experiment(
         return Err(ToolError {
             code: ToolErrorCode::Conflict,
             message: format!(
-                "cannot start Mikado experiment while SIM ticket {} is awaiting revert",
+                "cannot start Mikado experiment while ticket {} is awaiting revert",
                 ticket.id
             ),
         });
     }
 
-    let pre_open_head = sim_git::head_sha(&repo_root)?;
+    let pre_open_head = ticket_git::head_sha(&repo_root)?;
     let root_str = repo_root.to_string_lossy().into_owned();
-    let ticket = sim::sim_open(
+    let ticket = ticket::ticket_open(
         role.actor(),
-        &SimOpenArgs {
+        &TicketOpenArgs {
             root: root_str,
             subject,
             rationale,
@@ -438,11 +438,11 @@ fn start_experiment(
         .expect("verified node exists");
     let now = now_utc();
     nodes[node_idx].frontmatter.status = MikadoNodeStatus::Experimenting;
-    nodes[node_idx].frontmatter.active_sim_ticket = Some(ticket.id.clone());
-    nodes[node_idx].frontmatter.last_reverted_sim_ticket = None;
+    nodes[node_idx].frontmatter.active_ticket = Some(ticket.id.clone());
+    nodes[node_idx].frontmatter.last_reverted_ticket = None;
     nodes[node_idx]
         .frontmatter
-        .sim_tickets
+        .tickets
         .push(ticket.id.clone());
     nodes[node_idx].frontmatter.updated_at = now;
 
@@ -450,13 +450,13 @@ fn start_experiment(
         let rel_paths = write_nodes_and_collect_rel(&mikado_dir, &nodes, &[node_idx])?;
         let rel_refs: Vec<&str> = rel_paths.iter().map(String::as_str).collect();
         let summary = commit_summary(&nodes[node_idx].description).to_owned();
-        sim_git::commit_mikado(
+        ticket_git::commit_mikado(
             &repo_root,
             &goal_id,
             &node_id,
             "start_experiment",
             &format!("Mikado experiment: {summary}"),
-            &format!("Opened SIM ticket {}.", ticket.id),
+            &format!("Opened ticket {}.", ticket.id),
             &rel_refs,
         )?;
         build_goal_graph(&nodes, &goal_id)
@@ -467,7 +467,7 @@ fn start_experiment(
             ticket,
         }),
         Err(err) => {
-            let _ = sim_git::reset_to_commit(&repo_root, &pre_open_head);
+            let _ = ticket_git::reset_to_commit(&repo_root, &pre_open_head);
             Err(err)
         }
     }
@@ -496,10 +496,10 @@ fn add_prerequisites(args: &MikadoAddPrerequisitesArgs) -> Result<MikadoGoalGrap
     }
 
     let requested_root = resolve_repo_root(&args.root)?;
-    let repo_root = sim_git::resolve_git_root(&requested_root)?;
+    let repo_root = ticket_git::resolve_git_root(&requested_root)?;
     let _lock = crate::repo_lock::lock_repo(&repo_root)?;
     let _state_lock = crate::repo_lock::lock_state(&repo_root)?;
-    sim_git::require_clean_worktree(&repo_root, "adding Mikado prerequisites")?;
+    ticket_git::require_clean_worktree(&repo_root, "adding Mikado prerequisites")?;
 
     let mikado_dir = repo_root.join(MIKADO_DIR_NAME);
     let mut nodes = load_all_nodes(&mikado_dir)?;
@@ -513,10 +513,10 @@ fn add_prerequisites(args: &MikadoAddPrerequisitesArgs) -> Result<MikadoGoalGrap
             message: format!("Mikado node {parent_node_id} not found in goal {goal_id}"),
         })?;
 
-    let discovered_by_sim_ticket = match &graph.loop_state {
+    let discovered_by_ticket = match &graph.loop_state {
         MikadoLoopState::DiscoveringPrerequisites {
             node_id,
-            failed_sim_ticket_id,
+            failed_ticket_id,
             ..
         } => {
             if node_id != &parent_node_id
@@ -529,7 +529,7 @@ fn add_prerequisites(args: &MikadoAddPrerequisitesArgs) -> Result<MikadoGoalGrap
                     ),
                 });
             }
-            Some(failed_sim_ticket_id.clone())
+            Some(failed_ticket_id.clone())
         }
         MikadoLoopState::Planning { node_id, .. } => {
             if node_id != &parent_node_id
@@ -566,16 +566,16 @@ fn add_prerequisites(args: &MikadoAddPrerequisitesArgs) -> Result<MikadoGoalGrap
                 id: child_id,
                 goal_id: goal_id.clone(),
                 parent_id: Some(parent_node_id.clone()),
-                discovered_by_sim_ticket: discovered_by_sim_ticket.clone(),
+                discovered_by_ticket: discovered_by_ticket.clone(),
                 order: Some(idx as u32),
                 status: if idx == 0 {
                     MikadoNodeStatus::Active
                 } else {
                     MikadoNodeStatus::Pending
                 },
-                active_sim_ticket: None,
-                last_reverted_sim_ticket: None,
-                sim_tickets: Vec::new(),
+                active_ticket: None,
+                last_reverted_ticket: None,
+                tickets: Vec::new(),
                 created_at: now.clone(),
                 updated_at: now.clone(),
                 completed_at: None,
@@ -604,7 +604,7 @@ fn add_prerequisites(args: &MikadoAddPrerequisitesArgs) -> Result<MikadoGoalGrap
     for &idx in &touched_indices {
         nodes[idx].frontmatter.status = MikadoNodeStatus::Pending;
         if idx == parent_idx {
-            nodes[idx].frontmatter.last_reverted_sim_ticket = None;
+            nodes[idx].frontmatter.last_reverted_ticket = None;
         }
         nodes[idx].frontmatter.updated_at = now.clone();
     }
@@ -615,7 +615,7 @@ fn add_prerequisites(args: &MikadoAddPrerequisitesArgs) -> Result<MikadoGoalGrap
                     created_child_paths: &[PathBuf],
                     backups: &[(PathBuf, Vec<u8>)]| {
         for rel in rel_paths {
-            let _ = sim_git::unstage_path(&repo_root, rel);
+            let _ = ticket_git::unstage_path(&repo_root, rel);
         }
         for path in created_child_paths {
             let _ = fs::remove_file(path);
@@ -639,7 +639,7 @@ fn add_prerequisites(args: &MikadoAddPrerequisitesArgs) -> Result<MikadoGoalGrap
         }
         let rel_refs: Vec<&str> = rel_paths.iter().map(String::as_str).collect();
         let parent_summary = commit_summary(&nodes[parent_idx].description).to_owned();
-        sim_git::commit_mikado(
+        ticket_git::commit_mikado(
             &repo_root,
             &goal_id,
             &parent_node_id,
@@ -668,10 +668,10 @@ fn select_node(args: &MikadoSelectNodeArgs) -> Result<MikadoGoalGraph, ToolError
     validate_node_id(&node_id)?;
 
     let requested_root = resolve_repo_root(&args.root)?;
-    let repo_root = sim_git::resolve_git_root(&requested_root)?;
+    let repo_root = ticket_git::resolve_git_root(&requested_root)?;
     let _lock = crate::repo_lock::lock_repo(&repo_root)?;
     let _state_lock = crate::repo_lock::lock_state(&repo_root)?;
-    sim_git::require_clean_worktree(&repo_root, "selecting a Mikado leaf node")?;
+    ticket_git::require_clean_worktree(&repo_root, "selecting a Mikado leaf node")?;
 
     let mikado_dir = repo_root.join(MIKADO_DIR_NAME);
     let mut nodes = load_all_nodes(&mikado_dir)?;
@@ -729,7 +729,7 @@ fn select_node(args: &MikadoSelectNodeArgs) -> Result<MikadoGoalGraph, ToolError
         .find(|n| n.frontmatter.id == node_id)
         .map(|n| commit_summary(&n.description).to_owned())
         .unwrap_or_else(|| node_id.clone());
-    sim_git::commit_mikado(
+    ticket_git::commit_mikado(
         &repo_root,
         &goal_id,
         &node_id,
@@ -747,7 +747,7 @@ fn get_goal(args: &MikadoGetArgs) -> Result<MikadoGoalGraph, ToolError> {
     validate_node_id(&goal_id)?;
 
     let requested_root = resolve_repo_root(&args.root)?;
-    let repo_root = sim_git::resolve_git_root(&requested_root)?;
+    let repo_root = ticket_git::resolve_git_root(&requested_root)?;
     let _state_lock = crate::repo_lock::lock_state(&repo_root)?;
     let mikado_dir = repo_root.join(MIKADO_DIR_NAME);
     if !mikado_dir.exists() {
@@ -763,7 +763,7 @@ fn get_goal(args: &MikadoGetArgs) -> Result<MikadoGoalGraph, ToolError> {
 
 fn list_goals(args: &MikadoListArgs) -> Result<MikadoListOutput, ToolError> {
     let requested_root = resolve_repo_root(&args.root)?;
-    let repo_root = sim_git::resolve_git_root(&requested_root)?;
+    let repo_root = ticket_git::resolve_git_root(&requested_root)?;
     let _state_lock = crate::repo_lock::lock_state(&repo_root)?;
     let mikado_dir = repo_root.join(MIKADO_DIR_NAME);
     let nodes = load_all_nodes(&mikado_dir)?;
@@ -977,14 +977,14 @@ fn derive_goal_loop_state(
         .iter()
         .find(|n| n.status == MikadoNodeStatus::Experimenting)
     {
-        let sim_ticket_id = exp.active_sim_ticket.clone().ok_or_else(|| ToolError {
+        let ticket_id = exp.active_ticket.clone().ok_or_else(|| ToolError {
             code: ToolErrorCode::InvalidData,
-            message: format!("node {} is experimenting without active_sim_ticket", exp.id),
+            message: format!("node {} is experimenting without active_ticket", exp.id),
         })?;
         return Ok(MikadoLoopState::Experimenting {
             goal_id: goal_id.to_owned(),
             node_id: exp.id.clone(),
-            sim_ticket_id,
+            ticket_id,
         });
     }
 
@@ -992,21 +992,21 @@ fn derive_goal_loop_state(
         .iter()
         .find(|n| n.status == MikadoNodeStatus::NeedsPrerequisites)
     {
-        let failed_sim_ticket_id =
+        let failed_ticket_id =
             blocked
-                .last_reverted_sim_ticket
+                .last_reverted_ticket
                 .clone()
                 .ok_or_else(|| ToolError {
                     code: ToolErrorCode::InvalidData,
                     message: format!(
-                        "node {} needs prerequisites without last_reverted_sim_ticket",
+                        "node {} needs prerequisites without last_reverted_ticket",
                         blocked.id
                     ),
                 })?;
         return Ok(MikadoLoopState::DiscoveringPrerequisites {
             goal_id: goal_id.to_owned(),
             node_id: blocked.id.clone(),
-            failed_sim_ticket_id,
+            failed_ticket_id,
         });
     }
 
@@ -1225,8 +1225,8 @@ fn parse_node_markdown(
     if let Some(parent_id) = &frontmatter.parent_id {
         validate_node_id(parent_id)?;
     }
-    if let Some(sim_id) = &frontmatter.discovered_by_sim_ticket {
-        validate_slug_id(sim_id, "SIM ticket")?;
+    if let Some(ticket_id) = &frontmatter.discovered_by_ticket {
+        validate_slug_id(ticket_id, "ticket")?;
     }
 
     let mut desc_idx = None;
@@ -1280,8 +1280,8 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use droska_protocol::{
-        Actor, MikadoPrerequisiteSpec, SimAction, SimKeepArgs, SimMarkExecutedArgs,
-        SimMarkRevertedArgs, SimOutput, SimRequestRevertArgs,
+        Actor, MikadoPrerequisiteSpec, TicketAction, TicketKeepArgs, TicketMarkExecutedArgs,
+        TicketMarkRevertedArgs, TicketOutput, TicketRequestRevertArgs,
     };
 
     use super::*;
@@ -1335,19 +1335,19 @@ mod tests {
 
     fn execute_keep_sim(repo: &TempRepo, ticket_id: &str, file: &str, content: &str) {
         fs::write(repo.path.join(file), content).unwrap();
-        sim_git::commit_action(&repo.path, ticket_id).unwrap();
-        sim::dispatch(
+        ticket_git::commit_action(&repo.path, ticket_id).unwrap();
+        ticket::dispatch(
             Role::ToolExecutor,
-            &SimAction::MarkExecuted(SimMarkExecutedArgs {
+            &TicketAction::MarkExecuted(TicketMarkExecutedArgs {
                 root: repo.root(),
                 id: ticket_id.to_owned(),
                 execution_summary: format!("Updated {file}"),
             }),
         )
         .unwrap();
-        sim::dispatch(
+        ticket::dispatch(
             Role::Verifier,
-            &SimAction::Keep(SimKeepArgs {
+            &TicketAction::Keep(TicketKeepArgs {
                 root: repo.root(),
                 id: ticket_id.to_owned(),
                 observed_outcome: format!("{file} updated cleanly"),
@@ -1395,7 +1395,7 @@ mod tests {
                 node_id: goal_id.clone(),
             }
         );
-        assert_eq!(sim_git::worktree_status(&repo.path).unwrap(), "");
+        assert_eq!(ticket_git::worktree_status(&repo.path).unwrap(), "");
 
         // StartExperiment on root goal -> Experimenting
         let exp0 = match dispatch(
@@ -1421,25 +1421,25 @@ mod tests {
             MikadoLoopState::Experimenting {
                 goal_id: goal_id.clone(),
                 node_id: goal_id.clone(),
-                sim_ticket_id: exp0.ticket.id.clone(),
+                ticket_id: exp0.ticket.id.clone(),
             }
         );
 
-        // Inner SIM action modifies app.rs, verifier requests revert, wizard marks reverted
+        // Inner ticket action modifies app.rs, verifier requests revert, wizard marks reverted
         fs::write(repo.path.join("app.rs"), "pub fn v() -> i32 { 99 }\n").unwrap();
-        sim_git::commit_action(&repo.path, &exp0.ticket.id).unwrap();
-        sim::dispatch(
+        ticket_git::commit_action(&repo.path, &exp0.ticket.id).unwrap();
+        ticket::dispatch(
             Role::ToolExecutor,
-            &SimAction::MarkExecuted(SimMarkExecutedArgs {
+            &TicketAction::MarkExecuted(TicketMarkExecutedArgs {
                 root: repo.root(),
                 id: exp0.ticket.id.clone(),
                 execution_summary: "Wrote 99".to_owned(),
             }),
         )
         .unwrap();
-        sim::dispatch(
+        ticket::dispatch(
             Role::Verifier,
-            &SimAction::RequestRevert(SimRequestRevertArgs {
+            &TicketAction::RequestRevert(TicketRequestRevertArgs {
                 root: repo.root(),
                 id: exp0.ticket.id.clone(),
                 observed_outcome: "Needed prerequisite helpers first".to_owned(),
@@ -1447,10 +1447,10 @@ mod tests {
             }),
         )
         .unwrap();
-        let diff0 = sim::action_diff(&repo.path, &exp0.ticket.id).unwrap();
-        sim::dispatch(
+        let diff0 = ticket::action_diff(&repo.path, &exp0.ticket.id).unwrap();
+        ticket::dispatch(
             Role::ToolExecutor,
-            &SimAction::MarkReverted(SimMarkRevertedArgs {
+            &TicketAction::MarkReverted(TicketMarkRevertedArgs {
                 root: repo.root(),
                 id: exp0.ticket.id.clone(),
                 revert_summary: diff0.revert_diff_stat,
@@ -1461,7 +1461,7 @@ mod tests {
             fs::read_to_string(repo.path.join("app.rs")).unwrap(),
             "pub fn v() -> i32 { 1 }\n"
         );
-        // `.mikado/<goal_id>.md` survived the SIM revert!
+        // `.mikado/<goal_id>.md` survived the ticket revert!
         assert!(repo.path.join(format!(".mikado/{goal_id}.md")).is_file());
 
         // sync_active_experiment transitions root node to DiscoveringPrerequisites
@@ -1471,7 +1471,7 @@ mod tests {
             MikadoLoopState::DiscoveringPrerequisites {
                 goal_id: goal_id.clone(),
                 node_id: goal_id.clone(),
-                failed_sim_ticket_id: exp0.ticket.id.clone(),
+                failed_ticket_id: exp0.ticket.id.clone(),
             }
         );
 
@@ -1600,7 +1600,7 @@ mod tests {
                 goal_id: goal_id.clone(),
             }
         );
-        assert_eq!(sim_git::worktree_status(&repo.path).unwrap(), "");
+        assert_eq!(ticket_git::worktree_status(&repo.path).unwrap(), "");
 
         // Engine returns Idle once completed and permits creating a second Goal
         let list_done = match dispatch(
@@ -1767,7 +1767,7 @@ mod tests {
             ToolErrorCode::PermissionDenied
         );
 
-        // StartExperiment followed by manual SIM revert (NO commit_action) still preserves .mikado/ commits!
+        // StartExperiment followed by manual ticket revert (NO commit_action) still preserves .mikado/ commits!
         let exp = match dispatch(
             Role::Requester,
             &MikadoAction::StartExperiment(MikadoStartExperimentArgs {
@@ -1775,7 +1775,7 @@ mod tests {
                 goal_id: goal_id.clone(),
                 node_id: other_leaf_id.clone(),
                 subject: "Manual experiment without action commit".to_owned(),
-                rationale: "Ensure manual SIM revert preserves start_experiment .mikado commit."
+                rationale: "Ensure manual ticket revert preserves start_experiment .mikado commit."
                     .to_owned(),
                 tool_call: None,
                 predicted_outcome: "Preserves .mikado".to_owned(),
@@ -1803,18 +1803,18 @@ mod tests {
             ToolErrorCode::Conflict
         );
 
-        sim::dispatch(
+        ticket::dispatch(
             Role::ToolExecutor,
-            &SimAction::MarkExecuted(SimMarkExecutedArgs {
+            &TicketAction::MarkExecuted(TicketMarkExecutedArgs {
                 root: repo.root(),
                 id: exp.ticket.id.clone(),
                 execution_summary: "Manual execution".to_owned(),
             }),
         )
         .unwrap();
-        sim::dispatch(
+        ticket::dispatch(
             Role::Verifier,
-            &SimAction::RequestRevert(SimRequestRevertArgs {
+            &TicketAction::RequestRevert(TicketRequestRevertArgs {
                 root: repo.root(),
                 id: exp.ticket.id.clone(),
                 observed_outcome: "Manual revert test".to_owned(),
@@ -1822,9 +1822,9 @@ mod tests {
             }),
         )
         .unwrap();
-        let reverted_ticket = match sim::dispatch(
+        let reverted_ticket = match ticket::dispatch(
             Role::ToolExecutor,
-            &SimAction::MarkReverted(SimMarkRevertedArgs {
+            &TicketAction::MarkReverted(TicketMarkRevertedArgs {
                 root: repo.root(),
                 id: exp.ticket.id.clone(),
                 revert_summary: "Manual revert without action commit".to_owned(),
@@ -1832,20 +1832,20 @@ mod tests {
         )
         .unwrap()
         {
-            SimOutput::MarkReverted(t) => t,
+            TicketOutput::MarkReverted(t) => t,
             other => panic!("expected MarkReverted, got {other:?}"),
         };
-        assert_eq!(reverted_ticket.status, SimStatus::Reverted);
+        assert_eq!(reverted_ticket.status, TicketStatus::Reverted);
         assert_eq!(reverted_ticket.reverted_by, Some(Actor::Agent));
 
-        // Both `.mikado/` files and active_sim_ticket record survived the manual SIM revert
+        // Both `.mikado/` files and active_ticket record survived the manual ticket revert
         let synced = sync_active_experiment(&repo.path).unwrap().unwrap();
         assert_eq!(
             synced.loop_state,
             MikadoLoopState::DiscoveringPrerequisites {
                 goal_id,
                 node_id: other_leaf_id,
-                failed_sim_ticket_id: exp.ticket.id,
+                failed_ticket_id: exp.ticket.id,
             }
         );
     }
@@ -1859,12 +1859,12 @@ mod tests {
                     id: "a".to_owned(),
                     goal_id: "a".to_owned(),
                     parent_id: Some("b".to_owned()),
-                    discovered_by_sim_ticket: None,
+                    discovered_by_ticket: None,
                     order: None,
                     status: MikadoNodeStatus::Active,
-                    active_sim_ticket: None,
-                    last_reverted_sim_ticket: None,
-                    sim_tickets: Vec::new(),
+                    active_ticket: None,
+                    last_reverted_ticket: None,
+                    tickets: Vec::new(),
                     created_at: "2026-12-19T00:00:00Z".to_owned(),
                     updated_at: "2026-12-19T00:00:00Z".to_owned(),
                     completed_at: None,
@@ -1877,12 +1877,12 @@ mod tests {
                     id: "b".to_owned(),
                     goal_id: "a".to_owned(),
                     parent_id: Some("a".to_owned()),
-                    discovered_by_sim_ticket: None,
+                    discovered_by_ticket: None,
                     order: None,
                     status: MikadoNodeStatus::Pending,
-                    active_sim_ticket: None,
-                    last_reverted_sim_ticket: None,
-                    sim_tickets: Vec::new(),
+                    active_ticket: None,
+                    last_reverted_ticket: None,
+                    tickets: Vec::new(),
                     created_at: "2026-12-19T00:00:01Z".to_owned(),
                     updated_at: "2026-12-19T00:00:01Z".to_owned(),
                     completed_at: None,
@@ -1981,18 +1981,18 @@ mod tests {
                 MikadoOutput::StartExperiment(out) => out,
                 other => panic!("expected StartExperiment, got {other:?}"),
             };
-            sim::dispatch(
+            ticket::dispatch(
                 Role::ToolExecutor,
-                &SimAction::MarkExecuted(SimMarkExecutedArgs {
+                &TicketAction::MarkExecuted(TicketMarkExecutedArgs {
                     root: repo.root(),
                     id: exp.ticket.id.clone(),
                     execution_summary: "ok".to_owned(),
                 }),
             )
             .unwrap();
-            sim::dispatch(
+            ticket::dispatch(
                 Role::Verifier,
-                &SimAction::Keep(SimKeepArgs {
+                &TicketAction::Keep(TicketKeepArgs {
                     root: repo.root(),
                     id: exp.ticket.id.clone(),
                     observed_outcome: "ok".to_owned(),
@@ -2060,19 +2060,19 @@ mod tests {
         };
 
         fs::write(repo.path.join("broken.txt"), "broken state\n").unwrap();
-        sim::commit_action(&repo.path, &exp.ticket.id).unwrap();
-        sim::dispatch(
+        ticket::commit_action(&repo.path, &exp.ticket.id).unwrap();
+        ticket::dispatch(
             Role::ToolExecutor,
-            &SimAction::MarkExecuted(SimMarkExecutedArgs {
+            &TicketAction::MarkExecuted(TicketMarkExecutedArgs {
                 root: repo.root(),
                 id: exp.ticket.id.clone(),
                 execution_summary: "Wrote broken.txt".to_owned(),
             }),
         )
         .unwrap();
-        sim::dispatch(
+        ticket::dispatch(
             Role::Verifier,
-            &SimAction::RequestRevert(SimRequestRevertArgs {
+            &TicketAction::RequestRevert(TicketRequestRevertArgs {
                 root: repo.root(),
                 id: exp.ticket.id.clone(),
                 observed_outcome: "broken.txt fails tests".to_owned(),
@@ -2087,7 +2087,7 @@ mod tests {
             MikadoLoopState::DiscoveringPrerequisites {
                 goal_id: goal_id.clone(),
                 node_id: goal_id.clone(),
-                failed_sim_ticket_id: exp.ticket.id.clone(),
+                failed_ticket_id: exp.ticket.id.clone(),
             }
         );
         assert!(repo.path.join("broken.txt").exists());
@@ -2118,7 +2118,7 @@ mod tests {
             .find(|n| n.id == child_id)
             .unwrap();
         assert_eq!(
-            child_view.discovered_by_sim_ticket.as_deref(),
+            child_view.discovered_by_ticket.as_deref(),
             Some(exp.ticket.id.as_str())
         );
 
@@ -2139,9 +2139,9 @@ mod tests {
         assert_eq!(conflict.code, ToolErrorCode::Conflict);
         assert!(conflict.message.contains("awaiting revert"));
 
-        sim::dispatch(
+        ticket::dispatch(
             Role::ToolExecutor,
-            &SimAction::MarkReverted(SimMarkRevertedArgs {
+            &TicketAction::MarkReverted(TicketMarkRevertedArgs {
                 root: repo.root(),
                 id: exp.ticket.id.clone(),
                 revert_summary: "Reverted broken.txt".to_owned(),
@@ -2164,7 +2164,7 @@ mod tests {
         };
         let reloaded_child = reloaded.nodes.iter().find(|n| n.id == child_id).unwrap();
         assert_eq!(
-            reloaded_child.discovered_by_sim_ticket.as_deref(),
+            reloaded_child.discovered_by_ticket.as_deref(),
             Some(exp.ticket.id.as_str())
         );
         assert_eq!(
@@ -2200,7 +2200,7 @@ mod tests {
             .iter()
             .find(|n| n.id == grandchild_id)
             .unwrap();
-        assert_eq!(grandchild.discovered_by_sim_ticket, None);
+        assert_eq!(grandchild.discovered_by_ticket, None);
 
         let started_child = dispatch(
             Role::Requester,

@@ -8,10 +8,10 @@ use droska_agent::pi_backend::PiConfig;
 use droska_agent::proxy::{ProxyBackend, run_backend_proxy};
 use droska_protocol::{
     MikadoAction, MikadoCreateGoalArgs, MikadoGetArgs, MikadoGoalGraph, MikadoListArgs,
-    MikadoLoopState, MikadoOutput, Role, SimAction, SimListArgs, SimOutput,
+    MikadoLoopState, MikadoOutput, Role, TicketAction, TicketListArgs, TicketOutput,
 };
 use droska_server::event_loop::DroskaEventLoop;
-use droska_tools::{mikado, sim, transcript};
+use droska_tools::{mikado, ticket, transcript};
 
 const DEFAULT_PROXY_LISTEN_ADDR: &str = "127.0.0.1:8090";
 const DEFAULT_PROXY_MAX_SLOTS: usize = 4;
@@ -25,8 +25,8 @@ Commands:
                                                                           Run the headless loop (until Ctrl-C, or until done)
   proxy [--listen HOST:PORT|unix:PATH] [--max-slots N] [--pi [--pi-model MODEL] | --api-base URL --model NAME [--api-key KEY]]
                                                                           Serve an external backend over the droska-infer NDJSON protocol
-  log   [--root PATH] [--graph] [--oneline] [-n N] [-w|--width COLS] [--ids] [--only mikado|sim|transcript] [--goal ID]
-                                                                          Show unified Mikado, SIM, and trajectory log
+  log   [--root PATH] [--graph] [--oneline] [-n N] [-w|--width COLS] [--ids] [--only mikado|ticket|transcript] [--goal ID]
+                                                                          Show unified Mikado, ticket, and trajectory log
 
 Environment fallbacks for `droska run` / `droska proxy`:
   OPENAI_BASE_URL, OPENAI_MODEL, OPENAI_API_KEY";
@@ -35,7 +35,7 @@ Environment fallbacks for `droska run` / `droska proxy`:
 enum LogKindFilter {
     All,
     Mikado,
-    Sim,
+    Ticket,
     Transcript,
 }
 
@@ -342,10 +342,10 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<DroskaCommand, S
                     "--only" => {
                         let val = args
                             .next()
-                            .ok_or_else(|| format!("--only requires mikado|sim|transcript\n\n{USAGE}"))?;
+                            .ok_or_else(|| format!("--only requires mikado|ticket|transcript\n\n{USAGE}"))?;
                         only = match val.as_str() {
                             "mikado" => LogKindFilter::Mikado,
-                            "sim" => LogKindFilter::Sim,
+                            "ticket" => LogKindFilter::Ticket,
                             "transcript" | "trajectory" => LogKindFilter::Transcript,
                             other => {
                                 return Err(format!("unknown --only value '{other}'\n\n{USAGE}"));
@@ -414,7 +414,7 @@ fn collect_log_entries(
 ) -> Result<Vec<UnifiedLogEntry>, String> {
     let root_str = root_path.to_string_lossy().into_owned();
     let mut entries = Vec::new();
-    let mut linked_sim_ids = std::collections::HashSet::new();
+    let mut linked_ticket_ids = std::collections::HashSet::new();
 
     if let Some(gf) = goal_filter {
         let graph = match mikado::dispatch(
@@ -430,8 +430,8 @@ fn collect_log_entries(
             other => unreachable!("unexpected Mikado Get output: {other:?}"),
         };
         for node in &graph.nodes {
-            for tid in &node.sim_tickets {
-                linked_sim_ids.insert(tid.clone());
+            for tid in &node.tickets {
+                linked_ticket_ids.insert(tid.clone());
             }
         }
     }
@@ -471,10 +471,10 @@ fn collect_log_entries(
         }
     }
 
-    if matches!(only, LogKindFilter::All | LogKindFilter::Sim) {
-        let list = match sim::dispatch(
+    if matches!(only, LogKindFilter::All | LogKindFilter::Ticket) {
+        let list = match ticket::dispatch(
             Role::Human,
-            &SimAction::List(SimListArgs {
+            &TicketAction::List(TicketListArgs {
                 root: root_str,
                 status: None,
                 actor: None,
@@ -484,11 +484,11 @@ fn collect_log_entries(
         )
         .map_err(|err| err.message)?
         {
-            SimOutput::List(l) => l,
-            other => unreachable!("unexpected SIM List output: {other:?}"),
+            TicketOutput::List(l) => l,
+            other => unreachable!("unexpected ticket List output: {other:?}"),
         };
         for t in list.tickets {
-            if goal_filter.is_some() && !linked_sim_ids.contains(&t.id) {
+            if goal_filter.is_some() && !linked_ticket_ids.contains(&t.id) {
                 continue;
             }
             let tool_note = t
@@ -498,7 +498,7 @@ fn collect_log_entries(
                 .unwrap_or_default();
             entries.push(UnifiedLogEntry {
                 timestamp: t.created_at.clone(),
-                kind: "sim",
+                kind: "ticket",
                 id: t.id,
                 status: format!("{:?}", t.status).to_lowercase(),
                 summary: format!("{}{tool_note}", t.subject),
@@ -520,8 +520,8 @@ fn collect_log_entries(
                 if let Some(ref gid) = t.mikado_goal_id {
                     tags.push(format!("goal={gid}"));
                 }
-                if let Some(ref sid) = t.sim_ticket_id {
-                    tags.push(format!("sim={sid}"));
+                if let Some(ref sid) = t.ticket_id {
+                    tags.push(format!("ticket={sid}"));
                 }
             }
             entries.push(UnifiedLogEntry {
@@ -699,11 +699,11 @@ fn format_transcript_step(
 #[cfg(test)]
 fn format_transcript_body(
     tr: &droska_protocol::ConversationTranscript,
-    linked_sim: Option<&droska_protocol::SimTicket>,
+    linked_ticket: Option<&droska_protocol::Ticket>,
     tool_registry: Option<&droska_tools::ToolRegistry>,
     show_ids: bool,
 ) -> String {
-    let step = droska_server::graph::build_transcript_step(tr, linked_sim, tool_registry);
+    let step = droska_server::graph::build_transcript_step(tr, linked_ticket, tool_registry);
     format_transcript_step(&step, show_ids)
 }
 
@@ -722,21 +722,21 @@ fn format_node_status(status: droska_protocol::MikadoNodeStatus) -> String {
     }
 }
 
-fn format_sim_status(status: droska_protocol::SimStatus) -> String {
+fn format_ticket_status(status: droska_protocol::TicketStatus) -> String {
     match status {
-        droska_protocol::SimStatus::Open => "📝".to_owned(),
-        droska_protocol::SimStatus::GateFailed => "🔧".to_owned(),
-        droska_protocol::SimStatus::Kept => "✅".to_owned(),
-        droska_protocol::SimStatus::Reverted => "↩️".to_owned(),
+        droska_protocol::TicketStatus::Open => "📝".to_owned(),
+        droska_protocol::TicketStatus::GateFailed => "🔧".to_owned(),
+        droska_protocol::TicketStatus::Kept => "✅".to_owned(),
+        droska_protocol::TicketStatus::Reverted => "↩️".to_owned(),
         other => format!("({other:?})"),
     }
 }
 
-fn format_sim_edge_body(edge: &droska_protocol::ActivitySimEdge, show_ids: bool) -> String {
+fn format_ticket_edge_body(edge: &droska_protocol::ActivityTicketEdge, show_ids: bool) -> String {
     format!(
-        "[sim]{} {} {}",
+        "[ticket]{} {} {}",
         id_segment(&edge.id, show_ids),
-        format_sim_status(edge.status),
+        format_ticket_status(edge.status),
         edge.subject
     )
 }
@@ -745,7 +745,7 @@ fn node_has_branch_children(node: &droska_protocol::ActivityMikadoNode) -> bool 
     node.items.iter().any(|it| {
         matches!(
             it,
-            droska_protocol::ActivityNodeItem::Sim(_)
+            droska_protocol::ActivityNodeItem::Ticket(_)
                 | droska_protocol::ActivityNodeItem::ChildNode(_)
         )
     })
@@ -788,21 +788,21 @@ fn render_mikado_node_items(
     for (idx, item) in items.iter().enumerate() {
         let has_later_branch = items[idx + 1..]
             .iter()
-            .any(|it| matches!(it, ActivityNodeItem::Sim(_) | ActivityNodeItem::ChildNode(_)));
+            .any(|it| matches!(it, ActivityNodeItem::Ticket(_) | ActivityNodeItem::ChildNode(_)));
         let is_last_branch = !has_later_branch;
         match item {
-            ActivityNodeItem::Sim(edge) => {
+            ActivityNodeItem::Ticket(edge) => {
                 let branch = if is_last_branch { "└─● " } else { "├─● " };
-                let sim_child_prefix =
+                let ticket_child_prefix =
                     format!("{prefix}{}", if is_last_branch { "  " } else { "│ " });
                 let has_discovered = !edge.discovered_nodes.is_empty();
                 let body_prefix = if has_discovered {
-                    format!("{sim_child_prefix}│ ")
+                    format!("{ticket_child_prefix}│ ")
                 } else {
-                    format!("{sim_child_prefix}  ")
+                    format!("{ticket_child_prefix}  ")
                 };
                 let tr_cont = format!("{body_prefix}   ");
-                let body = format_sim_edge_body(edge, show_ids);
+                let body = format_ticket_edge_body(edge, show_ids);
                 push_wrapped_line(out, &format!("{prefix}{branch}"), &body_prefix, &body, width);
                 for tr in &edge.transcripts {
                     let body = format_transcript_step(tr, show_ids);
@@ -812,7 +812,7 @@ fn render_mikado_node_items(
                     render_mikado_child_node(
                         out,
                         child,
-                        &sim_child_prefix,
+                        &ticket_child_prefix,
                         child_i + 1 == edge.discovered_nodes.len(),
                         width,
                         show_ids,
@@ -843,7 +843,7 @@ fn format_graph_log(
     let filter = match only {
         LogKindFilter::All => droska_server::graph::ActivityGraphFilter::All,
         LogKindFilter::Mikado => droska_server::graph::ActivityGraphFilter::Mikado,
-        LogKindFilter::Sim => droska_server::graph::ActivityGraphFilter::Sim,
+        LogKindFilter::Ticket => droska_server::graph::ActivityGraphFilter::Ticket,
         LogKindFilter::Transcript => droska_server::graph::ActivityGraphFilter::Transcript,
     };
     let graph = droska_server::graph::build_activity_graph(root_path, filter, goal_filter, limit);
@@ -872,11 +872,11 @@ fn format_graph_log(
         render_mikado_node_items(&mut out, &goal.items, "", width, show_ids);
     }
 
-    for edge in &graph.orphan_sims {
+    for edge in &graph.orphan_tickets {
         if !out.is_empty() {
             out.push('\n');
         }
-        let body = format_sim_edge_body(edge, show_ids);
+        let body = format_ticket_edge_body(edge, show_ids);
         push_wrapped_line(&mut out, "● ", "  ", &body, width);
         for tr in &edge.transcripts {
             let body = format_transcript_step(tr, show_ids);
@@ -894,7 +894,7 @@ fn format_graph_log(
 
 fn run_log(opts: &LogOptions) -> Result<(), String> {
     let root_path = resolve_root_arg(opts.root.clone())?;
-    let repo_root = sim::resolve_git_root(&root_path).map_err(|err| err.message)?;
+    let repo_root = ticket::resolve_git_root(&root_path).map_err(|err| err.message)?;
     if opts.graph && !opts.oneline {
         let rendered = format_graph_log(
             &repo_root,
@@ -905,7 +905,7 @@ fn run_log(opts: &LogOptions) -> Result<(), String> {
             opts.show_ids,
         );
         if rendered.is_empty() {
-            println!("(no mikado goals, sim tickets, or transcripts found)");
+            println!("(no mikado goals, tickets, or transcripts found)");
         } else {
             print!("{rendered}");
         }
@@ -917,7 +917,7 @@ fn run_log(opts: &LogOptions) -> Result<(), String> {
         entries.truncate(n);
     }
     if entries.is_empty() {
-        println!("(no mikado goals, sim tickets, or transcripts found)");
+        println!("(no mikado goals, tickets, or transcripts found)");
     } else {
         print!("{}", format_log_entries(&entries, opts.oneline, opts.width, opts.show_ids));
     }
@@ -960,7 +960,7 @@ async fn run_headless(
     max_ticks: Option<usize>,
 ) -> Result<(), String> {
     let root_path = resolve_root_arg(root)?;
-    let repo_root = sim::resolve_git_root(&root_path).map_err(|err| err.message)?;
+    let repo_root = ticket::resolve_git_root(&root_path).map_err(|err| err.message)?;
     let (backend_desc, runtime) = if let Some(pi) = pi_cfg {
         let desc = format!(
             "using pi CLI (model: {})",
@@ -1445,7 +1445,7 @@ mod tests {
         let markdown = fs::read_to_string(&goal_file).unwrap();
         assert!(markdown.contains("## Description\n\nAdd AGENTS.md to repo root\n"));
         assert!(!markdown.contains("Acceptance Criteria"));
-        assert_eq!(sim::worktree_status(&dir).unwrap(), "");
+        assert_eq!(ticket::worktree_status(&dir).unwrap(), "");
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1557,7 +1557,7 @@ mod tests {
             "● [mikado] (experimenting) Root goal",
             "├─● [node] (Pending) Child A",
             "│ └─● [node] (Experimenting) Grandchild A1",
-            "│   └─● [sim] 📝 Try grandchild",
+            "│   └─● [ticket] 📝 Try grandchild",
             "└─● [node] (Pending) Child B",
         ];
         assert_eq!(lines, expected);
@@ -1566,7 +1566,7 @@ mod tests {
         assert!(wrapped.lines().all(|l| display_width(l) <= 40));
         assert!(wrapped.contains("├─● [node]"));
         assert!(wrapped.contains("│ └─● [node]"));
-        assert!(wrapped.contains("│   └─● [sim]"));
+        assert!(wrapped.contains("│   └─● [ticket]"));
 
         let with_ids = format_graph_log(&dir, LogKindFilter::All, None, None, None, true);
         assert!(with_ids.contains(&goal.goal_id));
@@ -1659,7 +1659,7 @@ mod tests {
                 phase: phase.to_owned(),
                 mikado_goal_id: None,
                 mikado_node_id: None,
-                sim_ticket_id: None,
+                ticket_id: None,
                 model: None,
                 temperature: None,
                 max_tokens: None,
@@ -1682,7 +1682,7 @@ mod tests {
         let fail = make_tr(
             "tr-fail",
             Role::ToolExecutor,
-            "execute_sim_tool",
+            "execute_ticket_tool",
             droska_protocol::TranscriptOutcome::Failed,
         );
 
@@ -1692,7 +1692,7 @@ mod tests {
         );
         assert_eq!(
             format_transcript_body(&fail, None, None, false),
-            "❌ Tool/execute_sim_tool"
+            "❌ Tool/execute_ticket_tool"
         );
         assert_eq!(
             format_transcript_body(&ok, None, None, true),
@@ -1750,9 +1750,9 @@ mod tests {
             }
             tr
         };
-        let make_sim = |status| droska_protocol::SimTicket {
-            id: "sim-1".to_owned(),
-            file_path: ".sim/sim-1.md".to_owned(),
+        let make_ticket = |status| droska_protocol::Ticket {
+            id: "ticket-1".to_owned(),
+            file_path: ".tickets/ticket-1.md".to_owned(),
             parents: Vec::new(),
             children: Vec::new(),
             is_tip: true,
@@ -1794,22 +1794,22 @@ mod tests {
             droska_protocol::TranscriptOutcome::Failed,
             None,
         );
-        let mut sim_edit = make_sim(droska_protocol::SimStatus::Kept);
-        sim_edit.tool_call = Some(droska_protocol::SimToolCall {
+        let mut ticket_edit = make_ticket(droska_protocol::TicketStatus::Kept);
+        ticket_edit.tool_call = Some(droska_protocol::TicketToolCall {
             tool: "edit_file".to_owned(),
             args: serde_json::json!({}),
         });
         let legacy_exec = make_tr(
             "tr-legacy-exec",
             Role::ToolExecutor,
-            "execute_sim_tool",
+            "execute_ticket_tool",
             droska_protocol::TranscriptOutcome::Succeeded,
         );
         assert_eq!(
-            format_transcript_body(&legacy_exec, Some(&sim_edit), None, false),
+            format_transcript_body(&legacy_exec, Some(&ticket_edit), None, false),
             "✅ Tool/edit_file"
         );
-        let sim_rev = make_sim(droska_protocol::SimStatus::Reverted);
+        let ticket_rev = make_ticket(droska_protocol::TicketStatus::Reverted);
         assert_eq!(
             format_transcript_body(&ver_revert, None, None, false),
             "↩️ Verifier/verify (1 msgs)"
@@ -1819,7 +1819,7 @@ mod tests {
             "✅ Verifier/verify (1 msgs)"
         );
         assert_eq!(
-            format_transcript_body(&ver_keep, Some(&sim_rev), None, false),
+            format_transcript_body(&ver_keep, Some(&ticket_rev), None, false),
             "↩️ Verifier/verify (1 msgs)"
         );
         assert_eq!(
@@ -1859,19 +1859,19 @@ mod tests {
             "(Pending)"
         );
         assert_eq!(
-            format_sim_status(droska_protocol::SimStatus::Reverted),
+            format_ticket_status(droska_protocol::TicketStatus::Reverted),
             "↩️"
         );
         assert_eq!(
-            format_sim_status(droska_protocol::SimStatus::Kept),
+            format_ticket_status(droska_protocol::TicketStatus::Kept),
             "✅"
         );
         assert_eq!(
-            format_sim_status(droska_protocol::SimStatus::Open),
+            format_ticket_status(droska_protocol::TicketStatus::Open),
             "📝"
         );
         assert_eq!(
-            format_sim_status(droska_protocol::SimStatus::AwaitingVerification),
+            format_ticket_status(droska_protocol::TicketStatus::AwaitingVerification),
             "(AwaitingVerification)"
         );
         assert_eq!(display_width("📝"), 2);
@@ -1893,10 +1893,10 @@ mod tests {
     }
 
     #[test]
-    fn graph_log_nests_discovered_prerequisites_under_triggering_sim_edge() {
+    fn graph_log_nests_discovered_prerequisites_under_triggering_ticket_edge() {
         use droska_protocol::{
             MikadoAddPrerequisitesArgs, MikadoPrerequisiteSpec, MikadoStartExperimentArgs,
-            SimKeepArgs, SimMarkExecutedArgs, SimMarkRevertedArgs, SimRequestRevertArgs,
+            TicketKeepArgs, TicketMarkExecutedArgs, TicketMarkRevertedArgs, TicketRequestRevertArgs,
         };
 
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
@@ -1943,18 +1943,18 @@ mod tests {
             MikadoOutput::StartExperiment(out) => out.ticket.id,
             other => panic!("expected StartExperiment, got {other:?}"),
         };
-        sim::dispatch(
+        ticket::dispatch(
             Role::ToolExecutor,
-            &SimAction::MarkExecuted(SimMarkExecutedArgs {
+            &TicketAction::MarkExecuted(TicketMarkExecutedArgs {
                 root: root.clone(),
                 id: sim1.clone(),
                 execution_summary: "Attempt 1 ran.".to_owned(),
             }),
         )
         .unwrap();
-        sim::dispatch(
+        ticket::dispatch(
             Role::Verifier,
-            &SimAction::RequestRevert(SimRequestRevertArgs {
+            &TicketAction::RequestRevert(TicketRequestRevertArgs {
                 root: root.clone(),
                 id: sim1.clone(),
                 observed_outcome: "Missing prerequisites.".to_owned(),
@@ -1985,23 +1985,23 @@ mod tests {
             MikadoOutput::AddPrerequisites(g) => g,
             other => panic!("expected AddPrerequisites, got {other:?}"),
         };
-        sim::dispatch(
+        ticket::dispatch(
             Role::ToolExecutor,
-            &SimAction::MarkReverted(SimMarkRevertedArgs {
+            &TicketAction::MarkReverted(TicketMarkRevertedArgs {
                 root: root.clone(),
                 id: sim1.clone(),
                 revert_summary: "Reverted Attempt 1.".to_owned(),
             }),
         )
         .unwrap();
-        let make_plan_tr = |id: &str, sim_id: &str, ts: &str| {
+        let make_plan_tr = |id: &str, ticket_id: &str, ts: &str| {
             droska_protocol::ConversationTranscript {
                 id: id.to_owned(),
                 role: Role::Requester,
                 phase: "plan_experiment".to_owned(),
                 mikado_goal_id: None,
                 mikado_node_id: None,
-                sim_ticket_id: Some(sim_id.to_owned()),
+                ticket_id: Some(ticket_id.to_owned()),
                 model: None,
                 temperature: None,
                 max_tokens: None,
@@ -2047,18 +2047,18 @@ mod tests {
                 MikadoOutput::StartExperiment(out) => out.ticket.id,
                 other => panic!("expected StartExperiment, got {other:?}"),
             };
-            sim::dispatch(
+            ticket::dispatch(
                 Role::ToolExecutor,
-                &SimAction::MarkExecuted(SimMarkExecutedArgs {
+                &TicketAction::MarkExecuted(TicketMarkExecutedArgs {
                     root: root.clone(),
                     id: sid.clone(),
                     execution_summary: "Done.".to_owned(),
                 }),
             )
             .unwrap();
-            sim::dispatch(
+            ticket::dispatch(
                 Role::Verifier,
-                &SimAction::Keep(SimKeepArgs {
+                &TicketAction::Keep(TicketKeepArgs {
                     root: root.clone(),
                     id: sid,
                     observed_outcome: "Verified.".to_owned(),
@@ -2086,18 +2086,18 @@ mod tests {
             MikadoOutput::StartExperiment(out) => out.ticket.id,
             other => panic!("expected StartExperiment, got {other:?}"),
         };
-        sim::dispatch(
+        ticket::dispatch(
             Role::ToolExecutor,
-            &SimAction::MarkExecuted(SimMarkExecutedArgs {
+            &TicketAction::MarkExecuted(TicketMarkExecutedArgs {
                 root: root.clone(),
                 id: sim2.clone(),
                 execution_summary: "Attempt 2 ran.".to_owned(),
             }),
         )
         .unwrap();
-        sim::dispatch(
+        ticket::dispatch(
             Role::Verifier,
-            &SimAction::Keep(SimKeepArgs {
+            &TicketAction::Keep(TicketKeepArgs {
                 root,
                 id: sim2.clone(),
                 observed_outcome: "Verified.".to_owned(),
@@ -2114,13 +2114,13 @@ mod tests {
         let rendered = format_graph_log(&dir, LogKindFilter::All, None, None, None, false);
         let expected = [
             "● [mikado] ✅ Root goal",
-            "├─● [sim] ↩️ Attempt 1",
+            "├─● [ticket] ↩️ Attempt 1",
             "│ │ ✅ Requester/plan_experiment (0 msgs)",
             "│ ├─● [node] ✅ Child A",
-            "│ │ └─● [sim] ✅ Solve A",
+            "│ │ └─● [ticket] ✅ Solve A",
             "│ └─● [node] ✅ Child B",
-            "│   └─● [sim] ✅ Solve B",
-            "└─● [sim] ✅ Attempt 2",
+            "│   └─● [ticket] ✅ Solve B",
+            "└─● [ticket] ✅ Attempt 2",
             "    ✅ Requester/plan_experiment (0 msgs)",
         ];
         let lines: Vec<&str> = rendered.lines().collect();

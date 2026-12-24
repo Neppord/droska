@@ -5,14 +5,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use droska_agent::requester::MikadoRequester;
-use droska_agent::verifier::SimVerifier;
-use droska_agent::executor::{execute_sim_tool_call, finalize_revert};
+use droska_agent::verifier::TicketVerifier;
+use droska_agent::executor::{execute_ticket_tool_call, finalize_revert};
 use droska_protocol::{
     MikadoAction, MikadoExecutionStatus, MikadoListArgs, MikadoLoopState, MikadoOutput,
-    MikadoWorkPhase, Role, SimAction, SimExecutionStatus, SimListArgs, SimOutput, SimStatus,
-    SimTicket, SimWorkPhase, ToolBackendKind,
+    MikadoWorkPhase, Role, TicketAction, TicketExecutionStatus, TicketListArgs, TicketOutput, TicketStatus,
+    Ticket, TicketWorkPhase, ToolBackendKind,
 };
-use droska_tools::{ToolRegistry, sim};
+use droska_tools::{ToolRegistry, ticket};
 use tokio::sync::Notify;
 
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -28,11 +28,11 @@ pub enum LoopTick {
     Idle,
     Processed {
         ticket_id: String,
-        phase: SimWorkPhase,
+        phase: TicketWorkPhase,
     },
     Failed {
         ticket_id: String,
-        phase: SimWorkPhase,
+        phase: TicketWorkPhase,
     },
     MikadoSynced {
         goal_id: String,
@@ -41,7 +41,7 @@ pub enum LoopTick {
     MikadoTicketCreated {
         goal_id: String,
         node_id: String,
-        sim_ticket_id: String,
+        ticket_id: String,
     },
     MikadoPrerequisitesAdded {
         goal_id: String,
@@ -55,14 +55,14 @@ pub enum LoopTick {
     },
 }
 
-/// Autonomous SIM & Mikado background event loop executing ticket creation, prerequisite discovery, tools, reviews, and reverts.
+/// Autonomous Ticket & Mikado background event loop executing ticket creation, prerequisite discovery, tools, reviews, and reverts.
 pub struct DroskaEventLoop {
     watched_root: Mutex<PathBuf>,
     registry: Arc<ToolRegistry>,
-    verifier: Option<Arc<dyn SimVerifier>>,
+    verifier: Option<Arc<dyn TicketVerifier>>,
     requester: Option<Arc<dyn MikadoRequester>>,
-    executions: Mutex<HashMap<String, SimExecutionStatus>>,
-    failed_keys: Mutex<HashSet<(String, SimStatus)>>,
+    executions: Mutex<HashMap<String, TicketExecutionStatus>>,
+    failed_keys: Mutex<HashSet<(String, TicketStatus)>>,
     transient_retries: Mutex<HashMap<String, u8>>,
     mikado_executions: Mutex<HashMap<String, MikadoExecutionStatus>>,
     failed_mikado_keys: Mutex<HashSet<(String, String, MikadoWorkPhase)>>,
@@ -75,7 +75,7 @@ impl DroskaEventLoop {
     pub fn new(
         initial_root: PathBuf,
         registry: Arc<ToolRegistry>,
-        verifier: Option<Arc<dyn SimVerifier>>,
+        verifier: Option<Arc<dyn TicketVerifier>>,
         requester: Option<Arc<dyn MikadoRequester>>,
     ) -> Self {
         Self {
@@ -101,13 +101,13 @@ impl DroskaEventLoop {
             .clone()
     }
 
-    pub fn execution_status(&self, id: &str) -> SimExecutionStatus {
+    pub fn execution_status(&self, id: &str) -> TicketExecutionStatus {
         self.executions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(id)
             .cloned()
-            .unwrap_or(SimExecutionStatus::Idle)
+            .unwrap_or(TicketExecutionStatus::Idle)
     }
 
     pub fn mikado_execution_status(&self, goal_id: &str) -> MikadoExecutionStatus {
@@ -122,7 +122,7 @@ impl DroskaEventLoop {
     /// Update the watched repository root (if inside git), clear any retry gate for `mutated_ticket_id`, and wake the loop.
     pub fn notify_repo(&self, root: &Path, mutated_ticket_id: Option<&str>) {
         self.mutation_gen.fetch_add(1, Ordering::AcqRel);
-        if let Ok(repo_root) = sim::resolve_git_root(root) {
+        if let Ok(repo_root) = ticket::resolve_git_root(root) {
             let switched = {
                 let mut watched = self.watched_root.lock().unwrap_or_else(|e| e.into_inner());
                 let changed = *watched != repo_root;
@@ -131,7 +131,7 @@ impl DroskaEventLoop {
             };
             if switched && let Err(err) = self.registry.reload_wizards(&repo_root) {
                 eprintln!(
-                    "[sim-loop] failed reloading wizards for {}: {}",
+                    "[ticket-loop] failed reloading wizards for {}: {}",
                     repo_root.display(),
                     err.message
                 );
@@ -159,7 +159,7 @@ impl DroskaEventLoop {
         &self,
         root: &Path,
         goal_id: Option<&str>,
-        mutated_sim_id: Option<&str>,
+        mutated_ticket_id: Option<&str>,
     ) {
         if let Some(gid) = goal_id {
             self.failed_mikado_keys
@@ -175,10 +175,10 @@ impl DroskaEventLoop {
                 .unwrap_or_else(|e| e.into_inner())
                 .retain(|k, _| !k.starts_with(&format!("mikado:{gid}:")));
         }
-        self.notify_repo(root, mutated_sim_id);
+        self.notify_repo(root, mutated_ticket_id);
     }
 
-    fn deferred_revert_sim_id(&self, root_str: &str) -> Option<String> {
+    fn deferred_revert_ticket_id(&self, root_str: &str) -> Option<String> {
         let Ok(MikadoOutput::List(mikado_list)) = droska_tools::mikado::dispatch(
             Role::Requester,
             &MikadoAction::List(MikadoListArgs {
@@ -191,7 +191,7 @@ impl DroskaEventLoop {
             MikadoLoopState::DiscoveringPrerequisites {
                 goal_id,
                 node_id,
-                failed_sim_ticket_id,
+                failed_ticket_id,
             } => {
                 let is_latched = self
                     .failed_mikado_keys
@@ -201,7 +201,7 @@ impl DroskaEventLoop {
                 if is_latched {
                     None
                 } else {
-                    Some(failed_sim_ticket_id)
+                    Some(failed_ticket_id)
                 }
             }
             _ => None,
@@ -210,41 +210,41 @@ impl DroskaEventLoop {
 
     fn select_next_work(
         &self,
-        tickets: &[SimTicket],
-        failed: &HashSet<(String, SimStatus)>,
-        deferred_revert_sim_id: Option<&str>,
-    ) -> Option<(SimTicket, SimWorkPhase, String)> {
+        tickets: &[Ticket],
+        failed: &HashSet<(String, TicketStatus)>,
+        deferred_revert_ticket_id: Option<&str>,
+    ) -> Option<(Ticket, TicketWorkPhase, String)> {
         if let Some(t) = tickets.iter().rev().find(|t| {
-            t.status == SimStatus::RevertRequested
-                && deferred_revert_sim_id != Some(t.id.as_str())
+            t.status == TicketStatus::RevertRequested
+                && deferred_revert_ticket_id != Some(t.id.as_str())
                 && !failed.contains(&(t.id.clone(), t.status))
         }) {
-            return Some((t.clone(), SimWorkPhase::Reverting, "Revert".to_owned()));
+            return Some((t.clone(), TicketWorkPhase::Reverting, "Revert".to_owned()));
         }
 
         if self.verifier.is_some()
             && let Some(t) = tickets.iter().rev().find(|t| {
-                t.status == SimStatus::AwaitingVerification
+                t.status == TicketStatus::AwaitingVerification
                     && !failed.contains(&(t.id.clone(), t.status))
             })
         {
-            return Some((t.clone(), SimWorkPhase::Verifying, "Verifier".to_owned()));
+            return Some((t.clone(), TicketWorkPhase::Verifying, "Verifier".to_owned()));
         }
 
         if self.requester.is_some()
             && let Some(t) = tickets.iter().rev().find(|t| {
-                t.status == SimStatus::GateFailed && !failed.contains(&(t.id.clone(), t.status))
+                t.status == TicketStatus::GateFailed && !failed.contains(&(t.id.clone(), t.status))
             })
         {
             return Some((
                 t.clone(),
-                SimWorkPhase::RevisingTicket,
+                TicketWorkPhase::RevisingTicket,
                 "Requester (gate revision)".to_owned(),
             ));
         }
 
         if let Some(t) = tickets.iter().rev().find(|t| {
-            t.status == SimStatus::Open
+            t.status == TicketStatus::Open
                 && t.tool_call.is_some()
                 && !failed.contains(&(t.id.clone(), t.status))
         }) {
@@ -256,7 +256,7 @@ impl DroskaEventLoop {
             };
             return Some((
                 t.clone(),
-                SimWorkPhase::ExecutingTool,
+                TicketWorkPhase::ExecutingTool,
                 format!("{} ({backend_label})", tc.tool),
             ));
         }
@@ -342,7 +342,7 @@ impl DroskaEventLoop {
         })
     }
 
-    /// Execute at most one actionable SIM transition on the currently watched git repository.
+    /// Execute at most one actionable ticket transition on the currently watched git repository.
     pub fn step_once(&self) -> LoopTick {
         let _guard = self.step_lock.lock().unwrap_or_else(|e| e.into_inner());
         let root_candidate = self
@@ -351,7 +351,7 @@ impl DroskaEventLoop {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
 
-        let Ok(repo_root) = sim::resolve_git_root(&root_candidate) else {
+        let Ok(repo_root) = ticket::resolve_git_root(&root_candidate) else {
             return LoopTick::Idle;
         };
         let root_str = root_candidate_str(&repo_root);
@@ -382,12 +382,12 @@ impl DroskaEventLoop {
             }
         }
 
-        // Hold only the L2 state lock for the SIM + Mikado metadata snapshot and drop it before executing any phase (never invert L2 -> L1).
+        // Hold only the L2 state lock for the ticket + Mikado metadata snapshot and drop it before executing any phase (never invert L2 -> L1).
         let next_work = {
             let _state_lock = droska_tools::repo_lock::try_lock_state_if_git(&repo_root);
-            let list_out = match sim::dispatch(
+            let list_out = match ticket::dispatch(
                 Role::Human,
-                &SimAction::List(SimListArgs {
+                &TicketAction::List(TicketListArgs {
                     root: root_str.clone(),
                     status: None,
                     subject: None,
@@ -395,13 +395,13 @@ impl DroskaEventLoop {
                     query: None,
                 }),
             ) {
-                Ok(SimOutput::List(out)) => out,
+                Ok(TicketOutput::List(out)) => out,
                 Ok(other) => {
-                    eprintln!("[sim-loop] unexpected SIM list output: {other:?}");
+                    eprintln!("[ticket-loop] unexpected ticket list output: {other:?}");
                     return LoopTick::Idle;
                 }
                 Err(err) => {
-                    eprintln!("[sim-loop] failed listing SIM tickets: {}", err.message);
+                    eprintln!("[ticket-loop] failed listing tickets: {}", err.message);
                     return LoopTick::Idle;
                 }
             };
@@ -411,7 +411,7 @@ impl DroskaEventLoop {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
-            let deferred_revert = self.deferred_revert_sim_id(&root_str);
+            let deferred_revert = self.deferred_revert_ticket_id(&root_str);
             self.select_next_work(&list_out.tickets, &failed, deferred_revert.as_deref())
         };
         if let Some((ticket, phase, label)) = next_work {
@@ -420,7 +420,7 @@ impl DroskaEventLoop {
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(
                     ticket.id.clone(),
-                    SimExecutionStatus::Running {
+                    TicketExecutionStatus::Running {
                         phase,
                         label: label.clone(),
                     },
@@ -429,25 +429,25 @@ impl DroskaEventLoop {
             let result: Result<(), String> = {
                 let _lock = droska_tools::repo_lock::try_lock_repo_if_git(&repo_root);
                 match phase {
-                    SimWorkPhase::Reverting => finalize_revert(&repo_root, &root_str, &ticket.id)
+                    TicketWorkPhase::Reverting => finalize_revert(&repo_root, &root_str, &ticket.id)
                         .map(|_| ())
                         .map_err(|e| e.to_string()),
-                    SimWorkPhase::Verifying => {
+                    TicketWorkPhase::Verifying => {
                         let verifier = self
                             .verifier
                             .as_ref()
-                            .expect("Reviewing phase requires configured SimVerifier");
+                            .expect("Reviewing phase requires configured TicketVerifier");
                         verifier
                             .verify_ticket(&repo_root, &ticket.id)
                             .map(|_| ())
                             .map_err(|e| e.to_string())
                     }
-                    SimWorkPhase::ExecutingTool => {
-                        execute_sim_tool_call(&self.registry, &repo_root, &ticket)
+                    TicketWorkPhase::ExecutingTool => {
+                        execute_ticket_tool_call(&self.registry, &repo_root, &ticket)
                             .map(|_| ())
                             .map_err(|e| e.to_string())
                     }
-                    SimWorkPhase::RevisingTicket => {
+                    TicketWorkPhase::RevisingTicket => {
                         let requester = self
                             .requester
                             .as_ref()
@@ -466,18 +466,18 @@ impl DroskaEventLoop {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .remove(&ticket.id);
-                    if matches!(phase, SimWorkPhase::Verifying | SimWorkPhase::Reverting)
+                    if matches!(phase, TicketWorkPhase::Verifying | TicketWorkPhase::Reverting)
                         && let Err(err) = self.registry.reload_wizards(&repo_root)
                     {
                         eprintln!(
-                            "[sim-loop] failed reloading wizards after {phase:?}: {}",
+                            "[ticket-loop] failed reloading wizards after {phase:?}: {}",
                             err.message
                         );
                     }
                     self.executions
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .insert(ticket.id.clone(), SimExecutionStatus::Completed { phase, label });
+                        .insert(ticket.id.clone(), TicketExecutionStatus::Completed { phase, label });
                     LoopTick::Processed {
                         ticket_id: ticket.id,
                         phase,
@@ -496,13 +496,13 @@ impl DroskaEventLoop {
                         true
                     };
                     eprintln!(
-                        "[sim-loop] {:?} failed for ticket {} ({label}): {error}",
+                        "[ticket-loop] {:?} failed for ticket {} ({label}): {error}",
                         phase, ticket.id
                     );
                     if should_latch && self.mutation_gen.load(Ordering::Acquire) == gen_before {
                         self.executions.lock().unwrap_or_else(|e| e.into_inner()).insert(
                             ticket.id.clone(),
-                            SimExecutionStatus::Failed {
+                            TicketExecutionStatus::Failed {
                                 phase,
                                 label,
                                 error,
@@ -552,16 +552,16 @@ impl DroskaEventLoop {
                             let out = requester
                                 .create_experiment_ticket(&repo_root, &goal_id, &node_id)
                                 .map_err(|e| e.to_string())?;
-                            let sim_ticket_id = out.ticket.id;
+                            let ticket_id = out.ticket.id;
                             Ok((
                                 MikadoExecutionStatus::Completed {
                                     node_id: node_id.clone(),
-                                    sim_ticket_id: sim_ticket_id.clone(),
+                                    ticket_id: ticket_id.clone(),
                                 },
                                 LoopTick::MikadoTicketCreated {
                                     goal_id,
                                     node_id,
-                                    sim_ticket_id,
+                                    ticket_id,
                                 },
                             ))
                         },
@@ -572,7 +572,7 @@ impl DroskaEventLoop {
                 MikadoLoopState::DiscoveringPrerequisites {
                     goal_id,
                     node_id,
-                    failed_sim_ticket_id,
+                    failed_ticket_id,
                 } => {
                     if let Some(tick) = self.run_mikado_phase(
                         goal_id.clone(),
@@ -580,7 +580,7 @@ impl DroskaEventLoop {
                         MikadoWorkPhase::DiscoveringPrerequisites,
                         MikadoExecutionStatus::DiscoveringPrerequisites {
                             node_id: node_id.clone(),
-                            failed_sim_ticket_id: failed_sim_ticket_id.clone(),
+                            failed_ticket_id: failed_ticket_id.clone(),
                         },
                         gen_before,
                         || {
@@ -590,7 +590,7 @@ impl DroskaEventLoop {
                                     &repo_root,
                                     &goal_id,
                                     &node_id,
-                                    &failed_sim_ticket_id,
+                                    &failed_ticket_id,
                                 )
                                 .map_err(|e| e.to_string())?;
                             Ok((
@@ -619,7 +619,7 @@ impl DroskaEventLoop {
         LoopTick::Idle
     }
 
-    /// Run the SIM & Mikado event loop continuously until `shutdown` resolves.
+    /// Run the Ticket & Mikado event loop continuously until `shutdown` resolves.
     pub async fn run_until_shutdown<F>(self: Arc<Self>, shutdown: F)
     where
         F: std::future::Future<Output = ()>,
@@ -663,7 +663,7 @@ impl DroskaEventLoop {
         }
     }
 
-    /// Run the SIM & Mikado event loop until the repository is idle with no incomplete goals or pending tickets.
+    /// Run the Ticket & Mikado event loop until the repository is idle with no incomplete goals or pending tickets.
     pub async fn run_until_done<F>(
         self: Arc<Self>,
         max_ticks: Option<usize>,
@@ -689,7 +689,7 @@ impl DroskaEventLoop {
 
             if matches!(tick, LoopTick::Idle) {
                 let repo_root =
-                    sim::resolve_git_root(&self.watched_root()).map_err(|err| err.message)?;
+                    ticket::resolve_git_root(&self.watched_root()).map_err(|err| err.message)?;
                 return check_repo_done(&repo_root).map(|()| ticks);
             }
 
@@ -698,7 +698,7 @@ impl DroskaEventLoop {
                 && ticks >= limit
             {
                 let repo_root =
-                    sim::resolve_git_root(&self.watched_root()).map_err(|err| err.message)?;
+                    ticket::resolve_git_root(&self.watched_root()).map_err(|err| err.message)?;
                 return match check_repo_done(&repo_root) {
                     Ok(()) => Ok(ticks),
                     Err(reason) => Err(format!(
@@ -723,7 +723,7 @@ impl DroskaEventLoop {
         }
     }
 
-    /// Run the SIM event loop continuously in a background Tokio task until aborted.
+    /// Run the ticket event loop continuously in a background Tokio task until aborted.
     pub fn spawn(self: Arc<Self>) -> tokio::task::JoinHandle<()> {
         tokio::spawn(self.run_until_shutdown(std::future::pending()))
     }
@@ -748,9 +748,9 @@ fn check_repo_done(repo_root: &Path) -> Result<(), String> {
         ));
     }
 
-    let sim_list = match sim::dispatch(
+    let ticket_list = match ticket::dispatch(
         Role::Human,
-        &SimAction::List(SimListArgs {
+        &TicketAction::List(TicketListArgs {
             root: root_str,
             status: None,
             subject: None,
@@ -758,17 +758,17 @@ fn check_repo_done(repo_root: &Path) -> Result<(), String> {
             query: None,
         }),
     ) {
-        Ok(SimOutput::List(list)) => list,
-        Ok(other) => return Err(format!("unexpected SIM list output: {other:?}")),
+        Ok(TicketOutput::List(list)) => list,
+        Ok(other) => return Err(format!("unexpected ticket list output: {other:?}")),
         Err(err) => return Err(err.message),
     };
-    if let Some(pending) = sim_list.tickets.iter().find(|t| {
-        t.status == SimStatus::RevertRequested
-            || t.status == SimStatus::AwaitingVerification
-            || (t.status == SimStatus::Open && t.tool_call.is_some())
+    if let Some(pending) = ticket_list.tickets.iter().find(|t| {
+        t.status == TicketStatus::RevertRequested
+            || t.status == TicketStatus::AwaitingVerification
+            || (t.status == TicketStatus::Open && t.tool_call.is_some())
     }) {
         return Err(format!(
-            "event loop stalled with pending SIM ticket {} ({:?})",
+            "event loop stalled with pending ticket {} ({:?})",
             pending.id, pending.status
         ));
     }
@@ -779,10 +779,10 @@ fn log_tick(tick: &LoopTick) {
     match tick {
         LoopTick::Idle => {}
         LoopTick::Processed { ticket_id, phase } => {
-            println!("[droska] processed SIM ticket {ticket_id} ({phase:?})");
+            println!("[droska] processed ticket {ticket_id} ({phase:?})");
         }
         LoopTick::Failed { ticket_id, phase } => {
-            eprintln!("[droska] SIM ticket {ticket_id} failed during {phase:?}");
+            eprintln!("[droska] ticket {ticket_id} failed during {phase:?}");
         }
         LoopTick::MikadoSynced { goal_id, node_id } => {
             println!("[droska] synced Mikado goal {goal_id} node {node_id}");
@@ -790,10 +790,10 @@ fn log_tick(tick: &LoopTick) {
         LoopTick::MikadoTicketCreated {
             goal_id,
             node_id,
-            sim_ticket_id,
+            ticket_id,
         } => {
             println!(
-                "[droska] created SIM ticket {sim_ticket_id} for Mikado {goal_id}/{node_id}"
+                "[droska] created ticket {ticket_id} for Mikado {goal_id}/{node_id}"
             );
         }
         LoopTick::MikadoPrerequisitesAdded {
@@ -825,7 +825,7 @@ mod tests {
     use std::process::Command;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use droska_protocol::{SimOpenArgs, SimToolCall};
+    use droska_protocol::{TicketOpenArgs, TicketToolCall};
 
     use super::*;
 
@@ -859,13 +859,13 @@ mod tests {
 
         let root = dir.to_string_lossy().into_owned();
         // Open a ticket referencing an unknown tool so execution fails predictably.
-        let opened = match sim::dispatch(
+        let opened = match ticket::dispatch(
             Role::Human,
-            &SimAction::Open(SimOpenArgs {
+            &TicketAction::Open(TicketOpenArgs {
                 root,
                 subject: "Invoke nonexistent tool".to_owned(),
-                rationale: "Test failure latching in SIM event loop.".to_owned(),
-                tool_call: Some(SimToolCall {
+                rationale: "Test failure latching in ticket event loop.".to_owned(),
+                tool_call: Some(TicketToolCall {
                     tool: "does_not_exist".to_owned(),
                     args: serde_json::json!({}),
                 }),
@@ -876,7 +876,7 @@ mod tests {
         )
         .unwrap()
         {
-            SimOutput::Open(t) => t,
+            TicketOutput::Open(t) => t,
             other => panic!("expected Open, got {other:?}"),
         };
 
@@ -887,13 +887,13 @@ mod tests {
             loop_ctl.step_once(),
             LoopTick::Failed {
                 ticket_id: opened.id.clone(),
-                phase: SimWorkPhase::ExecutingTool,
+                phase: TicketWorkPhase::ExecutingTool,
             }
         );
         assert!(matches!(
             loop_ctl.execution_status(&opened.id),
-            SimExecutionStatus::Failed {
-                phase: SimWorkPhase::ExecutingTool,
+            TicketExecutionStatus::Failed {
+                phase: TicketWorkPhase::ExecutingTool,
                 ..
             }
         ));
@@ -907,7 +907,7 @@ mod tests {
             loop_ctl.step_once(),
             LoopTick::Failed {
                 ticket_id: opened.id,
-                phase: SimWorkPhase::ExecutingTool,
+                phase: TicketWorkPhase::ExecutingTool,
             }
         );
 
@@ -1042,7 +1042,7 @@ mod tests {
         use droska_agent::requester::PrerequisiteDiscoveryOutput;
         use droska_protocol::{
             MikadoCreateGoalArgs, MikadoStartExperimentArgs, MikadoStartExperimentOutput,
-            SimMarkExecutedArgs, SimMarkRevertedArgs, SimRequestRevertArgs, SimToolCall,
+            TicketMarkExecutedArgs, TicketMarkRevertedArgs, TicketRequestRevertArgs, TicketToolCall,
         };
 
         struct FailingDiscoveryRequester {
@@ -1119,7 +1119,7 @@ mod tests {
                 node_id: goal.goal_id.clone(),
                 subject: "Try goal".to_owned(),
                 rationale: "Initial attempt".to_owned(),
-                tool_call: Some(SimToolCall {
+                tool_call: Some(TicketToolCall {
                     tool: "touch_file".to_owned(),
                     args: serde_json::json!({ "path": "goal.txt" }),
                 }),
@@ -1132,31 +1132,31 @@ mod tests {
             MikadoOutput::StartExperiment(out) => out,
             other => panic!("expected StartExperiment, got {other:?}"),
         };
-        let sim_id = exp.ticket.id;
-        let _ = sim::dispatch(
+        let ticket_id = exp.ticket.id;
+        let _ = ticket::dispatch(
             Role::ToolExecutor,
-            &SimAction::MarkExecuted(SimMarkExecutedArgs {
+            &TicketAction::MarkExecuted(TicketMarkExecutedArgs {
                 root: root.clone(),
-                id: sim_id.clone(),
+                id: ticket_id.clone(),
                 execution_summary: "Attempted touch_file".to_owned(),
             }),
         )
         .unwrap();
-        let _ = sim::dispatch(
+        let _ = ticket::dispatch(
             Role::Verifier,
-            &SimAction::RequestRevert(SimRequestRevertArgs {
+            &TicketAction::RequestRevert(TicketRequestRevertArgs {
                 root: root.clone(),
-                id: sim_id.clone(),
+                id: ticket_id.clone(),
                 observed_outcome: "Missing prereq".to_owned(),
                 failure_hypothesis: "Need prereq first".to_owned(),
             }),
         )
         .unwrap();
-        let _ = sim::dispatch(
+        let _ = ticket::dispatch(
             Role::ToolExecutor,
-            &SimAction::MarkReverted(SimMarkRevertedArgs {
+            &TicketAction::MarkReverted(TicketMarkRevertedArgs {
                 root,
-                id: sim_id,
+                id: ticket_id,
                 revert_summary: "Reverted".to_owned(),
             }),
         )
@@ -1168,7 +1168,7 @@ mod tests {
         let reg = Arc::new(ToolRegistry::with_builtin_tools(None));
         let loop_ctl = DroskaEventLoop::new(dir.clone(), reg, None, Some(requester.clone()));
 
-        // First step syncs the reverted SIM ticket into DiscoveringPrerequisites.
+        // First step syncs the reverted ticket into DiscoveringPrerequisites.
         assert_eq!(
             loop_ctl.step_once(),
             LoopTick::MikadoSynced {
@@ -1224,7 +1224,7 @@ mod tests {
         use droska_agent::verifier::VerificationOutcome;
         use droska_protocol::{
             MikadoCreateGoalArgs, MikadoGetArgs, MikadoStartExperimentArgs,
-            MikadoStartExperimentOutput, SimKeepArgs,
+            MikadoStartExperimentOutput, TicketKeepArgs,
         };
         use droska_tools::mikado;
 
@@ -1248,7 +1248,7 @@ mod tests {
                         node_id: node_id.to_owned(),
                         subject: "Write marker.txt".to_owned(),
                         rationale: "Headless smoke test ticket.".to_owned(),
-                        tool_call: Some(SimToolCall {
+                        tool_call: Some(TicketToolCall {
                             tool: "bash".to_owned(),
                             args: serde_json::json!({
                                 "command": "printf 'ok\\n' > marker.txt",
@@ -1278,21 +1278,21 @@ mod tests {
         }
 
         struct KeepVerifier;
-        impl SimVerifier for KeepVerifier {
+        impl TicketVerifier for KeepVerifier {
             fn verify_ticket(
                 &self,
                 root: &Path,
                 ticket_id: &str,
             ) -> Result<VerificationOutcome, AgentError> {
-                let ticket = match sim::dispatch(
+                let ticket = match ticket::dispatch(
                     Role::Verifier,
-                    &SimAction::Keep(SimKeepArgs {
+                    &TicketAction::Keep(TicketKeepArgs {
                         root: root.to_string_lossy().into_owned(),
                         id: ticket_id.to_owned(),
                         observed_outcome: "Verified cleanly".to_owned(),
                     }),
                 )? {
-                    SimOutput::Keep(t) => t,
+                    TicketOutput::Keep(t) => t,
                     other => unreachable!("unexpected Keep: {other:?}"),
                 };
                 Ok(VerificationOutcome::Kept { ticket, turns: 1 })
@@ -1399,7 +1399,7 @@ mod tests {
         use droska_tools::mikado;
 
         struct PanicVerifier;
-        impl SimVerifier for PanicVerifier {
+        impl TicketVerifier for PanicVerifier {
             fn verify_ticket(&self, _: &Path, _: &str) -> Result<VerificationOutcome, AgentError> {
                 unreachable!("Verifier must not run on deterministic tool error");
             }
@@ -1510,7 +1510,7 @@ mod tests {
                 node_id: goal.goal_id.clone(),
                 subject: "Try failing_write".to_owned(),
                 rationale: "Exercise deterministic error flow.".to_owned(),
-                tool_call: Some(SimToolCall {
+                tool_call: Some(TicketToolCall {
                     tool: "failing_write".to_owned(),
                     args: serde_json::json!({}),
                 }),
@@ -1536,7 +1536,7 @@ mod tests {
             loop_ctl.step_once(),
             LoopTick::Processed {
                 ticket_id: exp.ticket.id.clone(),
-                phase: SimWorkPhase::ExecutingTool,
+                phase: TicketWorkPhase::ExecutingTool,
             }
         );
         assert!(dir.join("broken.txt").exists());
@@ -1566,7 +1566,7 @@ mod tests {
             loop_ctl.step_once(),
             LoopTick::Processed {
                 ticket_id: exp.ticket.id,
-                phase: SimWorkPhase::Reverting,
+                phase: TicketWorkPhase::Reverting,
             }
         );
         assert!(!dir.join("broken.txt").exists());
@@ -1603,7 +1603,7 @@ mod tests {
         use droska_agent::verifier::VerificationOutcome;
         use droska_protocol::{
             MikadoCreateGoalArgs, MikadoGetArgs, MikadoStartExperimentArgs,
-            MikadoStartExperimentOutput, SimKeepArgs, ToolTag,
+            MikadoStartExperimentOutput, TicketKeepArgs, ToolTag,
         };
         use droska_tools::mikado;
 
@@ -1626,7 +1626,7 @@ mod tests {
                         node_id: node_id.to_owned(),
                         subject: "Write done.txt".to_owned(),
                         rationale: "Satisfy goal directly.".to_owned(),
-                        tool_call: Some(SimToolCall {
+                        tool_call: Some(TicketToolCall {
                             tool: "write_done".to_owned(),
                             args: serde_json::json!({}),
                         }),
@@ -1651,21 +1651,21 @@ mod tests {
         }
 
         struct KeepVerifier;
-        impl SimVerifier for KeepVerifier {
+        impl TicketVerifier for KeepVerifier {
             fn verify_ticket(
                 &self,
                 root: &Path,
                 ticket_id: &str,
             ) -> Result<VerificationOutcome, AgentError> {
-                let ticket = match sim::dispatch(
+                let ticket = match ticket::dispatch(
                     Role::Verifier,
-                    &SimAction::Keep(SimKeepArgs {
+                    &TicketAction::Keep(TicketKeepArgs {
                         root: root.to_string_lossy().into_owned(),
                         id: ticket_id.to_owned(),
                         observed_outcome: "verified".to_owned(),
                     }),
                 )? {
-                    SimOutput::Keep(t) => t,
+                    TicketOutput::Keep(t) => t,
                     other => unreachable!("unexpected Keep: {other:?}"),
                 };
                 Ok(VerificationOutcome::Kept { ticket, turns: 1 })
@@ -1860,7 +1860,7 @@ mod tests {
                         node_id: node_id.to_owned(),
                         subject: "Write wait.txt".to_owned(),
                         rationale: "Needs more than 1 tick.".to_owned(),
-                        tool_call: Some(SimToolCall {
+                        tool_call: Some(TicketToolCall {
                             tool: "write_wait".to_owned(),
                             args: serde_json::json!({}),
                         }),
@@ -1955,7 +1955,7 @@ mod tests {
         use droska_agent::requester::PrerequisiteDiscoveryOutput;
         use droska_protocol::{
             MikadoCreateGoalArgs, MikadoGetArgs, MikadoLoopState, MikadoStartExperimentArgs,
-            MikadoStartExperimentOutput, SimKeepArgs,
+            MikadoStartExperimentOutput, TicketKeepArgs,
         };
         use droska_tools::mikado;
 
@@ -2038,7 +2038,7 @@ mod tests {
                         node_id: node_id.to_owned(),
                         subject: "Implement inc (buggy)".to_owned(),
                         rationale: "Try initial edit.".to_owned(),
-                        tool_call: Some(SimToolCall {
+                        tool_call: Some(TicketToolCall {
                             tool: "edit_file".to_owned(),
                             args: serde_json::json!({
                                 "path": "solution.py",
@@ -2071,14 +2071,14 @@ mod tests {
                 root: &Path,
                 ticket_id: &str,
             ) -> Result<droska_agent::requester::GateRevisionOutcome, droska_agent::error::AgentError> {
-                let revised = match sim::dispatch(
+                let revised = match ticket::dispatch(
                     Role::Requester,
-                    &SimAction::Revise(droska_protocol::SimReviseArgs {
+                    &TicketAction::Revise(droska_protocol::TicketReviseArgs {
                         root: root.to_string_lossy().into_owned(),
                         id: ticket_id.to_owned(),
                         subject: Some("Implement inc (fixed)".to_owned()),
                         rationale: None,
-                        tool_call: SimToolCall {
+                        tool_call: TicketToolCall {
                             tool: "edit_file".to_owned(),
                             args: serde_json::json!({
                                 "path": "solution.py",
@@ -2089,7 +2089,7 @@ mod tests {
                         predicted_outcome: None,
                     }),
                 )? {
-                    SimOutput::Revise(t) => t,
+                    TicketOutput::Revise(t) => t,
                     other => panic!("expected Revise, got {other:?}"),
                 };
                 Ok(droska_agent::requester::GateRevisionOutcome::Revised {
@@ -2100,22 +2100,22 @@ mod tests {
 
         let verifier_calls = Arc::new(AtomicUsize::new(0));
         struct CountingVerifier(Arc<AtomicUsize>);
-        impl SimVerifier for CountingVerifier {
+        impl TicketVerifier for CountingVerifier {
             fn verify_ticket(
                 &self,
                 root: &Path,
                 ticket_id: &str,
             ) -> Result<droska_agent::verifier::VerificationOutcome, droska_agent::error::AgentError> {
                 self.0.fetch_add(1, Ordering::Relaxed);
-                let kept = match sim::dispatch(
+                let kept = match ticket::dispatch(
                     Role::Verifier,
-                    &SimAction::Keep(SimKeepArgs {
+                    &TicketAction::Keep(TicketKeepArgs {
                         root: root.to_string_lossy().into_owned(),
                         id: ticket_id.to_owned(),
                         observed_outcome: "Verified cleanly.".to_owned(),
                     }),
                 )? {
-                    SimOutput::Keep(t) => t,
+                    TicketOutput::Keep(t) => t,
                     other => panic!("expected Keep, got {other:?}"),
                 };
                 Ok(droska_agent::verifier::VerificationOutcome::Kept {
@@ -2136,7 +2136,7 @@ mod tests {
         assert!(matches!(
             loop_ctl.step_once(),
             LoopTick::Processed {
-                phase: SimWorkPhase::ExecutingTool,
+                phase: TicketWorkPhase::ExecutingTool,
                 ..
             }
         ));
@@ -2144,21 +2144,21 @@ mod tests {
         assert!(matches!(
             loop_ctl.step_once(),
             LoopTick::Processed {
-                phase: SimWorkPhase::RevisingTicket,
+                phase: TicketWorkPhase::RevisingTicket,
                 ..
             }
         ));
         assert!(matches!(
             loop_ctl.step_once(),
             LoopTick::Processed {
-                phase: SimWorkPhase::ExecutingTool,
+                phase: TicketWorkPhase::ExecutingTool,
                 ..
             }
         ));
         assert!(matches!(
             loop_ctl.step_once(),
             LoopTick::Processed {
-                phase: SimWorkPhase::Verifying,
+                phase: TicketWorkPhase::Verifying,
                 ..
             }
         ));

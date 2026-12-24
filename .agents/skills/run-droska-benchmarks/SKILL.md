@@ -72,7 +72,7 @@ Start the web dashboard against the repository root:
 ```bash
 ./target/release/droska-server --no-loop
 ```
-Open `http://127.0.0.1:3000` and switch to the **Eval** tab to view per-challenge progress bars, ETAs, live `pp`/`tg`/`queue`/`pld` stats (from `active/<slug>.stats.d/stats.json`), trailing logs, and the interactive Mikado/SIM graph.
+Open `http://127.0.0.1:3000` and switch to the **Eval** tab to view per-challenge progress bars, ETAs, live `pp`/`tg`/`queue`/`pld` stats (from `active/<slug>.stats.d/stats.json`), trailing logs, and the interactive Mikado/ticket graph.
 
 ## 4. Resume, Retry, and Diagnose
 
@@ -81,7 +81,7 @@ Open `http://127.0.0.1:3000` and switch to the **Eval** tab to view per-challeng
 - **Inspect a task failure:**
   - Agent & tool log: `benchmarks/humaneval/runs/<run_name>/logs/<slug>.droska.log` (container paths appear as `/workspace/...`).
   - Host server/proxy log: `benchmarks/humaneval/runs/<run_name>/infer_server.log`.
-  - SIM tickets and Mikado graph: `benchmarks/humaneval/runs/<run_name>/repos/<slug>/.sim/` or `target/release/droska log --root benchmarks/humaneval/runs/<run_name>/repos/<slug> --graph`.
+  - Tickets and Mikado graph: `benchmarks/humaneval/runs/<run_name>/repos/<slug>/.tickets/` or `target/release/droska log --root benchmarks/humaneval/runs/<run_name>/repos/<slug> --graph`.
 
 ## 5. Other Benchmarks
 

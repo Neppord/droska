@@ -2,18 +2,18 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use droska_protocol::{
-    ActivityMikadoNode, ActivityNodeItem, ActivitySimEdge, ActivityStepStatus,
+    ActivityMikadoNode, ActivityNodeItem, ActivityTicketEdge, ActivityStepStatus,
     ActivityTranscriptStep, ConversationTranscript, MikadoAction, MikadoActivityGraph,
-    MikadoGetArgs, MikadoListArgs, MikadoLoopState, MikadoNode, MikadoOutput, Role, SimAction,
-    SimListArgs, SimOutput, SimStatus, SimTicket, ToolBackendKind, TranscriptOutcome,
+    MikadoGetArgs, MikadoListArgs, MikadoLoopState, MikadoNode, MikadoOutput, Role, TicketAction,
+    TicketListArgs, TicketOutput, TicketStatus, Ticket, ToolBackendKind, TranscriptOutcome,
 };
-use droska_tools::{ToolRegistry, mikado, sim, transcript};
+use droska_tools::{ToolRegistry, mikado, ticket, transcript};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActivityGraphFilter {
     All,
     Mikado,
-    Sim,
+    Ticket,
     Transcript,
 }
 
@@ -45,7 +45,7 @@ fn first_line(text: &str) -> String {
 
 fn transcript_status(
     tr: &ConversationTranscript,
-    linked_sim: Option<&SimTicket>,
+    linked_ticket: Option<&Ticket>,
 ) -> ActivityStepStatus {
     if tr.outcome == TranscriptOutcome::Failed {
         return ActivityStepStatus::Failed;
@@ -58,13 +58,13 @@ fn transcript_status(
                 _ => None,
             })
         });
-        let sim_reverted = linked_sim.is_some_and(|t| {
+        let ticket_reverted = linked_ticket.is_some_and(|t| {
             matches!(
                 t.status,
-                SimStatus::RevertRequested | SimStatus::Reverted
+                TicketStatus::RevertRequested | TicketStatus::Reverted
             )
         });
-        if called_revert == Some(true) || sim_reverted {
+        if called_revert == Some(true) || ticket_reverted {
             return ActivityStepStatus::Reverted;
         }
     }
@@ -73,10 +73,10 @@ fn transcript_status(
 
 pub fn build_transcript_step(
     tr: &ConversationTranscript,
-    linked_sim: Option<&SimTicket>,
+    linked_ticket: Option<&Ticket>,
     tool_registry: Option<&ToolRegistry>,
 ) -> ActivityTranscriptStep {
-    let status = transcript_status(tr, linked_sim);
+    let status = transcript_status(tr, linked_ticket);
     let label = if tr.role == Role::ToolExecutor {
         if let Some(name) = tr.phase.strip_prefix("tool:") {
             format!("Tool/{name}")
@@ -86,8 +86,8 @@ pub fn build_transcript_step(
             .or_else(|| tr.phase.strip_prefix("multi_shot_wizard:"))
         {
             format!("Wizard/{name}")
-        } else if tr.phase == "execute_sim_tool" {
-            let tool_name = linked_sim
+        } else if tr.phase == "execute_ticket_tool" {
+            let tool_name = linked_ticket
                 .and_then(|t| t.tool_call.as_ref())
                 .map(|tc| tc.tool.as_str())
                 .or_else(|| tr.messages.iter().rev().find_map(|m| m.tool_name.as_deref()));
@@ -125,7 +125,7 @@ pub fn build_transcript_step(
 struct GraphBuildCtx<'a> {
     goal_id: &'a str,
     node_by_id: &'a HashMap<&'a str, &'a MikadoNode>,
-    sim_by_id: &'a HashMap<&'a str, &'a SimTicket>,
+    ticket_by_id: &'a HashMap<&'a str, &'a Ticket>,
     tool_registry: Option<&'a ToolRegistry>,
     all_transcripts: &'a [ConversationTranscript],
     seen_sims: &'a mut HashSet<String>,
@@ -151,8 +151,8 @@ fn build_node_items(ctx: &mut GraphBuildCtx<'_>, node_id: &str) -> Vec<ActivityN
     let mut direct_children: Vec<&str> = Vec::new();
     for child_id in &node.children {
         let child = ctx.node_by_id[child_id.as_str()];
-        if let Some(sid) = child.discovered_by_sim_ticket.as_deref()
-            && node.sim_tickets.iter().any(|s| s == sid)
+        if let Some(sid) = child.discovered_by_ticket.as_deref()
+            && node.tickets.iter().any(|s| s == sid)
         {
             children_by_sim
                 .entry(sid)
@@ -164,23 +164,23 @@ fn build_node_items(ctx: &mut GraphBuildCtx<'_>, node_id: &str) -> Vec<ActivityN
     }
 
     enum RawItem<'a> {
-        Sim(&'a str),
+        Ticket(&'a str),
         NodeTranscript(&'a ConversationTranscript),
         DirectChild(&'a str),
     }
 
     type SortKey<'a> = ((&'a str, &'a str), usize, usize);
     let mut raw_items: Vec<(SortKey<'_>, RawItem<'_>)> = Vec::new();
-    for (idx, sid) in node.sim_tickets.iter().enumerate() {
+    for (idx, sid) in node.tickets.iter().enumerate() {
         let ts = ctx
-            .sim_by_id
+            .ticket_by_id
             .get(sid.as_str())
             .map(|t| timestamp_sort_key(&t.created_at))
             .unwrap_or(("", ""));
-        raw_items.push(((ts, 0, idx), RawItem::Sim(sid.as_str())));
+        raw_items.push(((ts, 0, idx), RawItem::Ticket(sid.as_str())));
     }
     for (idx, tr) in ctx.all_transcripts.iter().enumerate() {
-        if tr.sim_ticket_id.is_none()
+        if tr.ticket_id.is_none()
             && !ctx.seen_transcripts.contains(&tr.id)
             && tr.mikado_goal_id.as_deref() == Some(ctx.goal_id)
             && tr.mikado_node_id.as_deref() == Some(node.id.as_str())
@@ -203,17 +203,17 @@ fn build_node_items(ctx: &mut GraphBuildCtx<'_>, node_id: &str) -> Vec<ActivityN
     let mut out = Vec::with_capacity(raw_items.len());
     for (_, item) in raw_items {
         match item {
-            RawItem::Sim(sid) => {
+            RawItem::Ticket(sid) => {
                 ctx.seen_sims.insert(sid.to_owned());
-                let linked_sim = ctx.sim_by_id.get(sid).copied();
+                let linked_ticket = ctx.ticket_by_id.get(sid).copied();
                 let mut transcripts = Vec::new();
                 for tr in ctx
                     .all_transcripts
                     .iter()
-                    .filter(|tr| tr.sim_ticket_id.as_deref() == Some(sid))
+                    .filter(|tr| tr.ticket_id.as_deref() == Some(sid))
                 {
                     ctx.seen_transcripts.insert(tr.id.clone());
-                    transcripts.push(build_transcript_step(tr, linked_sim, ctx.tool_registry));
+                    transcripts.push(build_transcript_step(tr, linked_ticket, ctx.tool_registry));
                 }
                 let discovered_ids: Vec<&str> =
                     children_by_sim.get(sid).cloned().unwrap_or_default();
@@ -221,10 +221,10 @@ fn build_node_items(ctx: &mut GraphBuildCtx<'_>, node_id: &str) -> Vec<ActivityN
                     .into_iter()
                     .map(|cid| build_child_node(ctx, cid))
                     .collect();
-                let Some(t) = linked_sim else {
+                let Some(t) = linked_ticket else {
                     continue;
                 };
-                out.push(ActivityNodeItem::Sim(ActivitySimEdge {
+                out.push(ActivityNodeItem::Ticket(ActivityTicketEdge {
                     id: t.id.clone(),
                     status: t.status,
                     subject: t.subject.clone(),
@@ -249,7 +249,7 @@ fn build_node_items(ctx: &mut GraphBuildCtx<'_>, node_id: &str) -> Vec<ActivityN
     out
 }
 
-/// Build the structured Mikado + SIM + transcript activity graph for `root_path`.
+/// Build the structured Mikado + ticket + transcript activity graph for `root_path`.
 pub fn build_activity_graph(
     root_path: &Path,
     filter: ActivityGraphFilter,
@@ -262,9 +262,9 @@ pub fn build_activity_graph(
     let mut seen_sims = HashSet::new();
     let mut seen_transcripts = HashSet::new();
 
-    let all_sims = sim::dispatch(
+    let all_tickets = ticket::dispatch(
         Role::Human,
-        &SimAction::List(SimListArgs {
+        &TicketAction::List(TicketListArgs {
             root: root_str.clone(),
             status: None,
             actor: None,
@@ -274,12 +274,12 @@ pub fn build_activity_graph(
     )
     .ok()
     .and_then(|o| match o {
-        SimOutput::List(l) => Some(l.tickets),
+        TicketOutput::List(l) => Some(l.tickets),
         _ => None,
     })
     .unwrap_or_default();
-    let sim_by_id: HashMap<&str, &SimTicket> =
-        all_sims.iter().map(|t| (t.id.as_str(), t)).collect();
+    let ticket_by_id: HashMap<&str, &Ticket> =
+        all_tickets.iter().map(|t| (t.id.as_str(), t)).collect();
     let tool_registry = ToolRegistry::with_builtin_tools_for_repo(root_path, None).ok();
 
     let mut all_transcripts = transcript::list_transcripts(root_path).unwrap_or_default();
@@ -322,7 +322,7 @@ pub fn build_activity_graph(
             let mut ctx = GraphBuildCtx {
                 goal_id: &graph.goal_id,
                 node_by_id: &node_by_id,
-                sim_by_id: &sim_by_id,
+                ticket_by_id: &ticket_by_id,
                 tool_registry: tool_registry.as_ref(),
                 all_transcripts: &all_transcripts,
                 seen_sims: &mut seen_sims,
@@ -342,10 +342,10 @@ pub fn build_activity_graph(
         }
     }
 
-    if matches!(filter, ActivityGraphFilter::All | ActivityGraphFilter::Sim)
+    if matches!(filter, ActivityGraphFilter::All | ActivityGraphFilter::Ticket)
         && goal_filter.is_none()
     {
-        let mut sims_sorted = all_sims.clone();
+        let mut sims_sorted = all_tickets.clone();
         sims_sorted.sort_by(|a, b| b.created_at.cmp(&a.created_at));
         for t in sims_sorted {
             if seen_sims.contains(&t.id) {
@@ -360,7 +360,7 @@ pub fn build_activity_graph(
                 .iter()
                 .filter(|tr| {
                     !seen_transcripts.contains(&tr.id)
-                        && tr.sim_ticket_id.as_deref() == Some(t.id.as_str())
+                        && tr.ticket_id.as_deref() == Some(t.id.as_str())
                 })
                 .collect();
             let mut transcripts = Vec::with_capacity(matching_trs.len());
@@ -372,7 +372,7 @@ pub fn build_activity_graph(
                     tool_registry.as_ref(),
                 ));
             }
-            graph_out.orphan_sims.push(ActivitySimEdge {
+            graph_out.orphan_tickets.push(ActivityTicketEdge {
                 id: t.id.clone(),
                 status: t.status,
                 subject: t.subject.clone(),
@@ -402,13 +402,13 @@ pub fn build_activity_graph(
             {
                 return graph_out;
             }
-            let linked_sim = tr
-                .sim_ticket_id
+            let linked_ticket = tr
+                .ticket_id
                 .as_deref()
-                .and_then(|sid| sim_by_id.get(sid).copied());
+                .and_then(|sid| ticket_by_id.get(sid).copied());
             graph_out.orphan_transcripts.push(build_transcript_step(
                 tr,
-                linked_sim,
+                linked_ticket,
                 tool_registry.as_ref(),
             ));
             emitted += 1;

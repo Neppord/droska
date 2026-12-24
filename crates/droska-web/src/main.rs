@@ -4,7 +4,7 @@ mod eval_view;
 mod format;
 mod mikado_graph;
 mod mikado_view;
-mod sim_view;
+mod ticket_view;
 mod tool_form;
 mod tools_view;
 

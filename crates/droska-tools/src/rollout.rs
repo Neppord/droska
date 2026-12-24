@@ -8,7 +8,7 @@ use std::process::Command;
 use droska_protocol::{ToolError, ToolErrorCode, TranscriptOutcome};
 use serde_json::json;
 
-use crate::{map_io_error, sim_git, transcript};
+use crate::{map_io_error, ticket_git, transcript};
 
 /// RAII detached `git worktree` sandbox for running an isolated agent rollout.
 ///
@@ -32,7 +32,7 @@ impl WorktreeSandbox {
                 message: "worktree base_ref must be non-empty and must not start with '-'".to_owned(),
             });
         }
-        let repo_root = sim_git::resolve_git_root(source_repo)?;
+        let repo_root = ticket_git::resolve_git_root(source_repo)?;
         if let Some(parent) = worktree_dir.parent() {
             fs::create_dir_all(parent).map_err(|err| map_io_error(err, parent))?;
         }
@@ -101,7 +101,7 @@ pub fn export_sft_jsonl(repo_root: &Path, out_path: &Path) -> Result<usize, Tool
             "phase": t.phase,
             "mikado_goal_id": t.mikado_goal_id,
             "mikado_node_id": t.mikado_node_id,
-            "sim_ticket_id": t.sim_ticket_id,
+            "ticket_id": t.ticket_id,
             "model": t.model,
             "tools": t.tools,
             "messages": t.messages,
@@ -144,7 +144,7 @@ pub fn export_grpo_jsonl(repo_root: &Path, out_path: &Path) -> Result<usize, Too
             "role": t.role,
             "phase": t.phase,
             "mikado_node_id": t.mikado_node_id,
-            "sim_ticket_id": t.sim_ticket_id,
+            "ticket_id": t.ticket_id,
             "reward": reward,
             "outcome": t.outcome,
             "error": t.error,
@@ -247,7 +247,7 @@ mod tests {
                 phase: "plan_experiment".to_owned(),
                 mikado_goal_id: Some("goal-rl-1".to_owned()),
                 mikado_node_id: Some("node-1".to_owned()),
-                sim_ticket_id: None,
+                ticket_id: None,
                 model: Some("Qwen/Qwen4-35B-A3B".to_owned()),
                 temperature: serde_json::Number::from_f64(0.8),
                 max_tokens: Some(512),

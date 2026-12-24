@@ -14,10 +14,10 @@ Running human actions and agent actions through a single shared tool boundary ma
 
 | Crate | Purpose |
 | --- | --- |
-| `crates/droska-protocol` | Cross-target wire types (`Actor`, `ToolCall`, `ToolRequest`, `ToolOutput`, `ToolResponse`, `ToolError`, `AppContext`, and SIM types) shared by native crates and WASM. |
-| `crates/droska-tools` | Canonical Rust tool implementations (`droska_tools::invoke(actor, call)`): directory listing, bounded streaming file reading, and `.sim/*.md` ticket DAG storage. |
+| `crates/droska-protocol` | Cross-target wire types (`Actor`, `ToolCall`, `ToolRequest`, `ToolOutput`, `ToolResponse`, `ToolError`, `AppContext`, and ticket types) shared by native crates and WASM. |
+| `crates/droska-tools` | Canonical Rust tool implementations (`droska_tools::invoke(actor, call)`): directory listing, bounded streaming file reading, and `.tickets/*.md` ticket DAG storage. |
 | `crates/droska-server` | Axum HTTP server (`127.0.0.1:3000`) exposing `GET /api/context`, `POST /api/tools/invoke`, and serving the compiled WASM frontend. |
-| `crates/droska-web` | Leptos 0.8 CSR frontend compiled to `wasm32-unknown-unknown` via Trunk (`Files` browser/reader + `SIM` ticket workbench). |
+| `crates/droska-web` | Leptos 0.8 CSR frontend compiled to `wasm32-unknown-unknown` via Trunk (`Files` browser/reader + `Tickets` workbench). |
 
 ---
 
@@ -27,24 +27,24 @@ Running human actions and agent actions through a single shared tool boundary ma
 - `POST /api/tools/invoke` — accepts `ToolRequest { actor: "human" | "agent", call: ... }` and dispatches directly into `droska_tools::invoke`:
   - `list_dir` — lists directories anywhere on the local filesystem (with `~` expansion, symlink handling, and `show_hidden` toggle).
   - `read_file` — probes for binary content and streams bounded 1-based line windows (`DEFAULT_MAX_LINES = 1000`, `MAX_OUTPUT_BYTES = 262144`).
-  - `sim_open` / `sim_mark_executed` / `sim_keep` / `sim_request_revert` / `sim_mark_reverted` / `sim_get` / `sim_list` — manages git-committable Self-Improvement Memory tickets and the 3-role WoOT handoff under `.sim/`.
+  - `ticket_open` / `ticket_mark_executed` / `ticket_keep` / `ticket_request_revert` / `ticket_mark_reverted` / `ticket_get` / `ticket_list` — manages git-committable Self-Improvement Memory tickets and the 3-role WoOT handoff under `.tickets/`.
 
 Every interaction in the web UI calls `POST /api/tools/invoke` with `actor: "human"`.
 
 ---
 
-## SIM Protocol (`.sim/*.md`)
+## Ticket Protocol (`.tickets/*.md`, Self-Improvement Memory / SIM)
 
-Inspired by Google DeepMind / Google Cloud AI's *Self-Improvement Memory* work, `droska` records every edit attempt as an individual Markdown ticket under `<repo>/.sim/<YYYYMMDDTHHMMSSZ>-<6-hex>.md` so history commits cleanly into git without branch merge conflicts:
+Inspired by Google DeepMind / Google Cloud AI's *Self-Improvement Memory* work, `droska` records every edit attempt as an individual Markdown ticket under `<repo>/.tickets/<YYYYMMDDTHHMMSSZ>-<6-hex>.md` so history commits cleanly into git without branch merge conflicts:
 
-- **Git-commit-style parent DAG**: Each ticket stores `parents` in YAML frontmatter. When `parents` is omitted on `sim_open`, it automatically links to all current DAG tips (entries not yet referenced as a parent).
+- **Git-commit-style parent DAG**: Each ticket stores `parents` in YAML frontmatter. When `parents` is omitted on `open`, it automatically links to all current DAG tips (entries not yet referenced as a parent).
 - **One ticket per edit action (5-state 3-role WoOT handoff)**:
-  1. **Requester (`sim_open` → `open`)**: Declare `root_cause`, `planned_edit`, and `predicted_outcome`.
-  2. **Tool Wizard (`sim_mark_executed` → `awaiting_verification`)**: Perform the edit and record `execution_summary`.
+  1. **Requester (`open` → `open`)**: Declare `root_cause`, `planned_edit`, and `predicted_outcome`.
+  2. **Tool Wizard (`mark_executed` → `awaiting_verification`)**: Perform the edit and record `execution_summary`.
   3. **Verifier**: Independently inspect against `predicted_outcome`:
-     - `sim_keep` → `kept` (records `observed_outcome` and archives).
-     - `sim_request_revert` → `revert_requested` (records `observed_outcome` and required non-blank `failure_hypothesis`).
-  4. **Tool Wizard (`sim_mark_reverted` → `reverted`)**: Undo the change, record `revert_summary`, and archive.
+     - `keep` → `kept` (records `observed_outcome` and archives).
+     - `request_revert` → `revert_requested` (records `observed_outcome` and required non-blank `failure_hypothesis`).
+  4. **Tool Wizard (`mark_reverted` → `reverted`)**: Undo the change, record `revert_summary`, and archive.
   - Invalid transitions or mutations on terminal `kept` / `reverted` tickets fail with `ToolErrorCode::Conflict`. See [docs/woot-strategy.md](docs/woot-strategy.md).
 
 ---
@@ -78,6 +78,6 @@ cargo run -p droska-server
 - See [docs/woot-strategy.md](docs/woot-strategy.md) for the official **Wizard of Oz Tooling (WoOT)** strategy and 3-role state machine.
 - See [docs/sim-collaboration-case-study.md](docs/sim-collaboration-case-study.md) for a walkthrough of how human and agent collaborated via `droska`'s live SIM loop to build and refine the protocol while implementing the eye-icon hidden-files toggle.
 - **Next milestones**:
-  1. **Mikado** prerequisite graph integration alongside `.sim/`.
-  2. **Edit actions** gated on open SIM tickets.
+  1. **Mikado** prerequisite graph integration alongside `.tickets/`.
+  2. **Edit actions** gated on open tickets.
   3. **Local inference & training** integrated directly with harness trajectories.
