@@ -3,7 +3,9 @@ use std::path::PathBuf;
 use std::process;
 use std::sync::Arc;
 
-use droska_agent::openai::{OpenAiCliFlags, OpenAiConfig};
+use droska_agent::openai::{OpenAiCliFlags, OpenAiClient, OpenAiConfig};
+use droska_agent::pi_backend::PiConfig;
+use droska_agent::proxy::{ProxyBackend, run_backend_proxy};
 use droska_protocol::{
     MikadoAction, MikadoCreateGoalArgs, MikadoGetArgs, MikadoGoalGraph, MikadoListArgs,
     MikadoLoopState, MikadoOutput, Role, SimAction, SimListArgs, SimOutput,
@@ -11,17 +13,22 @@ use droska_protocol::{
 use droska_server::event_loop::DroskaEventLoop;
 use droska_tools::{mikado, sim, transcript};
 
+const DEFAULT_PROXY_LISTEN_ADDR: &str = "127.0.0.1:8090";
+const DEFAULT_PROXY_MAX_SLOTS: usize = 4;
+
 const USAGE: &str = "\
 usage: droska <command> [options]
 
 Commands:
-  goal [--root PATH] [--] <DESCRIPTION...>                               Add a Mikado goal
-  run  [--root PATH] [--until-done] [--max-ticks N] [--model-dir PATH | --infer-addr HOST:PORT | --pi [--pi-model MODEL] | --api-base URL --model NAME [--api-key KEY]]
-                                                                         Run the headless loop (until Ctrl-C, or until done)
-  log  [--root PATH] [--graph] [--oneline] [-n N] [-w|--width COLS] [--ids] [--only mikado|sim|transcript] [--goal ID]
-                                                                         Show unified Mikado, SIM, and trajectory log
+  goal  [--root PATH] [--] <DESCRIPTION...>                               Add a Mikado goal
+  run   [--root PATH] [--until-done] [--max-ticks N] [--model-dir PATH | --infer-addr HOST:PORT|unix:PATH | --pi [--pi-model MODEL] | --api-base URL --model NAME [--api-key KEY]]
+                                                                          Run the headless loop (until Ctrl-C, or until done)
+  proxy [--listen HOST:PORT|unix:PATH] [--max-slots N] [--pi [--pi-model MODEL] | --api-base URL --model NAME [--api-key KEY]]
+                                                                          Serve an external backend over the droska-infer NDJSON protocol
+  log   [--root PATH] [--graph] [--oneline] [-n N] [-w|--width COLS] [--ids] [--only mikado|sim|transcript] [--goal ID]
+                                                                          Show unified Mikado, SIM, and trajectory log
 
-Environment fallbacks for `droska run`:
+Environment fallbacks for `droska run` / `droska proxy`:
   OPENAI_BASE_URL, OPENAI_MODEL, OPENAI_API_KEY";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +67,13 @@ enum DroskaCommand {
         pi_model: Option<String>,
         until_done: bool,
         max_ticks: Option<usize>,
+    },
+    Proxy {
+        listen: String,
+        max_slots: usize,
+        openai_flags: OpenAiCliFlags,
+        use_pi: bool,
+        pi_model: Option<String>,
     },
     Log(LogOptions),
 }
@@ -163,7 +177,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<DroskaCommand, S
                 if arg == "--infer-addr" {
                     let val = args
                         .next()
-                        .ok_or_else(|| format!("--infer-addr requires HOST:PORT\n\n{USAGE}"))?;
+                        .ok_or_else(|| format!("--infer-addr requires HOST:PORT|unix:PATH\n\n{USAGE}"))?;
                     if infer_addr.is_some() {
                         return Err(format!("duplicate --infer-addr flag\n\n{USAGE}"));
                     }
@@ -220,6 +234,70 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<DroskaCommand, S
                 pi_model,
                 until_done,
                 max_ticks,
+            })
+        }
+        "proxy" => {
+            let mut listen = DEFAULT_PROXY_LISTEN_ADDR.to_owned();
+            let mut max_slots = DEFAULT_PROXY_MAX_SLOTS;
+            let mut openai_flags = OpenAiCliFlags::default();
+            let mut use_pi = false;
+            let mut pi_model = None;
+            while let Some(arg) = args.next() {
+                if arg == "-h" || arg == "--help" {
+                    return Ok(DroskaCommand::Help);
+                }
+                if arg == "--listen" {
+                    listen = args.next().ok_or_else(|| {
+                        format!("--listen requires HOST:PORT|unix:PATH\n\n{USAGE}")
+                    })?;
+                    continue;
+                }
+                if arg == "--max-slots" {
+                    let val = args.next().ok_or_else(|| {
+                        format!("--max-slots requires an integer >= 1\n\n{USAGE}")
+                    })?;
+                    max_slots = val
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|&n| n >= 1)
+                        .ok_or_else(|| {
+                            format!("invalid --max-slots '{val}' (expected integer >= 1)\n\n{USAGE}")
+                        })?;
+                    continue;
+                }
+                if arg == "--pi" {
+                    use_pi = true;
+                    continue;
+                }
+                if arg == "--pi-model" {
+                    let val = args
+                        .next()
+                        .ok_or_else(|| format!("--pi-model requires a model\n\n{USAGE}"))?;
+                    use_pi = true;
+                    pi_model = Some(val);
+                    continue;
+                }
+                if openai_flags.try_consume(&arg, &mut args)? {
+                    continue;
+                }
+                return Err(format!(
+                    "unexpected argument '{arg}' for droska proxy\n\n{USAGE}"
+                ));
+            }
+            let has_openai = openai_flags.api_base.is_some()
+                || openai_flags.model.is_some()
+                || openai_flags.api_key.is_some();
+            if (use_pi || pi_model.is_some()) && has_openai {
+                return Err(format!(
+                    "--pi/--pi-model cannot be combined with --api-base/--model/--api-key\n\n{USAGE}"
+                ));
+            }
+            Ok(DroskaCommand::Proxy {
+                listen,
+                max_slots,
+                openai_flags,
+                use_pi,
+                pi_model,
             })
         }
         "log" => {
@@ -902,7 +980,7 @@ async fn run_headless(
             droska_server::build_agent_runtime(repo_root.clone(), Some(cfg)),
         )
     } else if let Some(addr) = infer_addr {
-        let desc = format!("using remote Qwen4 server ({addr})");
+        let desc = format!("using remote inference server ({addr})");
         (
             desc,
             droska_server::build_remote_qwen4_runtime(repo_root.clone(), addr),
@@ -984,6 +1062,39 @@ async fn main() {
                         run_headless(root, model_dir, infer_addr, openai, None, until_done, max_ticks)
                             .await
                     }
+                    Err(err) => Err(err.to_string()),
+                }
+            }
+        }
+        DroskaCommand::Proxy {
+            listen,
+            max_slots,
+            openai_flags,
+            use_pi,
+            pi_model,
+        } => {
+            if use_pi {
+                let backend = ProxyBackend::Pi(PiConfig {
+                    pi_bin: "pi".to_owned(),
+                    model: pi_model,
+                    provider: None,
+                });
+                run_backend_proxy(backend, &listen, max_slots).map_err(|err| err.to_string())
+            } else {
+                match openai_flags.resolve() {
+                    Ok(Some(cfg)) => {
+                        let backend = ProxyBackend::OpenAi {
+                            client: Arc::new(OpenAiClient::new(cfg)),
+                            max_tokens: None,
+                            temperature: None,
+                        };
+                        run_backend_proxy(backend, &listen, max_slots)
+                            .map_err(|err| err.to_string())
+                    }
+                    Ok(None) => Err(
+                        "droska proxy requires --pi/--pi-model or --api-base/--model (or OPENAI_BASE_URL/OPENAI_MODEL)"
+                            .to_owned(),
+                    ),
                     Err(err) => Err(err.to_string()),
                 }
             }
@@ -1256,6 +1367,51 @@ mod tests {
         assert!(parse_vec(&["run", "extra"]).is_err());
         assert!(parse_vec(&[]).is_err());
         assert!(parse_vec(&["bogus"]).is_err());
+
+        assert_eq!(
+            parse_vec(&[
+                "proxy",
+                "--listen",
+                "unix:/tmp/a.sock",
+                "--max-slots",
+                "8",
+                "--pi",
+                "--pi-model",
+                "google-ai-ultra/gemini-helium",
+            ])
+            .unwrap(),
+            DroskaCommand::Proxy {
+                listen: "unix:/tmp/a.sock".to_owned(),
+                max_slots: 8,
+                openai_flags: OpenAiCliFlags::default(),
+                use_pi: true,
+                pi_model: Some("google-ai-ultra/gemini-helium".to_owned()),
+            }
+        );
+        assert_eq!(
+            parse_vec(&[
+                "proxy",
+                "--api-base",
+                "http://localhost:8080/v1",
+                "--model",
+                "qwen3",
+            ])
+            .unwrap(),
+            DroskaCommand::Proxy {
+                listen: DEFAULT_PROXY_LISTEN_ADDR.to_owned(),
+                max_slots: DEFAULT_PROXY_MAX_SLOTS,
+                openai_flags: OpenAiCliFlags {
+                    api_base: Some("http://localhost:8080/v1".to_owned()),
+                    model: Some("qwen3".to_owned()),
+                    api_key: None,
+                },
+                use_pi: false,
+                pi_model: None,
+            }
+        );
+        assert!(parse_vec(&["proxy", "--pi", "--api-base", "http://x"]).is_err());
+        assert!(parse_vec(&["proxy", "--max-slots", "0"]).is_err());
+        assert!(parse_vec(&["proxy", "--listen"]).is_err());
     }
 
     #[test]

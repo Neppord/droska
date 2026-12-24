@@ -50,7 +50,7 @@ fn parse_args() -> Result<Command, InferError> {
                 }
                 "--listen" => {
                     listen = args.next().ok_or_else(|| {
-                        InferError::InvalidConfig("--listen requires HOST:PORT".into())
+                        InferError::InvalidConfig("--listen requires HOST:PORT|unix:PATH".into())
                     })?;
                 }
                 "--max-slots" => {
@@ -146,7 +146,7 @@ fn parse_args() -> Result<Command, InferError> {
 
     let prompt = prompt.ok_or_else(|| {
         InferError::InvalidConfig(
-            "usage:\n  droska-infer serve [--model-dir PATH] [--listen HOST:PORT] [--max-slots N]\n  droska-infer [--model-dir PATH] [--raw] [--reasoning-effort off|low|high|xhigh] [--max-tokens N] [--temperature F] <PROMPT>"
+            "usage:\n  droska-infer serve [--model-dir PATH] [--listen HOST:PORT|unix:PATH] [--max-slots N]\n  droska-infer [--model-dir PATH] [--raw] [--reasoning-effort off|low|high|xhigh] [--max-tokens N] [--temperature F] <PROMPT>"
                 .into(),
         )
     })?;

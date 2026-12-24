@@ -233,7 +233,16 @@ struct LiveStatsRecord {
 }
 
 fn load_live_stats(run_dir: &Path, slug: &str) -> Option<(SpeedAccum, f64)> {
-    let path = run_dir.join("active").join(format!("{slug}.stats.json"));
+    let dir_path = run_dir
+        .join("active")
+        .join(format!("{slug}.stats.d"))
+        .join("stats.json");
+    let legacy_path = run_dir.join("active").join(format!("{slug}.stats.json"));
+    let path = if dir_path.is_file() {
+        dir_path
+    } else {
+        legacy_path
+    };
     let raw = fs::read_to_string(&path).ok()?;
     let rec: LiveStatsRecord = serde_json::from_str(&raw).ok()?;
     let mtime = file_mtime_unix(&path);
@@ -1393,6 +1402,37 @@ mod tests {
         assert!((detail.summary.queue_pct.unwrap() - (2.0 * 100.0 / 202.0)).abs() < 1e-6);
         assert!((detail.summary.avg_draft_accept_len.unwrap() - 2.4).abs() < 1e-6);
         assert!((detail.summary.draft_accept_rate_pct.unwrap() - 48.0).abs() < 1e-6);
+
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn loads_isolated_stats_dir_in_preference_to_legacy_stats_file() {
+        let repo = temp_dir("stats_dir");
+        let run_dir = repo.join("benchmarks").join("humaneval").join("runs").join("iso");
+        fs::create_dir_all(run_dir.join("active").join("HumanEval_0.stats.d")).unwrap();
+        fs::write(
+            run_dir.join("active").join("HumanEval_0.stats.json"),
+            r#"{"pp_tokens":10,"pp_ms":100.0,"tg_tokens":1,"tg_ms":100.0}"#,
+        )
+        .unwrap();
+        fs::write(
+            run_dir.join("active").join("HumanEval_0.stats.d").join("stats.json"),
+            r#"{"pp_tokens":200,"pp_ms":1000.0,"tg_tokens":40,"tg_ms":2000.0}"#,
+        )
+        .unwrap();
+        let (acc_dir, _) = load_live_stats(&run_dir, "HumanEval_0").unwrap();
+        assert_eq!(acc_dir.pp_tokens, 200);
+        assert_eq!(acc_dir.tg_tokens, 40);
+
+        fs::write(
+            run_dir.join("active").join("HumanEval_1.stats.json"),
+            r#"{"pp_tokens":50,"pp_ms":500.0,"tg_tokens":5,"tg_ms":500.0}"#,
+        )
+        .unwrap();
+        let (acc_legacy, _) = load_live_stats(&run_dir, "HumanEval_1").unwrap();
+        assert_eq!(acc_legacy.pp_tokens, 50);
+        assert_eq!(acc_legacy.tg_tokens, 5);
 
         let _ = fs::remove_dir_all(&repo);
     }

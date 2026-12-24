@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::Path;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -37,6 +37,8 @@ pub enum ClientRequest {
     },
     ContinueToolResults {
         outputs: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        call_ids: Vec<Option<String>>,
     },
     ContinueUser {
         message: String,
@@ -1162,18 +1164,13 @@ fn write_event(writer: &mut impl Write, event: &ServerEvent) -> Result<(), std::
     writer.flush()
 }
 
-fn handle_client(
-    stream: TcpStream,
+fn handle_client<R: Read, W: Write>(
+    mut reader: BufReader<R>,
+    mut writer: W,
     max_slots: usize,
     pool: Arc<SlotPool>,
     cmd_tx: Sender<SchedCmd>,
 ) {
-    let _ = stream.set_nodelay(true);
-    let Ok(read_stream) = stream.try_clone() else {
-        return;
-    };
-    let mut reader = BufReader::new(read_stream);
-    let mut writer = stream;
     let mut acquired_slot: Option<usize> = None;
     let mut line = String::new();
 
@@ -1237,7 +1234,7 @@ fn handle_client(
                     break;
                 }
             }
-            ClientRequest::ContinueToolResults { outputs } => {
+            ClientRequest::ContinueToolResults { outputs, .. } => {
                 let Some(slot_id) = acquired_slot else {
                     let _ = write_event(
                         &mut writer,
@@ -1345,7 +1342,13 @@ pub fn start_server_with_model(
             };
             let pool_c = Arc::clone(&pool);
             let tx_c = cmd_tx.clone();
-            thread::spawn(move || handle_client(stream, max_slots, pool_c, tx_c));
+            thread::spawn(move || {
+                let _ = stream.set_nodelay(true);
+                let Ok(read_stream) = stream.try_clone() else {
+                    return;
+                };
+                handle_client(BufReader::new(read_stream), stream, max_slots, pool_c, tx_c);
+            });
         }
         let _ = cmd_tx.send(SchedCmd::Shutdown);
     });
@@ -1353,7 +1356,60 @@ pub fn start_server_with_model(
     Ok((bound_addr, accept_handle, sched_handle))
 }
 
-/// Load Qwen4 from `model_dir`, bind `listen_addr`, print `READY listen=<addr> max_slots=<n>` on stdout, and serve forever.
+/// Start a continuous-batching inference server bound to a Unix domain socket.
+#[cfg(unix)]
+pub fn start_server_with_model_on_unix(
+    model: Arc<Qwen4Model>,
+    tokenizer: Arc<Qwen4Tokenizer>,
+    socket_path: &Path,
+    max_slots: usize,
+) -> Result<(PathBuf, JoinHandle<()>, JoinHandle<()>), InferError> {
+    use std::os::unix::net::UnixListener;
+
+    if max_slots == 0 {
+        return Err(InferError::InvalidConfig("max_slots must be >= 1".into()));
+    }
+    if let Some(parent) = socket_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    if socket_path.symlink_metadata().is_ok() {
+        std::fs::remove_file(socket_path)?;
+    }
+    let listener = UnixListener::bind(socket_path).map_err(|err| {
+        InferError::InvalidConfig(format!("failed to bind unix:{}: {err}", socket_path.display()))
+    })?;
+    let bound_path = socket_path.to_path_buf();
+    let pool = Arc::new(SlotPool::new(max_slots));
+    let (cmd_tx, cmd_rx) = mpsc::channel();
+
+    let sched_pool = Arc::clone(&pool);
+    let sched_handle = thread::spawn(move || {
+        scheduler_loop(model, tokenizer, max_slots, sched_pool, cmd_rx);
+    });
+
+    let accept_handle = thread::spawn(move || {
+        for incoming in listener.incoming() {
+            let Ok(stream) = incoming else {
+                continue;
+            };
+            let pool_c = Arc::clone(&pool);
+            let tx_c = cmd_tx.clone();
+            thread::spawn(move || {
+                let Ok(read_stream) = stream.try_clone() else {
+                    return;
+                };
+                handle_client(BufReader::new(read_stream), stream, max_slots, pool_c, tx_c);
+            });
+        }
+        let _ = cmd_tx.send(SchedCmd::Shutdown);
+    });
+
+    Ok((bound_path, accept_handle, sched_handle))
+}
+
+/// Load Qwen4 from `model_dir`, bind `listen_addr` (`HOST:PORT` or `unix:PATH`), print `READY listen=<addr> max_slots=<n>` on stdout, and serve forever.
 pub fn run_server(model_dir: &Path, listen_addr: &str, max_slots: usize) -> Result<(), InferError> {
     let load_start = Instant::now();
     let tokenizer = Arc::new(Qwen4Tokenizer::load(model_dir)?);
@@ -1364,9 +1420,32 @@ pub fn run_server(model_dir: &Path, listen_addr: &str, max_slots: usize) -> Resu
         model_dir.display()
     );
 
-    let (bound_addr, accept_handle, sched_handle) =
-        start_server_with_model(model, tokenizer, listen_addr, max_slots)?;
-    println!("READY listen={bound_addr} max_slots={max_slots}");
+    let (ready_listen, accept_handle, sched_handle) = if let Some(sock_str) =
+        listen_addr.strip_prefix("unix:")
+    {
+        #[cfg(unix)]
+        {
+            let (bound_path, accept_handle, sched_handle) =
+                start_server_with_model_on_unix(model, tokenizer, Path::new(sock_str), max_slots)?;
+            (
+                format!("unix:{}", bound_path.display()),
+                accept_handle,
+                sched_handle,
+            )
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = sock_str;
+            return Err(InferError::InvalidConfig(
+                "unix: listen addresses are only supported on Unix".into(),
+            ));
+        }
+    } else {
+        let (bound_addr, accept_handle, sched_handle) =
+            start_server_with_model(model, tokenizer, listen_addr, max_slots)?;
+        (bound_addr.to_string(), accept_handle, sched_handle)
+    };
+    println!("READY listen={ready_listen} max_slots={max_slots}");
     let _ = std::io::stdout().flush();
 
     let _ = accept_handle.join();

@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
-"""Run OpenAI HumanEval tasks through droska and grade solutions in isolated Docker."""
+"""Run OpenAI HumanEval tasks inside offline Docker (--network=none) and grade in Docker."""
 
 from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import gzip
+import itertools
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.request
@@ -21,7 +24,8 @@ HUMANEVAL_URL = (
 )
 DATASET_PATH = REPO_ROOT / "benchmarks" / "humaneval" / "HumanEval.jsonl.gz"
 RUNS_DIR = REPO_ROOT / "benchmarks" / "humaneval" / "runs"
-DOCKER_IMAGE = "python:3.12-slim"
+DOCKERFILE_DIR = REPO_ROOT / "docker" / "humaneval"
+DOCKER_IMAGE = "droska-humaneval:latest"
 DEFAULT_MODEL = "google-ai-ultra/gemini-helium"
 DEFAULT_MAX_TICKS = 25
 DEFAULT_TASK_TIMEOUT_SEC = 300
@@ -43,6 +47,41 @@ TASK_DROSKA_CONFIG = (
     "    path: solution.py\n"
     "  max_revisions: 2\n"
 )
+
+_CONTAINER_SEQ = itertools.count(1)
+_CONTAINER_LOCK = threading.Lock()
+_ACTIVE_CONTAINERS: set[str] = set()
+
+
+def _next_container_name(prefix: str, slug: str) -> str:
+    safe_slug = re.sub(r"[^a-zA-Z0-9_.-]", "-", slug)
+    return f"droska-he-{prefix}-{safe_slug}-{os.getpid()}-{next(_CONTAINER_SEQ)}"
+
+
+def _register_container(name: str) -> None:
+    with _CONTAINER_LOCK:
+        _ACTIVE_CONTAINERS.add(name)
+
+
+def _unregister_container(name: str) -> None:
+    with _CONTAINER_LOCK:
+        _ACTIVE_CONTAINERS.discard(name)
+
+
+def _force_remove_container(name: str) -> None:
+    subprocess.run(
+        ["docker", "rm", "-f", name],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def _cleanup_all_containers() -> None:
+    with _CONTAINER_LOCK:
+        names = list(_ACTIVE_CONTAINERS)
+        _ACTIVE_CONTAINERS.clear()
+    for name in names:
+        _force_remove_container(name)
 
 
 def build_env() -> dict[str, str]:
@@ -69,8 +108,11 @@ def ensure_docker_image() -> None:
         stderr=subprocess.DEVNULL,
     )
     if inspect.returncode != 0:
-        print(f"Pulling Docker image {DOCKER_IMAGE} ...", flush=True)
-        subprocess.run(["docker", "pull", DOCKER_IMAGE], check=True)
+        print(f"Building Docker image {DOCKER_IMAGE} from {DOCKERFILE_DIR} ...", flush=True)
+        subprocess.run(
+            ["docker", "build", "-t", DOCKER_IMAGE, str(DOCKERFILE_DIR)],
+            check=True,
+        )
 
 
 def init_task_repo(task_dir: Path, problem: dict) -> None:
@@ -101,22 +143,32 @@ def init_task_repo(task_dir: Path, problem: dict) -> None:
     )
 
 
-def grade_solution(task_dir: Path, problem: dict) -> tuple[bool, str | None]:
+def grade_solution(task_dir: Path, problem: dict, slug: str) -> tuple[bool, str | None]:
     solution_path = task_dir / "solution.py"
     if not solution_path.is_file():
         return False, "solution.py missing"
     solution_src = solution_path.read_text(encoding="utf-8")
     entry_point = problem["entry_point"]
     payload = f"{solution_src}\n\n{problem['test']}\ncheck({entry_point})\n"
+    grade_name = _next_container_name("grade", slug)
+    _register_container(grade_name)
     try:
         proc = subprocess.run(
             [
                 "docker",
                 "run",
                 "--rm",
+                "--name",
+                grade_name,
                 "--network=none",
+                "--read-only",
+                "--tmpfs",
+                "/tmp:rw,nosuid,nodev,size=64m",
+                "--cap-drop=ALL",
+                "--security-opt=no-new-privileges:true",
                 "--memory=512m",
                 "--cpus=1",
+                "--pids-limit=128",
                 "-i",
                 DOCKER_IMAGE,
                 "python3",
@@ -128,7 +180,10 @@ def grade_solution(task_dir: Path, problem: dict) -> tuple[bool, str | None]:
             timeout=DEFAULT_GRADE_TIMEOUT_SEC,
         )
     except subprocess.TimeoutExpired:
+        _force_remove_container(grade_name)
         return False, f"docker grading timed out after {DEFAULT_GRADE_TIMEOUT_SEC}s"
+    finally:
+        _unregister_container(grade_name)
     if proc.returncode == 0:
         return True, None
     err = (proc.stderr or proc.stdout).strip()
@@ -151,13 +206,10 @@ def atomic_write_json(path: Path, payload: dict) -> None:
 def run_task(
     problem: dict,
     run_dir: Path,
-    droska_bin: str,
-    model: str,
-    model_dir: str | None,
-    infer_addr: str | None,
+    droska_bin: Path,
+    sock_path: Path,
     max_ticks: int,
     task_timeout: int,
-    env: dict[str, str],
 ) -> dict:
     task_id = problem["task_id"]
     entry_point = problem["entry_point"]
@@ -179,7 +231,8 @@ def run_task(
 
     started = time.monotonic()
     active_path = run_dir / "active" / f"{slug}.json"
-    stats_path = run_dir / "active" / f"{slug}.stats.json"
+    stats_dir = run_dir / "active" / f"{slug}.stats.d"
+    stats_dir.mkdir(parents=True, exist_ok=True)
     atomic_write_json(
         active_path,
         {
@@ -189,54 +242,78 @@ def run_task(
             "pid": os.getpid(),
         },
     )
+    container_name = _next_container_name("run", slug)
+    _register_container(container_name)
     droska_exit_code: int | None = None
     droska_error: str | None = None
 
     try:
+        cmd = [
+            "docker",
+            "run",
+            "--rm",
+            "--init",
+            "--name",
+            container_name,
+            "--network=none",
+            "--user",
+            f"{os.getuid()}:{os.getgid()}",
+            "--read-only",
+            "--tmpfs",
+            "/tmp:rw,nosuid,nodev,size=256m",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges:true",
+            "--memory=1g",
+            "--cpus=2",
+            "--pids-limit=256",
+            "-e",
+            "HOME=/tmp",
+            "-e",
+            "TMPDIR=/tmp",
+            "-e",
+            "PYTHONDONTWRITEBYTECODE=1",
+            "-e",
+            "DROSKA_STATS_FILE=/run/droska-stats/stats.json",
+            "-e",
+            "GIT_CONFIG_COUNT=1",
+            "-e",
+            "GIT_CONFIG_KEY_0=safe.directory",
+            "-e",
+            "GIT_CONFIG_VALUE_0=/workspace",
+            "-v",
+            f"{task_dir.resolve()}:/workspace:rw",
+            "-v",
+            f"{stats_dir.resolve()}:/run/droska-stats:rw",
+            "-v",
+            f"{droska_bin}:/usr/local/bin/droska:ro",
+            "-v",
+            f"{sock_path}:/run/droska-infer.sock",
+            "-w",
+            "/workspace",
+            DOCKER_IMAGE,
+            "sh",
+            "-ec",
+            'droska goal --root /workspace -- "$1" && exec droska run --root /workspace --until-done --max-ticks "$2" --infer-addr unix:/run/droska-infer.sock',
+            "droska-humaneval",
+            goal_prompt,
+            str(max_ticks),
+        ]
         with log_path.open("w", encoding="utf-8") as log_fh:
-            goal_proc = subprocess.run(
-                [droska_bin, "goal", "--root", str(task_dir), "--", goal_prompt],
-                stdout=log_fh,
-                stderr=subprocess.STDOUT,
-                text=True,
-                env=env,
-            )
-            if goal_proc.returncode != 0:
-                droska_exit_code = goal_proc.returncode
-                droska_error = f"droska goal exited with {goal_proc.returncode}"
-            else:
-                try:
-                    cmd = [
-                        droska_bin,
-                        "run",
-                        "--root",
-                        str(task_dir),
-                        "--until-done",
-                        "--max-ticks",
-                        str(max_ticks),
-                    ]
-                    if infer_addr is not None:
-                        cmd.extend(["--infer-addr", infer_addr])
-                    elif model_dir is not None:
-                        cmd.extend(["--model-dir", model_dir])
-                    else:
-                        cmd.extend(["--pi", "--pi-model", model])
-                    task_env = dict(env)
-                    task_env["DROSKA_STATS_FILE"] = str(stats_path)
-                    run_proc = subprocess.run(
-                        cmd,
-                        stdout=log_fh,
-                        stderr=subprocess.STDOUT,
-                        text=True,
-                        env=task_env,
-                        timeout=task_timeout,
-                    )
-                    droska_exit_code = run_proc.returncode
-                    if run_proc.returncode != 0:
-                        droska_error = f"droska run exited with {run_proc.returncode}"
-                except subprocess.TimeoutExpired:
-                    droska_exit_code = -1
-                    droska_error = f"droska run timed out after {task_timeout}s"
+            try:
+                run_proc = subprocess.run(
+                    cmd,
+                    stdout=log_fh,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    timeout=task_timeout,
+                )
+                droska_exit_code = run_proc.returncode
+                if run_proc.returncode != 0:
+                    droska_error = f"droska container exited with {run_proc.returncode}"
+            except subprocess.TimeoutExpired:
+                _force_remove_container(container_name)
+                droska_exit_code = -1
+                droska_error = f"droska run timed out after {task_timeout}s"
 
         duration_sec = round(time.monotonic() - started, 2)
         if droska_error is not None:
@@ -245,7 +322,7 @@ def run_task(
             if error_lines:
                 droska_error = error_lines[-1][:400]
 
-        grade_passed, grade_error = grade_solution(task_dir, problem)
+        grade_passed, grade_error = grade_solution(task_dir, problem, slug)
         sim_tickets = count_files(task_dir / ".sim", ".md")
         transcripts = count_files(task_dir / ".droska" / "transcripts", ".json")
         status_proc = subprocess.run(
@@ -257,7 +334,8 @@ def run_task(
         clean_worktree = status_proc.stdout.strip() == ""
         passed = grade_passed and droska_exit_code == 0 and clean_worktree
     finally:
-        stats_path.unlink(missing_ok=True)
+        _unregister_container(container_name)
+        shutil.rmtree(stats_dir, ignore_errors=True)
         active_path.unlink(missing_ok=True)
 
     return {
@@ -330,6 +408,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--start", type=int, default=0)
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--model-dir", default=None)
+    parser.add_argument("--api-base", default=None)
+    parser.add_argument("--api-key", default=None)
     parser.add_argument("--max-ticks", type=int, default=DEFAULT_MAX_TICKS)
     parser.add_argument("--task-timeout", type=int, default=DEFAULT_TASK_TIMEOUT_SEC)
     parser.add_argument("--jobs", type=int, default=1)
@@ -337,29 +417,69 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def start_infer_server(
-    droska_bin: str,
-    model_dir: str,
+def start_backend_server(
+    droska_bin: Path,
+    model_dir: str | None,
+    api_base: str | None,
+    api_key: str | None,
+    model: str,
     max_slots: int,
+    sock_path: Path,
     run_dir: Path,
     env: dict[str, str],
-) -> tuple[subprocess.Popen[str], str]:
-    infer_bin = Path(droska_bin).resolve().parent / "droska-infer"
-    if not infer_bin.is_file():
-        raise FileNotFoundError(f"Expected droska-infer binary next to {droska_bin}: {infer_bin}")
-    stderr_log = run_dir / "infer_server.log"
-    err_fh = stderr_log.open("a", encoding="utf-8")
-    proc = subprocess.Popen(
-        [
+) -> subprocess.Popen[str]:
+    listen = f"unix:{sock_path}"
+    if model_dir is not None:
+        infer_bin = droska_bin.parent / "droska-infer"
+        if not infer_bin.is_file():
+            raise FileNotFoundError(
+                f"Expected droska-infer binary next to {droska_bin}: {infer_bin}"
+            )
+        cmd = [
             str(infer_bin),
             "serve",
             "--model-dir",
             model_dir,
             "--listen",
-            "127.0.0.1:0",
+            listen,
             "--max-slots",
             str(max_slots),
-        ],
+        ]
+        label = "droska-infer serve"
+    elif api_base is not None:
+        cmd = [
+            str(droska_bin),
+            "proxy",
+            "--listen",
+            listen,
+            "--max-slots",
+            str(max_slots),
+            "--api-base",
+            api_base,
+            "--model",
+            model,
+        ]
+        if api_key is not None:
+            cmd.extend(["--api-key", api_key])
+        label = "droska proxy (openai)"
+    else:
+        cmd = [
+            str(droska_bin),
+            "proxy",
+            "--listen",
+            listen,
+            "--max-slots",
+            str(max_slots),
+            "--pi",
+            "--pi-model",
+            model,
+        ]
+        label = "droska proxy (pi)"
+
+    stderr_log = run_dir / "infer_server.log"
+    err_fh = stderr_log.open("a", encoding="utf-8")
+    proc = subprocess.Popen(
+        cmd,
         stdout=subprocess.PIPE,
         stderr=err_fh,
         text=True,
@@ -377,7 +497,7 @@ def start_infer_server(
         if proc.poll() is not None:
             break
         time.sleep(0.05)
-    if not line.startswith("READY listen="):
+    if not line.startswith("READY listen=") or not sock_path.exists():
         if proc.poll() is None:
             proc.terminate()
             try:
@@ -391,16 +511,23 @@ def start_infer_server(
             else ""
         )
         raise RuntimeError(
-            f"droska-infer serve failed to start (stdout={line!r}, rc={proc.returncode}): {stderr_tail}"
+            f"{label} failed to start (stdout={line!r}, rc={proc.returncode}): {stderr_tail}"
         )
-    parts = dict(tok.split("=", 1) for tok in line[len("READY ") :].split() if "=" in tok)
-    addr = parts["listen"]
-    print(f"Started shared droska-infer server at {addr} (max_slots={max_slots}, pid={proc.pid})", flush=True)
-    return proc, addr
+    print(
+        f"Started {label} at {listen} (max_slots={max_slots}, pid={proc.pid})",
+        flush=True,
+    )
+    return proc
 
 
 def main() -> None:
     args = parse_args()
+    if args.model_dir is not None and args.api_base is not None:
+        raise SystemExit("error: --model-dir cannot be combined with --api-base")
+    droska_bin = Path(args.droska_bin).resolve()
+    if not droska_bin.is_file():
+        raise SystemExit(f"error: droska binary not found: {droska_bin}")
+
     tasks = ensure_dataset()
     ensure_docker_image()
 
@@ -413,12 +540,19 @@ def main() -> None:
     records = load_existing_results(results_path)
     pending = [p for p in selected if p["task_id"] not in records]
 
-    target_desc = f"model_dir={args.model_dir}" if args.model_dir is not None else f"model={args.model}"
+    if args.model_dir is not None:
+        target_desc = f"model_dir={args.model_dir}"
+    elif args.api_base is not None:
+        target_desc = f"api_base={args.api_base} model={args.model}"
+    else:
+        target_desc = f"model={args.model}"
+
     atomic_write_json(
         run_dir / "manifest.json",
         {
             "run_name": args.run_name,
             "benchmark": "humaneval",
+            "sandbox": "docker:network=none",
             "target": target_desc,
             "started_at_unix": time.time(),
             "max_ticks": args.max_ticks,
@@ -433,7 +567,7 @@ def main() -> None:
     print(
         f"Run '{args.run_name}': {len(selected)} selected, "
         f"{len(selected) - len(pending)} cached, {len(pending)} pending "
-        f"({target_desc}, max_ticks={args.max_ticks}, jobs={args.jobs})",
+        f"(sandbox=docker:network=none, {target_desc}, max_ticks={args.max_ticks}, jobs={args.jobs})",
         flush=True,
     )
 
@@ -448,43 +582,47 @@ def main() -> None:
             print_result(rec)
 
     if pending:
-        infer_proc: subprocess.Popen[str] | None = None
-        infer_addr: str | None = None
+        sock_dir = Path(tempfile.mkdtemp(prefix="droska-he-"))
+        os.chmod(sock_dir, 0o700)
+        sock_path = sock_dir / "infer.sock"
+        server_proc: subprocess.Popen[str] | None = None
         try:
-            if args.model_dir is not None and args.jobs > 1:
-                infer_proc, infer_addr = start_infer_server(
-                    args.droska_bin,
-                    args.model_dir,
-                    args.jobs,
-                    run_dir,
-                    env,
-                )
+            server_proc = start_backend_server(
+                droska_bin,
+                args.model_dir,
+                args.api_base,
+                args.api_key,
+                args.model,
+                max(1, args.jobs),
+                sock_path,
+                run_dir,
+                env,
+            )
             with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
                 futures = [
                     pool.submit(
                         run_task,
                         problem,
                         run_dir,
-                        args.droska_bin,
-                        args.model,
-                        args.model_dir,
-                        infer_addr,
+                        droska_bin,
+                        sock_path,
                         args.max_ticks,
                         args.task_timeout,
-                        env,
                     )
                     for problem in pending
                 ]
                 for fut in as_completed(futures):
                     handle_record(fut.result())
         finally:
-            if infer_proc is not None and infer_proc.poll() is None:
-                infer_proc.terminate()
+            _cleanup_all_containers()
+            if server_proc is not None and server_proc.poll() is None:
+                server_proc.terminate()
                 try:
-                    infer_proc.wait(timeout=10)
+                    server_proc.wait(timeout=10)
                 except subprocess.TimeoutExpired:
-                    infer_proc.kill()
-                    infer_proc.wait()
+                    server_proc.kill()
+                    server_proc.wait()
+            shutil.rmtree(sock_dir, ignore_errors=True)
 
     print_summary(selected, records)
 

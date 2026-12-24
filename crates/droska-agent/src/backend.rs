@@ -1,4 +1,4 @@
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -475,10 +475,83 @@ fn print_qwen4_turn_summary(
     );
 }
 
-/// Remote Qwen4 client talking to `droska-infer serve` over newline-delimited JSON TCP.
+enum RemoteStream {
+    Tcp(TcpStream),
+    #[cfg(unix)]
+    Unix(std::os::unix::net::UnixStream),
+}
+
+impl RemoteStream {
+    fn connect(addr: &str) -> Result<Self, AgentError> {
+        if let Some(sock_path) = addr.strip_prefix("unix:") {
+            #[cfg(unix)]
+            {
+                let stream = std::os::unix::net::UnixStream::connect(sock_path).map_err(|err| {
+                    AgentError::ContractViolation(format!(
+                        "failed to connect to inference server at {addr}: {err}"
+                    ))
+                })?;
+                Ok(Self::Unix(stream))
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = sock_path;
+                Err(AgentError::ContractViolation(
+                    "unix: inference addresses are only supported on Unix".to_owned(),
+                ))
+            }
+        } else {
+            let stream = TcpStream::connect(addr).map_err(|err| {
+                AgentError::ContractViolation(format!(
+                    "failed to connect to droska-infer server at {addr}: {err}"
+                ))
+            })?;
+            let _ = stream.set_nodelay(true);
+            Ok(Self::Tcp(stream))
+        }
+    }
+
+    fn try_clone(&self) -> std::io::Result<Self> {
+        match self {
+            Self::Tcp(s) => s.try_clone().map(Self::Tcp),
+            #[cfg(unix)]
+            Self::Unix(s) => s.try_clone().map(Self::Unix),
+        }
+    }
+}
+
+impl Read for RemoteStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.read(buf),
+            #[cfg(unix)]
+            Self::Unix(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for RemoteStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.write(buf),
+            #[cfg(unix)]
+            Self::Unix(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.flush(),
+            #[cfg(unix)]
+            Self::Unix(s) => s.flush(),
+        }
+    }
+}
+
+/// Remote Qwen4 client talking to `droska-infer serve` or `droska proxy` over NDJSON TCP or Unix socket.
 pub struct RemoteQwen4ChatBackend {
     addr: String,
-    conn: Option<(BufReader<TcpStream>, TcpStream)>,
+    conn: Option<(BufReader<RemoteStream>, RemoteStream)>,
     effort: ReasoningEffort,
     max_tokens: usize,
     temperature: Option<f32>,
@@ -506,18 +579,12 @@ impl RemoteQwen4ChatBackend {
         }
     }
 
-    fn ensure_conn(&mut self) -> Result<&mut (BufReader<TcpStream>, TcpStream), AgentError> {
+    fn ensure_conn(&mut self) -> Result<&mut (BufReader<RemoteStream>, RemoteStream), AgentError> {
         if self.conn.is_none() {
-            let stream = TcpStream::connect(&self.addr).map_err(|err| {
-                AgentError::ContractViolation(format!(
-                    "failed to connect to droska-infer server at {}: {err}",
-                    self.addr
-                ))
-            })?;
-            let _ = stream.set_nodelay(true);
+            let stream = RemoteStream::connect(&self.addr)?;
             let read_stream = stream.try_clone().map_err(|err| {
                 AgentError::ContractViolation(format!(
-                    "failed to clone TCP stream to {}: {err}",
+                    "failed to clone stream to {}: {err}",
                     self.addr
                 ))
             })?;
@@ -526,7 +593,7 @@ impl RemoteQwen4ChatBackend {
         Ok(self.conn.as_mut().unwrap())
     }
 
-    fn send_req(writer: &mut TcpStream, req: &ClientRequest) -> Result<(), AgentError> {
+    fn send_req(writer: &mut RemoteStream, req: &ClientRequest) -> Result<(), AgentError> {
         let line = serde_json::to_string(req)?;
         writer.write_all(line.as_bytes()).map_err(|err| {
             AgentError::ContractViolation(format!("failed to write to droska-infer server: {err}"))
@@ -594,16 +661,18 @@ impl RemoteQwen4ChatBackend {
                             );
                         }
                         ServerEvent::Done { parsed, stats } => {
-                            print_qwen4_turn_summary(
-                                stats.pp_tokens,
-                                stats.pp_ms,
-                                stats.tg_tokens,
-                                stats.tg_ms,
-                                stats.queue_ms,
-                                stats.draft_steps,
-                                stats.draft_proposed,
-                                stats.draft_accepted,
-                            );
+                            if stats.pp_tokens > 0 || stats.tg_tokens > 0 {
+                                print_qwen4_turn_summary(
+                                    stats.pp_tokens,
+                                    stats.pp_ms,
+                                    stats.tg_tokens,
+                                    stats.tg_ms,
+                                    stats.queue_ms,
+                                    stats.draft_steps,
+                                    stats.draft_proposed,
+                                    stats.draft_accepted,
+                                );
+                            }
                             live_stats.clear();
                             break Ok(parsed);
                         }
@@ -612,16 +681,18 @@ impl RemoteQwen4ChatBackend {
                             message,
                             stats,
                         } => {
-                            print_qwen4_turn_summary(
-                                stats.pp_tokens,
-                                stats.pp_ms,
-                                stats.tg_tokens,
-                                stats.tg_ms,
-                                stats.queue_ms,
-                                stats.draft_steps,
-                                stats.draft_proposed,
-                                stats.draft_accepted,
-                            );
+                            if stats.pp_tokens > 0 || stats.tg_tokens > 0 {
+                                print_qwen4_turn_summary(
+                                    stats.pp_tokens,
+                                    stats.pp_ms,
+                                    stats.tg_tokens,
+                                    stats.tg_ms,
+                                    stats.queue_ms,
+                                    stats.draft_steps,
+                                    stats.draft_proposed,
+                                    stats.draft_accepted,
+                                );
+                            }
                             live_stats.clear();
                             break Err((kind, message, stats));
                         }
@@ -729,7 +800,11 @@ impl ChatBackend for RemoteQwen4ChatBackend {
             ));
         }
         let outputs: Vec<String> = results.iter().map(|r| r.content.clone()).collect();
-        self.run_turn_with_retry(ClientRequest::ContinueToolResults { outputs }, on_chunk)
+        let call_ids: Vec<Option<String>> = results.iter().map(|r| r.call_id.clone()).collect();
+        self.run_turn_with_retry(
+            ClientRequest::ContinueToolResults { outputs, call_ids },
+            on_chunk,
+        )
     }
 
     fn continue_with_user_message(

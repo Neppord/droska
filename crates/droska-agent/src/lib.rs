@@ -2,6 +2,7 @@ pub mod backend;
 pub mod error;
 pub mod openai;
 pub mod pi_backend;
+pub mod proxy;
 pub mod requester;
 pub mod verifier;
 pub mod shared_model;
