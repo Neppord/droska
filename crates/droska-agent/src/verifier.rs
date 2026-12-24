@@ -13,7 +13,8 @@ use droska_tools::{DEFAULT_BASH_TIMEOUT_MS, ToolRegistry};
 
 use crate::backend::{
     AgentWizardExecutor, BackendProvider, ChatBackend, Qwen4ChatBackend, ToolResultMessage,
-    format_tool_schema_correction_hint, log_tool_result, require_non_blank_str, schema_tool_names,
+    format_missing_param_prefix_lines, format_tool_schema_correction_hint, log_tool_result,
+    missing_tool_prefix_diagnostic, require_non_blank_str, schema_tool_names,
     tool_descriptor_to_schema, truncate_utf8, truncate_with_marker, unknown_tool_hint,
 };
 use crate::error::AgentError;
@@ -490,12 +491,19 @@ fn invoke_review_tool(
     }
 
     if !allowed_tools.iter().any(|t| t == &call.name) {
+        let message = match missing_tool_prefix_diagnostic(&call.name, schemas) {
+            Some((prefix, full_name)) => format!(
+                "unknown tool: {} (prefix `{prefix}` missing for tool `{full_name}`)",
+                call.name
+            ),
+            None => format!("unknown tool: {}", call.name),
+        };
         return serde_json::json!({
             "tool": call.name,
             "status": "err",
             "error": {
                 "code": ToolErrorCode::NotFound,
-                "message": format!("unknown tool: {}", call.name),
+                "message": message,
             },
             "hint": unknown_tool_hint(&call.name, schemas),
         });
@@ -515,8 +523,19 @@ fn invoke_review_tool(
             if error.code == ToolErrorCode::NotFound {
                 val["hint"] = serde_json::Value::String(unknown_tool_hint(&call.name, schemas));
             } else if error.code == ToolErrorCode::InvalidInput {
-                val["hint"] =
-                    serde_json::Value::String(format_tool_schema_correction_hint(&call.name, schemas));
+                let prefix_notes =
+                    format_missing_param_prefix_lines(&call.name, &call.arguments, schemas);
+                if !prefix_notes.is_empty()
+                    && let Some(m) = val["error"]["message"].as_str().map(str::to_owned)
+                {
+                    val["error"]["message"] =
+                        serde_json::Value::String(format!("{m}; {}", prefix_notes.join("; ")));
+                }
+                val["hint"] = serde_json::Value::String(format_tool_schema_correction_hint(
+                    &call.name,
+                    &call.arguments,
+                    schemas,
+                ));
             }
             val
         }
@@ -588,12 +607,17 @@ fn run_verifier_turns(
                     if turn == DEFAULT_VERIFIER_MAX_TURNS {
                         return (Err(err), turn);
                     }
-                    let err_msg = err.to_string();
+                    let prefix_notes =
+                        format_missing_param_prefix_lines(&call.name, &call.arguments, &tools);
+                    let mut err_msg = err.to_string();
+                    if !prefix_notes.is_empty() {
+                        err_msg.push_str(&format!("; {}", prefix_notes.join("; ")));
+                    }
                     let err_val = serde_json::json!({
                         "tool": call.name,
                         "status": "err",
                         "error": err_msg,
-                        "hint": format_tool_schema_correction_hint(&call.name, &tools),
+                        "hint": format_tool_schema_correction_hint(&call.name, &call.arguments, &tools),
                     });
                     log_tool_result("review", &call.name, &err_val);
                     let content = err_val.to_string();

@@ -281,7 +281,118 @@ fn format_repetition_loop_retry_message(schemas: &[Value]) -> String {
     msg
 }
 
-pub(crate) fn format_tool_schema_correction_hint(tool_name: &str, schemas: &[Value]) -> String {
+fn prefix_splits(name: &str) -> Vec<(&str, &str)> {
+    let bytes = name.as_bytes();
+    let mut splits = Vec::new();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b != b'_' {
+            continue;
+        }
+        if idx + 1 < bytes.len() && bytes[idx + 1] == b'_' {
+            continue;
+        }
+        let split_at = idx + 1;
+        if split_at < bytes.len() {
+            let prefix = &name[..split_at];
+            let suffix = &name[split_at..];
+            if !prefix.is_empty() && !suffix.is_empty() && !suffix.starts_with('_') {
+                splits.push((prefix, suffix));
+            }
+        }
+    }
+    splits
+}
+
+pub(crate) fn missing_parameter_prefix_diagnostics(
+    tool_name: &str,
+    args: &Value,
+    schemas: &[Value],
+) -> Vec<(String, String)> {
+    let Some(schema) = schemas
+        .iter()
+        .find(|s| schema_tool_info(s).is_some_and(|info| info.name == tool_name))
+    else {
+        return Vec::new();
+    };
+    let Some(info) = schema_tool_info(schema) else {
+        return Vec::new();
+    };
+    let Some(provided) = args.as_object() else {
+        return Vec::new();
+    };
+    let valid_params: std::collections::HashSet<&str> = info
+        .required
+        .iter()
+        .chain(info.optional.iter())
+        .map(String::as_str)
+        .collect();
+    let missing_params = info
+        .required
+        .iter()
+        .chain(info.optional.iter())
+        .map(String::as_str)
+        .filter(|p| !provided.contains_key(*p));
+
+    let mut candidates = Vec::new();
+    let mut suffix_counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for param in missing_params {
+        if let Some((prefix, suffix)) = prefix_splits(param)
+            .into_iter()
+            .find(|(_, suffix)| provided.contains_key(*suffix) && !valid_params.contains(suffix))
+        {
+            *suffix_counts.entry(suffix).or_insert(0) += 1;
+            candidates.push((suffix, prefix, param));
+        }
+    }
+
+    candidates
+        .into_iter()
+        .filter(|(suffix, _, _)| suffix_counts.get(suffix).copied() == Some(1))
+        .map(|(_, prefix, param)| (prefix.to_owned(), param.to_owned()))
+        .collect()
+}
+
+pub(crate) fn format_missing_param_prefix_lines(
+    tool_name: &str,
+    args: &Value,
+    schemas: &[Value],
+) -> Vec<String> {
+    missing_parameter_prefix_diagnostics(tool_name, args, schemas)
+        .into_iter()
+        .map(|(prefix, param)| format!("prefix `{prefix}` missing for parameter `{param}`"))
+        .collect()
+}
+
+pub(crate) fn missing_tool_prefix_diagnostic(
+    tool_name: &str,
+    schemas: &[Value],
+) -> Option<(String, String)> {
+    let mut matches = Vec::new();
+    for schema in schemas {
+        let Some(info) = schema_tool_info(schema) else {
+            continue;
+        };
+        if let Some((prefix, _)) = prefix_splits(info.name)
+            .into_iter()
+            .find(|(_, suffix)| *suffix == tool_name)
+        {
+            matches.push((prefix, info.name));
+        }
+    }
+    if matches.len() == 1 {
+        let (prefix, full_name) = matches.pop().unwrap();
+        Some((prefix.to_owned(), full_name.to_owned()))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn format_tool_schema_correction_hint(
+    tool_name: &str,
+    args: &Value,
+    schemas: &[Value],
+) -> String {
+    let prefix_lines = format_missing_param_prefix_lines(tool_name, args, schemas);
     let matched = schemas
         .iter()
         .find(|s| schema_tool_info(s).is_some_and(|info| info.name == tool_name));
@@ -289,7 +400,24 @@ pub(crate) fn format_tool_schema_correction_hint(tool_name: &str, schemas: &[Val
         let mut msg = format!(
             "REJECTED — `{tool_name}` was not executed. Supply every required parameter using ONLY these exact valid parameter names:"
         );
+        if !prefix_lines.is_empty() {
+            for line in &prefix_lines {
+                msg.push_str(&format!("\n- {line}"));
+            }
+        }
         if let Some(params_block) = render_tool_valid_params_block(schema) {
+            msg.push_str(&format!("\n\n{params_block}"));
+        }
+        msg
+    } else if let Some((prefix, full_name)) = missing_tool_prefix_diagnostic(tool_name, schemas) {
+        let mut msg = format!(
+            "REJECTED — prefix `{prefix}` missing for tool `{full_name}` (tool was not executed). Use ONLY this exact tool and its valid parameter names:"
+        );
+        if let Some(full_schema) = schemas
+            .iter()
+            .find(|s| schema_tool_info(s).is_some_and(|info| info.name == full_name))
+            && let Some(params_block) = render_tool_valid_params_block(full_schema)
+        {
             msg.push_str(&format!("\n\n{params_block}"));
         }
         msg
@@ -311,13 +439,22 @@ pub(crate) fn format_tool_schema_correction_hint(tool_name: &str, schemas: &[Val
 }
 
 pub(crate) fn unknown_tool_hint(tool_name: &str, schemas: &[Value]) -> String {
-    let mut msg = "REJECTED — Unknown tool was not executed. Pick ONLY from these valid tools and their exact parameter names:".to_owned();
+    let prefix_match = missing_tool_prefix_diagnostic(tool_name, schemas);
+    let mut msg = match &prefix_match {
+        Some((prefix, full_name)) => format!(
+            "REJECTED — prefix `{prefix}` missing for tool `{full_name}` (tool was not executed). Pick ONLY from these valid tools and their exact parameter names:"
+        ),
+        None => "REJECTED — Unknown tool was not executed. Pick ONLY from these valid tools and their exact parameter names:".to_owned(),
+    };
     if !schemas.is_empty() {
         let allowed = format_allowed_tools_block(schemas);
         if !allowed.is_empty() {
             msg.push_str(&format!("\n\nAllowed tools and valid parameter names:\n{allowed}"));
         }
-        let selected = select_example_schemas(tool_name, schemas);
+        let select_key = prefix_match
+            .as_ref()
+            .map_or(tool_name, |(_, full_name)| full_name.as_str());
+        let selected = select_example_schemas(select_key, schemas);
         let params_block = format_valid_params_blocks(&selected);
         if !params_block.is_empty() {
             msg.push_str(&format!("\n\n{params_block}"));
@@ -1712,7 +1849,8 @@ mod tests {
             "invalid parameter name in <parameter=...>: \"sim_patch=@@ -5,6 +5,6 @@\"",
             &tools,
         );
-        let schema_msg = format_tool_schema_correction_hint("sim__edit_file", &tools);
+        let schema_msg =
+            format_tool_schema_correction_hint("sim__edit_file", &serde_json::json!({}), &tools);
         let unknown_msg = unknown_tool_hint("sim__patch_file", &tools);
 
         for msg in [&xml_msg, &schema_msg, &unknown_msg] {
@@ -1756,6 +1894,103 @@ mod tests {
         assert!(xml_msg.contains("Optional: `replace_all`"));
         assert!(schema_msg.contains("REJECTED — `sim__edit_file` was not executed"));
         assert!(unknown_msg.contains("Unknown tool was not executed"));
+    }
+
+    #[test]
+    fn missing_prefix_diagnostics_report_all_missing_prefixes_without_echoing_bad_names() {
+        let tools = vec![
+            serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "sim__write_file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "sim_subject": { "type": "string" },
+                            "sim_rationale": { "type": "string" },
+                            "sim_predicted_outcome": { "type": "string" },
+                            "path": { "type": "string" },
+                            "content": { "type": "string" }
+                        },
+                        "required": [
+                            "sim_subject",
+                            "sim_rationale",
+                            "sim_predicted_outcome",
+                            "path",
+                            "content"
+                        ]
+                    }
+                }
+            }),
+            serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "sim__edit_file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "sim_subject": { "type": "string" },
+                            "path": { "type": "string" }
+                        },
+                        "required": ["sim_subject", "path"]
+                    }
+                }
+            }),
+            serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "python__run_tests",
+                    "parameters": { "type": "object", "properties": {} }
+                }
+            }),
+            serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "rust__run_tests",
+                    "parameters": { "type": "object", "properties": {} }
+                }
+            }),
+        ];
+
+        let bad_args = serde_json::json!({
+            "subject": "x",
+            "rationale": "y",
+            "predicted_outcome": "z",
+            "path": "solution.py",
+            "content": "pass"
+        });
+        let lines = format_missing_param_prefix_lines("sim__write_file", &bad_args, &tools);
+        assert_eq!(
+            lines,
+            vec![
+                "prefix `sim_` missing for parameter `sim_subject`",
+                "prefix `sim_` missing for parameter `sim_rationale`",
+                "prefix `sim_` missing for parameter `sim_predicted_outcome`",
+            ]
+        );
+        let hint = format_tool_schema_correction_hint("sim__write_file", &bad_args, &tools);
+        for line in &lines {
+            assert!(hint.contains(line), "missing {line} in:\n{hint}");
+        }
+        for bare in ["`subject`", "`rationale`", "`predicted_outcome`"] {
+            assert!(!hint.contains(bare), "must not echo bare {bare} in:\n{hint}");
+        }
+
+        let tool_diag = missing_tool_prefix_diagnostic("edit_file", &tools);
+        assert_eq!(
+            tool_diag,
+            Some(("sim__".to_owned(), "sim__edit_file".to_owned()))
+        );
+        let tool_hint = unknown_tool_hint("edit_file", &tools);
+        assert!(tool_hint.contains("prefix `sim__` missing for tool `sim__edit_file`"));
+        assert!(!tool_hint.contains("`edit_file`"));
+
+        let schema_tool_hint =
+            format_tool_schema_correction_hint("edit_file", &serde_json::json!({}), &tools);
+        assert!(schema_tool_hint.contains("prefix `sim__` missing for tool `sim__edit_file`"));
+        assert!(!schema_tool_hint.contains("`edit_file`"));
+
+        assert_eq!(missing_tool_prefix_diagnostic("run_tests", &tools), None);
     }
 
     #[test]

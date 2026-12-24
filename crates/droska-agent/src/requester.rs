@@ -10,7 +10,8 @@ use droska_protocol::{
 use droska_tools::{ToolRegistry, mikado, sim};
 
 use crate::backend::{
-    ChatBackend, ToolResultMessage, format_tool_schema_correction_hint, log_tool_result,
+    ChatBackend, ToolResultMessage, format_missing_param_prefix_lines,
+    format_tool_schema_correction_hint, log_tool_result, missing_tool_prefix_diagnostic,
     require_non_blank_str, schema_tool_names, tool_descriptor_to_schema, truncate_with_marker,
     unknown_tool_hint,
 };
@@ -542,12 +543,19 @@ fn invoke_requester_read_tool(
     call: &droska_infer::tokenizer::ToolCall,
 ) -> serde_json::Value {
     if !allowed_tools.iter().any(|t| t == &call.name) {
+        let message = match missing_tool_prefix_diagnostic(&call.name, schemas) {
+            Some((prefix, full_name)) => format!(
+                "unknown tool: {} (prefix `{prefix}` missing for tool `{full_name}`)",
+                call.name
+            ),
+            None => format!("unknown tool: {}", call.name),
+        };
         return serde_json::json!({
             "tool": call.name,
             "status": "err",
             "error": {
                 "code": ToolErrorCode::NotFound,
-                "message": format!("unknown tool: {}", call.name),
+                "message": message,
             },
             "hint": unknown_tool_hint(&call.name, schemas),
         });
@@ -572,8 +580,19 @@ fn invoke_requester_read_tool(
             if error.code == ToolErrorCode::NotFound {
                 val["hint"] = serde_json::Value::String(unknown_tool_hint(&call.name, schemas));
             } else if error.code == ToolErrorCode::InvalidInput {
-                val["hint"] =
-                    serde_json::Value::String(format_tool_schema_correction_hint(&call.name, schemas));
+                let prefix_notes =
+                    format_missing_param_prefix_lines(&call.name, &call.arguments, schemas);
+                if !prefix_notes.is_empty()
+                    && let Some(m) = val["error"]["message"].as_str().map(str::to_owned)
+                {
+                    val["error"]["message"] =
+                        serde_json::Value::String(format!("{m}; {}", prefix_notes.join("; ")));
+                }
+                val["hint"] = serde_json::Value::String(format_tool_schema_correction_hint(
+                    &call.name,
+                    &call.arguments,
+                    schemas,
+                ));
             }
             val
         }
@@ -673,14 +692,24 @@ fn run_terminal_requester_turns<T>(
                     }
                     let mut err_results = Vec::with_capacity(terminal_calls.len());
                     for call in &terminal_calls {
+                        let prefix_notes = format_missing_param_prefix_lines(
+                            &call.name,
+                            &call.arguments,
+                            spec.schemas,
+                        );
+                        let error_message = if prefix_notes.is_empty() {
+                            msg.clone()
+                        } else {
+                            format!("{msg}; {}", prefix_notes.join("; "))
+                        };
                         let mut err_val = serde_json::json!({
                             "tool": call.name,
                             "status": "err",
                             "error": {
                                 "code": "invalid_input",
-                                "message": msg,
+                                "message": error_message,
                             },
-                            "hint": format_tool_schema_correction_hint(&call.name, spec.schemas),
+                            "hint": format_tool_schema_correction_hint(&call.name, &call.arguments, spec.schemas),
                         });
                         if turn + 1 == DEFAULT_REQUESTER_MAX_TURNS {
                             attach_final_turn_warning(
