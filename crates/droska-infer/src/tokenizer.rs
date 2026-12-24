@@ -901,7 +901,8 @@ fn is_valid_xml_tool_ident(s: &str) -> bool {
 enum ParamTypeKind {
     StringOnly,
     NullableString,
-    Other,
+    JsonRequired,
+    Unknown,
 }
 
 fn param_type_kind(
@@ -913,7 +914,7 @@ fn param_type_kind(
         let candidate = t.get("function").unwrap_or(t);
         (candidate.get("name").and_then(|v| v.as_str()) == Some(fn_name)).then_some(candidate)
     }) else {
-        return ParamTypeKind::Other;
+        return ParamTypeKind::Unknown;
     };
     let Some(ty) = func
         .get("parameters")
@@ -921,23 +922,34 @@ fn param_type_kind(
         .and_then(|p| p.get(param_key))
         .and_then(|p| p.get("type"))
     else {
-        return ParamTypeKind::Other;
+        return ParamTypeKind::Unknown;
     };
     match ty {
         serde_json::Value::String(s) if s == "string" => ParamTypeKind::StringOnly,
-        serde_json::Value::Array(arr) => {
-            if arr.len() == 1 && arr[0].as_str() == Some("string") {
+        serde_json::Value::String(s)
+            if matches!(
+                s.as_str(),
+                "array" | "object" | "boolean" | "integer" | "number" | "null"
+            ) =>
+        {
+            ParamTypeKind::JsonRequired
+        }
+        serde_json::Value::Array(arr) if !arr.is_empty() => {
+            let strs: Vec<&str> = arr.iter().filter_map(|v| v.as_str()).collect();
+            if strs.len() != arr.len() {
+                return ParamTypeKind::Unknown;
+            }
+            if strs == ["string"] {
                 ParamTypeKind::StringOnly
-            } else if arr.len() == 2
-                && arr.iter().any(|v| v.as_str() == Some("string"))
-                && arr.iter().any(|v| v.as_str() == Some("null"))
-            {
+            } else if strs.len() == 2 && strs.contains(&"string") && strs.contains(&"null") {
                 ParamTypeKind::NullableString
+            } else if !strs.contains(&"string") {
+                ParamTypeKind::JsonRequired
             } else {
-                ParamTypeKind::Other
+                ParamTypeKind::Unknown
             }
         }
-        _ => ParamTypeKind::Other,
+        _ => ParamTypeKind::Unknown,
     }
 }
 
@@ -1018,7 +1030,14 @@ fn parse_tool_call_body_with_tools(
                     serde_json::Value::String(raw_val.to_string())
                 }
             }
-            ParamTypeKind::Other => serde_json::from_str::<serde_json::Value>(raw_val)
+            ParamTypeKind::JsonRequired => {
+                serde_json::from_str::<serde_json::Value>(raw_val).map_err(|err| {
+                    InferError::Tokenizer(format!(
+                        "invalid JSON for parameter '{key}' in <function={name}>: {err}"
+                    ))
+                })?
+            }
+            ParamTypeKind::Unknown => serde_json::from_str::<serde_json::Value>(raw_val)
                 .unwrap_or_else(|_| serde_json::Value::String(raw_val.to_string())),
         };
         args.insert(key, parsed);
@@ -1577,6 +1596,67 @@ mod tests {
             assert_eq!(parsed.arguments["old_text"], serde_json::Value::String(raw_json_like.to_owned()));
             assert_eq!(parsed.arguments["note"], serde_json::Value::String(raw_json_like.to_owned()));
         }
+    }
+
+    #[test]
+    fn parse_tool_call_body_with_tools_rejects_invalid_json_for_non_string_parameters() {
+        let tools = vec![serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "demo_tool",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "items": { "type": "array" },
+                        "flag": { "type": "boolean" },
+                        "limit": { "type": ["integer", "null"] }
+                    }
+                }
+            }
+        })];
+
+        let bad_array = "<function=demo_tool>\n<parameter=items>\n[{\"description\": \"foo.\")}]\n</parameter>\n</function>";
+        let Err(InferError::Tokenizer(msg)) = parse_tool_call_body_with_tools(bad_array, &tools)
+        else {
+            panic!("expected tokenizer error for malformed array JSON");
+        };
+        assert!(msg.contains("invalid JSON for parameter"), "got: {msg}");
+        assert!(msg.contains("items"), "got: {msg}");
+
+        let bad_bool = "<function=demo_tool>\n<parameter=flag>\ntru\n</parameter>\n</function>";
+        assert!(matches!(
+            parse_tool_call_body_with_tools(bad_bool, &tools),
+            Err(InferError::Tokenizer(_))
+        ));
+
+        let bad_int = "<function=demo_tool>\n<parameter=limit>\nabc\n</parameter>\n</function>";
+        assert!(matches!(
+            parse_tool_call_body_with_tools(bad_int, &tools),
+            Err(InferError::Tokenizer(_))
+        ));
+
+        let valid_nullable = "<function=demo_tool>\n<parameter=limit>\n42\n</parameter>\n</function>";
+        assert_eq!(
+            parse_tool_call_body_with_tools(valid_nullable, &tools)
+                .unwrap()
+                .arguments["limit"],
+            serde_json::json!(42)
+        );
+        let valid_null = "<function=demo_tool>\n<parameter=limit>\nnull\n</parameter>\n</function>";
+        assert_eq!(
+            parse_tool_call_body_with_tools(valid_null, &tools)
+                .unwrap()
+                .arguments["limit"],
+            serde_json::Value::Null
+        );
+
+        let unknown_param = "<function=demo_tool>\n<parameter=extra>\nnot-json\n</parameter>\n</function>";
+        assert_eq!(
+            parse_tool_call_body_with_tools(unknown_param, &tools)
+                .unwrap()
+                .arguments["extra"],
+            serde_json::Value::String("not-json".to_owned())
+        );
     }
 
     #[test]

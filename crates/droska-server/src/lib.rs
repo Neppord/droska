@@ -3258,15 +3258,26 @@ mod tests {
                             "show_hidden": false
                         }),
                     ),
-                    call_resp(
-                        "add_prerequisites",
-                        serde_json::json!({
-                            "prerequisites": [
-                                { "description": "Create prereq1.txt" },
-                                { "description": "Create prereq2.txt" }
-                            ]
-                        }),
-                    ),
+                    ParsedAssistantResponse {
+                        reasoning_content: None,
+                        content: None,
+                        tool_calls: vec![
+                            InferToolCall {
+                                id: None,
+                                name: "add_prerequisite".to_owned(),
+                                arguments: serde_json::json!({
+                                    "description": "Create prereq1.txt"
+                                }),
+                            },
+                            InferToolCall {
+                                id: None,
+                                name: "add_prerequisite".to_owned(),
+                                arguments: serde_json::json!({
+                                    "description": "Create prereq2.txt"
+                                }),
+                            },
+                        ],
+                    },
                 ]));
                 run_prerequisite_discovery_with_backend(
                     &self.registry,

@@ -26,6 +26,7 @@ const SIM_TOOL_PREFIX: &str = "sim__";
 const SIM_FIELD_SUBJECT: &str = "sim_subject";
 const SIM_FIELD_RATIONALE: &str = "sim_rationale";
 const SIM_FIELD_PREDICTED_OUTCOME: &str = "sim_predicted_outcome";
+const ADD_PREREQUISITE_TOOL_NAME: &str = "add_prerequisite";
 
 fn sim_tool_name(tool: &str) -> String {
     format!("{SIM_TOOL_PREFIX}{tool}")
@@ -50,18 +51,18 @@ Inspect the failed SIM ticket (especially Observed Outcome, Failure Hypothesis, 
 When the failed SIM ticket is in revert_requested status, the failed experiment's workspace changes are still on disk so you can inspect them directly before droska reverts them. \
 Follow the Mikado Method strictly: emit ONLY the direct, empirically observed blocker(s) revealed by this failed experiment. \
 Do NOT decompose the work into a speculative upfront step-by-step recipe or sequential multi-step plan (where step 2 depends on step 1, step 3 depends on step 2, etc.) — if a prerequisite itself turns out to have sub-blockers, those will be discovered when droska attempts that prerequisite. \
-Prefer a single direct blocker when one cause blocked the experiment; emit multiple sibling prerequisites ONLY when the failure directly surfaced multiple independent blockers (for example, distinct compiler/test failures in separate callers). \
+Prefer a single `add_prerequisite` call when one cause blocked the experiment; emit multiple parallel `add_prerequisite` calls in the same turn ONLY when the failure directly surfaced multiple independent blockers (for example, distinct compiler/test failures in separate callers). \
 Describe each prerequisite as a concise desired end-state outcome (not an implementation recipe). \
-Keep inspection brief (you have a strict inspection turn budget) and emit strictly ONE `add_prerequisites` tool call as soon as you identify the direct blocker(s). \
-Do not repeat already-completed prerequisites, and never mix workspace tool calls and `add_prerequisites` in the same turn.";
+Keep inspection brief (you have a strict inspection turn budget) and emit `add_prerequisite` as soon as you identify the direct blocker(s). \
+Do not repeat already-completed prerequisites, and never mix workspace tool calls and `add_prerequisite` in the same turn.";
 
 pub const GATE_REVISION_SYSTEM_PROMPT: &str = "\
 You are the `Requester` for a droska SIM ticket whose deterministic review gate failed before reaching the Verifier. \
 The failed attempt was already discarded so the working tree is clean at the ticket's base commit. \
 Inspect the gate failure output and attempted diff carefully: \
 - If it is a typo or direct implementation bug, fix it in-place by calling strictly ONE `sim__<tool>` call (with `sim_subject`, `sim_rationale`, `sim_predicted_outcome`, and the tool's top-level parameters). \
-- If the failure reveals a genuine missing prerequisite outside this ticket (when `add_prerequisites` is available), emit strictly ONE `add_prerequisites` call instead. \
-Raw `bash` is strictly forbidden, and never mix read-only workspace tool calls with the terminal call in the same turn.";
+- If the failure reveals a genuine missing prerequisite outside this ticket (when `add_prerequisite` is available), emit one `add_prerequisite` call (or multiple parallel `add_prerequisite` calls ONLY for independent blockers) instead. \
+Raw `bash` is strictly forbidden, never mix read-only workspace tool calls with the terminal call in the same turn, and never mix `sim__<tool>` with `add_prerequisite` in the same turn.";
 
 /// Outcome produced when revising a gate-failed SIM ticket.
 #[derive(Debug, Clone)]
@@ -170,41 +171,30 @@ pub fn requester_tool_schemas(registry: &ToolRegistry) -> Vec<serde_json::Value>
     tools
 }
 
-fn add_prerequisites_schema() -> serde_json::Value {
+fn add_prerequisite_schema() -> serde_json::Value {
     serde_json::json!({
         "type": "function",
         "function": {
-            "name": "add_prerequisites",
-            "description": "Terminal action: record the direct, empirically observed blocking prerequisite node(s) revealed by the failed experiment.",
+            "name": ADD_PREREQUISITE_TOOL_NAME,
+            "description": "Terminal action: record a direct, empirically observed blocking prerequisite node revealed by the failed experiment. Emit one `add_prerequisite` call for a single blocker, or multiple parallel `add_prerequisite` calls in the same turn ONLY for independent blockers directly evidenced by the failure — never an upfront sequential step-by-step plan.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "prerequisites": {
-                        "type": "array",
-                        "minItems": 1,
-                        "description": "Direct blocking prerequisite(s) observed from this failure (prefer 1; emit multiple only for independent blockers directly evidenced by the failure — never an upfront sequential step-by-step plan).",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "description": {
-                                    "type": "string",
-                                    "description": "Concise outcome-oriented description of this direct blocking prerequisite."
-                                }
-                            },
-                            "required": ["description"]
-                        }
+                    "description": {
+                        "type": "string",
+                        "description": "Concise outcome-oriented description of this direct blocking prerequisite."
                     }
                 },
-                "required": ["prerequisites"]
+                "required": ["description"]
             }
         }
     })
 }
 
-/// Build the tool schemas exposed during Mikado prerequisite discovery (read-only tools + `add_prerequisites`).
+/// Build the tool schemas exposed during Mikado prerequisite discovery (read-only tools + `add_prerequisite`).
 pub fn prerequisite_discovery_tool_schemas(registry: &ToolRegistry) -> Vec<serde_json::Value> {
     let mut tools = read_only_requester_tool_schemas(registry);
-    tools.push(add_prerequisites_schema());
+    tools.push(add_prerequisite_schema());
     tools
 }
 
@@ -417,30 +407,30 @@ fn require_field(
     })
 }
 
-fn parse_and_validate_prerequisites(
+fn parse_and_validate_prerequisite(
     raw_args: &serde_json::Value,
-) -> Result<Vec<MikadoPrerequisiteSpec>, String> {
+) -> Result<MikadoPrerequisiteSpec, String> {
     let obj = raw_args
         .as_object()
-        .ok_or_else(|| "add_prerequisites arguments must be a JSON object".to_owned())?;
-    let items = obj
-        .get("prerequisites")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| "add_prerequisites missing required array 'prerequisites'".to_owned())?;
-    if items.is_empty() {
-        return Err("add_prerequisites 'prerequisites' must be a non-empty array".to_owned());
-    }
+        .ok_or_else(|| "add_prerequisite arguments must be a JSON object".to_owned())?;
+    let description = require_field(obj, ADD_PREREQUISITE_TOOL_NAME, "description")?;
+    Ok(MikadoPrerequisiteSpec { description })
+}
 
-    let mut specs = Vec::with_capacity(items.len());
-    for (idx, item) in items.iter().enumerate() {
-        let context = format!("prerequisites[{idx}]");
-        let item_obj = item
-            .as_object()
-            .ok_or_else(|| format!("{context} must be a JSON object"))?;
-        let description = require_field(item_obj, &context, "description")?;
-        specs.push(MikadoPrerequisiteSpec { description });
+fn parse_and_validate_prerequisite_calls(
+    calls: &[&droska_infer::tokenizer::ToolCall],
+) -> Result<Vec<MikadoPrerequisiteSpec>, String> {
+    let mut specs = Vec::with_capacity(calls.len());
+    for (idx, call) in calls.iter().enumerate() {
+        let spec = parse_and_validate_prerequisite(&call.arguments).map_err(|msg| {
+            if calls.len() > 1 {
+                format!("{ADD_PREREQUISITE_TOOL_NAME} #{}: {msg}", idx + 1)
+            } else {
+                msg
+            }
+        })?;
+        specs.push(spec);
     }
-
     Ok(specs)
 }
 
@@ -610,11 +600,16 @@ struct RequesterTurnSpec<'a> {
     terminal_label: &'a str,
 }
 
+enum TerminalValidationError {
+    Contract(String),
+    InvalidInput(String),
+}
+
 fn run_terminal_requester_turns<T>(
     registry: &ToolRegistry,
     repo_root: &Path,
     spec: &RequesterTurnSpec<'_>,
-    validate: impl Fn(&droska_infer::tokenizer::ToolCall) -> Result<T, String>,
+    validate: impl Fn(&[&droska_infer::tokenizer::ToolCall]) -> Result<T, TerminalValidationError>,
     backend: &mut dyn ChatBackend,
     recorder: &mut TranscriptRecorder,
     on_chunk: &mut dyn FnMut(&str),
@@ -633,7 +628,7 @@ fn run_terminal_requester_turns<T>(
             if turn < DEFAULT_REQUESTER_MAX_TURNS && no_tool_nudges < MAX_NO_TOOL_NUDGES {
                 no_tool_nudges += 1;
                 let nudge = format!(
-                    "You did not emit any tool call. Either invoke a read-only workspace tool or finish by calling strictly one `{terminal_label}` tool call."
+                    "You did not emit any tool call. Either invoke a read-only workspace tool or finish by calling `{terminal_label}`."
                 );
                 recorder.push_user(&nudge);
                 parsed = backend.continue_with_user_message(&nudge, on_chunk)?;
@@ -656,56 +651,53 @@ fn run_terminal_requester_turns<T>(
             }
         }
 
-        if terminal_calls.len() > 1 {
-            return Err(AgentError::ContractViolation(format!(
-                "Requester emitted {} {terminal_label} calls in one turn; expected strictly 1",
-                terminal_calls.len()
-            )));
-        }
-
-        if let Some(terminal_call) = terminal_calls.pop() {
+        if !terminal_calls.is_empty() {
             if !read_calls.is_empty() {
                 return Err(AgentError::ContractViolation(format!(
                     "Requester cannot mix read-only tool calls with {terminal_label} in one turn"
                 )));
             }
-            match validate(terminal_call) {
+            match validate(&terminal_calls) {
                 Ok(validated) => return Ok(validated),
-                Err(msg) => {
+                Err(TerminalValidationError::Contract(msg)) => {
+                    return Err(AgentError::ContractViolation(msg));
+                }
+                Err(TerminalValidationError::InvalidInput(msg)) => {
                     if turn == DEFAULT_REQUESTER_MAX_TURNS {
                         return Err(AgentError::ContractViolation(msg));
                     }
-                    let mut err_val = serde_json::json!({
-                        "tool": terminal_call.name,
-                        "status": "err",
-                        "error": {
-                            "code": "invalid_input",
-                            "message": msg,
+                    let mut err_results = Vec::with_capacity(terminal_calls.len());
+                    for call in &terminal_calls {
+                        let mut err_val = serde_json::json!({
+                            "tool": call.name,
+                            "status": "err",
+                            "error": {
+                                "code": "invalid_input",
+                                "message": msg,
+                            }
+                        });
+                        if turn + 1 == DEFAULT_REQUESTER_MAX_TURNS {
+                            attach_final_turn_warning(
+                                &mut err_val,
+                                format!(
+                                    "Final turn next ({DEFAULT_REQUESTER_MAX_TURNS}/{DEFAULT_REQUESTER_MAX_TURNS}): fix the error and call `{terminal_label}` now without calling any other tools."
+                                ),
+                            );
                         }
-                    });
-                    if turn + 1 == DEFAULT_REQUESTER_MAX_TURNS {
-                        attach_final_turn_warning(
-                            &mut err_val,
-                            format!(
-                                "Final turn next ({DEFAULT_REQUESTER_MAX_TURNS}/{DEFAULT_REQUESTER_MAX_TURNS}): fix the error and call `{terminal_label}` now without calling any other tools."
-                            ),
+                        log_tool_result("requester", &call.name, &err_val);
+                        let err_json = serde_json::to_string_pretty(&err_val)?;
+                        recorder.push_tool_result(
+                            &call.name,
+                            call.id.clone(),
+                            err_json.clone(),
+                            None,
                         );
-                    }
-                    log_tool_result("requester", &terminal_call.name, &err_val);
-                    let err_json = serde_json::to_string_pretty(&err_val)?;
-                    recorder.push_tool_result(
-                        &terminal_call.name,
-                        terminal_call.id.clone(),
-                        err_json.clone(),
-                        None,
-                    );
-                    parsed = backend.continue_with_tool_results(
-                        &[ToolResultMessage {
-                            call_id: terminal_call.id.clone(),
+                        err_results.push(ToolResultMessage {
+                            call_id: call.id.clone(),
                             content: err_json,
-                        }],
-                        on_chunk,
-                    )?;
+                        });
+                    }
+                    parsed = backend.continue_with_tool_results(&err_results, on_chunk)?;
                     recorder.push_assistant_parsed(&parsed);
                     continue;
                 }
@@ -857,7 +849,16 @@ pub fn run_requester_with_backend(
             terminal_matcher: TerminalToolMatcher::Prefix(SIM_TOOL_PREFIX),
             terminal_label: "sim__<tool>",
         },
-        |call| parse_and_validate_ticket_proposal(call, &write_tools, registry),
+        |calls| {
+            if calls.len() != 1 {
+                return Err(TerminalValidationError::Contract(format!(
+                    "Requester emitted {} sim__<tool> calls in one turn; expected strictly 1",
+                    calls.len()
+                )));
+            }
+            parse_and_validate_ticket_proposal(calls[0], &write_tools, registry)
+                .map_err(TerminalValidationError::InvalidInput)
+        },
         backend,
         &mut recorder,
         on_chunk,
@@ -990,10 +991,13 @@ pub fn run_prerequisite_discovery_with_backend(
             system_prompt: PREREQUISITE_DISCOVERY_SYSTEM_PROMPT,
             user_prompt: &user_prompt,
             schemas: &schemas,
-            terminal_matcher: TerminalToolMatcher::Exact("add_prerequisites"),
-            terminal_label: "add_prerequisites",
+            terminal_matcher: TerminalToolMatcher::Exact(ADD_PREREQUISITE_TOOL_NAME),
+            terminal_label: ADD_PREREQUISITE_TOOL_NAME,
         },
-        |call| parse_and_validate_prerequisites(&call.arguments),
+        |calls| {
+            parse_and_validate_prerequisite_calls(calls)
+                .map_err(TerminalValidationError::InvalidInput)
+        },
         backend,
         &mut recorder,
         on_chunk,
@@ -1092,7 +1096,7 @@ pub fn run_gate_revision_with_backend(
     let write_tools = allowed_sim_write_tools(registry);
     let mut schemas = requester_tool_schemas(registry);
     let (matcher, terminal_label, mikado_section) = if let Some((ref gid, ref nid)) = mikado_ctx {
-        schemas.push(add_prerequisites_schema());
+        schemas.push(add_prerequisite_schema());
         let graph = load_requester_goal_and_node(&root_str, gid)?;
         let node_desc = graph
             .nodes
@@ -1101,8 +1105,8 @@ pub fn run_gate_revision_with_backend(
             .map(|n| n.description.clone())
             .unwrap_or_default();
         (
-            TerminalToolMatcher::PrefixOrExact(SIM_TOOL_PREFIX, "add_prerequisites"),
-            "sim__<tool> or add_prerequisites",
+            TerminalToolMatcher::PrefixOrExact(SIM_TOOL_PREFIX, ADD_PREREQUISITE_TOOL_NAME),
+            "sim__<tool> or add_prerequisite",
             format!("\n## Active Mikado Node Objective\n\n{node_desc}\n"),
         )
     } else {
@@ -1157,13 +1161,28 @@ pub fn run_gate_revision_with_backend(
             terminal_matcher: matcher,
             terminal_label,
         },
-        |call| {
-            if allow_escalate && call.name == "add_prerequisites" {
-                parse_and_validate_prerequisites(&call.arguments)
+        |calls| {
+            let prereq_count = calls
+                .iter()
+                .filter(|c| allow_escalate && c.name == ADD_PREREQUISITE_TOOL_NAME)
+                .count();
+            if prereq_count == calls.len() {
+                parse_and_validate_prerequisite_calls(calls)
                     .map(GateRevisionProposal::Escalate)
+                    .map_err(TerminalValidationError::InvalidInput)
+            } else if prereq_count > 0 {
+                Err(TerminalValidationError::Contract(
+                    "Requester cannot mix sim__<tool> and add_prerequisite in one turn".to_owned(),
+                ))
+            } else if calls.len() != 1 {
+                Err(TerminalValidationError::Contract(format!(
+                    "Requester emitted {} sim__<tool> calls in one turn; expected strictly 1",
+                    calls.len()
+                )))
             } else {
-                parse_and_validate_ticket_proposal(call, &write_tools, registry)
+                parse_and_validate_ticket_proposal(calls[0], &write_tools, registry)
                     .map(GateRevisionProposal::Revise)
+                    .map_err(TerminalValidationError::InvalidInput)
             }
         },
         backend,
@@ -1898,7 +1917,7 @@ mod tests {
     }
 
     #[test]
-    fn prerequisite_discovery_schemas_expose_read_only_tools_and_add_prerequisites() {
+    fn prerequisite_discovery_schemas_expose_read_only_tools_and_add_prerequisite() {
         let reg = ToolRegistry::with_builtin_tools(None);
         let schemas = prerequisite_discovery_tool_schemas(&reg);
         let names: Vec<&str> = schemas
@@ -1909,24 +1928,24 @@ mod tests {
         for ro in ["grep", "list_dir", "read_file", "recursive_grep"] {
             assert!(names.contains(&ro), "missing read-only tool {ro}");
         }
-        assert!(names.contains(&"add_prerequisites"));
+        assert!(names.contains(&"add_prerequisite"));
+        assert!(!names.contains(&"add_prerequisites"));
         assert!(!names.contains(&"bash"));
         assert!(!names.iter().any(|n| n.starts_with("sim__")));
 
         let add_schema = schemas
             .iter()
-            .find(|s| s["function"]["name"] == "add_prerequisites")
+            .find(|s| s["function"]["name"] == "add_prerequisite")
             .unwrap();
         assert_eq!(
             add_schema["function"]["parameters"]["required"],
-            serde_json::json!(["prerequisites"])
+            serde_json::json!(["description"])
+        );
+        assert_eq!(
+            add_schema["function"]["parameters"]["properties"]["description"]["type"],
+            serde_json::json!("string")
         );
         assert!(PREREQUISITE_DISCOVERY_SYSTEM_PROMPT.contains("empirically observed"));
-        let prereqs_desc = add_schema["function"]["parameters"]["properties"]["prerequisites"]
-            ["description"]
-            .as_str()
-            .unwrap();
-        assert!(!prereqs_desc.contains("Ordered list of smaller prerequisite steps"));
     }
 
     #[test]
@@ -1941,15 +1960,22 @@ mod tests {
                     "path": dir.join("notes.txt").to_string_lossy()
                 }),
             ),
-            resp_call(
-                "add_prerequisites",
-                serde_json::json!({
-                    "prerequisites": [
-                        { "description": "Create prereq_a.txt" },
-                        { "description": "Create prereq_b.txt" }
-                    ]
-                }),
-            ),
+            ParsedAssistantResponse {
+                reasoning_content: None,
+                content: None,
+                tool_calls: vec![
+                    InferToolCall {
+                        id: None,
+                        name: "add_prerequisite".to_owned(),
+                        arguments: serde_json::json!({ "description": "Create prereq_a.txt" }),
+                    },
+                    InferToolCall {
+                        id: None,
+                        name: "add_prerequisite".to_owned(),
+                        arguments: serde_json::json!({ "description": "Create prereq_b.txt" }),
+                    },
+                ],
+            },
         ]);
 
         let out = run_prerequisite_discovery_with_backend(
@@ -2011,23 +2037,21 @@ mod tests {
     }
 
     #[test]
-    fn prerequisite_discovery_rejects_empty_prerequisites_and_self_corrects() {
+    fn prerequisite_discovery_rejects_blank_description_and_self_corrects() {
         let dir = temp_git_repo("discover-self-correct");
         let (goal, sim_id) = setup_discovering_goal(&dir);
         let reg = ToolRegistry::with_builtin_tools(None);
         let mut backend = ScriptedRequesterBackend::new(vec![
             resp_call(
-                "add_prerequisites",
+                "add_prerequisite",
                 serde_json::json!({
-                    "prerequisites": []
+                    "description": "   "
                 }),
             ),
             resp_call(
-                "add_prerequisites",
+                "add_prerequisite",
                 serde_json::json!({
-                    "prerequisites": [
-                        { "description": "Create prereq_a.txt" }
-                    ]
+                    "description": "Create prereq_a.txt"
                 }),
             ),
         ]);
@@ -2045,7 +2069,7 @@ mod tests {
 
         assert_eq!(out.added_count, 1);
         assert_eq!(backend.seen_tool_outputs.len(), 1);
-        assert!(backend.seen_tool_outputs[0].contains("must be a non-empty array"));
+        assert!(backend.seen_tool_outputs[0].contains("description"));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2206,11 +2230,9 @@ mod tests {
                 }),
             ),
             resp_call(
-                "add_prerequisites",
+                "add_prerequisite",
                 serde_json::json!({
-                    "prerequisites": [
-                        { "description": "Fix prerequisite before retry" }
-                    ]
+                    "description": "Fix prerequisite before retry"
                 }),
             ),
         ]);
@@ -2616,7 +2638,7 @@ mod tests {
             other => panic!("expected Revised, got {other:?}"),
         }
 
-        // Case 2: escalation via add_prerequisites.
+        // Case 2: mixing sim__edit_file and add_prerequisite is a contract violation.
         sim::dispatch(
             Role::ToolExecutor,
             &SimAction::MarkGateFailed(droska_protocol::SimMarkGateFailedArgs {
@@ -2626,10 +2648,47 @@ mod tests {
             }),
         )
         .unwrap();
+        let mut mixed_backend = ScriptedRequesterBackend::new(vec![ParsedAssistantResponse {
+            reasoning_content: None,
+            content: None,
+            tool_calls: vec![
+                InferToolCall {
+                    id: None,
+                    name: "sim__edit_file".to_owned(),
+                    arguments: serde_json::json!({
+                        "sim_subject": "x",
+                        "sim_rationale": "y",
+                        "sim_predicted_outcome": "z",
+                        "path": "a.txt",
+                        "old_text": "a",
+                        "new_text": "b"
+                    }),
+                },
+                InferToolCall {
+                    id: None,
+                    name: "add_prerequisite".to_owned(),
+                    arguments: serde_json::json!({ "description": "Add helper module." }),
+                },
+            ],
+        }]);
+        let mixed_err = run_gate_revision_with_backend(
+            &reg,
+            &dir,
+            &exp.ticket.id,
+            &mut mixed_backend,
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert!(
+            matches!(mixed_err, AgentError::ContractViolation(ref m) if m.contains("mix")),
+            "expected mixed terminal contract violation, got {mixed_err:?}"
+        );
+
+        // Case 3: escalation via add_prerequisite.
         let mut esc_backend = ScriptedRequesterBackend::new(vec![resp_call(
-            "add_prerequisites",
+            "add_prerequisite",
             serde_json::json!({
-                "prerequisites": [{ "description": "Add helper module." }]
+                "description": "Add helper module."
             }),
         )]);
         let esc_out = run_gate_revision_with_backend(
