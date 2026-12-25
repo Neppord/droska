@@ -3,7 +3,7 @@ pub use droska_loop::{
     build_pi_agent_runtime, build_remote_qwen4_runtime,
 };
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -13,13 +13,15 @@ use axum::extract::{Path as AxumPath, Query, Request, State};
 use axum::http::{Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use droska_agent::backend::BackendProvider;
+use droska_agent::chat::ChatMessage;
 use droska_agent::requester::MikadoRequester;
 use droska_agent::verifier::TicketVerifier;
 use droska_protocol::{
-    ChatToolTrace, MikadoAction, MikadoOutput, Role, TicketAction, TicketOutput, ToolCatalog,
+    ChatMessageRole, ChatToolTrace, ChatTurn, MikadoAction, MikadoOutput, Role, TicketAction,
+    TicketOutput, ToolCatalog,
 };
 use droska_tools::ToolRegistry;
 use droska_ui_proto::{
@@ -30,7 +32,7 @@ use droska_ui_proto::{
 use serde::Deserialize;
 use tower_http::services::{ServeDir, ServeFile};
 
-const CHAT_PREVIEW_MAX_BYTES: usize = 6000;
+const MAX_CHAT_SESSIONS: usize = 16;
 static NEXT_CHAT_JOB_ID: AtomicU64 = AtomicU64::new(1);
 
 struct ChatJob {
@@ -49,6 +51,283 @@ impl ChatJob {
 
 type ChatJobStore = Arc<Mutex<HashMap<String, Arc<ChatJob>>>>;
 
+#[derive(Default)]
+struct ChatSessionStore {
+    sessions: HashMap<String, Vec<ChatMessage>>,
+    lru_order: VecDeque<String>,
+}
+
+impl ChatSessionStore {
+    fn get_cloned(&mut self, session_id: &str) -> Option<Vec<ChatMessage>> {
+        let history = self.sessions.get(session_id)?.clone();
+        self.touch(session_id);
+        Some(history)
+    }
+
+    fn commit_turn(
+        &mut self,
+        session_id: &str,
+        fallback_prior: &[ChatTurn],
+        history_delta: Vec<ChatMessage>,
+    ) {
+        if let Some(existing) = self.sessions.get_mut(session_id) {
+            existing.extend(history_delta);
+        } else {
+            let mut history = chat_turns_to_messages(fallback_prior);
+            history.extend(history_delta);
+            self.sessions.insert(session_id.to_owned(), history);
+        }
+        self.touch(session_id);
+        self.evict_overflow();
+    }
+
+    fn remove(&mut self, session_id: &str) -> bool {
+        if let Some(pos) = self.lru_order.iter().position(|id| id == session_id) {
+            self.lru_order.remove(pos);
+        }
+        self.sessions.remove(session_id).is_some()
+    }
+
+    fn touch(&mut self, session_id: &str) {
+        if let Some(pos) = self.lru_order.iter().position(|id| id == session_id) {
+            self.lru_order.remove(pos);
+        }
+        self.lru_order.push_back(session_id.to_owned());
+    }
+
+    fn evict_overflow(&mut self) {
+        while self.sessions.len() > MAX_CHAT_SESSIONS {
+            let Some(oldest) = self.lru_order.pop_front() else {
+                break;
+            };
+            self.sessions.remove(&oldest);
+        }
+    }
+}
+
+fn chat_turns_to_messages(turns: &[ChatTurn]) -> Vec<ChatMessage> {
+    turns
+        .iter()
+        .map(|turn| match turn.role {
+            ChatMessageRole::User => ChatMessage::user(turn.content.clone()),
+            ChatMessageRole::Assistant => {
+                ChatMessage::assistant(Some(turn.content.clone()), None, Vec::new())
+            }
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreviewMode {
+    Answer,
+    Thinking,
+    XmlToolCall,
+    OpenAiToolCallLine,
+}
+
+#[derive(Debug)]
+struct ChatPreviewAccumulator {
+    mode: PreviewMode,
+    pending: String,
+    at_line_start: bool,
+}
+
+impl Default for ChatPreviewAccumulator {
+    fn default() -> Self {
+        Self {
+            mode: PreviewMode::Answer,
+            pending: String::new(),
+            at_line_start: true,
+        }
+    }
+}
+
+const THINK_OPEN: &str = "<think>";
+const THINK_CLOSE: &str = "</think>";
+const TOOL_CALL_OPEN: &str = "<tool_call>";
+const TOOL_CALL_CLOSE: &str = "</tool_call>";
+const OPENAI_TOOL_CALL_PREFIX: &str = "[tool_call]";
+
+fn push_trimmed_start(dst: &mut String, chunk: &str) {
+    if dst.is_empty() {
+        dst.push_str(chunk.trim_start_matches(['\r', '\n']));
+    } else {
+        dst.push_str(chunk);
+    }
+}
+
+fn find_line_start_marker(haystack: &str, needle: &str, at_line_start: bool) -> Option<usize> {
+    if at_line_start && haystack.starts_with(needle) {
+        return Some(0);
+    }
+    let mut offset = 0;
+    while let Some(nl) = haystack[offset..].find('\n') {
+        let line_start = offset + nl + 1;
+        if haystack[line_start..].starts_with(needle) {
+            return Some(line_start);
+        }
+        offset = line_start;
+    }
+    None
+}
+
+fn partial_tag_suffix_len(
+    haystack: &str,
+    tag: &str,
+    require_line_start: bool,
+    at_line_start: bool,
+) -> usize {
+    let max_len = haystack.len().min(tag.len().saturating_sub(1));
+    let bytes = haystack.as_bytes();
+    let tag_bytes = tag.as_bytes();
+    for len in (1..=max_len).rev() {
+        let start = bytes.len() - len;
+        if require_line_start
+            && !(start == 0 && at_line_start)
+            && !(start > 0 && bytes[start - 1] == b'\n')
+        {
+            continue;
+        }
+        if bytes[start..] == tag_bytes[..len] {
+            return len;
+        }
+    }
+    0
+}
+
+impl ChatPreviewAccumulator {
+    fn reset(&mut self, starts_in_thinking: bool) {
+        self.mode = if starts_in_thinking {
+            PreviewMode::Thinking
+        } else {
+            PreviewMode::Answer
+        };
+        self.pending.clear();
+        self.at_line_start = true;
+    }
+
+    fn push_chunk(
+        &mut self,
+        chunk: &str,
+        thinking_preview: &mut String,
+        stream_preview: &mut String,
+    ) {
+        if chunk.is_empty() {
+            return;
+        }
+        self.pending.push_str(chunk);
+
+        loop {
+            match self.mode {
+                PreviewMode::Thinking => {
+                    if let Some(pos) = self.pending.find(THINK_CLOSE) {
+                        push_trimmed_start(thinking_preview, &self.pending[..pos]);
+                        while thinking_preview.ends_with(['\r', '\n']) {
+                            thinking_preview.pop();
+                        }
+                        self.pending.drain(..pos + THINK_CLOSE.len());
+                        self.mode = PreviewMode::Answer;
+                        self.at_line_start = true;
+                        continue;
+                    }
+                    let keep = partial_tag_suffix_len(&self.pending, THINK_CLOSE, false, false);
+                    let safe_end = self.pending.len() - keep;
+                    if safe_end > 0 {
+                        push_trimmed_start(thinking_preview, &self.pending[..safe_end]);
+                        self.pending.drain(..safe_end);
+                    }
+                    break;
+                }
+                PreviewMode::XmlToolCall => {
+                    if let Some(pos) = self.pending.find(TOOL_CALL_CLOSE) {
+                        self.pending.drain(..pos + TOOL_CALL_CLOSE.len());
+                        self.mode = PreviewMode::Answer;
+                        self.at_line_start = true;
+                        continue;
+                    }
+                    let keep =
+                        partial_tag_suffix_len(&self.pending, TOOL_CALL_CLOSE, false, false);
+                    let discard_end = self.pending.len() - keep;
+                    if discard_end > 0 {
+                        self.pending.drain(..discard_end);
+                    }
+                    break;
+                }
+                PreviewMode::OpenAiToolCallLine => {
+                    if let Some(pos) = self.pending.find('\n') {
+                        self.pending.drain(..pos + 1);
+                        self.mode = PreviewMode::Answer;
+                        self.at_line_start = true;
+                        continue;
+                    }
+                    self.pending.clear();
+                    break;
+                }
+                PreviewMode::Answer => {
+                    let next_think = self
+                        .pending
+                        .find(THINK_OPEN)
+                        .map(|pos| (pos, PreviewMode::Thinking, THINK_OPEN.len()));
+                    let next_xml_tool = self
+                        .pending
+                        .find(TOOL_CALL_OPEN)
+                        .map(|pos| (pos, PreviewMode::XmlToolCall, TOOL_CALL_OPEN.len()));
+                    let next_openai_tool = find_line_start_marker(
+                        &self.pending,
+                        OPENAI_TOOL_CALL_PREFIX,
+                        self.at_line_start,
+                    )
+                    .map(|pos| {
+                        (
+                            pos,
+                            PreviewMode::OpenAiToolCallLine,
+                            OPENAI_TOOL_CALL_PREFIX.len(),
+                        )
+                    });
+
+                    let earliest = [next_think, next_xml_tool, next_openai_tool]
+                        .into_iter()
+                        .flatten()
+                        .min_by_key(|(pos, _, _)| *pos);
+
+                    if let Some((pos, next_mode, marker_len)) = earliest {
+                        if pos > 0 {
+                            let visible = &self.pending[..pos];
+                            self.at_line_start = visible.ends_with('\n');
+                            push_trimmed_start(stream_preview, visible);
+                        }
+                        self.pending.drain(..pos + marker_len);
+                        self.mode = next_mode;
+                        continue;
+                    }
+
+                    let keep = partial_tag_suffix_len(&self.pending, THINK_OPEN, false, false)
+                        .max(partial_tag_suffix_len(
+                            &self.pending,
+                            TOOL_CALL_OPEN,
+                            false,
+                            false,
+                        ))
+                        .max(partial_tag_suffix_len(
+                            &self.pending,
+                            OPENAI_TOOL_CALL_PREFIX,
+                            true,
+                            self.at_line_start,
+                        ));
+                    let safe_end = self.pending.len() - keep;
+                    if safe_end > 0 {
+                        let visible = &self.pending[..safe_end];
+                        self.at_line_start = visible.ends_with('\n');
+                        push_trimmed_start(stream_preview, visible);
+                        self.pending.drain(..safe_end);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 struct AppState {
     initial_dir: PathBuf,
@@ -57,6 +336,7 @@ struct AppState {
     event_loop: Arc<DroskaEventLoop>,
     chat_provider: Option<BackendProvider>,
     chat_jobs: ChatJobStore,
+    chat_sessions: Arc<Mutex<ChatSessionStore>>,
 }
 
 /// Bind `127.0.0.1` starting at `start_port`, advancing past ports already in use.
@@ -111,6 +391,7 @@ pub fn router_with_registry(
         event_loop,
         chat_provider: None,
         chat_jobs: Arc::new(Mutex::new(HashMap::new())),
+        chat_sessions: Arc::new(Mutex::new(ChatSessionStore::default())),
     };
     build_router(dist_dir, state)
 }
@@ -159,6 +440,7 @@ pub fn router_with_event_loop_and_chat(
         event_loop,
         chat_provider,
         chat_jobs: Arc::new(Mutex::new(HashMap::new())),
+        chat_sessions: Arc::new(Mutex::new(ChatSessionStore::default())),
     };
     (build_router(dist_dir, state), handle)
 }
@@ -276,6 +558,7 @@ fn build_router(dist_dir: PathBuf, state: AppState) -> Router {
     Router::new()
         .route("/api/context", get(get_context))
         .route("/api/chat", post(handle_chat))
+        .route("/api/chat/session/{id}", delete(delete_chat_session))
         .route("/api/chat/{id}", get(get_chat_status).delete(cancel_chat))
         .route("/api/tools", get(list_tools))
         .route("/api/tools/invoke", post(invoke_tool))
@@ -299,17 +582,6 @@ struct ToolsQuery {
     role: Option<Role>,
 }
 
-fn append_preview_tail(preview: &mut String, chunk: &str) {
-    preview.push_str(chunk);
-    if preview.len() > CHAT_PREVIEW_MAX_BYTES {
-        let mut cut = preview.len() - CHAT_PREVIEW_MAX_BYTES;
-        while cut < preview.len() && !preview.is_char_boundary(cut) {
-            cut += 1;
-        }
-        preview.drain(..cut);
-    }
-}
-
 async fn handle_chat(
     State(state): State<AppState>,
     Json(req): Json<ChatRequest>,
@@ -321,12 +593,15 @@ async fn handle_chat(
         ));
     };
 
+    let session_id = req.session_id.filter(|s| !s.trim().is_empty());
+
     let job_id = format!("chat-{}", NEXT_CHAT_JOB_ID.fetch_add(1, Ordering::Relaxed));
     let initial_status = ChatJobStatus {
         id: job_id.clone(),
         state: ChatJobState::Running,
         phase: "Starting…".to_owned(),
         elapsed_ms: 0,
+        thinking_preview: String::new(),
         stream_preview: String::new(),
         tool_calls: Vec::<ChatToolTrace>::new(),
         reply: None,
@@ -345,13 +620,18 @@ async fn handle_chat(
 
     let registry = Arc::clone(&state.registry);
     let root = state.initial_dir.clone();
+    let chat_sessions = Arc::clone(&state.chat_sessions);
     let messages = req.messages;
     let job_for_task = Arc::clone(&job);
 
     tokio::task::spawn_blocking(move || {
-        use droska_agent::chat::{ChatProgressEvent, run_ephemeral_chat_with_progress};
+        use droska_agent::chat::{
+            ChatProgressEvent, run_ephemeral_chat_session_with_progress,
+            run_ephemeral_chat_with_progress,
+        };
 
-        let is_cancelled = || job_for_task.cancelled.load(Ordering::Relaxed);
+        let is_cancelled = || job_for_task.cancelled.load(Ordering::Acquire);
+        let mut preview = ChatPreviewAccumulator::default();
         let mut on_event = |event: ChatProgressEvent| {
             let mut status = job_for_task.status.lock().expect("chat job lock poisoned");
             if status.state != ChatJobState::Running {
@@ -359,27 +639,68 @@ async fn handle_chat(
             }
             match event {
                 ChatProgressEvent::Phase(phase) => status.phase = phase,
-                ChatProgressEvent::Chunk(chunk) => append_preview_tail(&mut status.stream_preview, &chunk),
+                ChatProgressEvent::TurnStart { starts_in_thinking } => {
+                    preview.reset(starts_in_thinking);
+                    status.thinking_preview.clear();
+                    status.stream_preview.clear();
+                }
+                ChatProgressEvent::Chunk(chunk) => {
+                    let status = &mut *status;
+                    preview.push_chunk(
+                        &chunk,
+                        &mut status.thinking_preview,
+                        &mut status.stream_preview,
+                    );
+                }
                 ChatProgressEvent::ToolCall(trace) => status.tool_calls.push(trace),
             }
         };
 
-        let result = run_ephemeral_chat_with_progress(
-            &provider,
-            &registry,
-            &root,
-            &messages,
-            &is_cancelled,
-            &mut on_event,
-        );
+        let stored_history = session_id.as_deref().and_then(|sid| {
+            chat_sessions
+                .lock()
+                .expect("chat sessions lock poisoned")
+                .get_cloned(sid)
+        });
+        let latest_user = messages
+            .last()
+            .filter(|m| m.role == ChatMessageRole::User && !m.content.trim().is_empty());
+
+        let result = match (&stored_history, latest_user) {
+            (Some(history), Some(latest)) => run_ephemeral_chat_session_with_progress(
+                &provider,
+                &registry,
+                &root,
+                history,
+                &latest.content,
+                &is_cancelled,
+                &mut on_event,
+            ),
+            _ => run_ephemeral_chat_with_progress(
+                &provider,
+                &registry,
+                &root,
+                &messages,
+                &is_cancelled,
+                &mut on_event,
+            ),
+        };
+
         let mut status = job_for_task.status.lock().expect("chat job lock poisoned");
-        if job_for_task.cancelled.load(Ordering::Relaxed) {
+        if job_for_task.cancelled.load(Ordering::Acquire) {
             status.state = ChatJobState::Cancelled;
             status.phase = "Cancelled".to_owned();
             return;
         }
         match result {
             Ok(resp) => {
+                if let Some(sid) = session_id.as_deref() {
+                    let prior_turns = &messages[..messages.len().saturating_sub(1)];
+                    chat_sessions
+                        .lock()
+                        .expect("chat sessions lock poisoned")
+                        .commit_turn(sid, prior_turns, resp.history_delta);
+                }
                 status.state = ChatJobState::Done;
                 status.phase = "Done".to_owned();
                 status.tool_calls = resp.tool_calls;
@@ -394,6 +715,18 @@ async fn handle_chat(
     });
 
     Ok(Json(initial_status))
+}
+
+async fn delete_chat_session(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> StatusCode {
+    state
+        .chat_sessions
+        .lock()
+        .expect("chat sessions lock poisoned")
+        .remove(&id);
+    StatusCode::NO_CONTENT
 }
 
 async fn get_chat_status(
@@ -428,7 +761,7 @@ async fn cancel_chat(
         .expect("chat jobs lock poisoned")
         .remove(&id)
         .ok_or(StatusCode::NOT_FOUND)?;
-    job.cancelled.store(true, Ordering::Relaxed);
+    job.cancelled.store(true, Ordering::Release);
     {
         let mut status = job.status.lock().expect("chat job lock poisoned");
         if status.state == ChatJobState::Running {
@@ -1360,9 +1693,14 @@ mod tests {
         assert_eq!(all_names, sorted_all);
         for core_builtin in [
             "bash",
-            "create_multi_shot_wizard_tool",
-            "create_single_shot_wizard_tool",
             "delete_lines",
+            "droska__create_multi_shot_wizard_tool",
+            "droska__create_single_shot_wizard_tool",
+            "droska__get_transcript",
+            "droska__promote_wizard_to_native",
+            "droska__search_transcripts",
+            "git__diff",
+            "git__log",
             "grep",
             "list_dir",
             "read_file",
@@ -1394,7 +1732,7 @@ mod tests {
         let create_single_desc = all_catalog
             .tools
             .iter()
-            .find(|t| t.name == "create_single_shot_wizard_tool")
+            .find(|t| t.name == "droska__create_single_shot_wizard_tool")
             .unwrap();
         assert_eq!(create_single_desc.backend, ToolBackendKind::Rust);
         assert_eq!(create_single_desc.tags, vec![ToolTag::Read, ToolTag::Write]);
@@ -1403,7 +1741,7 @@ mod tests {
         let create_multi_desc = all_catalog
             .tools
             .iter()
-            .find(|t| t.name == "create_multi_shot_wizard_tool")
+            .find(|t| t.name == "droska__create_multi_shot_wizard_tool")
             .unwrap();
         assert_eq!(create_multi_desc.backend, ToolBackendKind::Rust);
         assert_eq!(create_multi_desc.tags, vec![ToolTag::Read, ToolTag::Write]);
@@ -1480,8 +1818,8 @@ mod tests {
             );
         }
         for denied in [
-            "create_multi_shot_wizard_tool",
-            "create_single_shot_wizard_tool",
+            "droska__create_multi_shot_wizard_tool",
+            "droska__create_single_shot_wizard_tool",
             "touch_file",
             "delete_lines",
         ] {
@@ -1508,9 +1846,9 @@ mod tests {
         let woot_names: Vec<String> = woot_catalog.tools.iter().map(|t| t.name.clone()).collect();
         for expected_write in [
             "bash",
-            "create_multi_shot_wizard_tool",
-            "create_single_shot_wizard_tool",
             "delete_lines",
+            "droska__create_multi_shot_wizard_tool",
+            "droska__create_single_shot_wizard_tool",
             "touch_file",
         ] {
             assert!(
@@ -2457,10 +2795,10 @@ mod tests {
             &TicketAction::Open(TicketOpenArgs {
                 root: root.clone(),
                 subject: "Create rename_file wizard tool".to_owned(),
-                rationale: "Generate rename_file wizard markdown via create_single_shot_wizard_tool."
+                rationale: "Generate rename_file wizard markdown via droska__create_single_shot_wizard_tool."
                     .to_owned(),
                 tool_call: Some(droska_protocol::TicketToolCall {
-                    tool: "create_single_shot_wizard_tool".to_owned(),
+                    tool: "droska__create_single_shot_wizard_tool".to_owned(),
                     args: serde_json::json!({
                         "name": "rename_file",
                         "description": "Rename or move an existing file.",
@@ -2607,7 +2945,7 @@ mod tests {
                 subject: "Create add_marker multi-shot wizard".to_owned(),
                 rationale: "Define add_marker in .wizards/.".to_owned(),
                 tool_call: Some(droska_protocol::TicketToolCall {
-                    tool: "create_multi_shot_wizard_tool".to_owned(),
+                    tool: "droska__create_multi_shot_wizard_tool".to_owned(),
                     args: serde_json::json!({
                         "name": "add_marker",
                         "description": "Write marker.txt using bash.",
@@ -4251,5 +4589,496 @@ mod tests {
         let busy_port = busy.local_addr().unwrap().port();
         let (_listener, addr) = bind_loopback_from(busy_port).await.unwrap();
         assert_ne!(addr.port(), busy_port);
+    }
+
+    #[test]
+    fn chat_preview_accumulator_qwen4_prefilled_thinking_and_split_tool_call() {
+        let mut acc = ChatPreviewAccumulator::default();
+        let mut thinking = String::new();
+        let mut stream = String::new();
+
+        acc.reset(true);
+        for chunk in [
+            "Inspecting ",
+            "Cargo.toml ö</thi",
+            "nk>\n\n<tool_",
+            "call>\n<function=read_file>\n<parameter=path>Cargo.toml</parameter>\n</function>\n</tool",
+            "_call>\nVisible 🎉 after tool",
+        ] {
+            acc.push_chunk(chunk, &mut thinking, &mut stream);
+        }
+        assert_eq!(thinking, "Inspecting Cargo.toml ö");
+        assert_eq!(stream, "Visible 🎉 after tool");
+
+        // Multi-turn TurnStart resets previews and parser state cleanly.
+        acc.reset(true);
+        thinking.clear();
+        stream.clear();
+        for chunk in ["Second turn reasoning\n</think>\n\n", "Final answer."] {
+            acc.push_chunk(chunk, &mut thinking, &mut stream);
+        }
+        assert_eq!(thinking, "Second turn reasoning");
+        assert_eq!(stream, "Final answer.");
+    }
+
+    #[test]
+    fn chat_preview_accumulator_openai_think_answer_and_tool_call_lines() {
+        let mut acc = ChatPreviewAccumulator::default();
+        let mut thinking = String::new();
+        let mut stream = String::new();
+
+        acc.reset(false);
+        for chunk in [
+            "<thi",
+            "nk>\n",
+            "Check directory layout.",
+            "\n</thi",
+            "nk>\n",
+            "Checking files (inline [tool_call] stays visible).",
+            "\n[tool_",
+            "call] list_dir({\"path\":\".\"})\n",
+            "[tool_call] read_file({\"path\":\"Cargo.toml\"})\n",
+        ] {
+            acc.push_chunk(chunk, &mut thinking, &mut stream);
+        }
+        assert_eq!(thinking, "Check directory layout.");
+        assert_eq!(
+            stream,
+            "Checking files (inline [tool_call] stays visible).\n"
+        );
+
+        // Next turn starts cleanly with reset(false).
+        acc.reset(false);
+        thinking.clear();
+        stream.clear();
+        acc.push_chunk("Direct reply.", &mut thinking, &mut stream);
+        assert_eq!(thinking, "");
+        assert_eq!(stream, "Direct reply.");
+    }
+
+    #[test]
+    fn chat_session_store_enforces_lru_cap_and_removal() {
+        let mut store = ChatSessionStore::default();
+        for i in 0..MAX_CHAT_SESSIONS {
+            store.commit_turn(
+                &format!("s-{i}"),
+                &[],
+                vec![ChatMessage::user(format!("msg-{i}"))],
+            );
+        }
+        // Touch s-0 so s-1 becomes the least recently used session.
+        assert!(store.get_cloned("s-0").is_some());
+
+        store.commit_turn(
+            "s-new",
+            &[],
+            vec![ChatMessage::user("msg-new")],
+        );
+        assert!(store.get_cloned("s-0").is_some());
+        assert!(store.get_cloned("s-1").is_none());
+        assert!(store.get_cloned("s-new").is_some());
+
+        assert!(store.remove("s-0"));
+        assert!(!store.remove("s-0"));
+        assert!(store.get_cloned("s-0").is_none());
+    }
+
+    #[tokio::test]
+    async fn chat_session_persists_history_delta_skips_error_and_cancel_and_deletes() {
+        use droska_openai::{OpenAiClient, OpenAiConfig};
+        use tokio::sync::Notify;
+
+        #[derive(Clone)]
+        enum MockStep {
+            ToolCall {
+                reasoning: String,
+                call_id: String,
+                tool_name: String,
+                args: serde_json::Value,
+            },
+            Reply {
+                reasoning: String,
+                content: String,
+            },
+            HttpError(StatusCode, String),
+            BlockUntilNotified {
+                started: Arc<Notify>,
+                release: Arc<Notify>,
+                reply: String,
+            },
+        }
+
+        #[derive(Clone)]
+        struct MockOpenAiState {
+            steps: Arc<Mutex<VecDeque<MockStep>>>,
+            recorded_requests: Arc<Mutex<Vec<serde_json::Value>>>,
+        }
+
+        async fn mock_completions(
+            State(state): State<MockOpenAiState>,
+            Json(body): Json<serde_json::Value>,
+        ) -> Response {
+            state
+                .recorded_requests
+                .lock()
+                .expect("recorded lock")
+                .push(body);
+            let step = state
+                .steps
+                .lock()
+                .expect("steps lock")
+                .pop_front()
+                .expect("unexpected OpenAI request");
+            match step {
+                MockStep::ToolCall {
+                    reasoning,
+                    call_id,
+                    tool_name,
+                    args,
+                } => Json(serde_json::json!({
+                    "choices": [{
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "reasoning_content": reasoning,
+                            "content": null,
+                            "tool_calls": [{
+                                "id": call_id,
+                                "type": "function",
+                                "function": {
+                                    "name": tool_name,
+                                    "arguments": serde_json::to_string(&args).unwrap()
+                                }
+                            }]
+                        }
+                    }]
+                }))
+                .into_response(),
+                MockStep::Reply { reasoning, content } => Json(serde_json::json!({
+                    "choices": [{
+                        "finish_reason": "stop",
+                        "message": {
+                            "role": "assistant",
+                            "reasoning_content": reasoning,
+                            "content": content
+                        }
+                    }]
+                }))
+                .into_response(),
+                MockStep::HttpError(code, msg) => (code, msg).into_response(),
+                MockStep::BlockUntilNotified {
+                    started,
+                    release,
+                    reply,
+                } => {
+                    started.notify_one();
+                    release.notified().await;
+                    Json(serde_json::json!({
+                        "choices": [{
+                            "finish_reason": "stop",
+                            "message": {
+                                "role": "assistant",
+                                "content": reply
+                            }
+                        }]
+                    }))
+                    .into_response()
+                }
+            }
+        }
+
+        let cancel_started = Arc::new(Notify::new());
+        let cancel_release = Arc::new(Notify::new());
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let mock_state = MockOpenAiState {
+            steps: Arc::new(Mutex::new(VecDeque::from([
+                // Turn 1, step 1: tool call with reasoning
+                MockStep::ToolCall {
+                    reasoning: "Need to list files first.".to_owned(),
+                    call_id: "call_list_1".to_owned(),
+                    tool_name: "list_dir".to_owned(),
+                    args: serde_json::json!({ "path": "." }),
+                },
+                // Turn 1, step 2: final reply
+                MockStep::Reply {
+                    reasoning: "Saw demo.txt in directory.".to_owned(),
+                    content: "Found demo.txt.".to_owned(),
+                },
+                // Turn 2: follow-up on same session (should receive prior tool call + tool output + reasoning)
+                MockStep::Reply {
+                    reasoning: "Answering follow-up from history.".to_owned(),
+                    content: "Yes, demo.txt is at the root.".to_owned(),
+                },
+                // Turn 3: backend error (must NOT commit to session)
+                MockStep::HttpError(StatusCode::BAD_REQUEST, "bad request".to_owned()),
+                // Turn 4: cancelled in flight (must NOT commit to session)
+                MockStep::BlockUntilNotified {
+                    started: Arc::clone(&cancel_started),
+                    release: Arc::clone(&cancel_release),
+                    reply: "Should be discarded".to_owned(),
+                },
+                // Turn 5: follow-up after error + cancel (history must still only contain Turns 1 & 2)
+                MockStep::Reply {
+                    reasoning: "Still clean.".to_owned(),
+                    content: "History remained clean.".to_owned(),
+                },
+                // Turn 6: after DELETE /api/chat/session/{id} (must start fresh)
+                MockStep::Reply {
+                    reasoning: "Fresh session.".to_owned(),
+                    content: "Started fresh.".to_owned(),
+                },
+            ]))),
+            recorded_requests: Arc::clone(&recorded),
+        };
+
+        let mock_router = Router::new()
+            .route("/chat/completions", post(mock_completions))
+            .with_state(mock_state);
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let mock_addr = listener.local_addr().unwrap();
+        let mock_handle = tokio::spawn(async move {
+            axum::serve(listener, mock_router).await.unwrap();
+        });
+
+        let dir = TempDir::new("chat-session");
+        fs::write(dir.path.join("demo.txt"), "hello\n").unwrap();
+        let registry = Arc::new(ToolRegistry::with_builtin_tools(None));
+        let provider = BackendProvider::OpenAi {
+            client: Arc::new(OpenAiClient::new(OpenAiConfig {
+                api_base: format!("http://{mock_addr}"),
+                model: "mock-chat".to_owned(),
+                api_key: None,
+            })),
+            max_tokens: None,
+            temperature: None,
+        };
+        let (app, loop_handle) = router_with_event_loop_and_chat(
+            dir.path.join("dist"),
+            dir.path.clone(),
+            None,
+            registry,
+            None,
+            None,
+            Some(provider),
+        );
+
+        async fn post_chat_req(app: &Router, req: &ChatRequest) -> ChatJobStatus {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/chat")
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(req).unwrap()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            serde_json::from_slice(&bytes).unwrap()
+        }
+
+        async fn wait_chat_done(app: &Router, job_id: &str) -> ChatJobStatus {
+            for _ in 0..200 {
+                let resp = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(format!("/api/chat/{job_id}"))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+                let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+                let status: ChatJobStatus = serde_json::from_slice(&bytes).unwrap();
+                if status.state != ChatJobState::Running {
+                    return status;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            panic!("chat job {job_id} did not finish in time");
+        }
+
+        // Turn 1: runs tool call and commits history_delta to session "sess-1".
+        let job1 = post_chat_req(
+            &app,
+            &ChatRequest {
+                session_id: Some("sess-1".to_owned()),
+                messages: vec![ChatTurn {
+                    role: ChatMessageRole::User,
+                    content: "What files are here?".to_owned(),
+                }],
+            },
+        )
+        .await;
+        let done1 = wait_chat_done(&app, &job1.id).await;
+        assert_eq!(done1.state, ChatJobState::Done);
+        assert_eq!(done1.reply.as_deref(), Some("Found demo.txt."));
+        assert_eq!(done1.tool_calls.len(), 1);
+        assert_eq!(done1.tool_calls[0].tool, "list_dir");
+
+        // Turn 2: follow-up on "sess-1" must send prior tool call, tool result, and reasoning_content.
+        let job2 = post_chat_req(
+            &app,
+            &ChatRequest {
+                session_id: Some("sess-1".to_owned()),
+                messages: vec![
+                    ChatTurn {
+                        role: ChatMessageRole::User,
+                        content: "What files are here?".to_owned(),
+                    },
+                    ChatTurn {
+                        role: ChatMessageRole::Assistant,
+                        content: "Found demo.txt.".to_owned(),
+                    },
+                    ChatTurn {
+                        role: ChatMessageRole::User,
+                        content: "Where is demo.txt?".to_owned(),
+                    },
+                ],
+            },
+        )
+        .await;
+        let done2 = wait_chat_done(&app, &job2.id).await;
+        assert_eq!(done2.state, ChatJobState::Done);
+        assert_eq!(done2.reply.as_deref(), Some("Yes, demo.txt is at the root."));
+
+        {
+            let reqs = recorded.lock().unwrap();
+            // req[0] = Turn 1 step 1, req[1] = Turn 1 step 2, req[2] = Turn 2
+            let turn2_msgs = reqs[2]["messages"].as_array().unwrap();
+            assert!(
+                turn2_msgs.iter().any(|m| {
+                    m["role"] == "assistant"
+                        && m["reasoning_content"] == "Need to list files first."
+                        && m["tool_calls"].as_array().is_some_and(|tcs| {
+                            tcs.len() == 1 && tcs[0]["id"] == "call_list_1"
+                        })
+                }),
+                "Turn 2 must preserve prior tool_call and reasoning_content: {turn2_msgs:?}"
+            );
+            assert!(
+                turn2_msgs.iter().any(|m| {
+                    m["role"] == "tool"
+                        && m["tool_call_id"] == "call_list_1"
+                        && m["content"]
+                            .as_str()
+                            .is_some_and(|c| c.contains("demo.txt"))
+                }),
+                "Turn 2 must preserve prior tool output: {turn2_msgs:?}"
+            );
+        }
+
+        // Turn 3: backend error must not commit "Errored question" to session.
+        let job3 = post_chat_req(
+            &app,
+            &ChatRequest {
+                session_id: Some("sess-1".to_owned()),
+                messages: vec![ChatTurn {
+                    role: ChatMessageRole::User,
+                    content: "Errored question".to_owned(),
+                }],
+            },
+        )
+        .await;
+        let done3 = wait_chat_done(&app, &job3.id).await;
+        assert_eq!(done3.state, ChatJobState::Error);
+
+        // Turn 4: cancelled in flight must not commit "Cancelled question" to session.
+        let job4 = post_chat_req(
+            &app,
+            &ChatRequest {
+                session_id: Some("sess-1".to_owned()),
+                messages: vec![ChatTurn {
+                    role: ChatMessageRole::User,
+                    content: "Cancelled question".to_owned(),
+                }],
+            },
+        )
+        .await;
+        cancel_started.notified().await;
+        let cancel_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/chat/{}", job4.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cancel_resp.status(), StatusCode::OK);
+        cancel_release.notify_one();
+        // Give the blocking task a moment to observe cancellation and exit.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        // Turn 5: verify neither Turn 3 nor Turn 4 polluted "sess-1" history.
+        let job5 = post_chat_req(
+            &app,
+            &ChatRequest {
+                session_id: Some("sess-1".to_owned()),
+                messages: vec![ChatTurn {
+                    role: ChatMessageRole::User,
+                    content: "Check history cleanliness".to_owned(),
+                }],
+            },
+        )
+        .await;
+        let done5 = wait_chat_done(&app, &job5.id).await;
+        assert_eq!(done5.state, ChatJobState::Done);
+        {
+            let reqs = recorded.lock().unwrap();
+            let turn5_msgs = reqs.last().unwrap()["messages"].as_array().unwrap();
+            let serialized = serde_json::to_string(turn5_msgs).unwrap();
+            assert!(!serialized.contains("Errored question"));
+            assert!(!serialized.contains("Cancelled question"));
+            assert!(!serialized.contains("Should be discarded"));
+            assert!(serialized.contains("call_list_1"));
+        }
+
+        // DELETE /api/chat/session/sess-1 drops stored history.
+        let del_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/chat/session/sess-1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_resp.status(), StatusCode::NO_CONTENT);
+
+        // Turn 6: starts fresh without prior tool history.
+        let job6 = post_chat_req(
+            &app,
+            &ChatRequest {
+                session_id: Some("sess-1".to_owned()),
+                messages: vec![ChatTurn {
+                    role: ChatMessageRole::User,
+                    content: "Brand new question".to_owned(),
+                }],
+            },
+        )
+        .await;
+        let done6 = wait_chat_done(&app, &job6.id).await;
+        assert_eq!(done6.state, ChatJobState::Done);
+        {
+            let reqs = recorded.lock().unwrap();
+            let turn6_msgs = reqs.last().unwrap()["messages"].as_array().unwrap();
+            let serialized = serde_json::to_string(turn6_msgs).unwrap();
+            assert!(!serialized.contains("call_list_1"));
+            assert!(!serialized.contains("Where is demo.txt?"));
+            assert!(serialized.contains("Brand new question"));
+        }
+
+        loop_handle.abort();
+        mock_handle.abort();
     }
 }

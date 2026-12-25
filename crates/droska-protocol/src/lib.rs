@@ -87,9 +87,13 @@ pub enum ToolCall {
     Grep(GrepArgs),
     RecursiveGrep(GrepArgs),
     FindFiles(FindFilesArgs),
+    #[serde(rename = "droska__search_transcripts")]
     SearchTranscripts(SearchTranscriptsArgs),
+    #[serde(rename = "droska__get_transcript")]
     GetTranscript(GetTranscriptArgs),
+    #[serde(rename = "git__log")]
     GitLog(GitLogArgs),
+    #[serde(rename = "git__diff")]
     GitDiff(GitDiffArgs),
     EditFile(EditFileArgs),
     WriteFile(WriteFileArgs),
@@ -101,7 +105,9 @@ pub enum ToolCall {
     RustRenameSymbol(RustRenameSymbolArgs),
     #[serde(rename = "python__run_doctests")]
     PythonRunDoctests(PythonRunDoctestsArgs),
+    #[serde(rename = "droska__create_single_shot_wizard_tool")]
     CreateSingleShotWizardTool(CreateWizardToolArgs),
+    #[serde(rename = "droska__create_multi_shot_wizard_tool")]
     CreateMultiShotWizardTool(CreateWizardToolArgs),
 }
 
@@ -115,18 +121,18 @@ impl ToolCall {
             Self::Grep(_) => "grep",
             Self::RecursiveGrep(_) => "recursive_grep",
             Self::FindFiles(_) => "find_files",
-            Self::SearchTranscripts(_) => "search_transcripts",
-            Self::GetTranscript(_) => "get_transcript",
-            Self::GitLog(_) => "git_log",
-            Self::GitDiff(_) => "git_diff",
+            Self::SearchTranscripts(_) => "droska__search_transcripts",
+            Self::GetTranscript(_) => "droska__get_transcript",
+            Self::GitLog(_) => "git__log",
+            Self::GitDiff(_) => "git__diff",
             Self::EditFile(_) => "edit_file",
             Self::WriteFile(_) => "write_file",
             Self::RustDiagnostics(_) => "rust__diagnostics",
             Self::RustFindReferences(_) => "rust__find_references",
             Self::RustRenameSymbol(_) => "rust__rename_symbol",
             Self::PythonRunDoctests(_) => "python__run_doctests",
-            Self::CreateSingleShotWizardTool(_) => "create_single_shot_wizard_tool",
-            Self::CreateMultiShotWizardTool(_) => "create_multi_shot_wizard_tool",
+            Self::CreateSingleShotWizardTool(_) => "droska__create_single_shot_wizard_tool",
+            Self::CreateMultiShotWizardTool(_) => "droska__create_multi_shot_wizard_tool",
         }
     }
 }
@@ -148,9 +154,13 @@ pub enum ToolOutput {
     Grep(GrepOutput),
     RecursiveGrep(GrepOutput),
     FindFiles(FindFilesOutput),
+    #[serde(rename = "droska__search_transcripts")]
     SearchTranscripts(SearchTranscriptsOutput),
+    #[serde(rename = "droska__get_transcript")]
     GetTranscript(Box<GetTranscriptOutput>),
+    #[serde(rename = "git__log")]
     GitLog(GitLogOutput),
+    #[serde(rename = "git__diff")]
     GitDiff(GitDiffOutput),
     EditFile(EditFileOutput),
     WriteFile(WriteFileOutput),
@@ -162,7 +172,9 @@ pub enum ToolOutput {
     RustRenameSymbol(RustRenameSymbolOutput),
     #[serde(rename = "python__run_doctests")]
     PythonRunDoctests(PythonRunDoctestsOutput),
+    #[serde(rename = "droska__create_single_shot_wizard_tool")]
     CreateSingleShotWizardTool(CreateWizardToolOutput),
+    #[serde(rename = "droska__create_multi_shot_wizard_tool")]
     CreateMultiShotWizardTool(CreateWizardToolOutput),
 }
 
@@ -325,7 +337,7 @@ pub struct GrepOutput {
     pub truncated: bool,
 }
 
-/// Arguments for `create_single_shot_wizard_tool` and `create_multi_shot_wizard_tool`.
+/// Arguments for `droska__create_single_shot_wizard_tool` and `droska__create_multi_shot_wizard_tool`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateWizardToolArgs {
     pub name: String,
@@ -335,7 +347,7 @@ pub struct CreateWizardToolArgs {
     pub instructions: String,
 }
 
-/// Output produced by `create_single_shot_wizard_tool` and `create_multi_shot_wizard_tool`.
+/// Output produced by `droska__create_single_shot_wizard_tool` and `droska__create_multi_shot_wizard_tool`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateWizardToolOutput {
     pub name: String,
@@ -833,7 +845,7 @@ pub struct TranscriptRecordOutput {
     pub commit_sha: String,
 }
 
-/// Arguments for the `search_transcripts` read-only tool.
+/// Arguments for the `droska__search_transcripts` read-only tool.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchTranscriptsArgs {
     pub root: String,
@@ -853,7 +865,7 @@ pub struct SearchTranscriptsArgs {
     pub max_results: Option<usize>,
 }
 
-/// One matching transcript hit returned by `search_transcripts`.
+/// One matching transcript hit returned by `droska__search_transcripts`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TranscriptSearchHit {
     pub transcript_id: String,
@@ -873,7 +885,7 @@ pub struct TranscriptSearchHit {
     pub snippet: String,
 }
 
-/// Output produced by the `search_transcripts` tool.
+/// Output produced by the `droska__search_transcripts` tool.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchTranscriptsOutput {
     pub root: String,
@@ -883,7 +895,7 @@ pub struct SearchTranscriptsOutput {
     pub hits: Vec<TranscriptSearchHit>,
 }
 
-/// Arguments for the `get_transcript` read-only tool.
+/// Arguments for the `droska__get_transcript` read-only tool.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GetTranscriptArgs {
     pub root: String,
@@ -894,7 +906,7 @@ pub struct GetTranscriptArgs {
     pub max_messages: Option<usize>,
 }
 
-/// Output produced by the `get_transcript` tool.
+/// Output produced by the `droska__get_transcript` tool.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GetTranscriptOutput {
     pub transcript: ConversationTranscript,
@@ -922,7 +934,7 @@ pub struct FindFilesOutput {
     pub files: Vec<String>,
 }
 
-/// Arguments for the `git_log` read-only tool.
+/// Arguments for the `git__log` read-only tool.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitLogArgs {
     pub root: String,
@@ -932,7 +944,7 @@ pub struct GitLogArgs {
     pub path: Option<String>,
 }
 
-/// One commit summary returned by `git_log`.
+/// One commit summary returned by `git__log`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitLogEntry {
     pub sha: String,
@@ -941,14 +953,14 @@ pub struct GitLogEntry {
     pub subject: String,
 }
 
-/// Output produced by the `git_log` tool.
+/// Output produced by the `git__log` tool.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitLogOutput {
     pub root: String,
     pub commits: Vec<GitLogEntry>,
 }
 
-/// Arguments for the `git_diff` read-only tool.
+/// Arguments for the `git__diff` read-only tool.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitDiffArgs {
     pub root: String,
@@ -962,7 +974,7 @@ pub struct GitDiffArgs {
     pub max_bytes: Option<usize>,
 }
 
-/// Output produced by the `git_diff` tool.
+/// Output produced by the `git__diff` tool.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitDiffOutput {
     pub root: String,
@@ -1419,9 +1431,9 @@ mod tests {
                 instructions: "Move `from` to `to` using mv.".to_owned(),
             }),
         };
-        assert_eq!(req.call.name(), "create_single_shot_wizard_tool");
+        assert_eq!(req.call.name(), "droska__create_single_shot_wizard_tool");
         let req_val = serde_json::to_value(&req).unwrap();
-        assert_eq!(req_val["call"]["tool"], "create_single_shot_wizard_tool");
+        assert_eq!(req_val["call"]["tool"], "droska__create_single_shot_wizard_tool");
         assert_eq!(
             serde_json::from_value::<ToolRequest>(req_val).unwrap(),
             req
@@ -1439,7 +1451,7 @@ mod tests {
         let resp_val = serde_json::to_value(&resp).unwrap();
         assert_eq!(
             resp_val["result"]["output"]["tool"],
-            "create_single_shot_wizard_tool"
+            "droska__create_single_shot_wizard_tool"
         );
         assert_eq!(
             serde_json::from_value::<ToolResponse>(resp_val).unwrap(),
@@ -1479,9 +1491,9 @@ mod tests {
                 instructions: "Inspect existing CLI parsing, then update it cleanly.".to_owned(),
             }),
         };
-        assert_eq!(req.call.name(), "create_multi_shot_wizard_tool");
+        assert_eq!(req.call.name(), "droska__create_multi_shot_wizard_tool");
         let req_val = serde_json::to_value(&req).unwrap();
-        assert_eq!(req_val["call"]["tool"], "create_multi_shot_wizard_tool");
+        assert_eq!(req_val["call"]["tool"], "droska__create_multi_shot_wizard_tool");
         assert_eq!(
             serde_json::from_value::<ToolRequest>(req_val).unwrap(),
             req
@@ -1499,7 +1511,7 @@ mod tests {
         let resp_val = serde_json::to_value(&resp).unwrap();
         assert_eq!(
             resp_val["result"]["output"]["tool"],
-            "create_multi_shot_wizard_tool"
+            "droska__create_multi_shot_wizard_tool"
         );
         assert_eq!(
             serde_json::from_value::<ToolResponse>(resp_val).unwrap(),

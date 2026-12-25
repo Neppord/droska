@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use droska_protocol::{ChatMessageRole, ChatToolTrace, ChatTurn};
@@ -8,8 +9,9 @@ use leptos::task::spawn_local;
 use crate::api;
 
 const CHAT_POLL_MS: u64 = 350;
+static NEXT_CHAT_SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct DisplayMessage {
     role: ChatMessageRole,
     content: String,
@@ -20,6 +22,50 @@ fn format_elapsed(ms: u64) -> String {
     format!("{:.1}s", (ms as f64) / 1000.0)
 }
 
+fn next_chat_session_id() -> String {
+    let seq = NEXT_CHAT_SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
+    #[cfg(target_arch = "wasm32")]
+    {
+        let now_ms = leptos::web_sys::js_sys::Date::now() as u64;
+        let rand_bits = (leptos::web_sys::js_sys::Math::random() * 4_294_967_296.0) as u32;
+        format!("web-{now_ms:x}-{rand_bits:08x}-{seq}")
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        format!("web-{now_ms:x}-{seq}")
+    }
+}
+
+fn pop_trailing_user_message(messages: &mut Vec<DisplayMessage>) -> Option<String> {
+    if messages
+        .last()
+        .is_some_and(|m| m.role == ChatMessageRole::User)
+    {
+        messages.pop().map(|m| m.content)
+    } else {
+        None
+    }
+}
+
+fn rollback_pending_user_turn(
+    messages: RwSignal<Vec<DisplayMessage>>,
+    draft: RwSignal<String>,
+) {
+    let mut popped = None;
+    messages.update(|list| {
+        popped = pop_trailing_user_message(list);
+    });
+    if let Some(content) = popped
+        && draft.with_untracked(String::is_empty)
+    {
+        draft.set(content);
+    }
+}
+
 #[component]
 pub fn ChatView(workspace_dir: RwSignal<String>) -> impl IntoView {
     let messages = RwSignal::new(Vec::<DisplayMessage>::new());
@@ -27,17 +73,25 @@ pub fn ChatView(workspace_dir: RwSignal<String>) -> impl IntoView {
     let active_job = RwSignal::new(None::<ChatJobStatus>);
     let error = RwSignal::new(None::<String>);
     let req_seq = RwSignal::new(0u64);
+    let session_id = RwSignal::new(next_chat_session_id());
 
-    let stop_active = move || {
+    let cancel_active_job = move || {
         let next_seq = req_seq.get_untracked() + 1;
         req_seq.set(next_seq);
         if let Some(job) = active_job.get_untracked() {
             let job_id = job.id;
-            spawn_local(async move {
-                let _ = api::cancel_chat(&job_id).await;
-            });
+            if !job_id.is_empty() {
+                spawn_local(async move {
+                    let _ = api::cancel_chat(&job_id).await;
+                });
+            }
         }
         active_job.set(None);
+    };
+
+    let stop_active = move || {
+        cancel_active_job();
+        rollback_pending_user_turn(messages, draft);
     };
 
     let poll_job = move |job_id: String, seq: u64| {
@@ -47,6 +101,7 @@ pub fn ChatView(workspace_dir: RwSignal<String>) -> impl IntoView {
             req_seq: RwSignal<u64>,
             active_job: RwSignal<Option<ChatJobStatus>>,
             messages: RwSignal<Vec<DisplayMessage>>,
+            draft: RwSignal<String>,
             error: RwSignal<Option<String>>,
         ) {
             if req_seq.get_untracked() != seq {
@@ -62,7 +117,9 @@ pub fn ChatView(workspace_dir: RwSignal<String>) -> impl IntoView {
                             ChatJobState::Running => {
                                 active_job.set(Some(status));
                                 set_timeout(
-                                    move || tick(job_id, seq, req_seq, active_job, messages, error),
+                                    move || {
+                                        tick(job_id, seq, req_seq, active_job, messages, draft, error)
+                                    },
                                     Duration::from_millis(CHAT_POLL_MS),
                                 );
                             }
@@ -78,6 +135,7 @@ pub fn ChatView(workspace_dir: RwSignal<String>) -> impl IntoView {
                             }
                             ChatJobState::Error => {
                                 active_job.set(None);
+                                rollback_pending_user_turn(messages, draft);
                                 error.set(Some(
                                     status
                                         .error
@@ -86,6 +144,7 @@ pub fn ChatView(workspace_dir: RwSignal<String>) -> impl IntoView {
                             }
                             ChatJobState::Cancelled => {
                                 active_job.set(None);
+                                rollback_pending_user_turn(messages, draft);
                             }
                         }
                     }
@@ -94,6 +153,7 @@ pub fn ChatView(workspace_dir: RwSignal<String>) -> impl IntoView {
                             return;
                         }
                         active_job.set(None);
+                        rollback_pending_user_turn(messages, draft);
                         error.set(Some(msg));
                     }
                 }
@@ -101,7 +161,7 @@ pub fn ChatView(workspace_dir: RwSignal<String>) -> impl IntoView {
         }
 
         set_timeout(
-            move || tick(job_id, seq, req_seq, active_job, messages, error),
+            move || tick(job_id, seq, req_seq, active_job, messages, draft, error),
             Duration::from_millis(CHAT_POLL_MS),
         );
     };
@@ -115,6 +175,7 @@ pub fn ChatView(workspace_dir: RwSignal<String>) -> impl IntoView {
 
         let seq = req_seq.get_untracked() + 1;
         req_seq.set(seq);
+        let current_session_id = session_id.get_untracked();
         draft.set(String::new());
         error.set(None);
 
@@ -140,6 +201,7 @@ pub fn ChatView(workspace_dir: RwSignal<String>) -> impl IntoView {
             state: ChatJobState::Running,
             phase: "Starting…".to_owned(),
             elapsed_ms: 0,
+            thinking_preview: String::new(),
             stream_preview: String::new(),
             tool_calls: Vec::new(),
             reply: None,
@@ -147,7 +209,7 @@ pub fn ChatView(workspace_dir: RwSignal<String>) -> impl IntoView {
         }));
 
         spawn_local(async move {
-            match api::start_chat(payload).await {
+            match api::start_chat(Some(current_session_id), payload).await {
                 Ok(status) => {
                     if req_seq.get_untracked() != seq {
                         let _ = api::cancel_chat(&status.id).await;
@@ -162,6 +224,7 @@ pub fn ChatView(workspace_dir: RwSignal<String>) -> impl IntoView {
                         return;
                     }
                     active_job.set(None);
+                    rollback_pending_user_turn(messages, draft);
                     error.set(Some(msg));
                 }
             }
@@ -203,7 +266,12 @@ pub fn ChatView(workspace_dir: RwSignal<String>) -> impl IntoView {
                     class="nav-btn"
                     disabled=move || !is_running() && messages.with(Vec::is_empty) && error.with(Option::is_none)
                     on:click=move |_| {
-                        stop_active();
+                        cancel_active_job();
+                        let old_session = session_id.get_untracked();
+                        session_id.set(next_chat_session_id());
+                        spawn_local(async move {
+                            let _ = api::clear_chat_session(&old_session).await;
+                        });
                         messages.set(Vec::new());
                         error.set(None);
                     }
@@ -264,6 +332,8 @@ pub fn ChatView(workspace_dir: RwSignal<String>) -> impl IntoView {
 
                 {move || active_job.get().map(|job| {
                     let status_line = format!("{} · {}", job.phase, format_elapsed(job.elapsed_ms));
+                    let thinking_text = job.thinking_preview.trim().to_owned();
+                    let has_thinking = !thinking_text.is_empty();
                     let has_preview = !job.stream_preview.trim().is_empty();
                     view! {
                         <article class="chat-msg chat-msg-assistant chat-msg-live">
@@ -286,6 +356,12 @@ pub fn ChatView(workspace_dir: RwSignal<String>) -> impl IntoView {
                                             </span>
                                         }
                                     }).collect_view()}
+                                </div>
+                            })}
+                            {has_thinking.then(|| view! {
+                                <div class="chat-thinking-preview">
+                                    <div class="chat-thinking-label">"Thinking"</div>
+                                    <pre class="chat-thinking-body">{thinking_text}</pre>
                                 </div>
                             })}
                             {has_preview.then(|| view! {
@@ -332,5 +408,45 @@ pub fn ChatView(workspace_dir: RwSignal<String>) -> impl IntoView {
                 </Show>
             </form>
         </main>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pop_trailing_user_message_only_pops_unanswered_user_turn() {
+        let mut msgs = vec![
+            DisplayMessage {
+                role: ChatMessageRole::User,
+                content: "first".to_owned(),
+                tool_calls: Vec::new(),
+            },
+            DisplayMessage {
+                role: ChatMessageRole::Assistant,
+                content: "reply".to_owned(),
+                tool_calls: Vec::new(),
+            },
+            DisplayMessage {
+                role: ChatMessageRole::User,
+                content: "follow-up".to_owned(),
+                tool_calls: Vec::new(),
+            },
+        ];
+
+        assert_eq!(pop_trailing_user_message(&mut msgs).as_deref(), Some("follow-up"));
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs.last().unwrap().role, ChatMessageRole::Assistant);
+        assert_eq!(pop_trailing_user_message(&mut msgs), None);
+        assert_eq!(msgs.len(), 2);
+    }
+
+    #[test]
+    fn next_chat_session_id_is_unique_and_non_empty() {
+        let a = next_chat_session_id();
+        let b = next_chat_session_id();
+        assert!(!a.is_empty());
+        assert_ne!(a, b);
     }
 }

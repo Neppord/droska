@@ -11,7 +11,7 @@ use crate::{map_io_error, resolve_repo_root};
 pub const DROSKA_CONFIG_FILE_NAME: &str = ".droska.yml";
 
 /// Built-in namespaces accepted in `.droska.yml` even when a namespace has no tools registered yet.
-pub const BUILTIN_NAMESPACES: &[&str] = &["rust", "python", "ticket"];
+pub const BUILTIN_NAMESPACES: &[&str] = &["rust", "python", "ticket", "git", "droska"];
 
 /// Default number of fast in-place Requester revisions permitted after a review gate failure.
 pub const DEFAULT_MAX_GATE_REVISIONS: usize = 2;

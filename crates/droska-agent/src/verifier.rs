@@ -573,7 +573,7 @@ fn run_verifier_turns(
         if parsed.tool_calls.is_empty() {
             if turn < DEFAULT_VERIFIER_MAX_TURNS && no_tool_nudges < MAX_NO_TOOL_NUDGES {
                 no_tool_nudges += 1;
-                let nudge = "You did not emit any tool call. Either invoke a verification tool (such as `bash`, `read_file`, or `git_diff`) or finish by calling strictly one verdict tool: `keep` or `revert`.";
+                let nudge = "You did not emit any tool call. Either invoke a verification tool (such as `bash`, `read_file`, or `git__diff`) or finish by calling strictly one verdict tool: `keep` or `revert`.";
                 recorder.push_user(nudge);
                 parsed = match backend.continue_with_user_message(nudge, on_chunk) {
                     Ok(resp) => {

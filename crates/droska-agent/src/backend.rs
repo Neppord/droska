@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use droska_infer_proto::serve::{ClientRequest, ServerEvent, TurnErrorKind, TurnStats};
-use droska_infer_proto::tokenizer::{ParsedAssistantResponse, ReasoningEffort};
+use droska_infer_proto::tokenizer::{ChatMessage, ParsedAssistantResponse, ReasoningEffort};
 use droska_protocol::{
     MikadoStartExperimentOutput, ToolBackendKind, ToolDescriptor, ToolError,
 };
@@ -235,6 +235,39 @@ fn format_allowed_tools_block(schemas: &[Value]) -> String {
         .join("\n")
 }
 
+fn is_missing_think_close_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("</think>") || lower.contains("<think>")
+}
+
+fn is_tool_call_xml_parse_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("tool_call")
+        || lower.contains("tool call")
+        || lower.contains("<function")
+        || lower.contains("</function")
+        || lower.contains("<parameter")
+        || lower.contains("</parameter")
+        || lower.contains("xml")
+        || lower.contains("invalid json for parameter")
+}
+
+fn format_malformed_retry_message(err: &str, schemas: &[Value]) -> String {
+    if is_tool_call_xml_parse_error(err) {
+        return format_malformed_xml_retry_message(err, schemas);
+    }
+    let clean_err = sanitize_parse_error_for_model(err, schemas);
+    if is_missing_think_close_error(err) {
+        format!(
+            "Your previous response was rejected ({clean_err}). Keep your reasoning concise, close `</think>` promptly, and then provide your reply."
+        )
+    } else {
+        format!(
+            "Your previous response could not be parsed ({clean_err}) and was discarded. Close `</think>` cleanly and provide a concise, valid response."
+        )
+    }
+}
+
 fn format_malformed_xml_retry_message(err: &str, schemas: &[Value]) -> String {
     let clean_err = sanitize_parse_error_for_model(err, schemas);
     let mut msg = format!(
@@ -259,7 +292,26 @@ fn format_malformed_xml_retry_message(err: &str, schemas: &[Value]) -> String {
     msg
 }
 
-fn format_repetition_loop_retry_message(schemas: &[Value]) -> String {
+fn format_repetition_loop_retry_message(schemas: &[Value], conversational: bool) -> String {
+    if conversational {
+        let mut msg = if schemas.is_empty() {
+            "Your previous response entered a repetition loop and was discarded.\n\
+             Continue concisely by answering the user directly."
+                .to_owned()
+        } else {
+            "Your previous response entered a repetition loop and was discarded; no tool was executed.\n\
+             Continue concisely by either answering the user directly or emitting one valid tool call using ONLY the exact tool and parameter names below."
+                .to_owned()
+        };
+        if !schemas.is_empty() {
+            let allowed = format_allowed_tools_block(schemas);
+            if !allowed.is_empty() {
+                msg.push_str(&format!("\n\nAllowed tools and valid parameter names:\n{allowed}"));
+            }
+        }
+        return msg;
+    }
+
     let mut msg = "STOP — REPETITION LOOP ABORTED. Your previous response entered a repetition loop and was discarded; NO tool was executed.\n\
         Emit ONE concise, valid tool call using ONLY the exact tool and parameter names below."
         .to_owned();
@@ -476,6 +528,23 @@ pub trait ChatBackend {
         on_chunk: &mut dyn FnMut(&str),
     ) -> Result<ParsedAssistantResponse, AgentError>;
 
+    fn start_turn_with_history(
+        &mut self,
+        system_prompt: &str,
+        history: &[ChatMessage],
+        user_prompt: &str,
+        tools: &[Value],
+        on_chunk: &mut dyn FnMut(&str),
+    ) -> Result<ParsedAssistantResponse, AgentError> {
+        if history.is_empty() {
+            self.start_turn(system_prompt, user_prompt, tools, on_chunk)
+        } else {
+            Err(AgentError::ContractViolation(
+                "chat backend does not implement start_turn_with_history".to_owned(),
+            ))
+        }
+    }
+
     fn continue_with_tool_results(
         &mut self,
         results: &[ToolResultMessage],
@@ -487,6 +556,10 @@ pub trait ChatBackend {
         message: &str,
         on_chunk: &mut dyn FnMut(&str),
     ) -> Result<ParsedAssistantResponse, AgentError>;
+
+    fn starts_in_thinking(&self) -> bool {
+        false
+    }
 }
 
 struct LiveStatsWriter {
@@ -672,6 +745,7 @@ pub struct RemoteQwen4ChatBackend {
     max_tokens: usize,
     temperature: Option<f32>,
     tools: Vec<Value>,
+    conversational: bool,
     live_stats: LiveStatsWriter,
 }
 
@@ -689,8 +763,14 @@ impl RemoteQwen4ChatBackend {
             max_tokens,
             temperature,
             tools: Vec::new(),
+            conversational: false,
             live_stats: LiveStatsWriter::from_env(),
         }
+    }
+
+    pub fn with_conversational(mut self, conversational: bool) -> Self {
+        self.conversational = conversational;
+        self
     }
 
     fn ensure_conn(&mut self) -> Result<&mut (BufReader<RemoteStream>, RemoteStream), AgentError> {
@@ -831,7 +911,8 @@ impl RemoteQwen4ChatBackend {
                         attempt + 1
                     );
                     let _ = msg;
-                    let correction = format_repetition_loop_retry_message(&self.tools);
+                    let correction =
+                        format_repetition_loop_retry_message(&self.tools, self.conversational);
                     next_req = ClientRequest::ContinueUser {
                         message: correction,
                     };
@@ -841,7 +922,7 @@ impl RemoteQwen4ChatBackend {
                         "\n[qwen4] malformed response ({err}); requesting retry {}/{MAX_PARSE_RETRIES}",
                         attempt + 1
                     );
-                    let correction = format_malformed_xml_retry_message(&err, &self.tools);
+                    let correction = format_malformed_retry_message(&err, &self.tools);
                     next_req = ClientRequest::ContinueUser {
                         message: correction,
                     };
@@ -870,9 +951,21 @@ impl ChatBackend for RemoteQwen4ChatBackend {
         tools: &[Value],
         on_chunk: &mut dyn FnMut(&str),
     ) -> Result<ParsedAssistantResponse, AgentError> {
+        self.start_turn_with_history(system_prompt, &[], user_prompt, tools, on_chunk)
+    }
+
+    fn start_turn_with_history(
+        &mut self,
+        system_prompt: &str,
+        history: &[ChatMessage],
+        user_prompt: &str,
+        tools: &[Value],
+        on_chunk: &mut dyn FnMut(&str),
+    ) -> Result<ParsedAssistantResponse, AgentError> {
         self.tools = tools.to_vec();
         let req = ClientRequest::StartTurn {
             system: system_prompt.to_owned(),
+            history: history.to_vec(),
             user: user_prompt.to_owned(),
             tools: self.tools.clone(),
             effort: self.effort.as_str().to_owned(),
@@ -917,6 +1010,10 @@ impl ChatBackend for RemoteQwen4ChatBackend {
             on_chunk,
         )
     }
+
+    fn starts_in_thinking(&self) -> bool {
+        self.effort != ReasoningEffort::Off
+    }
 }
 
 /// Configured LLM backend provider shared across wizard tools, Verifier, and Requester.
@@ -943,8 +1040,9 @@ pub enum BackendProvider {
 }
 
 impl BackendProvider {
-    pub fn with_backend<T>(
+    fn with_backend_mode<T>(
         &self,
+        conversational: bool,
         f: impl FnOnce(&mut dyn ChatBackend, &mut dyn FnMut(&str)) -> Result<T, AgentError>,
     ) -> Result<T, AgentError> {
         match self {
@@ -960,7 +1058,8 @@ impl BackendProvider {
                     *reasoning_effort,
                     *max_tokens,
                     *temperature,
-                );
+                )
+                .with_conversational(conversational);
                 let out = f(&mut backend, &mut stderr_chunk)?;
                 eprintln!();
                 Ok(out)
@@ -976,7 +1075,8 @@ impl BackendProvider {
                     *reasoning_effort,
                     *max_tokens,
                     *temperature,
-                );
+                )
+                .with_conversational(conversational);
                 let out = f(&mut backend, &mut stderr_chunk)?;
                 eprintln!();
                 Ok(out)
@@ -1000,6 +1100,20 @@ impl BackendProvider {
         }
     }
 
+    pub fn with_backend<T>(
+        &self,
+        f: impl FnOnce(&mut dyn ChatBackend, &mut dyn FnMut(&str)) -> Result<T, AgentError>,
+    ) -> Result<T, AgentError> {
+        self.with_backend_mode(false, f)
+    }
+
+    pub fn with_chat_backend<T>(
+        &self,
+        f: impl FnOnce(&mut dyn ChatBackend, &mut dyn FnMut(&str)) -> Result<T, AgentError>,
+    ) -> Result<T, AgentError> {
+        self.with_backend_mode(true, f)
+    }
+
     pub fn log_tag(&self, role: &str) -> String {
         match self {
             Self::Qwen4 { .. } | Self::Qwen4Remote { .. } => role.to_owned(),
@@ -1013,6 +1127,20 @@ impl BackendProvider {
             Self::Qwen4 { .. } | Self::Qwen4Remote { .. } => None,
             Self::OpenAi { client, .. } => Some(client.config().model.as_str()),
             Self::Pi(cfg) => cfg.model.as_deref(),
+        }
+    }
+
+    pub fn model_identity(&self) -> String {
+        match self {
+            Self::Qwen4 { .. } | Self::Qwen4Remote { .. } => "Qwen4".to_owned(),
+            Self::OpenAi { client, .. } => client.config().model.clone(),
+            Self::Pi(cfg) => cfg
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("pi")
+                .to_owned(),
         }
     }
 }
@@ -1925,5 +2053,148 @@ mod tests {
         assert!(huge_log.contains("...[truncated, "));
         assert!(huge_log.contains(" bytes total]"));
         assert!(huge_log.len() < MAX_LOG_TOOL_RESULT_BYTES + 200);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_backend_missing_think_close_and_conversational_loop_retry_prompts() {
+        let tools = vec![serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "path": { "type": "string" } },
+                    "required": ["path"]
+                }
+            }
+        })];
+
+        // 1. Missing </think> error must NOT scream INVALID TOOL CALL XML.
+        let (sock_think, rec_think, handle_think) = spawn_mock_infer_server(vec![
+            vec![ServerEvent::TurnError {
+                kind: TurnErrorKind::Malformed,
+                message: "incomplete assistant block: missing </think>".to_owned(),
+                stats: TurnStats::default(),
+            }],
+            vec![ServerEvent::Done {
+                parsed: ParsedAssistantResponse {
+                    reasoning_content: Some("brief".to_owned()),
+                    content: Some("Direct answer".to_owned()),
+                    tool_calls: Vec::new(),
+                },
+                stats: TurnStats::default(),
+            }],
+        ]);
+        let mut backend_think = RemoteQwen4ChatBackend::new(
+            format!("unix:{}", sock_think.display()),
+            ReasoningEffort::High,
+            512,
+            None,
+        )
+        .with_conversational(true);
+        assert!(backend_think.starts_in_thinking());
+
+        let prior = vec![ChatMessage::user("earlier"), ChatMessage::assistant(Some("ok".to_owned()), None, Vec::new())];
+        let resp = backend_think
+            .start_turn_with_history("sys", &prior, "usr", &tools, &mut |_| {})
+            .unwrap();
+        assert_eq!(resp.content.as_deref(), Some("Direct answer"));
+        drop(backend_think);
+        handle_think.join().unwrap();
+        let _ = std::fs::remove_file(&sock_think);
+
+        let reqs_think = rec_think.lock().unwrap();
+        assert_eq!(reqs_think.len(), 3);
+        match &reqs_think[0] {
+            ClientRequest::StartTurn { history, .. } => assert_eq!(history, &prior),
+            other => panic!("expected StartTurn, got {other:?}"),
+        }
+        let ClientRequest::ContinueUser { message } = &reqs_think[1] else {
+            panic!("expected ContinueUser retry, got {:?}", reqs_think[1]);
+        };
+        assert!(!message.contains("STOP — INVALID TOOL CALL XML"), "{message}");
+        assert!(message.contains("</think>"), "{message}");
+
+        // 2. Conversational mode AbortedLoop must NOT force emitting a tool call.
+        let (sock_loop, rec_loop, handle_loop) = spawn_mock_infer_server(vec![
+            vec![ServerEvent::TurnError {
+                kind: TurnErrorKind::AbortedLoop,
+                message: "repetition loop".to_owned(),
+                stats: TurnStats::default(),
+            }],
+            vec![ServerEvent::Done {
+                parsed: ParsedAssistantResponse {
+                    reasoning_content: None,
+                    content: Some("Concise answer".to_owned()),
+                    tool_calls: Vec::new(),
+                },
+                stats: TurnStats::default(),
+            }],
+        ]);
+        let mut backend_loop = RemoteQwen4ChatBackend::new(
+            format!("unix:{}", sock_loop.display()),
+            ReasoningEffort::Off,
+            512,
+            None,
+        )
+        .with_conversational(true);
+        assert!(!backend_loop.starts_in_thinking());
+
+        let resp_loop = backend_loop
+            .start_turn("sys", "usr", &tools, &mut |_| {})
+            .unwrap();
+        assert_eq!(resp_loop.content.as_deref(), Some("Concise answer"));
+        drop(backend_loop);
+        handle_loop.join().unwrap();
+        let _ = std::fs::remove_file(&sock_loop);
+
+        let reqs_loop = rec_loop.lock().unwrap();
+        let ClientRequest::ContinueUser { message } = &reqs_loop[1] else {
+            panic!("expected ContinueUser retry, got {:?}", reqs_loop[1]);
+        };
+        assert!(!message.contains("Emit ONE concise, valid tool call"), "{message}");
+        assert!(message.contains("answering the user directly"), "{message}");
+        assert!(message.contains("read_file"), "{message}");
+    }
+
+    #[test]
+    fn backend_provider_model_identity_matches_configured_backend() {
+        let qwen_local = BackendProvider::Qwen4 {
+            model: Arc::new(SharedQwen4::new(None)),
+            reasoning_effort: ReasoningEffort::High,
+            max_tokens: 1024,
+            temperature: None,
+        };
+        assert_eq!(qwen_local.model_identity(), "Qwen4");
+
+        let qwen_remote = BackendProvider::Qwen4Remote {
+            addr: "127.0.0.1:9999".to_owned(),
+            reasoning_effort: ReasoningEffort::High,
+            max_tokens: 1024,
+            temperature: None,
+        };
+        assert_eq!(qwen_remote.model_identity(), "Qwen4");
+
+        let openai = BackendProvider::OpenAi {
+            client: Arc::new(OpenAiClient::new(crate::openai::OpenAiConfig {
+                api_base: "http://127.0.0.1:8080/v1".to_owned(),
+                model: "Qwen/Qwen3-Coder-Next".to_owned(),
+                api_key: None,
+            })),
+            max_tokens: None,
+            temperature: None,
+        };
+        assert_eq!(openai.model_identity(), "Qwen/Qwen3-Coder-Next");
+
+        let pi_named = BackendProvider::Pi(PiConfig {
+            pi_bin: "pi".to_owned(),
+            model: Some("gemini-2.5-pro".to_owned()),
+            provider: None,
+        });
+        assert_eq!(pi_named.model_identity(), "gemini-2.5-pro");
+
+        let pi_default = BackendProvider::Pi(PiConfig::default());
+        assert_eq!(pi_default.model_identity(), "pi");
     }
 }

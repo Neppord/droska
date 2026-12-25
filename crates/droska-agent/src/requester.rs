@@ -45,7 +45,7 @@ Create a single naive ticket experiment ticket that directly attempts to solve t
 Do NOT try to break the work into a plan beforehand: inspect what you need using your available read-only workspace tools, then emit strictly ONE `ticket__<tool>` terminal tool call (for example `ticket__edit_file` or `ticket__write_file`), passing `ticket_subject`, `ticket_rationale`, `ticket_predicted_outcome`, and the tool's own parameters directly as top-level arguments. \
 Keep inspection brief (you have a strict inspection turn budget; typically 2-5 read turns suffice): do not audit droska's internal engine files when the tool schemas already define the contract — a ticket is a fast, reversible experiment, so emit a `ticket__<tool>` call promptly once you have enough context. \
 Write `ticket_predicted_outcome` strictly as the desired successful end state for this Mikado node (for example, that the change compiles and `cargo test` passes) — NEVER hedge with 'either succeeds or surfaces compiler errors', because the Verifier uses `predicted_outcome` to decide whether to `keep` or `revert` the commit. \
-Raw `bash` is strictly forbidden — pick a named `ticket__<tool>` matching the edit, or define a missing tool using `ticket__create_single_shot_wizard_tool` (single-command atomic edit; `allowed_tools` must include `bash`) or `ticket__create_multi_shot_wizard_tool` (multi-step tool that inspects workspace state and runs multiple allowed tools) when available. \
+Raw `bash` is strictly forbidden — pick a named `ticket__<tool>` matching the edit, or define a missing tool using `ticket__droska__create_single_shot_wizard_tool` (single-command atomic edit; `allowed_tools` must include `bash`) or `ticket__droska__create_multi_shot_wizard_tool` (multi-step tool that inspects workspace state and runs multiple allowed tools) when available. \
 Never mix read-only workspace tool calls and a `ticket__<tool>` call in the same turn.";
 
 pub const PREREQUISITE_DISCOVERY_SYSTEM_PROMPT: &str = "\
@@ -265,7 +265,7 @@ pub fn build_requester_user_prompt(
     let has_wizard_creator = write_tools.iter().any(|d| {
         matches!(
             d.name.as_str(),
-            "create_single_shot_wizard_tool" | "create_multi_shot_wizard_tool"
+            "droska__create_single_shot_wizard_tool" | "droska__create_multi_shot_wizard_tool"
         )
     });
     let registered_block = if has_wizard_creator {
@@ -391,7 +391,7 @@ pub fn build_prerequisite_discovery_user_prompt(
         "Working directory: {root}{lineage}\n\
          Blocked Node ({}):\n{}{existing_block}\n\n\
          Failed Ticket Experiment Details:\n{}\n\n\
-         Available Non-Bash Write Tools for Future Leaf ticket Tickets (note: `create_single_shot_wizard_tool` defines a single-shot wizard tool and `create_multi_shot_wizard_tool` defines a multi-shot wizard tool):\n{}",
+         Available Non-Bash Write Tools for Future Leaf ticket Tickets (note: `droska__create_single_shot_wizard_tool` defines a single-shot wizard tool and `droska__create_multi_shot_wizard_tool` defines a multi-shot wizard tool):\n{}",
         node.id,
         node.description,
         ticket_details.join("\n"),
@@ -512,17 +512,17 @@ fn parse_and_validate_ticket_proposal(
     let args_val = serde_json::Value::Object(inner_args);
     if matches!(
         tool,
-        "create_single_shot_wizard_tool" | "create_multi_shot_wizard_tool"
+        "droska__create_single_shot_wizard_tool" | "droska__create_multi_shot_wizard_tool"
     ) {
         let create_args: CreateWizardToolArgs = serde_json::from_value(args_val.clone())
             .map_err(|err| format!("invalid args for tool '{tool}': {err}"))?;
         droska_tools::validate_create_wizard_tool_args(registry, &create_args)
             .map_err(|err| err.message)?;
-        if tool == "create_single_shot_wizard_tool"
+        if tool == "droska__create_single_shot_wizard_tool"
             && !create_args.allowed_tools.iter().any(|t| t == "bash")
         {
             return Err(
-                "create_single_shot_wizard_tool requires 'bash' in allowed_tools".to_owned(),
+                "droska__create_single_shot_wizard_tool requires 'bash' in allowed_tools".to_owned(),
             );
         }
     }
@@ -1498,8 +1498,8 @@ mod tests {
         for ro in ["grep", "list_dir", "read_file", "recursive_grep"] {
             assert!(names.contains(&ro), "missing read-only tool {ro}");
         }
-        assert!(names.contains(&"ticket__create_single_shot_wizard_tool"));
-        assert!(names.contains(&"ticket__create_multi_shot_wizard_tool"));
+        assert!(names.contains(&"ticket__droska__create_single_shot_wizard_tool"));
+        assert!(names.contains(&"ticket__droska__create_multi_shot_wizard_tool"));
         assert!(names.contains(&"ticket__delete_lines"));
         assert!(names.contains(&"ticket__touch_file"));
         assert!(names.contains(&"ticket__edit_file"));
@@ -1685,7 +1685,7 @@ mod tests {
         let reg = ToolRegistry::with_builtin_tools(None);
         let mut backend = ScriptedRequesterBackend::new(vec![
             resp_call(
-                "ticket__create_multi_shot_wizard_tool",
+                "ticket__droska__create_multi_shot_wizard_tool",
                 serde_json::json!({
                     "ticket_subject": "Create CLI option wizard with bad allowed_tools",
                     "ticket_rationale": "Test validation before opening ticket.",
@@ -1702,7 +1702,7 @@ mod tests {
                 }),
             ),
             resp_call(
-                "ticket__create_multi_shot_wizard_tool",
+                "ticket__droska__create_multi_shot_wizard_tool",
                 serde_json::json!({
                     "ticket_subject": "Create CLI option wizard",
                     "ticket_rationale": "Use valid allowed_tools.",
@@ -1738,7 +1738,7 @@ mod tests {
         );
         assert_eq!(
             out.ticket.tool_call.unwrap().tool,
-            "create_multi_shot_wizard_tool"
+            "droska__create_multi_shot_wizard_tool"
         );
 
         let _ = fs::remove_dir_all(&dir);

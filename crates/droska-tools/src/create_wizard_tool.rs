@@ -590,8 +590,8 @@ Line 2 with \x07 bell and `backticks`."
         for existing in [
             "bash",
             "touch_file",
-            "create_single_shot_wizard_tool",
-            "create_multi_shot_wizard_tool",
+            "droska__create_single_shot_wizard_tool",
+            "droska__create_multi_shot_wizard_tool",
             "type",
         ] {
             let err = create_single_shot_wizard_tool(

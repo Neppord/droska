@@ -3,7 +3,9 @@ use std::io::{BufRead, BufReader, Read};
 use std::sync::Arc;
 use std::time::Duration;
 
-use droska_infer_proto::tokenizer::{ParsedAssistantResponse, ToolCall as InferToolCall};
+use droska_infer_proto::tokenizer::{
+    ChatMessage, ChatRole, ParsedAssistantResponse, ToolCall as InferToolCall,
+};
 use serde_json::{Map, Value};
 
 pub const ENV_OPENAI_BASE_URL: &str = "OPENAI_BASE_URL";
@@ -544,6 +546,9 @@ fn finalize_assistant_turn(
 
     let mut assistant_msg = Map::new();
     assistant_msg.insert("role".to_owned(), Value::String("assistant".to_owned()));
+    if let Some(reasoning) = reasoning_raw.filter(|s| !s.trim().is_empty()) {
+        assistant_msg.insert("reasoning_content".to_owned(), Value::String(reasoning));
+    }
     match content_raw {
         Some(text) => {
             assistant_msg.insert("content".to_owned(), Value::String(text));
@@ -994,6 +999,108 @@ fn emit_parsed_trace(parsed: &ParsedAssistantResponse, on_chunk: &mut dyn FnMut(
     }
 }
 
+fn chat_history_to_openai_messages(history: &[ChatMessage]) -> Result<Vec<Value>, OpenAiError> {
+    let mut out = Vec::with_capacity(history.len());
+    let mut pending_call_ids: Vec<String> = Vec::new();
+    let mut pending_tool_idx = 0usize;
+
+    for (msg_idx, msg) in history.iter().enumerate() {
+        match msg.role {
+            ChatRole::System => {
+                pending_call_ids.clear();
+                pending_tool_idx = 0;
+                out.push(serde_json::json!({
+                    "role": "system",
+                    "content": msg.content.as_deref().unwrap_or(""),
+                }));
+            }
+            ChatRole::User => {
+                pending_call_ids.clear();
+                pending_tool_idx = 0;
+                out.push(serde_json::json!({
+                    "role": "user",
+                    "content": msg.content.as_deref().unwrap_or(""),
+                }));
+            }
+            ChatRole::Assistant => {
+                pending_call_ids.clear();
+                pending_tool_idx = 0;
+
+                let mut obj = Map::new();
+                obj.insert("role".to_owned(), Value::String("assistant".to_owned()));
+                if let Some(reasoning) = msg
+                    .reasoning_content
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    obj.insert(
+                        "reasoning_content".to_owned(),
+                        Value::String(reasoning.to_owned()),
+                    );
+                }
+
+                let mut tc_values = Vec::with_capacity(msg.tool_calls.len());
+                for (tc_idx, tc) in msg.tool_calls.iter().enumerate() {
+                    let call_id = tc
+                        .id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("hist_call_{msg_idx}_{tc_idx}"));
+                    pending_call_ids.push(call_id.clone());
+                    let args_str = serde_json::to_string(&tc.arguments)?;
+                    tc_values.push(serde_json::json!({
+                        "id": call_id,
+                        "type": "function",
+                        "function": {
+                            "name": tc.name,
+                            "arguments": args_str,
+                        }
+                    }));
+                }
+
+                match &msg.content {
+                    Some(text) => {
+                        obj.insert("content".to_owned(), Value::String(text.clone()));
+                    }
+                    None if tc_values.is_empty() => {
+                        obj.insert("content".to_owned(), Value::String(String::new()));
+                    }
+                    None => {
+                        obj.insert("content".to_owned(), Value::Null);
+                    }
+                }
+                if !tc_values.is_empty() {
+                    obj.insert("tool_calls".to_owned(), Value::Array(tc_values));
+                }
+                out.push(Value::Object(obj));
+            }
+            ChatRole::Tool => {
+                let call_id = msg
+                    .tool_call_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| pending_call_ids.get(pending_tool_idx).map(String::as_str))
+                    .ok_or_else(|| {
+                        OpenAiError::Protocol(
+                            "OpenAI history tool message missing tool_call_id".to_owned(),
+                        )
+                    })?;
+                pending_tool_idx += 1;
+                out.push(serde_json::json!({
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": msg.content.as_deref().unwrap_or(""),
+                }));
+            }
+        }
+    }
+
+    Ok(out)
+}
+
 /// Stateful multi-turn / single-turn OpenAI Chat Completions session preserving strict `tool_call_id` history.
 pub struct OpenAiSession {
     client: Arc<OpenAiClient>,
@@ -1041,6 +1148,25 @@ impl OpenAiSession {
         Ok(completion.response)
     }
 
+    pub fn start_conversation(
+        &mut self,
+        system_prompt: &str,
+        history: &[ChatMessage],
+        user_prompt: &str,
+        tools: &[Value],
+        on_chunk: &mut dyn FnMut(&str),
+    ) -> Result<ParsedAssistantResponse, OpenAiError> {
+        let mut messages = Vec::with_capacity(history.len() + 2);
+        messages.push(serde_json::json!({ "role": "system", "content": system_prompt }));
+        messages.extend(chat_history_to_openai_messages(history)?);
+        messages.push(serde_json::json!({ "role": "user", "content": user_prompt }));
+        self.messages = messages;
+        self.tools = tools.to_vec();
+        self.last_tool_call_ids.clear();
+        self.turn_counter = 0;
+        self.execute_turn(on_chunk)
+    }
+
     pub fn start_turn(
         &mut self,
         system_prompt: &str,
@@ -1048,14 +1174,7 @@ impl OpenAiSession {
         tools: &[Value],
         on_chunk: &mut dyn FnMut(&str),
     ) -> Result<ParsedAssistantResponse, OpenAiError> {
-        self.messages = vec![
-            serde_json::json!({ "role": "system", "content": system_prompt }),
-            serde_json::json!({ "role": "user", "content": user_prompt }),
-        ];
-        self.tools = tools.to_vec();
-        self.last_tool_call_ids.clear();
-        self.turn_counter = 0;
-        self.execute_turn(on_chunk)
+        self.start_conversation(system_prompt, &[], user_prompt, tools, on_chunk)
     }
 
     pub fn continue_with_tool_results(
@@ -1494,6 +1613,7 @@ mod tests {
         let msgs = captured[2].2["messages"].as_array().unwrap();
         assert_eq!(msgs.len(), 5);
         assert_eq!(msgs[2]["role"], "assistant");
+        assert_eq!(msgs[2]["reasoning_content"], "Need two reads first");
         assert_eq!(msgs[2]["tool_calls"].as_array().unwrap().len(), 2);
         assert_eq!(msgs[3]["role"], "tool");
         assert_eq!(msgs[3]["tool_call_id"], "call_p1");
@@ -1596,6 +1716,7 @@ mod tests {
         assert_eq!(captured.len(), 2);
         let msgs = captured[1].2["messages"].as_array().unwrap();
         assert_eq!(msgs[2]["role"], "assistant");
+        assert_eq!(msgs[2]["reasoning_content"], "Think first.");
         assert_eq!(msgs[2]["content"], "Hello world");
         assert_eq!(msgs[2]["tool_calls"][0]["id"], "call_r0");
         assert_eq!(msgs[2]["tool_calls"][1]["id"], "call_r1");
@@ -1818,5 +1939,132 @@ mod tests {
             }
             _ => panic!("expected SseOutcome::Done"),
         }
+    }
+
+    #[test]
+    fn openai_session_preserves_reasoning_content_and_builds_multi_turn_history() {
+        let (addr, recorded, srv_handle) = spawn_mock_server(vec![
+            MockHttpResponse::json(
+                "200 OK",
+                serde_json::json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "reasoning_content": "Inspecting follow-up context.",
+                            "content": "It is version 0.2.0."
+                        }
+                    }]
+                }),
+            ),
+            MockHttpResponse::json(
+                "200 OK",
+                serde_json::json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": "Synthesized IDs worked."
+                        }
+                    }]
+                }),
+            ),
+        ]);
+
+        let client = Arc::new(OpenAiClient::new(OpenAiConfig {
+            api_base: format!("http://{addr}/v1"),
+            model: "qwen4-chat".to_owned(),
+            api_key: None,
+        }));
+        let mut session = OpenAiSession::new(client, None, None);
+
+        let history = vec![
+            ChatMessage::user("What package is this?"),
+            ChatMessage::assistant(
+                None,
+                Some("Let me read Cargo.toml first.".to_owned()),
+                vec![InferToolCall {
+                    id: Some("call_read_1".to_owned()),
+                    name: "read_file".to_owned(),
+                    arguments: serde_json::json!({ "path": "Cargo.toml" }),
+                }],
+            ),
+            ChatMessage::tool("1: [package]\n2: version = \"0.2.0\"", Some("call_read_1".to_owned())),
+            ChatMessage::assistant(
+                Some("It is droska.".to_owned()),
+                Some("Found package name.".to_owned()),
+                Vec::new(),
+            ),
+        ];
+
+        let resp = session
+            .start_conversation("sys", &history, "What version is it?", &[], &mut |_| {})
+            .unwrap();
+        assert_eq!(resp.content.as_deref(), Some("It is version 0.2.0."));
+        assert_eq!(
+            resp.reasoning_content.as_deref(),
+            Some("Inspecting follow-up context.")
+        );
+
+        // Also test Qwen4-originated history where tool_call.id and tool_call_id are None.
+        let qwen_history = vec![
+            ChatMessage::user("List files"),
+            ChatMessage::assistant(
+                None,
+                Some("Calling list_dir".to_owned()),
+                vec![InferToolCall {
+                    id: None,
+                    name: "list_dir".to_owned(),
+                    arguments: serde_json::json!({ "path": "." }),
+                }],
+            ),
+            ChatMessage::tool(".:\nCargo.toml", None),
+            ChatMessage::assistant(Some("Only Cargo.toml.".to_owned()), None, Vec::new()),
+        ];
+        let resp2 = session
+            .start_conversation("sys2", &qwen_history, "Anything else?", &[], &mut |_| {})
+            .unwrap();
+        assert_eq!(resp2.content.as_deref(), Some("Synthesized IDs worked."));
+
+        // Orphan Tool message without call_id fails loudly.
+        let bad_err = session
+            .start_conversation(
+                "sys",
+                &[ChatMessage::tool("orphan", None)],
+                "hi",
+                &[],
+                &mut |_| {},
+            )
+            .unwrap_err();
+        assert!(matches!(bad_err, OpenAiError::Protocol(_)));
+
+        srv_handle.join().unwrap();
+
+        let captured = recorded.lock().unwrap();
+        assert_eq!(captured.len(), 2);
+
+        let msgs0 = captured[0].2["messages"].as_array().unwrap();
+        assert_eq!(msgs0.len(), 6);
+        assert_eq!(msgs0[0]["role"], "system");
+        assert_eq!(msgs0[0]["content"], "sys");
+        assert_eq!(msgs0[1]["role"], "user");
+        assert_eq!(msgs0[1]["content"], "What package is this?");
+        assert_eq!(msgs0[2]["role"], "assistant");
+        assert_eq!(msgs0[2]["reasoning_content"], "Let me read Cargo.toml first.");
+        assert!(msgs0[2]["content"].is_null());
+        assert_eq!(msgs0[2]["tool_calls"][0]["id"], "call_read_1");
+        assert_eq!(msgs0[2]["tool_calls"][0]["function"]["name"], "read_file");
+        assert_eq!(msgs0[3]["role"], "tool");
+        assert_eq!(msgs0[3]["tool_call_id"], "call_read_1");
+        assert_eq!(msgs0[4]["role"], "assistant");
+        assert_eq!(msgs0[4]["reasoning_content"], "Found package name.");
+        assert_eq!(msgs0[4]["content"], "It is droska.");
+        assert_eq!(msgs0[5]["role"], "user");
+        assert_eq!(msgs0[5]["content"], "What version is it?");
+
+        let msgs1 = captured[1].2["messages"].as_array().unwrap();
+        assert_eq!(msgs1.len(), 6);
+        let synth_id = msgs1[2]["tool_calls"][0]["id"].as_str().unwrap();
+        assert!(!synth_id.is_empty());
+        assert_eq!(msgs1[3]["tool_call_id"], synth_id);
+        assert!(msgs1[4].get("reasoning_content").is_none());
     }
 }

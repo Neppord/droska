@@ -57,6 +57,7 @@ enum SchedCmd {
     StartTurn {
         slot_id: usize,
         system: String,
+        history: Vec<ChatMessage>,
         user: String,
         tools: Vec<Value>,
         effort: String,
@@ -137,6 +138,9 @@ struct Slot {
     max_tokens: usize,
     rng_state: u64,
     checkpoint: DecodeCacheCheckpoint,
+    turn_checkpoint: DecodeCacheCheckpoint,
+    turn_lookup_len: usize,
+    pending_rollback_close: Vec<u32>,
     cands: Vec<(u32, f32)>,
     draft_buf: Vec<u32>,
     logits_buf: Vec<f32>,
@@ -198,6 +202,54 @@ impl PreparedStep {
     }
 }
 
+fn build_start_turn_messages(
+    system: String,
+    history: Vec<ChatMessage>,
+    user: String,
+) -> Vec<ChatMessage> {
+    let mut msgs = Vec::with_capacity(history.len() + 2);
+    msgs.push(ChatMessage::system(system));
+    msgs.extend(history);
+    msgs.push(ChatMessage::user(user));
+    msgs
+}
+
+/// Normalize any EOS token (including `<|endoftext|>`) to `im_end` (`eos_token_ids[0]`) when
+/// feeding into `DecodeCache` / `PromptLookupIndex`, so PLE state is preserved across turns.
+fn eos_cache_token(token_id: u32, eos_token_ids: &[u32]) -> Option<u32> {
+    eos_token_ids.contains(&token_id).then_some(eos_token_ids[0])
+}
+
+fn rollback_close_tokens(
+    tokenizer: &Qwen4Tokenizer,
+    effort: ReasoningEffort,
+    im_end: u32,
+) -> Vec<u32> {
+    if effort == ReasoningEffort::Off {
+        vec![im_end]
+    } else {
+        let think_c = tokenizer
+            .special_token_id("</think>")
+            .expect("Qwen4 tokenizer defines </think>");
+        vec![think_c, im_end]
+    }
+}
+
+fn rollback_slot_turn(slot: &mut Slot, tokenizer: &Qwen4Tokenizer, im_end: u32) {
+    slot.cache.restore_checkpoint(&slot.turn_checkpoint);
+    slot.lookup.truncate(slot.turn_lookup_len);
+    slot.pending_rollback_close = rollback_close_tokens(tokenizer, slot.effort, im_end);
+}
+
+fn prepend_rollback_close(pending_rollback_close: &mut Vec<u32>, suffix: Vec<u32>) -> Vec<u32> {
+    if pending_rollback_close.is_empty() {
+        return suffix;
+    }
+    let mut combined = std::mem::take(pending_rollback_close);
+    combined.extend(suffix);
+    combined
+}
+
 fn finish_turn(
     tokenizer: &Qwen4Tokenizer,
     tools: &[Value],
@@ -205,7 +257,7 @@ fn finish_turn(
     stop_token: Option<u32>,
     aborted_loop: bool,
     turn: ActiveTurn,
-) {
+) -> Option<TurnErrorKind> {
     let tg_tokens = turn.generated_ids.len() + usize::from(stop_token.is_some());
     let stats = TurnStats {
         pp_tokens: turn.pp_tokens,
@@ -217,32 +269,45 @@ fn finish_turn(
         draft_proposed: turn.draft_proposed,
         draft_accepted: turn.draft_accepted,
     };
-    let event = if aborted_loop {
-        ServerEvent::TurnError {
-            kind: TurnErrorKind::AbortedLoop,
-            message: "local Qwen4 entered a repetition loop".to_owned(),
-            stats,
-        }
-    } else if stop_token.is_none() {
-        ServerEvent::TurnError {
-            kind: TurnErrorKind::MaxTokens,
-            message: "local Qwen4 response hit max_tokens before stop token".to_owned(),
-            stats,
-        }
-    } else {
-        match tokenizer.parse_generated_turn_with_tools(&turn.generated_ids, effort, tools) {
-            Ok(parsed) => ServerEvent::Done { parsed, stats },
-            Err(InferError::Tokenizer(message)) => ServerEvent::TurnError {
-                kind: TurnErrorKind::Malformed,
-                message,
+    let (event, error_kind) = if aborted_loop {
+        (
+            ServerEvent::TurnError {
+                kind: TurnErrorKind::AbortedLoop,
+                message: "local Qwen4 entered a repetition loop".to_owned(),
                 stats,
             },
-            Err(err) => ServerEvent::Error {
-                message: err.to_string(),
+            Some(TurnErrorKind::AbortedLoop),
+        )
+    } else if stop_token.is_none() {
+        (
+            ServerEvent::TurnError {
+                kind: TurnErrorKind::MaxTokens,
+                message: "local Qwen4 response hit max_tokens before stop token".to_owned(),
+                stats,
             },
+            Some(TurnErrorKind::MaxTokens),
+        )
+    } else {
+        match tokenizer.parse_generated_turn_with_tools(&turn.generated_ids, effort, tools) {
+            Ok(parsed) => (ServerEvent::Done { parsed, stats }, None),
+            Err(InferError::Tokenizer(message)) => (
+                ServerEvent::TurnError {
+                    kind: TurnErrorKind::Malformed,
+                    message,
+                    stats,
+                },
+                Some(TurnErrorKind::Malformed),
+            ),
+            Err(err) => (
+                ServerEvent::Error {
+                    message: err.to_string(),
+                },
+                None,
+            ),
         }
     };
     let _ = turn.reply.send(event);
+    error_kind
 }
 
 fn emit_chunk(
@@ -320,6 +385,7 @@ fn handle_cmd(
         SchedCmd::StartTurn {
             slot_id,
             system,
+            history,
             user,
             tools,
             effort,
@@ -331,7 +397,7 @@ fn handle_cmd(
             let init = (|| -> Result<Slot, InferError> {
                 let parsed_effort = ReasoningEffort::parse(&effort)?;
                 let sampling = SamplingConfig::qwen4_with_temperature(parsed_effort, temperature);
-                let msgs = [ChatMessage::system(system), ChatMessage::user(user)];
+                let msgs = build_start_turn_messages(system, history, user);
                 let prompt_ids = tokenizer.encode_chat(&msgs, &tools, true, parsed_effort, true)?;
                 if prompt_ids.is_empty() {
                     return Err(InferError::InvalidConfig("empty encoded prompt".into()));
@@ -352,6 +418,9 @@ fn handle_cmd(
                     max_tokens,
                     rng_state,
                     checkpoint: DecodeCacheCheckpoint::default(),
+                    turn_checkpoint: DecodeCacheCheckpoint::default(),
+                    turn_lookup_len: 0,
+                    pending_rollback_close: Vec::new(),
                     cands: Vec::new(),
                     draft_buf: Vec::new(),
                     logits_buf: Vec::new(),
@@ -457,6 +526,7 @@ fn start_continuation_turn(
         });
         return false;
     }
+    let suffix = prepend_rollback_close(&mut slot.pending_rollback_close, suffix);
     slot.lookup.push_slice(&suffix);
     let use_presence =
         slot.sampling.presence_penalty.is_finite() && slot.sampling.presence_penalty != 0.0;
@@ -624,7 +694,7 @@ fn scheduler_loop(
                     }
                     SlotPhase::ReadyToSample { mut turn } => {
                         if turn.generated_ids.len() >= turn.max_new_tokens {
-                            finish_turn(
+                            let _ = finish_turn(
                                 &tokenizer,
                                 &slot.tools,
                                 slot.effort,
@@ -643,11 +713,13 @@ fn scheduler_loop(
                             &mut slot.cands,
                         );
                         let next_id = model.map_local_to_global(local_id);
-                        if model.gen_config.eos_token_ids.contains(&next_id) {
-                            slot.lookup.push(next_id);
+                        if let Some(feed_eos) =
+                            eos_cache_token(next_id, &model.gen_config.eos_token_ids)
+                        {
+                            slot.lookup.push(feed_eos);
                             if used_tokens + 1 > DEFAULT_MAX_BATCH_TOKENS {
                                 slot.phase = SlotPhase::StopForward {
-                                    tokens: vec![next_id],
+                                    tokens: vec![feed_eos],
                                     stop_token: Some(next_id),
                                     aborted_loop: false,
                                     turn,
@@ -657,7 +729,7 @@ fn scheduler_loop(
                                 prepared.push((
                                     slot_id,
                                     PreparedStep::StopForward {
-                                        tokens: vec![next_id],
+                                        tokens: vec![feed_eos],
                                         stop_token: Some(next_id),
                                         aborted_loop: false,
                                         turn,
@@ -856,6 +928,8 @@ fn scheduler_loop(
                         if pp_queue.front() == Some(&slot_id) {
                             pp_queue.pop_front();
                         }
+                        slot.cache.save_checkpoint(&mut slot.turn_checkpoint);
+                        slot.turn_lookup_len = slot.lookup.len();
                         send_progress(&mut turn, true, offset);
                         slot.logits_buf.resize(slot_logits.len(), 0.0);
                         slot.logits_buf.copy_from_slice(slot_logits);
@@ -890,7 +964,7 @@ fn scheduler_loop(
                     ..
                 } => {
                     turn.tg_ms += step_ms;
-                    finish_turn(
+                    let error_kind = finish_turn(
                         &tokenizer,
                         &slot.tools,
                         slot.effort,
@@ -898,6 +972,16 @@ fn scheduler_loop(
                         aborted_loop,
                         turn,
                     );
+                    if matches!(
+                        error_kind,
+                        Some(TurnErrorKind::AbortedLoop | TurnErrorKind::Malformed)
+                    ) {
+                        rollback_slot_turn(
+                            slot,
+                            &tokenizer,
+                            model.gen_config.eos_token_ids[0],
+                        );
+                    }
                     slot.phase = SlotPhase::Idle;
                 }
                 PreparedStep::DecodeDraft {
@@ -967,9 +1051,11 @@ fn scheduler_loop(
                         let mut commit = Vec::with_capacity(j + 3);
                         commit.push(next_id);
                         commit.extend_from_slice(&drafts[..j]);
-                        commit.push(chosen_global);
-                        if model.gen_config.eos_token_ids.contains(&chosen_global) {
-                            slot.lookup.push(chosen_global);
+                        if let Some(feed_eos) =
+                            eos_cache_token(chosen_global, &model.gen_config.eos_token_ids)
+                        {
+                            commit.push(feed_eos);
+                            slot.lookup.push(feed_eos);
                             slot.phase = SlotPhase::StopForward {
                                 tokens: commit,
                                 stop_token: Some(chosen_global),
@@ -978,6 +1064,7 @@ fn scheduler_loop(
                             };
                             break;
                         }
+                        commit.push(chosen_global);
                         let t = turn_opt.as_mut().unwrap();
                         if use_presence {
                             t.seen_local[chosen_local as usize] = true;
@@ -1089,6 +1176,7 @@ fn handle_client<R: Read, W: Write>(
             ClientRequest::Close => break,
             ClientRequest::StartTurn {
                 system,
+                history,
                 user,
                 tools,
                 effort,
@@ -1102,6 +1190,7 @@ fn handle_client<R: Read, W: Write>(
                     .send(SchedCmd::StartTurn {
                         slot_id,
                         system,
+                        history,
                         user,
                         tools,
                         effort,
@@ -1335,4 +1424,239 @@ pub fn run_server(model_dir: &Path, listen_addr: &str, max_slots: usize) -> Resu
     let _ = accept_handle.join();
     let _ = sched_handle.join();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tokenizer::ToolCall;
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64;
+    use std::fs;
+
+    fn load_serve_test_tokenizer(label: &str) -> (PathBuf, Qwen4Tokenizer) {
+        let mut rnd = [0u8; 4];
+        getrandom::fill(&mut rnd).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "droska_serve_test_{label}_{}",
+            u32::from_le_bytes(rnd)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let mut lines = Vec::new();
+        for b in 0u8..=255 {
+            lines.push(format!("{} {b}", BASE64.encode([b])));
+        }
+        fs::write(dir.join("tiktoken.model"), lines.join("\n")).unwrap();
+        fs::write(
+            dir.join("tokenizer_config.json"),
+            serde_json::json!({
+                "added_tokens_decoder": {
+                    "256": { "content": "<|endoftext|>" },
+                    "257": { "content": "<|im_start|>" },
+                    "258": { "content": "<|im_end|>" },
+                    "259": { "content": "<tool_call>" },
+                    "260": { "content": "</tool_call>" },
+                    "261": { "content": "<think>" },
+                    "262": { "content": "</think>" }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let tok = Qwen4Tokenizer::load(&dir).unwrap();
+        (dir, tok)
+    }
+
+    #[test]
+    fn start_turn_messages_include_full_history_between_system_and_user() {
+        let (dir, tok) = load_serve_test_tokenizer("multiturn");
+        let history = vec![
+            ChatMessage::user("first"),
+            ChatMessage::assistant(
+                Some("calling".to_owned()),
+                Some("plan".to_owned()),
+                vec![ToolCall {
+                    id: Some("c1".to_owned()),
+                    name: "read".to_owned(),
+                    arguments: serde_json::json!({ "path": "a.rs" }),
+                }],
+            ),
+            ChatMessage::tool("fn a() {}", Some("c1".to_owned())),
+            ChatMessage::assistant(Some("answer 1".to_owned()), Some("done".to_owned()), Vec::new()),
+        ];
+        let msgs = build_start_turn_messages("sys".to_owned(), history.clone(), "second".to_owned());
+        assert_eq!(msgs.len(), 6);
+        assert_eq!(msgs[0], ChatMessage::system("sys"));
+        assert_eq!(&msgs[1..5], history.as_slice());
+        assert_eq!(msgs[5], ChatMessage::user("second"));
+
+        let ids = tok
+            .encode_chat(&msgs, &[], true, ReasoningEffort::High, true)
+            .unwrap();
+        let decoded = tok.decode(&ids).unwrap();
+        assert!(decoded.contains("<|im_start|>user\nfirst<|im_end|>"));
+        assert!(decoded.contains("<think>plan</think>calling<tool_call>"));
+        assert!(decoded.contains("<|im_start|>tool\nfn a() {}\n<|im_end|>"));
+        assert!(decoded.contains("<think>done</think>answer 1<|im_end|>"));
+        assert!(decoded.ends_with("<|im_start|>user\nsecond<|im_end|>\n<|im_start|>assistant\n<think>"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rollback_close_and_continue_user_matches_clean_empty_assistant_turn() {
+        let (dir, tok) = load_serve_test_tokenizer("rollback");
+        let im_end = tok.special_token_id("<|im_end|>").unwrap();
+        let think_c = tok.special_token_id("</think>").unwrap();
+
+        for effort in [
+            ReasoningEffort::Off,
+            ReasoningEffort::Low,
+            ReasoningEffort::High,
+            ReasoningEffort::XHigh,
+        ] {
+            let mut close = rollback_close_tokens(&tok, effort, im_end);
+            if effort == ReasoningEffort::Off {
+                assert_eq!(close, vec![im_end]);
+            } else {
+                assert_eq!(close, vec![think_c, im_end]);
+            }
+
+            let sys = ChatMessage::system("sys");
+            let usr1 = ChatMessage::user("question");
+            let retry_msg = "Please close </think> and answer.";
+
+            let prefix = tok
+                .encode_chat(&[sys.clone(), usr1.clone()], &[], true, effort, true)
+                .unwrap();
+            let suffix = tok.encode_user_turn_suffix(retry_msg, effort).unwrap();
+            let combined_suffix = prepend_rollback_close(&mut close, suffix);
+            assert!(close.is_empty(), "pending_rollback_close must be drained");
+
+            let mut incremental = prefix;
+            incremental.extend_from_slice(&combined_suffix);
+
+            let empty_asst = ChatMessage::assistant(None, None, Vec::new());
+            let expected = tok
+                .encode_chat(
+                    &[sys, usr1, empty_asst, ChatMessage::user(retry_msg)],
+                    &[],
+                    true,
+                    effort,
+                    true,
+                )
+                .unwrap();
+            assert_eq!(incremental, expected, "rollback sequence mismatch for {effort:?}");
+        }
+
+        // Calling prepend_rollback_close when pending is empty leaves suffix untouched
+        let mut empty = Vec::new();
+        assert_eq!(prepend_rollback_close(&mut empty, vec![10, 20]), vec![10, 20]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn eos_cache_token_normalizes_endoftext_to_im_end() {
+        let im_end = 248_046u32;
+        let endoftext = 248_044u32;
+        let eos_ids = [im_end, endoftext];
+
+        assert_eq!(eos_cache_token(im_end, &eos_ids), Some(im_end));
+        assert_eq!(eos_cache_token(endoftext, &eos_ids), Some(im_end));
+        assert_eq!(eos_cache_token(42, &eos_ids), None);
+    }
+
+    #[test]
+    fn finish_turn_returns_expected_error_kinds_for_rollback_decisions() {
+        let (dir, tok) = load_serve_test_tokenizer("finish_turn");
+        let think_c = tok.special_token_id("</think>").unwrap();
+        let endoftext = tok.special_token_id("<|endoftext|>").unwrap();
+
+        let make_turn = |gen_ids: Vec<u32>| -> (ActiveTurn, Receiver<ServerEvent>) {
+            let (tx, rx) = mpsc::channel();
+            (
+                ActiveTurn {
+                    reply: tx,
+                    max_new_tokens: 16,
+                    generated_ids: gen_ids,
+                    seen_local: Vec::new(),
+                    pending_bytes: Vec::new(),
+                    full_text: String::new(),
+                    pp_tokens: 8,
+                    pp_ms: 1.0,
+                    tg_ms: 2.0,
+                    queue_ms: 0.5,
+                    last_progress: Instant::now(),
+                    draft_steps: 0,
+                    draft_proposed: 0,
+                    draft_accepted: 0,
+                },
+                rx,
+            )
+        };
+
+        // 1. AbortedLoop -> Some(AbortedLoop)
+        let (t1, rx1) = make_turn(vec![b'a' as u32]);
+        assert_eq!(
+            finish_turn(&tok, &[], ReasoningEffort::High, None, true, t1),
+            Some(TurnErrorKind::AbortedLoop)
+        );
+        assert!(matches!(
+            rx1.recv().unwrap(),
+            ServerEvent::TurnError {
+                kind: TurnErrorKind::AbortedLoop,
+                ..
+            }
+        ));
+
+        // 2. Malformed (missing </think>) -> Some(Malformed)
+        let (t2, rx2) = make_turn(vec![b'x' as u32]);
+        assert_eq!(
+            finish_turn(&tok, &[], ReasoningEffort::High, Some(endoftext), false, t2),
+            Some(TurnErrorKind::Malformed)
+        );
+        assert!(matches!(
+            rx2.recv().unwrap(),
+            ServerEvent::TurnError {
+                kind: TurnErrorKind::Malformed,
+                ..
+            }
+        ));
+
+        // 3. MaxTokens -> Some(MaxTokens) (must NOT trigger rollback)
+        let (t3, rx3) = make_turn(vec![b'x' as u32]);
+        assert_eq!(
+            finish_turn(&tok, &[], ReasoningEffort::High, None, false, t3),
+            Some(TurnErrorKind::MaxTokens)
+        );
+        assert!(matches!(
+            rx3.recv().unwrap(),
+            ServerEvent::TurnError {
+                kind: TurnErrorKind::MaxTokens,
+                ..
+            }
+        ));
+
+        // 4. Clean Done with <|endoftext|> stop token -> None and tg_tokens includes stop token
+        let mut ok_ids = tok.tokenize_segment("thought", false).unwrap();
+        ok_ids.push(think_c);
+        ok_ids.extend(tok.tokenize_segment("answer", false).unwrap());
+        let expected_tg = ok_ids.len() + 1;
+        let (t4, rx4) = make_turn(ok_ids);
+        assert_eq!(
+            finish_turn(&tok, &[], ReasoningEffort::High, Some(endoftext), false, t4),
+            None
+        );
+        match rx4.recv().unwrap() {
+            ServerEvent::Done { parsed, stats } => {
+                assert_eq!(parsed.reasoning_content.as_deref(), Some("thought"));
+                assert_eq!(parsed.content.as_deref(), Some("answer"));
+                assert_eq!(stats.tg_tokens, expected_tg);
+            }
+            other => panic!("expected Done, got {other:?}"),
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

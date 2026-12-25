@@ -375,7 +375,8 @@ impl Qwen4Tokenizer {
         generated_ids: &[u32],
         reasoning_effort: ReasoningEffort,
     ) -> Result<ParsedAssistantResponse, InferError> {
-        self.parse_generated_turn_with_tools(generated_ids, reasoning_effort, &[])
+        let full = self.prepend_think_prefix(generated_ids, reasoning_effort)?;
+        self.parse_assistant_response_ids(&full)
     }
 
     /// Parse generated assistant tokens using tool schemas to preserve string-typed XML parameters verbatim.
@@ -385,6 +386,15 @@ impl Qwen4Tokenizer {
         reasoning_effort: ReasoningEffort,
         tools: &[serde_json::Value],
     ) -> Result<ParsedAssistantResponse, InferError> {
+        let full = self.prepend_think_prefix(generated_ids, reasoning_effort)?;
+        self.parse_assistant_response_ids_with_tools(&full, tools)
+    }
+
+    fn prepend_think_prefix(
+        &self,
+        generated_ids: &[u32],
+        reasoning_effort: ReasoningEffort,
+    ) -> Result<Vec<u32>, InferError> {
         let think_o = self.special_token_id(THINK_O).ok_or_else(|| {
             InferError::Tokenizer(format!("missing protocol control token {THINK_O}"))
         })?;
@@ -397,7 +407,7 @@ impl Qwen4Tokenizer {
             full.push(think_c);
         }
         full.extend_from_slice(generated_ids);
-        self.parse_assistant_response_ids_with_tools(&full, tools)
+        Ok(full)
     }
 
     /// Parse generated assistant token IDs into reasoning text, content, and XML tool calls.
@@ -405,14 +415,26 @@ impl Qwen4Tokenizer {
         &self,
         token_ids: &[u32],
     ) -> Result<ParsedAssistantResponse, InferError> {
-        self.parse_assistant_response_ids_with_tools(token_ids, &[])
+        self.parse_assistant_response_ids_inner(token_ids, &[], true)
     }
 
     /// Parse generated assistant token IDs using tool schemas to preserve string-typed XML parameters verbatim.
+    ///
+    /// When `tools` is empty, `<tool_call>` blocks are not parsed and all post-`</think>` tokens are
+    /// decoded directly as `content`.
     pub fn parse_assistant_response_ids_with_tools(
         &self,
         token_ids: &[u32],
         tools: &[serde_json::Value],
+    ) -> Result<ParsedAssistantResponse, InferError> {
+        self.parse_assistant_response_ids_inner(token_ids, tools, !tools.is_empty())
+    }
+
+    fn parse_assistant_response_ids_inner(
+        &self,
+        token_ids: &[u32],
+        tools: &[serde_json::Value],
+        parse_tool_calls: bool,
     ) -> Result<ParsedAssistantResponse, InferError> {
         let req_id = |tok: &str| {
             self.special_token_id(tok).ok_or_else(|| {
@@ -446,12 +468,22 @@ impl Qwen4Tokenizer {
             None
         };
 
+        if !parse_tool_calls {
+            let text = self.decode(&ids[start..])?;
+            let content = if text.is_empty() { None } else { Some(text) };
+            return Ok(ParsedAssistantResponse {
+                reasoning_content,
+                content,
+                tool_calls: Vec::new(),
+            });
+        }
+
         let first_tc = ids[start..]
             .iter()
             .position(|&id| id == tc_o)
             .map_or(ids.len(), |rel| start + rel);
         let prefix = self.decode(&ids[start..first_tc])?;
-        let content = if prefix.is_empty() { None } else { Some(prefix) };
+        let mut content = if prefix.is_empty() { None } else { Some(prefix) };
 
         let mut tool_calls = Vec::new();
         let mut pos = first_tc;
@@ -467,19 +499,29 @@ impl Qwen4Tokenizer {
             let close = pos + 1 + rel_close;
             let body = self.decode(&ids[pos + 1..close])?;
             tool_calls.push(parse_tool_call_body_with_tools(&body, tools)?);
-            pos = close + 1;
-            while pos < ids.len() {
-                if ids[pos] == tc_o {
-                    break;
+            let gap_start = close + 1;
+            let next_tc = ids[gap_start..]
+                .iter()
+                .position(|&id| id == tc_o)
+                .map_or(ids.len(), |rel| gap_start + rel);
+            if gap_start < next_tc {
+                let gap = self.decode(&ids[gap_start..next_tc])?;
+                let trimmed_gap = gap.trim();
+                if !trimmed_gap.is_empty() {
+                    match &mut content {
+                        Some(existing) if !existing.trim().is_empty() => {
+                            if !existing.ends_with('\n') {
+                                existing.push('\n');
+                            }
+                            existing.push_str(trimmed_gap);
+                        }
+                        _ => {
+                            content = Some(trimmed_gap.to_owned());
+                        }
+                    }
                 }
-                let gap = self.decode(&[ids[pos]])?;
-                if !gap.trim().is_empty() {
-                    return Err(InferError::Tokenizer(format!(
-                        "unexpected trailing text after {TOOL_CALL_C}: {gap:?}"
-                    )));
-                }
-                pos += 1;
             }
+            pos = next_tc;
         }
 
         Ok(ParsedAssistantResponse {
@@ -1573,5 +1615,201 @@ mod tests {
             to_python_json_string(&val).unwrap(),
             r#"{"a": [1, true, null, "hi"], "b": {"nested": "x", "num": 3}}"#
         );
+    }
+
+    fn load_minimal_test_tokenizer(label: &str) -> (PathBuf, Qwen4Tokenizer) {
+        let dir = make_temp_dir(label);
+        let mut lines = Vec::new();
+        for b in 0u8..=255 {
+            lines.push(format!("{} {b}", BASE64.encode([b])));
+        }
+        fs::write(dir.join("tiktoken.model"), lines.join("\n")).unwrap();
+        fs::write(
+            dir.join("tokenizer_config.json"),
+            serde_json::json!({
+                "added_tokens_decoder": {
+                    "256": { "content": "<|endoftext|>" },
+                    "257": { "content": "<|im_start|>" },
+                    "258": { "content": "<|im_end|>" },
+                    "259": { "content": "<tool_call>" },
+                    "260": { "content": "</tool_call>" },
+                    "261": { "content": "<think>" },
+                    "262": { "content": "</think>" }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let tok = Qwen4Tokenizer::load(&dir).unwrap();
+        (dir, tok)
+    }
+
+    #[test]
+    fn parse_with_empty_tools_treats_tool_call_tokens_as_literal_content() {
+        let (dir, tok) = load_minimal_test_tokenizer("empty_tools_literal");
+        let think_o = tok.special_token_id("<think>").unwrap();
+        let think_c = tok.special_token_id("</think>").unwrap();
+        let tc_o = tok.special_token_id("<tool_call>").unwrap();
+        let tc_c = tok.special_token_id("</tool_call>").unwrap();
+        let im_end = tok.special_token_id("<|im_end|>").unwrap();
+
+        // Unclosed <tool_call> token in prose when tools is empty must NOT fail
+        let mut ids = vec![think_o];
+        ids.extend(tok.tokenize_segment("explaining syntax", false).unwrap());
+        ids.push(think_c);
+        ids.extend(tok.tokenize_segment("Use ", false).unwrap());
+        ids.push(tc_o);
+        ids.extend(tok.tokenize_segment(" to invoke tools.", false).unwrap());
+        ids.push(im_end);
+
+        let parsed = tok.parse_assistant_response_ids_with_tools(&ids, &[]).unwrap();
+        assert_eq!(parsed.reasoning_content.as_deref(), Some("explaining syntax"));
+        assert_eq!(parsed.content.as_deref(), Some("Use <tool_call> to invoke tools."));
+        assert!(parsed.tool_calls.is_empty());
+
+        // Even a complete <tool_call>...</tool_call> block stays literal content when tools is empty
+        let mut complete = vec![think_o, think_c];
+        complete.push(tc_o);
+        complete.extend(tok.tokenize_segment("\n<function=ping></function>\n", false).unwrap());
+        complete.push(tc_c);
+        complete.push(im_end);
+
+        let parsed2 = tok
+            .parse_assistant_response_ids_with_tools(&complete, &[])
+            .unwrap();
+        assert!(parsed2.tool_calls.is_empty());
+        assert_eq!(
+            parsed2.content.as_deref(),
+            Some("<tool_call>\n<function=ping></function>\n</tool_call>")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_with_tools_collects_trailing_text_and_still_rejects_malformed_blocks() {
+        let (dir, tok) = load_minimal_test_tokenizer("trailing_text");
+        let think_o = tok.special_token_id("<think>").unwrap();
+        let think_c = tok.special_token_id("</think>").unwrap();
+        let tc_o = tok.special_token_id("<tool_call>").unwrap();
+        let tc_c = tok.special_token_id("</tool_call>").unwrap();
+        let im_end = tok.special_token_id("<|im_end|>").unwrap();
+
+        let tools = vec![serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "limit": { "type": "integer" }
+                    }
+                }
+            }
+        })];
+
+        // Valid tool call + trailing non-whitespace text (no prefix)
+        let mut ids = vec![think_o];
+        ids.extend(tok.tokenize_segment("plan", false).unwrap());
+        ids.push(think_c);
+        ids.push(tc_o);
+        ids.extend(
+            tok.tokenize_segment("\n<function=read_file>\n<parameter=path>\na.rs\n</parameter>\n</function>\n", false)
+                .unwrap(),
+        );
+        ids.push(tc_c);
+        ids.extend(tok.tokenize_segment("\nI will read a.rs now.", false).unwrap());
+        ids.push(im_end);
+
+        let parsed = tok
+            .parse_assistant_response_ids_with_tools(&ids, &tools)
+            .unwrap();
+        assert_eq!(parsed.reasoning_content.as_deref(), Some("plan"));
+        assert_eq!(parsed.tool_calls.len(), 1);
+        assert_eq!(parsed.tool_calls[0].name, "read_file");
+        assert_eq!(parsed.tool_calls[0].arguments["path"], serde_json::json!("a.rs"));
+        assert_eq!(parsed.content.as_deref(), Some("I will read a.rs now."));
+
+        // Prefix + tool call + between text + second tool call + trailing text
+        let mut multi = vec![think_o, think_c];
+        multi.extend(tok.tokenize_segment("Start.", false).unwrap());
+        multi.push(tc_o);
+        multi.extend(
+            tok.tokenize_segment("\n<function=read_file>\n<parameter=path>\na.rs\n</parameter>\n</function>\n", false)
+                .unwrap(),
+        );
+        multi.push(tc_c);
+        multi.extend(tok.tokenize_segment("\nMiddle.\n", false).unwrap());
+        multi.push(tc_o);
+        multi.extend(
+            tok.tokenize_segment("\n<function=read_file>\n<parameter=path>\nb.rs\n</parameter>\n</function>\n", false)
+                .unwrap(),
+        );
+        multi.push(tc_c);
+        multi.extend(tok.tokenize_segment(" End.", false).unwrap());
+        multi.push(im_end);
+
+        let parsed_multi = tok
+            .parse_assistant_response_ids_with_tools(&multi, &tools)
+            .unwrap();
+        assert_eq!(parsed_multi.tool_calls.len(), 2);
+        assert_eq!(parsed_multi.tool_calls[0].arguments["path"], serde_json::json!("a.rs"));
+        assert_eq!(parsed_multi.tool_calls[1].arguments["path"], serde_json::json!("b.rs"));
+        assert_eq!(parsed_multi.content.as_deref(), Some("Start.\nMiddle.\nEnd."));
+
+        // Whitespace-only gap between/after tool calls keeps content None
+        let mut ws_only = vec![think_o, think_c];
+        ws_only.push(tc_o);
+        ws_only.extend(
+            tok.tokenize_segment("\n<function=read_file>\n<parameter=path>\na.rs\n</parameter>\n</function>\n", false)
+                .unwrap(),
+        );
+        ws_only.push(tc_c);
+        ws_only.extend(tok.tokenize_segment("\n  \n", false).unwrap());
+        ws_only.push(im_end);
+        let parsed_ws = tok
+            .parse_assistant_response_ids_with_tools(&ws_only, &tools)
+            .unwrap();
+        assert_eq!(parsed_ws.tool_calls.len(), 1);
+        assert_eq!(parsed_ws.content, None);
+
+        // Missing </tool_call> is still rejected
+        let mut unclosed = vec![think_o, think_c, tc_o];
+        unclosed.extend(
+            tok.tokenize_segment("\n<function=read_file>\n<parameter=path>\na.rs\n</parameter>\n</function>\n", false)
+                .unwrap(),
+        );
+        unclosed.push(im_end);
+        assert!(matches!(
+            tok.parse_assistant_response_ids_with_tools(&unclosed, &tools),
+            Err(InferError::Tokenizer(_))
+        ));
+
+        // Bad <function=...> is still rejected
+        let mut bad_fn = vec![think_o, think_c, tc_o];
+        bad_fn.extend(tok.tokenize_segment("\n<function=bad name!></function>\n", false).unwrap());
+        bad_fn.push(tc_c);
+        bad_fn.extend(tok.tokenize_segment("trailing", false).unwrap());
+        bad_fn.push(im_end);
+        assert!(matches!(
+            tok.parse_assistant_response_ids_with_tools(&bad_fn, &tools),
+            Err(InferError::Tokenizer(_))
+        ));
+
+        // Bad typed parameter is still rejected
+        let mut bad_param = vec![think_o, think_c, tc_o];
+        bad_param.extend(
+            tok.tokenize_segment("\n<function=read_file>\n<parameter=limit>\nnot_int\n</parameter>\n</function>\n", false)
+                .unwrap(),
+        );
+        bad_param.push(tc_c);
+        bad_param.push(im_end);
+        assert!(matches!(
+            tok.parse_assistant_response_ids_with_tools(&bad_param, &tools),
+            Err(InferError::Tokenizer(_))
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

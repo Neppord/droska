@@ -295,9 +295,11 @@ pub struct EvalChallengeLog {
     pub live_phase: Option<String>,
 }
 
-/// Request payload for `POST /api/chat` (stateless; nothing is persisted).
+/// Request payload for `POST /api/chat` (ephemeral; never persisted to disk).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     pub messages: Vec<ChatTurn>,
 }
 
@@ -319,6 +321,8 @@ pub struct ChatJobStatus {
     pub phase: String,
     pub elapsed_ms: u64,
     #[serde(default)]
+    pub thinking_preview: String,
+    #[serde(default)]
     pub stream_preview: String,
     #[serde(default)]
     pub tool_calls: Vec<ChatToolTrace>,
@@ -332,10 +336,10 @@ pub struct ChatJobStatus {
 mod tests {
     use super::*;
     use droska_protocol::{
-        Actor, MikadoAddPrerequisitesArgs, MikadoCreateGoalArgs, MikadoGetArgs, MikadoGoalGraph,
-        MikadoGoalSummary, MikadoListArgs, MikadoListOutput, MikadoLoopState, MikadoNode,
-        MikadoPrerequisiteSpec, MikadoSelectNodeArgs, MikadoStartExperimentArgs, Ticket,
-        TicketGetArgs, TicketKeepArgs, TicketListArgs, TicketMarkExecutedArgs,
+        Actor, ChatMessageRole, MikadoAddPrerequisitesArgs, MikadoCreateGoalArgs, MikadoGetArgs,
+        MikadoGoalGraph, MikadoGoalSummary, MikadoListArgs, MikadoListOutput, MikadoLoopState,
+        MikadoNode, MikadoPrerequisiteSpec, MikadoSelectNodeArgs, MikadoStartExperimentArgs,
+        Ticket, TicketGetArgs, TicketKeepArgs, TicketListArgs, TicketMarkExecutedArgs,
         TicketMarkRevertedArgs, TicketOpenArgs, TicketRequestRevertArgs, TicketToolCall,
         ToolErrorCode,
     };
@@ -768,5 +772,73 @@ mod tests {
                 status
             );
         }
+    }
+
+    #[test]
+    fn chat_request_and_job_status_roundtrip() {
+        let req_with_session = ChatRequest {
+            session_id: Some("web-1234-abcd-1".to_owned()),
+            messages: vec![ChatTurn {
+                role: ChatMessageRole::User,
+                content: "Where is the router defined?".to_owned(),
+            }],
+        };
+        let req_with_val = serde_json::to_value(&req_with_session).unwrap();
+        assert_eq!(req_with_val["session_id"], "web-1234-abcd-1");
+        assert_eq!(
+            serde_json::from_value::<ChatRequest>(req_with_val).unwrap(),
+            req_with_session
+        );
+
+        let req_without_session = ChatRequest {
+            session_id: None,
+            messages: vec![ChatTurn {
+                role: ChatMessageRole::User,
+                content: "Hello".to_owned(),
+            }],
+        };
+        let req_without_val = serde_json::to_value(&req_without_session).unwrap();
+        assert!(req_without_val.get("session_id").is_none());
+        assert_eq!(
+            serde_json::from_value::<ChatRequest>(req_without_val).unwrap(),
+            req_without_session
+        );
+
+        let status = ChatJobStatus {
+            id: "chat-7".to_owned(),
+            state: ChatJobState::Running,
+            phase: "Thinking…".to_owned(),
+            elapsed_ms: 420,
+            thinking_preview: "Inspecting crates/droska-server/src/lib.rs".to_owned(),
+            stream_preview: "The router is in `crates/droska-server/src/lib.rs`.".to_owned(),
+            tool_calls: vec![ChatToolTrace {
+                tool: "read_file".to_owned(),
+                args_preview: r#"{"path":"crates/droska-server/src/lib.rs"}"#.to_owned(),
+                ok: true,
+            }],
+            reply: None,
+            error: None,
+        };
+        let status_val = serde_json::to_value(&status).unwrap();
+        assert_eq!(
+            status_val["thinking_preview"],
+            "Inspecting crates/droska-server/src/lib.rs"
+        );
+        assert_eq!(
+            serde_json::from_value::<ChatJobStatus>(status_val).unwrap(),
+            status
+        );
+
+        let legacy_status_json = serde_json::json!({
+            "id": "chat-8",
+            "state": "done",
+            "phase": "Done",
+            "elapsed_ms": 100,
+            "reply": "Done."
+        });
+        let legacy_status: ChatJobStatus = serde_json::from_value(legacy_status_json).unwrap();
+        assert_eq!(legacy_status.thinking_preview, "");
+        assert_eq!(legacy_status.stream_preview, "");
+        assert_eq!(legacy_status.reply.as_deref(), Some("Done."));
     }
 }

@@ -2267,6 +2267,7 @@ body {
 }
 
 .chat-msg {
+  flex-shrink: 0;
   padding: 10px 14px;
   border-radius: 8px;
   border: 1px solid var(--border-subtle);
@@ -2400,10 +2401,36 @@ body {
   }
 }
 
+.chat-thinking-preview {
+  margin: 4px 0 0;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px dashed var(--border-subtle);
+  background: rgba(20, 11, 24, 0.55);
+  color: var(--text-muted);
+}
+
+.chat-thinking-label {
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+  margin-bottom: 4px;
+}
+
+.chat-thinking-body {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+
 .chat-stream-preview {
   margin: 4px 0 0;
-  max-height: 220px;
-  overflow-y: auto;
   white-space: pre-wrap;
   word-break: break-word;
   font-family: var(--font-mono);

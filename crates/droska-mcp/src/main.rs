@@ -399,7 +399,9 @@ mod tests {
             .collect();
         assert!(names.contains(&"read_file"));
         assert!(names.contains(&"rust__diagnostics"));
-        assert!(names.contains(&"search_transcripts"));
+        assert!(names.contains(&"droska__search_transcripts"));
+        assert!(names.contains(&"git__log"));
+        assert!(names.contains(&"git__diff"));
         assert!(names.contains(&"droska__mikado_list"));
         assert!(!names.contains(&"touch_file"), "uncallable wizard tools must not be advertised");
 

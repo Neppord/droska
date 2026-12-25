@@ -10,7 +10,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::Duration;
 
-use droska_infer_proto::tokenizer::{ParsedAssistantResponse, ToolCall};
+use droska_infer_proto::tokenizer::{ChatMessage, ChatRole, ParsedAssistantResponse, ToolCall};
 use serde_json::Value;
 
 use crate::backend::{ChatBackend, ToolResultMessage};
@@ -431,11 +431,65 @@ impl ChatBackend for PiBackend {
         tools: &[Value],
         on_chunk: &mut dyn FnMut(&str),
     ) -> Result<ParsedAssistantResponse, AgentError> {
+        self.start_turn_with_history(system_prompt, &[], user_prompt, tools, on_chunk)
+    }
+
+    fn start_turn_with_history(
+        &mut self,
+        system_prompt: &str,
+        history: &[ChatMessage],
+        user_prompt: &str,
+        tools: &[Value],
+        on_chunk: &mut dyn FnMut(&str),
+    ) -> Result<ParsedAssistantResponse, AgentError> {
         self.tools_prompt = Self::format_tools_instructions(tools);
         self.system_prompt = format!("{system_prompt}{}", self.tools_prompt);
         self.history.clear();
+        for msg in history {
+            match msg.role {
+                ChatRole::System => {
+                    if let Some(c) = msg.content.as_deref().filter(|s| !s.is_empty()) {
+                        self.history.push(("system".to_owned(), c.to_owned()));
+                    }
+                }
+                ChatRole::User => {
+                    self.history.push((
+                        "user".to_owned(),
+                        msg.content.clone().unwrap_or_default(),
+                    ));
+                }
+                ChatRole::Assistant => {
+                    let mut body = msg.content.clone().unwrap_or_default();
+                    for tc in &msg.tool_calls {
+                        if !body.is_empty() {
+                            body.push('\n');
+                        }
+                        let call_json = serde_json::json!({
+                            "name": tc.name,
+                            "arguments": tc.arguments,
+                        });
+                        body.push_str(&format!("<tool_call>{call_json}</tool_call>"));
+                    }
+                    if !body.is_empty() {
+                        self.history.push(("assistant".to_owned(), body));
+                    }
+                }
+                ChatRole::Tool => {
+                    let content = msg.content.as_deref().unwrap_or("");
+                    self.history.push((
+                        "tool".to_owned(),
+                        format!("Tool result ({:?}):\n{content}\n\n", msg.tool_call_id),
+                    ));
+                }
+            }
+        }
         self.history.push(("user".to_owned(), user_prompt.to_owned()));
-        let parsed = self.invoke_pi(&self.system_prompt, user_prompt, on_chunk)?;
+        let prompt = if history.is_empty() {
+            user_prompt.to_owned()
+        } else {
+            self.build_full_prompt()
+        };
+        let parsed = self.invoke_pi(&self.system_prompt, &prompt, on_chunk)?;
         if let Some(ref c) = parsed.content {
             self.history.push(("assistant".to_owned(), c.clone()));
         }
@@ -617,6 +671,12 @@ mod tests {
         assert_eq!(non_retryable_attempts, 1);
         assert!(non_retryable_delays.is_empty());
         assert!(matches!(err, Err(AgentError::Http(_))));
+    }
+
+    #[test]
+    fn pi_backend_starts_in_thinking_is_false() {
+        let backend = PiBackend::new(PiConfig::default());
+        assert!(!backend.starts_in_thinking());
     }
 
     #[test]

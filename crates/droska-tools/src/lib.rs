@@ -238,10 +238,10 @@ mod tests {
         assert_eq!(verifier_bash.stdout, "hi\n");
         assert!(builtin_registry().is_allowed(Role::Verifier, "bash"));
         assert!(!builtin_registry().is_allowed(Role::Verifier, "touch_file"));
-        assert!(!builtin_registry().is_allowed(Role::Verifier, "create_single_shot_wizard_tool"));
-        assert!(!builtin_registry().is_allowed(Role::Requester, "create_single_shot_wizard_tool"));
-        assert!(!builtin_registry().is_allowed(Role::Verifier, "create_multi_shot_wizard_tool"));
-        assert!(!builtin_registry().is_allowed(Role::Requester, "create_multi_shot_wizard_tool"));
+        assert!(!builtin_registry().is_allowed(Role::Verifier, "droska__create_single_shot_wizard_tool"));
+        assert!(!builtin_registry().is_allowed(Role::Requester, "droska__create_single_shot_wizard_tool"));
+        assert!(!builtin_registry().is_allowed(Role::Verifier, "droska__create_multi_shot_wizard_tool"));
+        assert!(!builtin_registry().is_allowed(Role::Requester, "droska__create_multi_shot_wizard_tool"));
 
         // ToolExecutor is denied ReadFile, ListDir, Grep, RecursiveGrep, and ticket open/keep/request_revert
         let read_call = ToolCall::ReadFile(ReadFileArgs {

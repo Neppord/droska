@@ -2539,6 +2539,7 @@ fn synthetic_qwen4_serve_four_concurrent_clients() {
                     &mut reader,
                     &ClientRequest::StartTurn {
                         system: "abc".to_owned(),
+                        history: Vec::new(),
                         user: format!("{}", (b'a' + (i as u8)) as char),
                         tools: Vec::new(),
                         effort: "off".to_owned(),
@@ -2584,6 +2585,7 @@ fn synthetic_qwen4_serve_four_concurrent_clients() {
         &mut reader,
         &ClientRequest::StartTurn {
             system: "a".to_owned(),
+            history: Vec::new(),
             user: "b".to_owned(),
             tools: Vec::new(),
             effort: "off".to_owned(),
@@ -2655,6 +2657,7 @@ fn synthetic_qwen4_serve_pp_priority_and_queue_accounting() {
                 };
                 let req = ClientRequest::StartTurn {
                     system: "sys".to_owned(),
+                    history: Vec::new(),
                     user,
                     tools: Vec::new(),
                     effort: "off".to_owned(),
@@ -2775,6 +2778,7 @@ fn synthetic_qwen4_serve_unix_socket_roundtrip() {
         &mut reader,
         &ClientRequest::StartTurn {
             system: "sys".to_owned(),
+            history: Vec::new(),
             user: "hello".to_owned(),
             tools: Vec::new(),
             effort: "off".to_owned(),
@@ -2883,6 +2887,7 @@ fn synthetic_qwen4_serve_idle_continuation_preserves_max_tokens() {
             &mut reader,
             &ClientRequest::StartTurn {
                 system: "sys".to_owned(),
+                history: Vec::new(),
                 user: "hello".to_owned(),
                 tools: Vec::new(),
                 effort: "off".to_owned(),
@@ -2919,5 +2924,220 @@ fn synthetic_qwen4_serve_idle_continuation_preserves_max_tokens() {
     stream.flush().unwrap();
 
     let _ = fs::remove_file(&sock_path);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn synthetic_qwen4_serve_multiturn_history_malformed_rollback_and_eos_norm() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpStream;
+    use std::sync::Arc;
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64;
+    use droska_infer::serve::{ClientRequest, ServerEvent, TurnErrorKind, start_server_with_model};
+    use droska_infer::tokenizer::ToolCall;
+
+    let dir = std::env::temp_dir().join(format!(
+        "droska-syn-rollback-{}",
+        std::process::id()
+    ));
+    let (probe_model, vocab, _hidden) = build_multi_slot_test_model(&dir, 264);
+    let mut lines = Vec::new();
+    for b in 0..=255u8 {
+        lines.push(format!("{} {b}", BASE64.encode([b])));
+    }
+    fs::write(dir.join("tiktoken.model"), lines.join("\n")).unwrap();
+    fs::write(
+        dir.join("tokenizer_config.json"),
+        serde_json::json!({
+            "added_tokens_decoder": {
+                "256": { "content": "<|im_start|>" },
+                "257": { "content": "<|im_end|>" },
+                "258": { "content": "<tool_call>" },
+                "259": { "content": "</tool_call>" },
+                "260": { "content": "<think>" },
+                "261": { "content": "</think>" },
+                "262": { "content": "<|endoftext|>" },
+                "263": { "content": "<|pad|>" }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let tok = Arc::new(Qwen4Tokenizer::load(&dir).unwrap());
+    let im_end = tok.special_token_id("<|im_end|>").unwrap();
+
+    let history = vec![
+        ChatMessage::user("first"),
+        ChatMessage::assistant(
+            Some("checking".to_owned()),
+            Some("plan".to_owned()),
+            vec![ToolCall {
+                id: Some("c1".to_owned()),
+                name: "read".to_owned(),
+                arguments: serde_json::json!({ "path": "x" }),
+            }],
+        ),
+        ChatMessage::tool("ok", Some("c1".to_owned())),
+    ];
+    let high_msgs = vec![
+        ChatMessage::system("sys"),
+        history[0].clone(),
+        history[1].clone(),
+        history[2].clone(),
+        ChatMessage::user("second"),
+    ];
+    let expected_high_prompt = tok
+        .encode_chat(&high_msgs, &[], true, ReasoningEffort::High, true)
+        .unwrap();
+
+    // Probe the first greedy token predicted for both High and Off prompts so we can put them
+    // in `eos_token_ids` alongside `im_end`, forcing an immediate non-im_end EOS stop!
+    let probe_first_tok = |prompt: &[u32]| -> u32 {
+        let mut cache = probe_model.new_cache();
+        let mut hidden = vec![0.0_f32; probe_model.config.hidden_size];
+        let mut logits = vec![0.0_f32; vocab];
+        probe_model.prefill_tokens_into(&mut cache, prompt, &mut hidden);
+        probe_model.logits_into(&hidden, &mut logits);
+        let local = droska_infer::generate::argmax_first(&logits);
+        probe_model.map_local_to_global(local)
+    };
+    let high_eos = probe_first_tok(&expected_high_prompt);
+    let off_prompt = tok
+        .encode_chat(&[ChatMessage::system("sys"), ChatMessage::user("hi")], &[], true, ReasoningEffort::Off, true)
+        .unwrap();
+    let off_eos = probe_first_tok(&off_prompt);
+    assert_ne!(high_eos, im_end);
+    assert_ne!(off_eos, im_end);
+
+    fs::write(
+        dir.join("generation_config.json"),
+        serde_json::json!({ "eos_token_id": [im_end, high_eos, off_eos] }).to_string(),
+    )
+    .unwrap();
+    let model = Arc::new(Qwen4Model::load(&dir).unwrap());
+    let (addr, _accept, _sched) =
+        start_server_with_model(model, Arc::clone(&tok), "127.0.0.1:0", 2).unwrap();
+
+    let send_recv = |stream: &mut TcpStream, reader: &mut BufReader<TcpStream>, req: &ClientRequest| -> ServerEvent {
+        let s = serde_json::to_string(req).unwrap();
+        stream.write_all(s.as_bytes()).unwrap();
+        stream.write_all(b"\n").unwrap();
+        stream.flush().unwrap();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).unwrap();
+            assert!(n > 0, "server closed connection prematurely");
+            let ev: ServerEvent = serde_json::from_str(line.trim()).unwrap();
+            if matches!(
+                ev,
+                ServerEvent::Pong { .. }
+                    | ServerEvent::Done { .. }
+                    | ServerEvent::TurnError { .. }
+                    | ServerEvent::Error { .. }
+            ) {
+                return ev;
+            }
+        }
+    };
+
+    // 1. Multi-turn StartTurn with history + High effort: immediate EOS before </think> triggers
+    //    Malformed + rollback, so the follow-up ContinueUser prepends [</think>, <|im_end|>].
+    {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+
+        let ev1 = send_recv(
+            &mut stream,
+            &mut reader,
+            &ClientRequest::StartTurn {
+                system: "sys".to_owned(),
+                history: history.clone(),
+                user: "second".to_owned(),
+                tools: Vec::new(),
+                effort: "high".to_owned(),
+                max_tokens: 4,
+                temperature: Some(0.0),
+            },
+        );
+        match ev1 {
+            ServerEvent::TurnError {
+                kind: TurnErrorKind::Malformed,
+                stats,
+                ..
+            } => {
+                assert_eq!(stats.pp_tokens, expected_high_prompt.len());
+                assert_eq!(stats.tg_tokens, 1);
+            }
+            other => panic!("expected Malformed TurnError, got {other:?}"),
+        }
+
+        let expected_retry_suffix = tok
+            .encode_user_turn_suffix("retry", ReasoningEffort::High)
+            .unwrap();
+        let ev2 = send_recv(
+            &mut stream,
+            &mut reader,
+            &ClientRequest::ContinueUser {
+                message: "retry".to_owned(),
+            },
+        );
+        match ev2 {
+            ServerEvent::Done { stats, .. } | ServerEvent::TurnError { stats, .. } => {
+                // Rollback close for High effort prepends [</think>, <|im_end|>] (2 tokens).
+                assert_eq!(stats.pp_tokens, expected_retry_suffix.len() + 2);
+            }
+            other => panic!("expected Done or TurnError on retry, got {other:?}"),
+        }
+    }
+
+    // 2. Off effort: immediate non-im_end EOS completes as Done (no rollback), and ContinueUser
+    //    prefills only the normal user suffix (no extra rollback close tokens).
+    {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+
+        let ev1 = send_recv(
+            &mut stream,
+            &mut reader,
+            &ClientRequest::StartTurn {
+                system: "sys".to_owned(),
+                history: Vec::new(),
+                user: "hi".to_owned(),
+                tools: Vec::new(),
+                effort: "off".to_owned(),
+                max_tokens: 4,
+                temperature: Some(0.0),
+            },
+        );
+        match ev1 {
+            ServerEvent::Done { stats, .. } => {
+                assert_eq!(stats.pp_tokens, off_prompt.len());
+                assert_eq!(stats.tg_tokens, 1);
+            }
+            other => panic!("expected Done on Off effort EOS, got {other:?}"),
+        }
+
+        let expected_next_suffix = tok
+            .encode_user_turn_suffix("next", ReasoningEffort::Off)
+            .unwrap();
+        let ev2 = send_recv(
+            &mut stream,
+            &mut reader,
+            &ClientRequest::ContinueUser {
+                message: "next".to_owned(),
+            },
+        );
+        match ev2 {
+            ServerEvent::Done { stats, .. } | ServerEvent::TurnError { stats, .. } => {
+                assert_eq!(stats.pp_tokens, expected_next_suffix.len());
+            }
+            other => panic!("expected Done or TurnError on continuation, got {other:?}"),
+        }
+    }
+
     let _ = fs::remove_dir_all(&dir);
 }

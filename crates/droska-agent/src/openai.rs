@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use droska_infer_proto::tokenizer::ParsedAssistantResponse;
+use droska_infer_proto::tokenizer::{ChatMessage, ParsedAssistantResponse};
 pub use droska_openai::{
     ENV_OPENAI_API_KEY, ENV_OPENAI_BASE_URL, ENV_OPENAI_MODEL, OpenAiCliFlags, OpenAiClient,
     OpenAiConfig, resolve_openai_config, resolve_openai_config_with_env,
@@ -36,8 +36,19 @@ impl ChatBackend for OpenAiChatBackend {
         tools: &[Value],
         on_chunk: &mut dyn FnMut(&str),
     ) -> Result<ParsedAssistantResponse, AgentError> {
+        self.start_turn_with_history(system_prompt, &[], user_prompt, tools, on_chunk)
+    }
+
+    fn start_turn_with_history(
+        &mut self,
+        system_prompt: &str,
+        history: &[ChatMessage],
+        user_prompt: &str,
+        tools: &[Value],
+        on_chunk: &mut dyn FnMut(&str),
+    ) -> Result<ParsedAssistantResponse, AgentError> {
         self.session
-            .start_turn(system_prompt, user_prompt, tools, on_chunk)
+            .start_conversation(system_prompt, history, user_prompt, tools, on_chunk)
             .map_err(AgentError::from)
     }
 

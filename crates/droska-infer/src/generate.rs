@@ -118,6 +118,27 @@ impl PromptLookupIndex {
         idx
     }
 
+    pub(crate) fn len(&self) -> usize {
+        self.tokens.len()
+    }
+
+    pub(crate) fn truncate(&mut self, len: usize) {
+        if len >= self.tokens.len() {
+            return;
+        }
+        self.tokens.truncate(len);
+        self.latest_pos.clear();
+        for end in PLD_NGRAM..=self.tokens.len() {
+            let key = [
+                self.tokens[end - 4],
+                self.tokens[end - 3],
+                self.tokens[end - 2],
+                self.tokens[end - 1],
+            ];
+            self.latest_pos.insert(key, end);
+        }
+    }
+
     pub(crate) fn push_slice(&mut self, slice: &[u32]) {
         for &tok in slice {
             self.push(tok);
@@ -1642,6 +1663,48 @@ mod tests {
         // A 4-gram appearing for the first time never self-matches.
         let mut fresh = PromptLookupIndex::from_tokens(&[50, 51, 52]);
         fresh.push_and_draft_with(53, 4, |_| true, &mut draft);
+        assert!(draft.is_empty());
+    }
+
+    #[test]
+    fn prompt_lookup_index_truncate_rebuilds_latest_pos_cleanly() {
+        let prefix = [1, 2, 3, 4, 10, 11, 12];
+        let mut idx = PromptLookupIndex::from_tokens(&prefix);
+        assert_eq!(idx.len(), prefix.len());
+
+        // Push a failed turn that overwrites [1,2,3,4] and adds a new 4-gram [90,91,92,93]
+        idx.push_slice(&[1, 2, 3, 4, 99, 98, 90, 91, 92, 93, 77, 78]);
+        assert_eq!(idx.len(), prefix.len() + 12);
+
+        // Truncate beyond current length is a no-op
+        idx.truncate(idx.len() + 5);
+        assert_eq!(idx.len(), prefix.len() + 12);
+
+        // Truncate back to prefix length: earlier [1,2,3,4] -> [10,11,12] is restored,
+        // and [90,91,92,93] from the discarded tail is gone.
+        idx.truncate(prefix.len());
+        assert_eq!(idx.len(), prefix.len());
+
+        let mut draft = Vec::new();
+        for &t in &[90, 91, 92, 93] {
+            idx.push_and_draft_with(t, 4, |_| true, &mut draft);
+        }
+        assert!(draft.is_empty(), "discarded 4-gram must not draft: {draft:?}");
+
+        idx.truncate(prefix.len());
+        let mut fresh = PromptLookupIndex::from_tokens(&prefix);
+        let mut fresh_draft = Vec::new();
+        for &t in &[1, 2, 3, 4] {
+            idx.push_and_draft_with(t, 4, |_| true, &mut draft);
+            fresh.push_and_draft_with(t, 4, |_| true, &mut fresh_draft);
+            assert_eq!(draft, fresh_draft);
+        }
+        assert_eq!(draft, vec![10, 11, 12, 1]);
+
+        // Truncating below PLD_NGRAM clears latest_pos completely
+        idx.truncate(3);
+        assert_eq!(idx.len(), 3);
+        idx.push_and_draft_with(4, 4, |_| true, &mut draft);
         assert!(draft.is_empty());
     }
 

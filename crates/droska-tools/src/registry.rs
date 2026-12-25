@@ -797,7 +797,7 @@ impl ToolRegistry {
         )?;
 
         self.register_rust(
-            "search_transcripts",
+            "droska__search_transcripts",
             "Search recorded agent conversation transcripts in .droska/transcripts/ by text query and optional Mikado goal/node, ticket, role, or outcome filters.",
             serde_json::json!({
                 "type": "object",
@@ -821,13 +821,13 @@ impl ToolRegistry {
         )?;
 
         self.register_rust(
-            "get_transcript",
+            "droska__get_transcript",
             "Fetch a recorded agent conversation transcript by ID from .droska/transcripts/ (with optional message pagination).",
             serde_json::json!({
                 "type": "object",
                 "properties": {
                     "root": { "type": "string", "description": "Repository root path." },
-                    "transcript_id": { "type": "string", "description": "Transcript ID returned by search_transcripts." },
+                    "transcript_id": { "type": "string", "description": "Transcript ID returned by droska__search_transcripts." },
                     "message_start": { "type": ["integer", "null"], "minimum": 0, "description": "0-based starting message index." },
                     "max_messages": { "type": ["integer", "null"], "minimum": 1, "description": "Maximum number of messages to return." }
                 },
@@ -841,7 +841,7 @@ impl ToolRegistry {
         )?;
 
         self.register_rust(
-            "git_log",
+            "git__log",
             "Inspect recent git commit history (read-only).",
             serde_json::json!({
                 "type": "object",
@@ -860,7 +860,7 @@ impl ToolRegistry {
         )?;
 
         self.register_rust(
-            "git_diff",
+            "git__diff",
             "Inspect git diff between two refs or the working tree (read-only, byte-truncated).",
             serde_json::json!({
                 "type": "object",
@@ -1046,7 +1046,7 @@ impl ToolRegistry {
         )?;
 
         self.register_multi_shot_wizard(
-            "promote_wizard_to_native",
+            "droska__promote_wizard_to_native",
             "Convert an existing Markdown wizard tool (.wizards/<wizard_name>.md) into a native compiled Rust tool in droska-protocol and droska-tools, register it in ToolRegistry, add unit tests, and remove the wizard Markdown file.",
             serde_json::json!({
                 "type": "object",
@@ -1111,7 +1111,7 @@ impl ToolRegistry {
         };
 
         self.register_rust(
-            "create_single_shot_wizard_tool",
+            "droska__create_single_shot_wizard_tool",
             "Create a new single-shot Wizard tool (executes strictly one command) as Markdown with YAML frontmatter under .wizards/<name>.md and immediately reload the tool registry (no compilation).",
             creator_schema("Existing registered tools (e.g. [\"bash\"]) that the single-shot Wizard is allowed to invoke."),
             vec![ToolTag::Read, ToolTag::Write],
@@ -1121,7 +1121,7 @@ impl ToolRegistry {
         )?;
 
         self.register_rust(
-            "create_multi_shot_wizard_tool",
+            "droska__create_multi_shot_wizard_tool",
             "Create a new multi-shot Wizard tool (allowed to inspect state and run multiple commands using only its declared allowed_tools) as Markdown with YAML frontmatter under .wizards/<name>.md and immediately reload the tool registry (no compilation).",
             creator_schema("Existing registered tools (e.g. [\"list_dir\", \"read_file\", \"grep\", \"recursive_grep\", \"bash\"]) that the multi-shot Wizard is allowed to invoke."),
             vec![ToolTag::Read, ToolTag::Write],
@@ -1255,14 +1255,16 @@ mod tests {
         assert!(delete_desc.is_write());
         assert!(delete_desc.requires_ticket);
 
-        let create_single_desc = reg.descriptor("create_single_shot_wizard_tool").unwrap();
+        let create_single_desc = reg.descriptor("droska__create_single_shot_wizard_tool").unwrap();
+        assert_eq!(create_single_desc.namespace.as_deref(), Some("droska"));
         assert_eq!(create_single_desc.backend, ToolBackendKind::Rust);
         assert_eq!(create_single_desc.tags, vec![ToolTag::Read, ToolTag::Write]);
         assert!(!create_single_desc.is_read_only());
         assert!(create_single_desc.is_write());
         assert!(create_single_desc.requires_ticket);
 
-        let create_multi_desc = reg.descriptor("create_multi_shot_wizard_tool").unwrap();
+        let create_multi_desc = reg.descriptor("droska__create_multi_shot_wizard_tool").unwrap();
+        assert_eq!(create_multi_desc.namespace.as_deref(), Some("droska"));
         assert_eq!(create_multi_desc.backend, ToolBackendKind::Rust);
         assert_eq!(create_multi_desc.tags, vec![ToolTag::Read, ToolTag::Write]);
         assert!(!create_multi_desc.is_read_only());
@@ -1281,8 +1283,8 @@ mod tests {
         assert!(!ro_list.contains(&"custom_write_wizard".to_owned()));
         assert!(!ro_list.contains(&"touch_file".to_owned()));
         assert!(!ro_list.contains(&"delete_lines".to_owned()));
-        assert!(!ro_list.contains(&"create_single_shot_wizard_tool".to_owned()));
-        assert!(!ro_list.contains(&"create_multi_shot_wizard_tool".to_owned()));
+        assert!(!ro_list.contains(&"droska__create_single_shot_wizard_tool".to_owned()));
+        assert!(!ro_list.contains(&"droska__create_multi_shot_wizard_tool".to_owned()));
 
         // Read-only Rust & Wizard tools automatically work for Human, Requester, Verifier without a ticket
         for role in [Role::Human, Role::Requester, Role::Verifier] {
@@ -1315,8 +1317,8 @@ mod tests {
         // Requester is denied all write tools (Rust and Wizard)
         for write_tool in [
             "bash",
-            "create_single_shot_wizard_tool",
-            "create_multi_shot_wizard_tool",
+            "droska__create_single_shot_wizard_tool",
+            "droska__create_multi_shot_wizard_tool",
             "touch_file",
             "delete_lines",
             "custom_write_rust",
@@ -1330,8 +1332,8 @@ mod tests {
         // Verifier is allowed `bash` for verification, but denied other write tools
         assert!(reg.is_allowed(Role::Verifier, "bash"));
         for write_tool in [
-            "create_single_shot_wizard_tool",
-            "create_multi_shot_wizard_tool",
+            "droska__create_single_shot_wizard_tool",
+            "droska__create_multi_shot_wizard_tool",
             "touch_file",
             "delete_lines",
             "custom_write_rust",
@@ -1398,9 +1400,14 @@ mod tests {
         assert_eq!(names, sorted_names);
         for core_builtin in [
             "bash",
-            "create_multi_shot_wizard_tool",
-            "create_single_shot_wizard_tool",
             "delete_lines",
+            "droska__create_multi_shot_wizard_tool",
+            "droska__create_single_shot_wizard_tool",
+            "droska__get_transcript",
+            "droska__promote_wizard_to_native",
+            "droska__search_transcripts",
+            "git__diff",
+            "git__log",
             "grep",
             "list_dir",
             "read_file",
@@ -1415,7 +1422,20 @@ mod tests {
         assert!(!names.iter().any(|name| name.starts_with("ticket_")));
         assert!(!names.iter().any(|name| name.starts_with("mikado_")));
 
-        let create_desc = reg.descriptor("create_single_shot_wizard_tool").unwrap();
+        for name in ["git__log", "git__diff"] {
+            assert_eq!(reg.descriptor(name).unwrap().namespace.as_deref(), Some("git"));
+        }
+        for name in [
+            "droska__create_multi_shot_wizard_tool",
+            "droska__create_single_shot_wizard_tool",
+            "droska__get_transcript",
+            "droska__promote_wizard_to_native",
+            "droska__search_transcripts",
+        ] {
+            assert_eq!(reg.descriptor(name).unwrap().namespace.as_deref(), Some("droska"));
+        }
+
+        let create_desc = reg.descriptor("droska__create_single_shot_wizard_tool").unwrap();
         assert_eq!(create_desc.backend, ToolBackendKind::Rust);
         assert_eq!(create_desc.tags, vec![ToolTag::Read, ToolTag::Write]);
         assert!(create_desc.requires_ticket);
@@ -1787,6 +1807,19 @@ mod tests {
         assert!(rust_names.contains(&"custom_helper".to_owned()));
         assert!(!rust_names.contains(&"list_dir".to_owned()));
 
+        // `git` and `droska` namespaces expose their respective namespaced tools.
+        std::fs::write(dir.join(".droska.yml"), "tools:\n  - git\n  - droska\n").unwrap();
+        reg.reload_repo_config(&dir).unwrap();
+        let gd_names: Vec<String> = reg.descriptors().into_iter().map(|d| d.name).collect();
+        assert!(gd_names.contains(&"git__log".to_owned()));
+        assert!(gd_names.contains(&"git__diff".to_owned()));
+        assert!(gd_names.contains(&"droska__search_transcripts".to_owned()));
+        assert!(gd_names.contains(&"droska__get_transcript".to_owned()));
+        assert!(gd_names.contains(&"droska__create_single_shot_wizard_tool".to_owned()));
+        assert!(gd_names.contains(&"droska__create_multi_shot_wizard_tool".to_owned()));
+        assert!(gd_names.contains(&"droska__promote_wizard_to_native".to_owned()));
+        assert!(!gd_names.contains(&"list_dir".to_owned()));
+
         // Unknown tool/namespace fails with InvalidInput.
         std::fs::write(dir.join(".droska.yml"), "tools:\n  - bogus_ns\n").unwrap();
         let bad_entry = reg.reload_repo_config(&dir).unwrap_err();
@@ -1958,7 +1991,7 @@ mod tests {
         assert_eq!(page.hits.len(), 1);
         assert!(page.truncated);
 
-        // Fetch full transcript via get_transcript with pagination
+        // Fetch full transcript via droska__get_transcript with pagination
         let fetched = match reg
             .invoke(
                 Role::Requester,
@@ -1997,7 +2030,7 @@ mod tests {
         reg.invoke(Role::ToolExecutor, &edit_call).unwrap();
         assert_eq!(fs::read_to_string(&note_path).unwrap(), "alpha gamma\n");
 
-        // find_files, git_log, git_diff: allowed for Requester
+        // find_files, git__log, git__diff: allowed for Requester
         let found = match reg
             .invoke(
                 Role::Requester,

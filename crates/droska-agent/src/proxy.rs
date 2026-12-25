@@ -133,6 +133,7 @@ fn handle_proxy_client<R, W, F>(
             ClientRequest::Close => break,
             ClientRequest::StartTurn {
                 system,
+                history,
                 user,
                 tools,
                 ..
@@ -152,7 +153,7 @@ fn handle_proxy_client<R, W, F>(
                             .is_ok();
                         }
                     };
-                    backend.start_turn(&system, &user, &tools, &mut on_chunk)
+                    backend.start_turn_with_history(&system, &history, &user, &tools, &mut on_chunk)
                 };
                 if !stream_ok {
                     break;
@@ -428,7 +429,9 @@ pub fn run_backend_proxy(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use droska_infer_proto::tokenizer::{ParsedAssistantResponse, ReasoningEffort, ToolCall};
+    use droska_infer_proto::tokenizer::{
+        ChatMessage, ParsedAssistantResponse, ReasoningEffort, ToolCall,
+    };
     use serde_json::{Value, json};
 
     #[cfg(unix)]
@@ -439,6 +442,7 @@ mod tests {
         #[derive(Default)]
         struct Recorded {
             system: String,
+            history: Vec<ChatMessage>,
             user: String,
             tools: Vec<Value>,
             tool_results: Vec<ToolResultMessage>,
@@ -457,8 +461,20 @@ mod tests {
                 tools: &[Value],
                 on_chunk: &mut dyn FnMut(&str),
             ) -> Result<ParsedAssistantResponse, AgentError> {
+                self.start_turn_with_history(system_prompt, &[], user_prompt, tools, on_chunk)
+            }
+
+            fn start_turn_with_history(
+                &mut self,
+                system_prompt: &str,
+                history: &[ChatMessage],
+                user_prompt: &str,
+                tools: &[Value],
+                on_chunk: &mut dyn FnMut(&str),
+            ) -> Result<ParsedAssistantResponse, AgentError> {
                 let mut rec = self.recorded.lock().unwrap();
                 rec.system = system_prompt.to_owned();
+                rec.history = history.to_vec();
                 rec.user = user_prompt.to_owned();
                 rec.tools = tools.to_vec();
                 on_chunk("hi ");
@@ -533,9 +549,17 @@ mod tests {
         let mut client =
             RemoteQwen4ChatBackend::new(listen.clone(), ReasoningEffort::High, 1024, None);
         let tools = vec![json!({"type": "function", "function": {"name": "read_file"}})];
+        let prior_history = vec![
+            ChatMessage::user("first question"),
+            ChatMessage::assistant(
+                Some("first answer".to_owned()),
+                Some("first thought".to_owned()),
+                Vec::new(),
+            ),
+        ];
         let mut chunks = String::new();
         let r1 = client
-            .start_turn("sys prompt", "user prompt", &tools, &mut |c| {
+            .start_turn_with_history("sys prompt", &prior_history, "user prompt", &tools, &mut |c| {
                 chunks.push_str(c);
             })
             .unwrap();
@@ -568,6 +592,7 @@ mod tests {
 
         let rec = recorded.lock().unwrap();
         assert_eq!(rec.system, "sys prompt");
+        assert_eq!(rec.history, prior_history);
         assert_eq!(rec.user, "user prompt");
         assert_eq!(rec.tools, tools);
         assert_eq!(rec.tool_results.len(), 1);

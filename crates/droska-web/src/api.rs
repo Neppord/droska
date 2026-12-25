@@ -219,8 +219,14 @@ pub async fn fetch_eval_challenge_log(
         .map_err(|err| format!("invalid eval log payload: {err}"))
 }
 
-pub async fn start_chat(messages: Vec<ChatTurn>) -> Result<ChatJobStatus, String> {
-    let req = ChatRequest { messages };
+pub async fn start_chat(
+    session_id: Option<String>,
+    messages: Vec<ChatTurn>,
+) -> Result<ChatJobStatus, String> {
+    let req = ChatRequest {
+        session_id,
+        messages,
+    };
     let resp = send_post_json(Request::post("/api/chat").json(&req), "chat").await?;
     resp.json::<ChatJobStatus>()
         .await
@@ -247,5 +253,14 @@ pub async fn cancel_chat(id: &str) -> Result<(), String> {
         .send()
         .await
         .map_err(|err| format!("failed to cancel chat: {err}"))?;
+    Ok(())
+}
+
+pub async fn clear_chat_session(session_id: &str) -> Result<(), String> {
+    let url = format!("/api/chat/session/{}", encode_path_segment(session_id));
+    let _ = Request::delete(&url)
+        .send()
+        .await
+        .map_err(|err| format!("failed to clear chat session: {err}"))?;
     Ok(())
 }
