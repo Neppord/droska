@@ -400,6 +400,8 @@ mod tests {
         assert!(names.contains(&"read_file"));
         assert!(names.contains(&"rust__diagnostics"));
         assert!(names.contains(&"droska__search_transcripts"));
+        assert!(names.contains(&"droska__list_wizard_examples"));
+        assert!(names.contains(&"droska__get_wizard_example"));
         assert!(names.contains(&"git__log"));
         assert!(names.contains(&"git__diff"));
         assert!(names.contains(&"droska__mikado_list"));

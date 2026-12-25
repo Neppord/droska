@@ -5,3 +5,4 @@
 *.swp
 .DS_Store
 .droska/models
+.droska/wizard_examples

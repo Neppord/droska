@@ -91,6 +91,10 @@ pub enum ToolCall {
     SearchTranscripts(SearchTranscriptsArgs),
     #[serde(rename = "droska__get_transcript")]
     GetTranscript(GetTranscriptArgs),
+    #[serde(rename = "droska__list_wizard_examples")]
+    ListWizardExamples(ListWizardExamplesArgs),
+    #[serde(rename = "droska__get_wizard_example")]
+    GetWizardExample(GetWizardExampleArgs),
     #[serde(rename = "git__log")]
     GitLog(GitLogArgs),
     #[serde(rename = "git__diff")]
@@ -123,6 +127,8 @@ impl ToolCall {
             Self::FindFiles(_) => "find_files",
             Self::SearchTranscripts(_) => "droska__search_transcripts",
             Self::GetTranscript(_) => "droska__get_transcript",
+            Self::ListWizardExamples(_) => "droska__list_wizard_examples",
+            Self::GetWizardExample(_) => "droska__get_wizard_example",
             Self::GitLog(_) => "git__log",
             Self::GitDiff(_) => "git__diff",
             Self::EditFile(_) => "edit_file",
@@ -158,6 +164,10 @@ pub enum ToolOutput {
     SearchTranscripts(SearchTranscriptsOutput),
     #[serde(rename = "droska__get_transcript")]
     GetTranscript(Box<GetTranscriptOutput>),
+    #[serde(rename = "droska__list_wizard_examples")]
+    ListWizardExamples(Box<ListWizardExamplesOutput>),
+    #[serde(rename = "droska__get_wizard_example")]
+    GetWizardExample(Box<GetWizardExampleOutput>),
     #[serde(rename = "git__log")]
     GitLog(GitLogOutput),
     #[serde(rename = "git__diff")]
@@ -946,6 +956,261 @@ pub struct GetTranscriptOutput {
     pub truncated: bool,
 }
 
+/// High-level outcome classification for a recorded wizard invocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WizardExampleOutcome {
+    Succeeded,
+    NonZeroExit,
+    Error,
+}
+
+/// Kind of filesystem change caused by a wizard invocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WizardFileChangeKind {
+    Created,
+    Modified,
+    Deleted,
+    Renamed,
+}
+
+/// Single file entry touched during a wizard invocation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WizardChangedFile {
+    pub path: String,
+    pub kind: WizardFileChangeKind,
+}
+
+/// Workspace diff attributable strictly to one wizard invocation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WizardWorkspaceDiff {
+    pub changed_files: Vec<WizardChangedFile>,
+    pub diff_patch: String,
+    pub diff_truncated: bool,
+}
+
+/// Recorded subtool execution step inside a wizard invocation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WizardSubtoolStep {
+    pub tool: String,
+    pub args: serde_json::Value,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ToolError>,
+}
+
+/// Versioned snapshot of a wizard tool's specification at invocation time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WizardSpecSnapshot {
+    pub spec_hash: String,
+    pub backend: ToolBackendKind,
+    pub description: String,
+    pub parameters: serde_json::Value,
+    pub allowed_tools: Vec<String>,
+    pub tags: Vec<ToolTag>,
+    pub instructions: String,
+    pub first_seen_at: String,
+    pub last_seen_at: String,
+    pub invocation_count: usize,
+}
+
+/// Immutable record of a single wizard tool invocation stored under `.droska/wizard_examples/`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WizardExample {
+    pub schema_version: u32,
+    pub id: String,
+    pub wizard_name: String,
+    pub backend: ToolBackendKind,
+    pub spec_hash: String,
+    pub role: Role,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_head: Option<String>,
+    pub started_at: String,
+    pub finished_at: String,
+    pub duration_ms: u64,
+    pub args: serde_json::Value,
+    pub arg_shape: String,
+    pub outcome: WizardExampleOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_shape: Option<String>,
+    pub output_truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ToolError>,
+    pub commands: Vec<String>,
+    pub subtool_steps: Vec<WizardSubtoolStep>,
+    pub subtool_sequence: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_diff: Option<WizardWorkspaceDiff>,
+    pub bucket_key: String,
+}
+
+/// Observed schema statistics for a single input or output JSON field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObservedFieldStats {
+    pub present_count: usize,
+    pub null_count: usize,
+    pub value_types: Vec<String>,
+    pub sample_values: Vec<serde_json::Value>,
+}
+
+/// Frequency and outcome statistics for a subtool call sequence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubtoolPatternStats {
+    pub sequence: Vec<String>,
+    pub count: usize,
+    pub succeeded_count: usize,
+    pub failed_count: usize,
+    pub sample_example_ids: Vec<String>,
+}
+
+/// Frequency and outcome statistics for a normalized bash command template.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandTemplateStats {
+    pub template: String,
+    pub count: usize,
+    pub succeeded_count: usize,
+    pub failed_count: usize,
+    pub sample_command: String,
+    pub sample_example_ids: Vec<String>,
+}
+
+/// Frequency and representative sample for a recurring error mode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErrorModeStats {
+    pub error_key: String,
+    pub count: usize,
+    pub sample_message: String,
+    pub sample_example_ids: Vec<String>,
+}
+
+/// Aggregate summary of filesystem side effects observed across invocations.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SideEffectSummary {
+    pub invocations_with_file_changes: usize,
+    pub invocations_without_file_changes: usize,
+    pub change_kinds: std::collections::BTreeMap<String, usize>,
+    pub touched_extensions: std::collections::BTreeMap<String, usize>,
+}
+
+/// Equivalence bucket grouping structurally similar wizard invocations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExampleBucket {
+    pub bucket_key: String,
+    pub spec_hash: String,
+    pub outcome: WizardExampleOutcome,
+    pub arg_shape: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_shape: Option<String>,
+    pub subtool_sequence: Vec<String>,
+    pub effect_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    pub count: usize,
+    pub first_example_id: String,
+    pub latest_example_id: String,
+    pub has_diff_representative: bool,
+    pub representative_example_ids: Vec<String>,
+}
+
+/// Per-wizard promotion catalog stored at `.droska/wizard_examples/<wizard_name>/catalog.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WizardToolCatalog {
+    pub schema_version: u32,
+    pub wizard_name: String,
+    pub updated_at: String,
+    pub latest_spec_hash: String,
+    pub total_invocations: usize,
+    pub succeeded_count: usize,
+    pub failed_count: usize,
+    pub specs: std::collections::BTreeMap<String, WizardSpecSnapshot>,
+    pub observed_input_fields: std::collections::BTreeMap<String, ObservedFieldStats>,
+    pub observed_output_fields: std::collections::BTreeMap<String, ObservedFieldStats>,
+    pub subtool_patterns: Vec<SubtoolPatternStats>,
+    pub command_templates: Vec<CommandTemplateStats>,
+    pub error_modes: Vec<ErrorModeStats>,
+    pub side_effect_summary: SideEffectSummary,
+    pub buckets: std::collections::BTreeMap<String, ExampleBucket>,
+    pub recent_example_ids: Vec<String>,
+}
+
+/// Summary row for a single wizard tool in `.droska/wizard_examples/index.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WizardIndexEntry {
+    pub wizard_name: String,
+    pub backend: ToolBackendKind,
+    pub latest_spec_hash: String,
+    pub total_invocations: usize,
+    pub succeeded_count: usize,
+    pub failed_count: usize,
+    pub distinct_buckets: usize,
+    pub distinct_spec_hashes: usize,
+    pub first_seen_at: String,
+    pub last_seen_at: String,
+}
+
+/// Global index of recorded wizard examples stored at `.droska/wizard_examples/index.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WizardExamplesIndex {
+    pub schema_version: u32,
+    pub updated_at: String,
+    pub wizards: std::collections::BTreeMap<String, WizardIndexEntry>,
+}
+
+/// Arguments for the `droska__list_wizard_examples` read-only tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListWizardExamplesArgs {
+    pub root: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wizard_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<WizardExampleOutcome>,
+    #[serde(default)]
+    pub only_latest_spec: bool,
+    #[serde(default)]
+    pub include_examples: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_examples: Option<usize>,
+}
+
+/// Output produced by the `droska__list_wizard_examples` tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListWizardExamplesOutput {
+    pub root: String,
+    pub storage_dir: String,
+    pub wizards: Vec<WizardIndexEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog: Option<WizardToolCatalog>,
+    pub examples: Vec<WizardExample>,
+}
+
+/// Arguments for the `droska__get_wizard_example` read-only tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetWizardExampleArgs {
+    pub root: String,
+    pub wizard_name: String,
+    pub example_id: String,
+}
+
+/// Output produced by the `droska__get_wizard_example` tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetWizardExampleOutput {
+    pub example: WizardExample,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec: Option<WizardSpecSnapshot>,
+    pub file_path: String,
+}
+
 /// Arguments for the `find_files` read-only tool.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FindFilesArgs {
@@ -1592,6 +1857,127 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<RolloutTokenTrace>(no_lp_val).unwrap(),
             no_lp
+        );
+    }
+
+    #[test]
+    fn wizard_examples_tools_roundtrip() {
+        let list_req = ToolRequest {
+            role: Role::Requester,
+            call: ToolCall::ListWizardExamples(ListWizardExamplesArgs {
+                root: "/repo".to_owned(),
+                wizard_name: Some("touch_file".to_owned()),
+                spec_hash: None,
+                outcome: Some(WizardExampleOutcome::Succeeded),
+                only_latest_spec: true,
+                include_examples: true,
+                max_examples: Some(5),
+            }),
+        };
+        assert_eq!(list_req.call.name(), "droska__list_wizard_examples");
+        let list_val = serde_json::to_value(&list_req).unwrap();
+        assert_eq!(list_val["call"]["tool"], "droska__list_wizard_examples");
+        assert_eq!(
+            serde_json::from_value::<ToolRequest>(list_val).unwrap(),
+            list_req
+        );
+
+        let get_req = ToolRequest {
+            role: Role::Human,
+            call: ToolCall::GetWizardExample(GetWizardExampleArgs {
+                root: "/repo".to_owned(),
+                wizard_name: "touch_file".to_owned(),
+                example_id: "20261225T160000Z-abcdef".to_owned(),
+            }),
+        };
+        assert_eq!(get_req.call.name(), "droska__get_wizard_example");
+        let get_val = serde_json::to_value(&get_req).unwrap();
+        assert_eq!(get_val["call"]["tool"], "droska__get_wizard_example");
+        assert_eq!(
+            serde_json::from_value::<ToolRequest>(get_val).unwrap(),
+            get_req
+        );
+
+        let example = WizardExample {
+            schema_version: 1,
+            id: "20261225T160000Z-abcdef".to_owned(),
+            wizard_name: "touch_file".to_owned(),
+            backend: ToolBackendKind::SingleShotWizard,
+            spec_hash: "0123456789abcdef".to_owned(),
+            role: Role::ToolExecutor,
+            cwd: Some("/repo".to_owned()),
+            git_head: Some("deadbeef".to_owned()),
+            started_at: "2026-12-25T16:00:00Z".to_owned(),
+            finished_at: "2026-12-25T16:00:01Z".to_owned(),
+            duration_ms: 1000,
+            args: serde_json::json!({ "path": "AGENTS.md" }),
+            arg_shape: "{path:str}".to_owned(),
+            outcome: WizardExampleOutcome::Succeeded,
+            exit_code: Some(0),
+            output: Some(serde_json::json!({ "exit_code": 0, "command": "touch AGENTS.md" })),
+            output_shape: Some("{command:str,exit_code:int}".to_owned()),
+            output_truncated: false,
+            error: None,
+            commands: vec!["touch AGENTS.md".to_owned()],
+            subtool_steps: vec![WizardSubtoolStep {
+                tool: "bash".to_owned(),
+                args: serde_json::json!({ "command": "touch AGENTS.md" }),
+                status: "ok".to_owned(),
+                exit_code: Some(0),
+                error: None,
+            }],
+            subtool_sequence: vec!["bash".to_owned()],
+            workspace_diff: Some(WizardWorkspaceDiff {
+                changed_files: vec![WizardChangedFile {
+                    path: "AGENTS.md".to_owned(),
+                    kind: WizardFileChangeKind::Created,
+                }],
+                diff_patch: "--- /dev/null\n+++ b/AGENTS.md\n".to_owned(),
+                diff_truncated: false,
+            }),
+            bucket_key: "01234567|succeeded|{path:str}|bash|create|-".to_owned(),
+        };
+
+        let get_resp = ToolResponse {
+            role: Role::Human,
+            result: ToolResult::Ok {
+                output: ToolOutput::GetWizardExample(Box::new(GetWizardExampleOutput {
+                    example,
+                    spec: None,
+                    file_path: "/repo/.droska/wizard_examples/touch_file/examples/20261225T160000Z-abcdef.json".to_owned(),
+                })),
+            },
+        };
+        let get_resp_val = serde_json::to_value(&get_resp).unwrap();
+        assert_eq!(
+            get_resp_val["result"]["output"]["tool"],
+            "droska__get_wizard_example"
+        );
+        assert_eq!(
+            serde_json::from_value::<ToolResponse>(get_resp_val).unwrap(),
+            get_resp
+        );
+
+        let list_resp = ToolResponse {
+            role: Role::Requester,
+            result: ToolResult::Ok {
+                output: ToolOutput::ListWizardExamples(Box::new(ListWizardExamplesOutput {
+                    root: "/repo".to_owned(),
+                    storage_dir: "/repo/.droska/wizard_examples".to_owned(),
+                    wizards: Vec::new(),
+                    catalog: None,
+                    examples: Vec::new(),
+                })),
+            },
+        };
+        let list_resp_val = serde_json::to_value(&list_resp).unwrap();
+        assert_eq!(
+            list_resp_val["result"]["output"]["tool"],
+            "droska__list_wizard_examples"
+        );
+        assert_eq!(
+            serde_json::from_value::<ToolResponse>(list_resp_val).unwrap(),
+            list_resp
         );
     }
 }

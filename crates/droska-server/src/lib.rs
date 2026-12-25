@@ -1697,6 +1697,8 @@ mod tests {
             "droska__create_multi_shot_wizard_tool",
             "droska__create_single_shot_wizard_tool",
             "droska__get_transcript",
+            "droska__get_wizard_example",
+            "droska__list_wizard_examples",
             "droska__promote_wizard_to_native",
             "droska__search_transcripts",
             "git__diff",

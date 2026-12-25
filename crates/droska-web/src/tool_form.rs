@@ -157,7 +157,14 @@ pub fn initial_values(
             _ => {
                 let default_text = match (tool_name, field.name.as_str()) {
                     ("bash", "cwd")
-                    | ("rust__rename_symbol" | "rust__diagnostics" | "rust__find_references", "root")
+                    | (
+                        "rust__rename_symbol"
+                        | "rust__diagnostics"
+                        | "rust__find_references"
+                        | "droska__list_wizard_examples"
+                        | "droska__get_wizard_example",
+                        "root",
+                    )
                     | ("droska__promote_wizard_to_native", "repo_root") => repo_root.to_owned(),
                     ("bash", "timeout_ms") => "30000".to_owned(),
                     ("droska__create_single_shot_wizard_tool", "allowed_tools") => "[\"bash\"]".to_owned(),

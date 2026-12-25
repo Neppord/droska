@@ -6,6 +6,7 @@ pub mod rollout;
 pub mod ticket;
 pub mod ticket_git;
 pub mod transcript;
+pub mod wizard_examples;
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};

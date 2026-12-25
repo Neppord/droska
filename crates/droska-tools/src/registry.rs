@@ -1,18 +1,18 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use droska_protocol::{
-    BashArgs, CreateWizardToolArgs, EditFileArgs, FindFilesArgs, GetTranscriptArgs, GitDiffArgs,
-    GitLogArgs, GrepArgs, ListDirArgs, PythonRunDoctestsArgs, ReadFileArgs, Role,
-    RustDiagnosticsArgs, RustFindReferencesArgs, RustRenameSymbolArgs, SearchTranscriptsArgs,
-    ToolBackendKind, ToolCall, ToolDescriptor, ToolError, ToolErrorCode, ToolOutput, ToolTag,
-    WriteFileArgs,
+    BashArgs, CreateWizardToolArgs, EditFileArgs, FindFilesArgs, GetTranscriptArgs,
+    GetWizardExampleArgs, GitDiffArgs, GitLogArgs, GrepArgs, ListDirArgs, ListWizardExamplesArgs,
+    PythonRunDoctestsArgs, ReadFileArgs, Role, RustDiagnosticsArgs, RustFindReferencesArgs,
+    RustRenameSymbolArgs, SearchTranscriptsArgs, ToolBackendKind, ToolCall, ToolDescriptor,
+    ToolError, ToolErrorCode, ToolOutput, ToolTag, WriteFileArgs,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use droska_store::{repo_config, resolve_repo_root, transcript};
+use droska_store::{repo_config, resolve_repo_root, transcript, wizard_examples};
 
 use crate::create_wizard_tool::{
     LoadedWizardTool, WIZARDS_DIR_NAME, load_wizard_tools_from_dir,
@@ -82,6 +82,7 @@ struct RegistryState {
     tools: BTreeMap<String, RegisteredTool>,
     dynamic_wizards: BTreeSet<String>,
     visible_tools: Option<BTreeSet<String>>,
+    repo_root: Option<PathBuf>,
 }
 
 impl RegistryState {
@@ -258,6 +259,7 @@ impl ToolRegistry {
                 tools: BTreeMap::new(),
                 dynamic_wizards: BTreeSet::new(),
                 visible_tools: None,
+                repo_root: None,
             }),
             wizard,
         }
@@ -344,9 +346,15 @@ impl ToolRegistry {
         )
     }
 
+    fn repo_root(&self) -> Option<PathBuf> {
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+        guard.repo_root.clone()
+    }
+
     /// Atomically reload `.wizards/*.md` definitions under `root`, replacing previously reloaded wizard tools.
     pub fn reload_wizards(&self, root: &Path) -> Result<usize, ToolError> {
-        let wizards_dir = resolve_repo_root(root).join(WIZARDS_DIR_NAME);
+        let repo_root = resolve_repo_root(root);
+        let wizards_dir = repo_root.join(WIZARDS_DIR_NAME);
         let loaded = load_wizard_tools_from_dir(&wizards_dir)?;
         let loaded_count = loaded.len();
 
@@ -421,6 +429,7 @@ impl ToolRegistry {
 
         guard.tools = next_tools;
         guard.dynamic_wizards = next_dynamic;
+        guard.repo_root = Some(repo_root);
         Ok(loaded_count)
     }
 
@@ -618,14 +627,57 @@ impl ToolRegistry {
                         "tool '{tool_name}' is wizard-backed, but no WizardExecutor is configured"
                     ),
                 })?;
-                executor.execute_wizard_tool(&WizardToolRequest {
+                let storage_root = cwd.map(resolve_repo_root).or_else(|| self.repo_root());
+                let capture = storage_root.as_deref().map(|root| {
+                    (
+                        wizard_examples::now_timestamp(),
+                        std::time::Instant::now(),
+                        wizard_examples::capture_pre_invocation(
+                            root,
+                            registered.descriptor.is_write(),
+                        ),
+                    )
+                });
+                let result = executor.execute_wizard_tool(&WizardToolRequest {
                     descriptor: &registered.descriptor,
                     instructions: &spec.instructions,
                     args: &args,
                     role: effective_role,
                     cwd,
                     registry: self,
-                })
+                });
+                if let (Some(root), Some((started_at, started_instant, pre_snapshot))) =
+                    (storage_root.as_deref(), capture)
+                {
+                    let duration_ms = started_instant.elapsed().as_millis() as u64;
+                    let finished_at = wizard_examples::now_timestamp();
+                    let workspace_diff =
+                        wizard_examples::compute_workspace_diff(root, &pre_snapshot);
+                    if let Err(err) = wizard_examples::record_wizard_example(
+                        wizard_examples::RecordWizardExampleInput {
+                            repo_root: root,
+                            descriptor: &registered.descriptor,
+                            instructions: &spec.instructions,
+                            role: effective_role,
+                            cwd,
+                            git_head: pre_snapshot.git_head,
+                            started_at,
+                            finished_at,
+                            duration_ms,
+                            args: &args,
+                            result: result.as_ref(),
+                            workspace_diff,
+                        },
+                    ) {
+                        eprintln!(
+                            "[wizard_examples] failed to record '{}' in {}: {}",
+                            registered.descriptor.name,
+                            root.display(),
+                            err.message
+                        );
+                    }
+                }
+                result
             }
         }
     }
@@ -837,6 +889,48 @@ impl ToolRegistry {
             typed_ctx_handler(|ctx, mut args: GetTranscriptArgs| {
                 args.root = resolve_arg_in_cwd(&args.root, ctx.cwd)?;
                 transcript::get_transcript(&args)
+            }),
+        )?;
+
+        self.register_rust(
+            "droska__list_wizard_examples",
+            "Inspect the .droska/wizard_examples/ index, per-wizard promotion catalog (observed input/output fields, command templates, subtool patterns, error modes, side effects, equivalence buckets), and optionally diverse representative examples.",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "root": { "type": "string", "description": "Repository root path." },
+                    "wizard_name": { "type": ["string", "null"], "description": "Optional wizard tool name to return its catalog and representative examples." },
+                    "spec_hash": { "type": ["string", "null"], "description": "Optional 16-hex-char spec hash filter." },
+                    "outcome": { "type": ["string", "null"], "enum": ["succeeded", "non_zero_exit", "error", null], "description": "Optional outcome filter." },
+                    "only_latest_spec": { "type": "boolean", "default": false, "description": "Restrict selected examples to the latest recorded spec hash." },
+                    "include_examples": { "type": "boolean", "default": false, "description": "When true with wizard_name, also return diverse representative WizardExample records." },
+                    "max_examples": { "type": ["integer", "null"], "minimum": 1, "maximum": 50, "description": "Maximum number of representative examples to return (default 10)." }
+                },
+                "required": ["root"]
+            }),
+            vec![ToolTag::Read],
+            typed_ctx_handler(|ctx, mut args: ListWizardExamplesArgs| {
+                args.root = resolve_arg_in_cwd(&args.root, ctx.cwd)?;
+                wizard_examples::list_wizard_examples(&args)
+            }),
+        )?;
+
+        self.register_rust(
+            "droska__get_wizard_example",
+            "Fetch a single recorded wizard invocation example and its matching specification snapshot from .droska/wizard_examples/.",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "root": { "type": "string", "description": "Repository root path." },
+                    "wizard_name": { "type": "string", "description": "ASCII snake_case wizard tool name." },
+                    "example_id": { "type": "string", "description": "Example ID returned by droska__list_wizard_examples." }
+                },
+                "required": ["root", "wizard_name", "example_id"]
+            }),
+            vec![ToolTag::Read],
+            typed_ctx_handler(|ctx, mut args: GetWizardExampleArgs| {
+                args.root = resolve_arg_in_cwd(&args.root, ctx.cwd)?;
+                wizard_examples::get_wizard_example(&args)
             }),
         )?;
 
@@ -1069,15 +1163,18 @@ impl ToolRegistry {
                 "grep".to_owned(),
                 "recursive_grep".to_owned(),
                 "find_files".to_owned(),
+                "droska__list_wizard_examples".to_owned(),
+                "droska__get_wizard_example".to_owned(),
                 "bash".to_owned(),
             ],
             "Promote the wizard tool `<wizard_name>` in `<repo_root>` to a native Rust tool:\n\
              1. Read `<repo_root>/.wizards/<wizard_name>.md` (or inspect `crates/droska-tools/src/registry.rs` if it is a built-in wizard) to extract its exact `name`, `description`, `parameters` JSON schema, `allowed_tools` / read-vs-write tags, and behavioral instructions.\n\
-             2. Add typed `*Args` and `*Output` structs plus `ToolCall` and `ToolOutput` variants to `crates/droska-protocol/src/lib.rs` (matching the existing JSON schema and deriving `Debug, Clone, PartialEq, Eq, Serialize, Deserialize`).\n\
-             3. Implement the deterministic native Rust handler in `crates/droska-tools/src/<wizard_name>.rs` with unit tests, and declare `mod <wizard_name>;` in `crates/droska-tools/src/lib.rs`.\n\
-             4. Register the native tool via `self.register_rust(...)` in `crates/droska-tools/src/registry.rs` with the matching schema and `ToolTag`s.\n\
-             5. Remove `<repo_root>/.wizards/<wizard_name>.md` (or the built-in wizard registration) so there is no duplicate tool name.\n\
-             6. Run `cargo test --workspace` via `bash` and verify all tests pass with zero warnings.",
+             2. Call `droska__list_wizard_examples` with `root: <repo_root>`, `wizard_name: <wizard_name>`, and `include_examples: true` (and `droska__get_wizard_example` as needed) to inspect recorded invocations, observed input/output fields, command templates/subtool sequences, error modes, and workspace diffs.\n\
+             3. Add typed `*Args` and `*Output` structs plus `ToolCall` and `ToolOutput` variants to `crates/droska-protocol/src/lib.rs` (matching the existing JSON schema and observed payloads, deriving `Debug, Clone, PartialEq, Eq, Serialize, Deserialize`).\n\
+             4. Implement the deterministic native Rust handler in `crates/droska-tools/src/<wizard_name>.rs` handling all observed behaviors and error modes with unit tests derived from the recorded examples, and declare `mod <wizard_name>;` in `crates/droska-tools/src/lib.rs`.\n\
+             5. Register the native tool via `self.register_rust(...)` in `crates/droska-tools/src/registry.rs` with the matching schema and `ToolTag`s.\n\
+             6. Remove `<repo_root>/.wizards/<wizard_name>.md` (or the built-in wizard registration) so there is no duplicate tool name.\n\
+             7. Run `cargo test --workspace` via `bash` and verify all tests pass with zero warnings.",
         )?;
 
         let creator_schema = |allowed_desc: &str| {
@@ -1404,6 +1501,8 @@ mod tests {
             "droska__create_multi_shot_wizard_tool",
             "droska__create_single_shot_wizard_tool",
             "droska__get_transcript",
+            "droska__get_wizard_example",
+            "droska__list_wizard_examples",
             "droska__promote_wizard_to_native",
             "droska__search_transcripts",
             "git__diff",
@@ -1429,6 +1528,8 @@ mod tests {
             "droska__create_multi_shot_wizard_tool",
             "droska__create_single_shot_wizard_tool",
             "droska__get_transcript",
+            "droska__get_wizard_example",
+            "droska__list_wizard_examples",
             "droska__promote_wizard_to_native",
             "droska__search_transcripts",
         ] {
@@ -2082,6 +2183,147 @@ mod tests {
         };
         assert!(!diff_out.truncated);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn registry_auto_records_wizard_examples_and_exposes_catalog_tools() {
+        use std::fs;
+
+        let dir = std::env::temp_dir().join(format!(
+            "droska-reg-wiz-ex-{}-{}",
+            std::process::id(),
+            wizard_examples::generate_example_id().unwrap()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.name", "Droska Test"],
+            vec!["config", "user.email", "test@droska.local"],
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&dir)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+
+        struct ScriptedWizard;
+        impl WizardExecutor for ScriptedWizard {
+            fn execute_wizard_tool(
+                &self,
+                req: &WizardToolRequest<'_>,
+            ) -> Result<serde_json::Value, ToolError> {
+                match req.descriptor.backend {
+                    ToolBackendKind::SingleShotWizard => Ok(serde_json::json!({
+                        "exit_code": 0,
+                        "stdout": "",
+                        "stderr": "",
+                        "truncated": false,
+                        "timed_out": false,
+                        "command": "touch AGENTS.md"
+                    })),
+                    ToolBackendKind::MultiShotWizard => Ok(serde_json::json!({
+                        "backend": "multi_shot_wizard",
+                        "turns": 2,
+                        "steps": [
+                            {
+                                "tool": "bash",
+                                "args": { "command": "echo hi" },
+                                "status": "ok",
+                                "exit_code": 0
+                            }
+                        ],
+                        "summary": "done"
+                    })),
+                    ToolBackendKind::Rust => unreachable!(),
+                }
+            }
+        }
+
+        let mut reg = ToolRegistry::with_builtin_tools(Some(Arc::new(ScriptedWizard)));
+        let promote_desc = reg.descriptor("droska__promote_wizard_to_native").unwrap();
+        assert!(
+            promote_desc
+                .allowed_tools
+                .contains(&"droska__list_wizard_examples".to_owned())
+        );
+        assert!(
+            promote_desc
+                .allowed_tools
+                .contains(&"droska__get_wizard_example".to_owned())
+        );
+
+        reg.register_multi_shot_wizard(
+            "demo_multi_wiz",
+            "Demo multi-shot wizard.",
+            serde_json::json!({ "type": "object", "properties": {} }),
+            vec!["bash".to_owned()],
+            "Run echo hi.",
+        )
+        .unwrap();
+
+        reg.invoke_json_in(
+            Role::ToolExecutor,
+            "touch_file",
+            serde_json::json!({ "path": "AGENTS.md" }),
+            Some(&dir),
+        )
+        .unwrap();
+        reg.invoke_json_in(
+            Role::ToolExecutor,
+            "demo_multi_wiz",
+            serde_json::json!({}),
+            Some(&dir),
+        )
+        .unwrap();
+
+        let listed = match reg
+            .invoke(
+                Role::Requester,
+                &ToolCall::ListWizardExamples(ListWizardExamplesArgs {
+                    root: dir.to_string_lossy().into_owned(),
+                    wizard_name: Some("touch_file".to_owned()),
+                    spec_hash: None,
+                    outcome: None,
+                    only_latest_spec: false,
+                    include_examples: true,
+                    max_examples: Some(5),
+                }),
+            )
+            .unwrap()
+        {
+            ToolOutput::ListWizardExamples(out) => out,
+            other => panic!("unexpected output: {other:?}"),
+        };
+        assert_eq!(listed.wizards.len(), 2);
+        assert_eq!(listed.catalog.as_ref().unwrap().total_invocations, 1);
+        assert_eq!(listed.examples.len(), 1);
+
+        let ex_id = listed.examples[0].id.clone();
+        let fetched = match reg
+            .invoke(
+                Role::Requester,
+                &ToolCall::GetWizardExample(GetWizardExampleArgs {
+                    root: dir.to_string_lossy().into_owned(),
+                    wizard_name: "touch_file".to_owned(),
+                    example_id: ex_id.clone(),
+                }),
+            )
+            .unwrap()
+        {
+            ToolOutput::GetWizardExample(out) => out,
+            other => panic!("unexpected output: {other:?}"),
+        };
+        assert_eq!(fetched.example.id, ex_id);
+        assert_eq!(fetched.example.commands, vec!["touch AGENTS.md"]);
+
+        assert_eq!(droska_store::ticket_git::worktree_status(&dir).unwrap(), "");
         let _ = fs::remove_dir_all(&dir);
     }
 }

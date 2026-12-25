@@ -970,11 +970,22 @@ fn execute_bash_prompt_and_mark_executed(
     root_str: &str,
     ticket: &Ticket,
     user_prompt: &str,
+    wizard_capture: Option<(&droska_protocol::ToolDescriptor, &str, &serde_json::Value)>,
     backend: &mut dyn ChatBackend,
     on_chunk: &mut dyn FnMut(&str),
 ) -> Result<ExecutionOutcome, AgentError> {
     let _lock = droska_store::repo_lock::lock_repo(repo_root)?;
     require_clean_before_action(repo_root)?;
+    let capture = wizard_capture.map(|(desc, instructions, args)| {
+        (
+            desc,
+            instructions,
+            args,
+            droska_store::wizard_examples::now_timestamp(),
+            std::time::Instant::now(),
+            droska_store::wizard_examples::capture_pre_invocation(repo_root, desc.is_write()),
+        )
+    });
     let mut recorder = TranscriptRecorder::new(Role::ToolExecutor, "execute_wizard")
         .with_ticket(Some(ticket.id.clone()))
         .with_tools(vec![single_shot_wizard_bash_tool_schema()]);
@@ -994,6 +1005,46 @@ fn execute_bash_prompt_and_mark_executed(
             cmd
         }
         Err(err) => {
+            if let Some((desc, instructions, args, started_at, started_instant, pre_snapshot)) =
+                capture
+            {
+                let tool_err = ToolError {
+                    code: match &err {
+                        AgentError::Tool(e) => e.code,
+                        AgentError::InvalidArgs(_) | AgentError::ContractViolation(_) => {
+                            ToolErrorCode::InvalidInput
+                        }
+                        _ => ToolErrorCode::IoError,
+                    },
+                    message: match &err {
+                        AgentError::Tool(e) => e.message.clone(),
+                        other => other.to_string(),
+                    },
+                };
+                if let Err(rec_err) = droska_store::wizard_examples::record_wizard_example(
+                    droska_store::wizard_examples::RecordWizardExampleInput {
+                        repo_root,
+                        descriptor: desc,
+                        instructions,
+                        role: Role::ToolExecutor,
+                        cwd: Some(repo_root),
+                        git_head: pre_snapshot.git_head,
+                        started_at,
+                        finished_at: droska_store::wizard_examples::now_timestamp(),
+                        duration_ms: started_instant.elapsed().as_millis() as u64,
+                        args,
+                        result: Err(&tool_err),
+                        workspace_diff: None,
+                    },
+                ) {
+                    eprintln!(
+                        "[wizard_examples] failed to record '{}' in {}: {}",
+                        desc.name,
+                        repo_root.display(),
+                        rec_err.message
+                    );
+                }
+            }
             recorder.finish_and_record(
                 repo_root,
                 droska_protocol::TranscriptOutcome::Failed,
@@ -1015,6 +1066,35 @@ fn execute_bash_prompt_and_mark_executed(
         Ok(ToolOutput::Bash(out)) => out,
         Ok(other) => unreachable!("unexpected Bash output: {other:?}"),
         Err(err) => {
+            if let Some((desc, instructions, args, started_at, started_instant, pre_snapshot)) =
+                capture
+            {
+                let workspace_diff =
+                    droska_store::wizard_examples::compute_workspace_diff(repo_root, &pre_snapshot);
+                if let Err(rec_err) = droska_store::wizard_examples::record_wizard_example(
+                    droska_store::wizard_examples::RecordWizardExampleInput {
+                        repo_root,
+                        descriptor: desc,
+                        instructions,
+                        role: Role::ToolExecutor,
+                        cwd: Some(repo_root),
+                        git_head: pre_snapshot.git_head,
+                        started_at,
+                        finished_at: droska_store::wizard_examples::now_timestamp(),
+                        duration_ms: started_instant.elapsed().as_millis() as u64,
+                        args,
+                        result: Err(&err),
+                        workspace_diff,
+                    },
+                ) {
+                    eprintln!(
+                        "[wizard_examples] failed to record '{}' in {}: {}",
+                        desc.name,
+                        repo_root.display(),
+                        rec_err.message
+                    );
+                }
+            }
             let _ = ticket::reset_to_commit(repo_root, &pre_action_head);
             let err_msg = format!("tool error ({:?}): {}", err.code, err.message);
             recorder.finish_and_record(
@@ -1025,6 +1105,40 @@ fn execute_bash_prompt_and_mark_executed(
             return Err(err.into());
         }
     };
+    if let Some((desc, instructions, args, started_at, started_instant, pre_snapshot)) = capture {
+        let mut value = serde_json::to_value(&bash_out).unwrap_or(serde_json::Value::Null);
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert(
+                "command".to_owned(),
+                serde_json::Value::String(command.clone()),
+            );
+        }
+        let workspace_diff =
+            droska_store::wizard_examples::compute_workspace_diff(repo_root, &pre_snapshot);
+        if let Err(rec_err) = droska_store::wizard_examples::record_wizard_example(
+            droska_store::wizard_examples::RecordWizardExampleInput {
+                repo_root,
+                descriptor: desc,
+                instructions,
+                role: Role::ToolExecutor,
+                cwd: Some(repo_root),
+                git_head: pre_snapshot.git_head,
+                started_at,
+                finished_at: droska_store::wizard_examples::now_timestamp(),
+                duration_ms: started_instant.elapsed().as_millis() as u64,
+                args,
+                result: Ok(&value),
+                workspace_diff,
+            },
+        ) {
+            eprintln!(
+                "[wizard_examples] failed to record '{}' in {}: {}",
+                desc.name,
+                repo_root.display(),
+                rec_err.message
+            );
+        }
+    }
     recorder.push_tool_result(
         "bash",
         None,
@@ -1071,6 +1185,7 @@ fn handle_open(
             root_str,
             ticket,
             &user_prompt,
+            None,
             backend,
             on_chunk,
         );
@@ -1121,6 +1236,7 @@ fn handle_open(
                 root_str,
                 ticket,
                 &user_prompt,
+                Some((&desc, &spec.instructions, &ticket_tc.args)),
                 backend,
                 on_chunk,
             )
@@ -2399,6 +2515,106 @@ mod tests {
         .unwrap();
         finalize_revert(&dir, &dir.to_string_lossy(), &opened.id).unwrap();
         assert_eq!(fs::read_to_string(&target).unwrap(), "before=1\n");
+        assert_eq!(ticket::worktree_status(&dir).unwrap(), "");
+        let recorded = droska_store::wizard_examples::list_wizard_examples(
+            &droska_protocol::ListWizardExamplesArgs {
+                root: dir.to_string_lossy().into_owned(),
+                wizard_name: Some("inspect_and_update".to_owned()),
+                spec_hash: None,
+                outcome: None,
+                only_latest_spec: false,
+                include_examples: true,
+                max_examples: Some(5),
+            },
+        )
+        .unwrap();
+        assert_eq!(recorded.examples.len(), 1);
+        assert_eq!(
+            recorded.examples[0].subtool_sequence,
+            vec!["read_file", "bash"]
+        );
+        assert!(
+            recorded.examples[0]
+                .workspace_diff
+                .as_ref()
+                .is_some_and(|d| d.changed_files.iter().any(|f| f.path == "config.txt"))
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_shot_wizard_via_run_executor_records_example_and_survives_revert() {
+        use droska_infer_proto::tokenizer::ToolCall as InferToolCall;
+
+        let (dir, root, _) = init_repo("ss-wizard-example");
+        let opened = match ticket::dispatch(
+            Role::Human,
+            &TicketAction::Open(TicketOpenArgs {
+                root: root.clone(),
+                subject: "Create AGENTS.md".to_owned(),
+                rationale: "Need AGENTS.md".to_owned(),
+                tool_call: Some(TicketToolCall {
+                    tool: "touch_file".to_owned(),
+                    args: serde_json::json!({ "path": "AGENTS.md" }),
+                }),
+                predicted_outcome: "AGENTS.md created".to_owned(),
+                parents: None,
+                model: None,
+            }),
+        )
+        .unwrap()
+        {
+            TicketOutput::Open(t) => t,
+            other => panic!("unexpected Open output: {other:?}"),
+        };
+
+        let mut backend = ScriptedReviewBackend::new(vec![ParsedAssistantResponse {
+            reasoning_content: None,
+            content: None,
+            tool_calls: vec![InferToolCall {
+                id: Some("b1".to_owned()),
+                name: "bash".to_owned(),
+                arguments: serde_json::json!({ "command": "touch AGENTS.md" }),
+            }],
+        }]);
+        run_executor_with_backend(&dir, Some(&opened.id), &mut backend, &mut |_| {}).unwrap();
+        assert!(dir.join("AGENTS.md").is_file());
+
+        ticket::dispatch(
+            Role::Verifier,
+            &TicketAction::RequestRevert(TicketRequestRevertArgs {
+                root: root.clone(),
+                id: opened.id.clone(),
+                observed_outcome: "Revert test".to_owned(),
+                failure_hypothesis: "Exercise wizard_examples survival".to_owned(),
+            }),
+        )
+        .unwrap();
+        finalize_revert(&dir, &root, &opened.id).unwrap();
+        assert!(!dir.join("AGENTS.md").exists());
+        assert_eq!(ticket::worktree_status(&dir).unwrap(), "");
+
+        let listed = droska_store::wizard_examples::list_wizard_examples(
+            &droska_protocol::ListWizardExamplesArgs {
+                root,
+                wizard_name: Some("touch_file".to_owned()),
+                spec_hash: None,
+                outcome: None,
+                only_latest_spec: false,
+                include_examples: true,
+                max_examples: Some(5),
+            },
+        )
+        .unwrap();
+        assert_eq!(listed.examples.len(), 1);
+        assert_eq!(listed.examples[0].commands, vec!["touch AGENTS.md"]);
+        assert!(
+            listed.examples[0]
+                .workspace_diff
+                .as_ref()
+                .is_some_and(|d| d.changed_files.iter().any(|f| f.path == "AGENTS.md"))
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
