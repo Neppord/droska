@@ -14,6 +14,7 @@ use droska_infer::merge::{MergeOutputFormat, merge_adapter_into_checkpoint};
 use droska_infer::model::{Qwen4Model, SlotForwardItem};
 use droska_infer::opd::{
     OpdLossMode, OpdTarget, ScoredOpdRollout, TokenTeacherScore, extract_topk_teacher_targets,
+    opd_scalar_rkl_step_into, opd_topk_hybrid_kl_step_into, resolve_opd_target,
 };
 use droska_infer::ops::f32_to_bf16;
 use droska_infer::quant::{
@@ -396,13 +397,14 @@ fn build_teacher_targets_from_model(
         .map(|&pos| {
             let row = &logits[pos * vocab..(pos + 1) * vocab];
             let target_tok = token_ids[pos + 1] as usize;
-            let (log_z, top_k_ids, top_k_logits) = extract_topk_teacher_targets(row, k);
-            let target_logprob = row[target_tok] - log_z;
+            let (log_z, log_tail_z, top_k_ids, top_k_logits) = extract_topk_teacher_targets(row, k);
+            let target_logprob = (row[target_tok] as f64 - log_z) as f32;
             OpdTarget {
                 position: pos,
                 target_token: target_tok,
                 target_logprob,
                 log_z,
+                log_tail_z,
                 top_k_ids: top_k_ids.into_iter().map(|id| id as usize).collect(),
                 top_k_logits,
             }
@@ -1009,8 +1011,8 @@ fn train_opd_cli_smoke_test_scalar_rkl_and_topk_hybrid() {
             .iter()
             .map(|&pos| {
                 let row = &logits[pos * vocab..(pos + 1) * vocab];
-                let (lz, _, _) = extract_topk_teacher_targets(row, 0);
-                row[tokens[pos + 1] as usize] - lz
+                let (lz, _, _, _) = extract_topk_teacher_targets(row, 0);
+                (row[tokens[pos + 1] as usize] as f64 - lz) as f32
             })
             .collect::<Vec<f32>>()
     };
@@ -1028,6 +1030,7 @@ fn train_opd_cli_smoke_test_scalar_rkl_and_topk_hybrid() {
                 target_token: t.target_token as u32,
                 target_logprob: t.target_logprob,
                 log_z: t.log_z,
+                log_tail_z: None,
                 top_k_ids: Vec::new(),
                 top_k_logits: Vec::new(),
             })
@@ -1046,6 +1049,7 @@ fn train_opd_cli_smoke_test_scalar_rkl_and_topk_hybrid() {
                 target_token: t.target_token as u32,
                 target_logprob: t.target_logprob,
                 log_z: t.log_z,
+                log_tail_z: t.log_tail_z,
                 top_k_ids: t.top_k_ids.iter().map(|&id| id as u32).collect(),
                 top_k_logits: t.top_k_logits.clone(),
             })
@@ -1656,6 +1660,371 @@ fn gdn_backward_across_checkpoint_boundary_matches_finite_difference() {
         0,
         2,
     );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn topk_log_tail_z_accuracy_at_t2_and_subnormal_zero_nan() {
+    // At T=1.0, top-K holds almost all mass (tail is ~1e-8); reconstructing tail from
+    // `1 - sum_p_t1_k` loses ~8 digits of precision (or drops tail completely when smaller).
+    // With exact FP64 `log_tail_z`, T=2.0 matches the exact partition KL and gradients.
+    let mut teacher_logits = vec![-25.0_f32; 64];
+    teacher_logits[0] = 0.0;
+    teacher_logits[1] = -0.5;
+    let (log_z, log_tail_z, ids_u32, top_k_logits) =
+        extract_topk_teacher_targets(&teacher_logits, 2);
+    let ids: Vec<usize> = ids_u32.into_iter().map(|v| v as usize).collect();
+    let tail_count = teacher_logits.len() - ids.len();
+    let expected_ltz = -25.0_f64 + (tail_count as f64).ln();
+    assert!((log_tail_z.unwrap() - expected_ltz).abs() < 1e-12);
+
+    let student_logits = vec![0.2_f32; 64];
+    let mut is_topk = vec![false; 64];
+    let mut grad_exact = vec![0.0_f32; 64];
+    let loss_exact = opd_topk_hybrid_kl_step_into(
+        &student_logits,
+        &ids,
+        &top_k_logits,
+        log_z,
+        log_tail_z,
+        1.0,
+        2.0,
+        1.0,
+        &mut is_topk,
+        &mut grad_exact,
+    );
+    // Exact FP64 reference at T=2.0 for uniform-tail partition.
+    let inv_t = 0.5_f64;
+    let lzt_k = ((0.0_f64 * inv_t).exp() + (-0.5_f64 * inv_t).exp()).ln();
+    let lzt_r = expected_ltz * inv_t + (1.0 - inv_t) * (tail_count as f64).ln();
+    let lzt_m = lzt_k.max(lzt_r);
+    let lzt = lzt_m + ((lzt_k - lzt_m).exp() + (lzt_r - lzt_m).exp()).ln();
+    let pt0 = (0.0_f64 * inv_t - lzt).exp();
+    let pt1 = (-0.5_f64 * inv_t - lzt).exp();
+    let ptr = (lzt_r - lzt).exp();
+    let ps_tok = 1.0 / 64.0_f64;
+    let ps_r = (tail_count as f64) / 64.0_f64;
+    let fkl_ref = pt0 * (pt0 / ps_tok).ln()
+        + pt1 * (pt1 / ps_tok).ln()
+        + ptr * (ptr / ps_r).ln();
+    let loss_ref = (4.0 * fkl_ref) as f32;
+    assert!(
+        (loss_exact - loss_ref).abs() < 1e-5,
+        "loss_exact={loss_exact} loss_ref={loss_ref}"
+    );
+    assert!(grad_exact.iter().all(|g| g.is_finite()));
+    assert!(is_topk.iter().all(|&b| !b));
+
+    // Legacy `None` reconstruction drops tail mass ~1e-9 (< 1e-12?) — actually check even
+    // smaller tail (~1e-14) where `None` misses the tail completely at T=2.0!
+    let mut teacher_tiny = vec![-36.0_f32; 64];
+    teacher_tiny[0] = 0.0;
+    let (lz_tiny, ltz_tiny, ids_tiny_u32, vals_tiny) =
+        extract_topk_teacher_targets(&teacher_tiny, 1);
+    let ids_tiny: Vec<usize> = ids_tiny_u32.into_iter().map(|v| v as usize).collect();
+    let mut g_with = vec![0.0_f32; 64];
+    let mut g_none = vec![0.0_f32; 64];
+    let l_with = opd_topk_hybrid_kl_step_into(
+        &student_logits,
+        &ids_tiny,
+        &vals_tiny,
+        lz_tiny,
+        ltz_tiny,
+        1.0,
+        2.0,
+        1.0,
+        &mut is_topk,
+        &mut g_with,
+    );
+    let l_none = opd_topk_hybrid_kl_step_into(
+        &student_logits,
+        &ids_tiny,
+        &vals_tiny,
+        lz_tiny,
+        None,
+        1.0,
+        2.0,
+        1.0,
+        &mut is_topk,
+        &mut g_none,
+    );
+    assert!((l_with - l_none).abs() > 1e-5, "exact log_tail_z must preserve tiny tail at T=2.0");
+
+    // Subnormal FP64 `p_s_r` (720 nats gap): zero NaNs and exact FD match!
+    let sub_student = vec![720.0_f32, 0.0, 0.0, 0.0];
+    let mut is_topk4 = vec![false; 4];
+    let mut g_sub = vec![0.0_f32; 4];
+    let l_sub = opd_topk_hybrid_kl_step_into(
+        &sub_student,
+        &[0],
+        &[1.0],
+        (1.0_f64.exp() + 3.0).ln(),
+        Some(3.0_f64.ln()),
+        1.0,
+        1.0,
+        1.0,
+        &mut is_topk4,
+        &mut g_sub,
+    );
+    assert!(l_sub.is_finite() && g_sub.iter().all(|g| g.is_finite()));
+    let eps = 1e-2_f32;
+    for i in 1..4 {
+        let mut lp = sub_student.clone();
+        let mut lm = sub_student.clone();
+        lp[i] += eps;
+        lm[i] -= eps;
+        let mut dummy = vec![0.0_f32; 4];
+        let fp = opd_topk_hybrid_kl_step_into(
+            &lp, &[0], &[1.0], (1.0_f64.exp() + 3.0).ln(), Some(3.0_f64.ln()),
+            1.0, 1.0, 1.0, &mut is_topk4, &mut dummy,
+        );
+        let fm = opd_topk_hybrid_kl_step_into(
+            &lm, &[0], &[1.0], (1.0_f64.exp() + 3.0).ln(), Some(3.0_f64.ln()),
+            1.0, 1.0, 1.0, &mut is_topk4, &mut dummy,
+        );
+        let num = (fp - fm) / (2.0 * eps);
+        assert!((g_sub[i] - num).abs() < 1e-2, "subnormal idx={i}: {} vs {num}", g_sub[i]);
+    }
+
+    // Complete underflow `p_s_r == 0.0` (1000 nats gap): includes `p_t_r * (log_p_t_r - TAIL_FLOOR_LOG)`.
+    let zero_student = vec![1000.0_f32, 0.0, 0.0, 0.0];
+    let mut g_zero = vec![0.0_f32; 4];
+    let log_z_t = (1.0_f64.exp() + 3.0).ln();
+    let l_zero = opd_topk_hybrid_kl_step_into(
+        &zero_student, &[0], &[1.0], log_z_t, Some(3.0_f64.ln()),
+        1.0, 1.0, 1.0, &mut is_topk4, &mut g_zero,
+    );
+    let pt0_z = (1.0_f64 - log_z_t).exp();
+    let ptr_z = (3.0_f64.ln() - log_z_t).exp();
+    let expected_zero_loss = (pt0_z * (1.0_f64 - log_z_t) + ptr_z * (ptr_z.ln() - (-27.631_021_115_928_547))) as f32;
+    assert!((l_zero - expected_zero_loss).abs() < 1e-4, "l_zero={l_zero} expected={expected_zero_loss}");
+    assert!(g_zero.iter().all(|g| g.is_finite()));
+}
+
+#[test]
+fn scalar_rkl_huber_and_cancellation_free_high_p_target() {
+    // High p_target near 1.0 must stay accurate without `1.0 - p_target` cancellation.
+    let logits = vec![40.0_f32, 0.0, 0.0, 0.0];
+    let mut grad = vec![0.0_f32; 4];
+    let loss = opd_scalar_rkl_step_into(&logits, 0, -5.0, 1.0, &mut grad);
+    assert!(loss.is_finite() && loss > 0.0);
+    assert!(grad[0].is_finite() && grad[0] > 0.0);
+    let expected_one_minus_p = 3.0 * (-40.0_f64).exp();
+    let expected_g0 = (5.0 * expected_one_minus_p) as f32;
+    let rel = (grad[0] - expected_g0).abs() / expected_g0;
+    assert!(rel < 1e-4, "grad[0]={} expected={expected_g0} rel={rel}", grad[0]);
+
+    // Huber linear regime |d| > 20.
+    let mut g_far = vec![0.0_f32; 4];
+    let l_far = opd_scalar_rkl_step_into(&[2.0, 0.0, 0.0, 0.0], 0, -30.0, 1.0, &mut g_far);
+    let s_lp = 2.0_f64 - (2.0_f64.exp() + 3.0).ln();
+    let d = s_lp - (-30.0);
+    assert!(d > 20.0);
+    assert!((l_far - (20.0 * d - 200.0) as f32).abs() < 1e-4);
+    assert!(g_far.iter().all(|g| g.is_finite()));
+}
+
+#[test]
+fn kept_ids_renormalization_prevents_tail_leakage() {
+    // Teacher vocab = 5: token 0 has huge logit 10.0 and is DROPPED by kept_ids=[1,2,3,4].
+    // Top-K = [0, 1, 2] with logits [10.0, 2.0, 1.0]; tail = [3, 4] with logits [0.0, 0.0].
+    let teacher_logits = vec![10.0_f32, 2.0, 1.0, 0.0, 0.0];
+    let (log_z, log_tail_z, top_k_ids, top_k_logits) =
+        extract_topk_teacher_targets(&teacher_logits, 3);
+    let target_logprob = (teacher_logits[1] as f64 - log_z) as f32;
+    let ts_exact = TokenTeacherScore {
+        position: 0,
+        target_token: 1,
+        target_logprob,
+        log_z,
+        log_tail_z,
+        top_k_ids,
+        top_k_logits,
+    };
+
+    let map_kept = |gid: u32| if gid == 0 { None } else { Some(gid - 1) };
+    let resolved = resolve_opd_target("t_kept", &ts_exact, true, map_kept).unwrap();
+    let kept_k_lz = (2.0_f64.exp() + 1.0_f64.exp()).ln();
+    let tail_lz = (2.0_f64).ln();
+    let expected_lz = kept_k_lz.max(tail_lz) + ((kept_k_lz - kept_k_lz.max(tail_lz)).exp() + (tail_lz - kept_k_lz.max(tail_lz)).exp()).ln();
+    assert!((resolved.log_z - expected_lz).abs() < 1e-12);
+    assert!((resolved.log_tail_z.unwrap() - tail_lz).abs() < 1e-12);
+    assert_eq!(resolved.top_k_ids, vec![0, 1]);
+    let expected_tgt_lp = (2.0 - expected_lz) as f32;
+    assert!((resolved.target_logprob - expected_tgt_lp).abs() < 1e-6);
+
+    // Check legacy `log_tail_z: None` path does not leak dropped token 0 mass into tail.
+    let mut ts_legacy = ts_exact.clone();
+    ts_legacy.log_tail_z = None;
+    let resolved_legacy = resolve_opd_target("t_legacy", &ts_legacy, true, map_kept).unwrap();
+    assert!((resolved_legacy.log_z - expected_lz).abs() < 1e-5);
+    assert!((resolved_legacy.log_tail_z.unwrap() - tail_lz).abs() < 1e-5);
+}
+
+#[test]
+fn drsklr02_hardening_atomic_save_and_zero_accum_step() {
+    let dir = make_temp_dir("drsklr02_harden");
+    build_synth_qwen4(&dir, false, &[0]);
+    let model = Qwen4Model::load(&dir).unwrap();
+    let mut adapter = Qwen4BackboneLora::new(
+        &model,
+        BackboneLoraConfig {
+            rank: 2,
+            alpha: 4.0,
+            seed: 7,
+            include_routed_experts: true,
+        },
+    );
+    randomize_lora_b(&mut adapter, 9, 0.05);
+
+    // Atomic save leaves no sibling `.tmp` files.
+    let valid_path = dir.join("ok.drsklr02");
+    adapter.save_to_file(&valid_path).unwrap();
+    let entries: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(entries.iter().all(|n| !n.ends_with(".tmp")), "leftover tmp files: {entries:?}");
+    let raw_ok = fs::read(&valid_path).unwrap();
+
+    // Truncated 51-byte header (< 52) rejected.
+    let trunc_path = dir.join("trunc51.drsklr02");
+    fs::write(&trunc_path, &raw_ok[..51]).unwrap();
+    assert!(Qwen4BackboneLora::load_from_file(&trunc_path, &model).is_err());
+
+    // Pre-alloc OOM header (`num_layers = u64::MAX`, `dropped_len = u64::MAX`) rejected cleanly.
+    let oom_path = dir.join("oom.drsklr02");
+    let mut oom_bytes = Vec::with_capacity(64);
+    oom_bytes.extend_from_slice(b"DRSKLR02");
+    oom_bytes.extend_from_slice(&2u32.to_le_bytes());
+    oom_bytes.extend_from_slice(&u64::MAX.to_le_bytes()); // num_layers
+    oom_bytes.extend_from_slice(&u64::MAX.to_le_bytes()); // hidden_size
+    oom_bytes.extend_from_slice(&u64::MAX.to_le_bytes()); // vocab
+    oom_bytes.extend_from_slice(&u64::MAX.to_le_bytes()); // dropped_len
+    oom_bytes.extend_from_slice(&0u64.to_le_bytes()); // num_matrices
+    fs::write(&oom_path, &oom_bytes).unwrap();
+    assert!(Qwen4BackboneLora::load_from_file(&oom_path, &model).is_err());
+
+    // Corrupt `dropped_len > num_layers` rejected before allocating.
+    let bad_drop_path = dir.join("bad_drop.drsklr02");
+    let mut bd = raw_ok.clone();
+    let dropped_len_val = (model.config.num_hidden_layers + 10) as u64;
+    bd[36..44].copy_from_slice(&dropped_len_val.to_le_bytes());
+    fs::write(&bad_drop_path, &bd).unwrap();
+    assert!(Qwen4BackboneLora::load_from_file(&bad_drop_path, &model).is_err());
+
+    // Non-finite float in `a` or `b` rejected.
+    let nan_path = dir.join("nan.drsklr02");
+    let mut nan_bytes = raw_ok.clone();
+    let first_name_off = 8 + 4 + 4 * 8 + 8 + 8; // header + 1 dropped idx + num_matrices
+    let name_len = u64::from_le_bytes(nan_bytes[first_name_off..first_name_off + 8].try_into().unwrap()) as usize;
+    let first_a_off = first_name_off + 8 + name_len + 3 * 8 + 4;
+    nan_bytes[first_a_off..first_a_off + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+    fs::write(&nan_path, &nan_bytes).unwrap();
+    assert!(Qwen4BackboneLora::load_from_file(&nan_path, &model).is_err());
+
+    // Heterogeneous rank across `experts_gate_up` rejected.
+    let mut hetero = adapter.clone();
+    let e1 = &mut hetero.layers[0].moe.experts_gate_up.as_mut().unwrap()[1];
+    e1.rank = 3;
+    e1.a = vec![0.0; e1.rank * e1.in_dim];
+    e1.b = vec![0.0; e1.out_dim * e1.rank];
+    let hetero_path = dir.join("hetero.drsklr02");
+    hetero.save_to_file(&hetero_path).unwrap();
+    assert!(Qwen4BackboneLora::load_from_file(&hetero_path, &model).is_err());
+
+    // BackboneLoraOptimizer::step with accum_tokens == 0 returns 0.0 without stepping.
+    let mut opt = BackboneLoraOptimizer::new(&adapter);
+    let before_b = adapter.lm_head.b.clone();
+    let gnorm = opt.step(&mut adapter, 0.1, 1.0);
+    assert_eq!(gnorm, 0.0);
+    assert_eq!(adapter.lm_head.b, before_b);
+    assert!(opt.opt_b.iter().all(|s| s.step == 0));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[should_panic(expected = "sorted non-decreasing")]
+fn forward_hidden_at_positions_rejects_unsorted_positions_in_same_chunk() {
+    let dir = make_temp_dir("unsorted_pos");
+    build_synth_qwen4(&dir, false, &[0, 3]);
+    let model = Qwen4Model::load(&dir).unwrap();
+    let adapter = Qwen4BackboneLora::new(
+        &model,
+        BackboneLoraConfig {
+            rank: 2,
+            alpha: 4.0,
+            seed: 5,
+            include_routed_experts: false,
+        },
+    );
+    let mut cache = model.new_cache();
+    let mut out = vec![0.0_f32; 2 * model.config.hidden_size];
+    let _ = fs::remove_dir_all(&dir);
+    forward_hidden_at_positions_with_backbone_lora_into(
+        &model,
+        &adapter,
+        &mut cache,
+        &[1, 2, 3, 4],
+        &[3, 1],
+        &mut out,
+    );
+}
+
+#[test]
+fn train_opd_cli_validates_max_grad_norm_and_token_ids() {
+    let dir = make_temp_dir("cli_validate");
+    build_synth_qwen4(&dir, false, &[0, 3]);
+    let bin = env!("CARGO_BIN_EXE_droska-infer");
+    let out_p = dir.join("out.drsklr02");
+    let ok_rollout = ScoredOpdRollout {
+        task_id: "oob".into(),
+        passed: false,
+        token_ids: vec![1, 999, 3], // 999 >= vocab_size (32)
+        assistant_mask: vec![false, false, true],
+        student_logprobs: vec![-1.0],
+        teacher_scores: vec![TokenTeacherScore {
+            position: 1,
+            target_token: 3,
+            target_logprob: -1.0,
+            log_z: 2.0,
+            log_tail_z: None,
+            top_k_ids: Vec::new(),
+            top_k_logits: Vec::new(),
+        }],
+    };
+    let jsonl = dir.join("oob.jsonl");
+    fs::write(&jsonl, format!("{}\n", serde_json::to_string(&ok_rollout).unwrap())).unwrap();
+
+    // Reject --max-grad-norm 0.0
+    let st_zero = Command::new(bin)
+        .args([
+            "train-opd",
+            "--model-dir", dir.to_str().unwrap(),
+            "--rollouts", jsonl.to_str().unwrap(),
+            "--out-adapter", out_p.to_str().unwrap(),
+            "--mode", "scalar-rkl",
+            "--max-grad-norm", "0.0",
+        ])
+        .status()
+        .unwrap();
+    assert!(!st_zero.success());
+
+    // Reject token_ids >= vocab_size
+    let st_oob = Command::new(bin)
+        .args([
+            "train-opd",
+            "--model-dir", dir.to_str().unwrap(),
+            "--rollouts", jsonl.to_str().unwrap(),
+            "--out-adapter", out_p.to_str().unwrap(),
+            "--mode", "scalar-rkl",
+            "--max-grad-norm", "1.0",
+        ])
+        .status()
+        .unwrap();
+    assert!(!st_oob.success());
 
     let _ = fs::remove_dir_all(&dir);
 }

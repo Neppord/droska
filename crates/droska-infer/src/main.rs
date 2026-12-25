@@ -1,6 +1,6 @@
 use std::env;
-use std::fs;
-use std::io::{self, Write};
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process;
 use std::time::Instant;
@@ -10,7 +10,8 @@ use droska_infer::error::InferError;
 use droska_infer::generate::{SamplingConfig, generate};
 use droska_infer::merge::{MergeOutputFormat, merge_adapter_into_checkpoint};
 use droska_infer::model::Qwen4Model;
-use droska_infer::opd::{OpdLossMode, OpdTarget, ScoredOpdRollout};
+use droska_infer::opd::{OpdLossMode, OpdTarget, ScoredOpdRollout, resolve_opd_target};
+use droska_infer::pool;
 use droska_infer::serve::run_server_with_adapter;
 use droska_infer::tokenizer::{ChatMessage, Qwen4Tokenizer, ReasoningEffort};
 use droska_infer::{DEFAULT_MODEL_REPO, resolve_hf_snapshot};
@@ -322,9 +323,9 @@ fn parse_train_opd_args(mut args: impl Iterator<Item = String>) -> Result<Comman
                 max_grad_norm = val.parse().map_err(|_| {
                     InferError::InvalidConfig(format!("invalid --max-grad-norm '{val}'"))
                 })?;
-                if !max_grad_norm.is_finite() || max_grad_norm < 0.0 {
+                if !max_grad_norm.is_finite() || max_grad_norm <= 0.0 {
                     return Err(InferError::InvalidConfig(
-                        "--max-grad-norm must be finite and >= 0.0".into(),
+                        "--max-grad-norm must be finite and > 0.0".into(),
                     ));
                 }
             }
@@ -438,11 +439,19 @@ fn parse_merge_adapter_args(mut args: impl Iterator<Item = String>) -> Result<Co
 }
 
 fn run_train_opd(args: TrainOpdArgs) -> Result<(), InferError> {
+    pool::pin_current_to_core0();
     let model = Qwen4Model::load_for_training(&args.model_dir)?;
-    let raw = fs::read_to_string(&args.rollouts)?;
+    let vocab_size = model.config.vocab_size;
+    let require_topk = matches!(args.mode, OpdLossMode::TopKHybridKl { .. });
 
+    let reader = BufReader::new(File::open(&args.rollouts)?);
     let mut dataset: Vec<(Vec<u32>, Vec<OpdTarget>)> = Vec::new();
-    for (line_idx, line) in raw.lines().enumerate() {
+    let mut n_rollouts = 0usize;
+    let mut n_passed = 0usize;
+    let mut n_failed = 0usize;
+    let mut n_tokens = 0usize;
+    for (line_idx, line_res) in reader.lines().enumerate() {
+        let line = line_res?;
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -454,40 +463,32 @@ fn run_train_opd(args: TrainOpdArgs) -> Result<(), InferError> {
             ))
         })?;
         rollout.validate()?;
+        for (i, &tok) in rollout.token_ids.iter().enumerate() {
+            if (tok as usize) >= vocab_size {
+                return Err(InferError::InvalidConfig(format!(
+                    "rollout {}: token_ids[{i}] ({tok}) >= vocab_size {vocab_size}",
+                    rollout.task_id
+                )));
+            }
+        }
+        n_rollouts += 1;
+        if rollout.passed {
+            n_passed += 1;
+        } else {
+            n_failed += 1;
+        }
 
         let mut targets = Vec::with_capacity(rollout.teacher_scores.len());
         for ts in &rollout.teacher_scores {
-            let target_token = model.map_global_to_local(ts.target_token).ok_or_else(|| {
-                InferError::InvalidConfig(format!(
-                    "rollout {}: target_token {} absent from lm_head vocab",
-                    rollout.task_id, ts.target_token
-                ))
-            })? as usize;
-
-            let mut top_k_ids = Vec::with_capacity(ts.top_k_ids.len());
-            let mut top_k_logits = Vec::with_capacity(ts.top_k_logits.len());
-            for (&gid, &logit) in ts.top_k_ids.iter().zip(&ts.top_k_logits) {
-                if let Some(lid) = model.map_global_to_local(gid) {
-                    top_k_ids.push(lid as usize);
-                    top_k_logits.push(logit);
-                }
-            }
-            if matches!(args.mode, OpdLossMode::TopKHybridKl { .. }) && top_k_ids.is_empty() {
-                return Err(InferError::InvalidConfig(format!(
-                    "rollout {}: topk-hybrid requires non-empty top_k_ids at pos {}",
-                    rollout.task_id, ts.position
-                )));
-            }
-            targets.push(OpdTarget {
-                position: ts.position,
-                target_token,
-                target_logprob: ts.target_logprob,
-                log_z: ts.log_z,
-                top_k_ids,
-                top_k_logits,
-            });
+            targets.push(resolve_opd_target(
+                &rollout.task_id,
+                ts,
+                require_topk,
+                |gid| model.map_global_to_local(gid),
+            )?);
         }
         if !targets.is_empty() {
+            n_tokens += targets.len();
             dataset.push((rollout.token_ids, targets));
         }
     }
@@ -497,6 +498,7 @@ fn run_train_opd(args: TrainOpdArgs) -> Result<(), InferError> {
             "train-opd found no scored tokens in rollouts file".into(),
         ));
     }
+    eprintln!("rollouts={n_rollouts} passed={n_passed} failed={n_failed} tokens={n_tokens}");
 
     let mut adapter = match &args.in_adapter {
         Some(path) => Qwen4BackboneLora::load_from_file(path, &model)?,
@@ -528,7 +530,19 @@ fn run_train_opd(args: TrainOpdArgs) -> Result<(), InferError> {
             total_toks += targets.len();
         }
         let mean_loss = (loss_sum / (total_toks as f64)) as f32;
+        if !mean_loss.is_finite() {
+            return Err(InferError::InvalidConfig(format!(
+                "train-opd produced non-finite loss {mean_loss} at step {}",
+                step + 1
+            )));
+        }
         let grad_norm = opt.step(&mut adapter, args.lr, args.max_grad_norm);
+        if !grad_norm.is_finite() {
+            return Err(InferError::InvalidConfig(format!(
+                "train-opd produced non-finite grad_norm {grad_norm} at step {}",
+                step + 1
+            )));
+        }
         eprintln!(
             "step={}/{} loss={mean_loss:.6} grad_norm={grad_norm:.6}",
             step + 1,
