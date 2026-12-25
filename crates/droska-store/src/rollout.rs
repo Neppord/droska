@@ -264,6 +264,7 @@ mod tests {
                     "type": "function",
                     "function": { "name": "read_file" }
                 })],
+                token_trace: None,
                 messages: vec![TranscriptMessage {
                     role: TranscriptMessageRole::User,
                     content: Some("Solve goal".to_owned()),

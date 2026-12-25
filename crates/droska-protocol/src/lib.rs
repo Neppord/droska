@@ -807,6 +807,35 @@ pub enum TranscriptOutcome {
     Failed,
 }
 
+/// Exact token IDs, assistant loss mask, and optional student logprobs for an OPD rollout.
+///
+/// Invariant: `assistant_mask.len() == token_ids.len()`;
+/// `score_positions = [i - 1 for i in 1..token_ids.len() if assistant_mask[i]]`;
+/// `student_logprobs` is empty or has length equal to `score_positions.len()`
+/// (ordered identically, predicting `token_ids[pos + 1]` at `pos`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RolloutTokenTrace {
+    pub token_ids: Vec<u32>,
+    pub assistant_mask: Vec<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub student_logprobs: Vec<f32>,
+}
+
+impl PartialEq for RolloutTokenTrace {
+    fn eq(&self, other: &Self) -> bool {
+        self.token_ids == other.token_ids
+            && self.assistant_mask == other.assistant_mask
+            && self.student_logprobs.len() == other.student_logprobs.len()
+            && self
+                .student_logprobs
+                .iter()
+                .zip(&other.student_logprobs)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+    }
+}
+
+impl Eq for RolloutTokenTrace {}
+
 /// Full conversation transcript persisted to `.droska/transcripts/<id>.json` and committed to git.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConversationTranscript {
@@ -835,6 +864,8 @@ pub struct ConversationTranscript {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<serde_json::Value>,
     pub messages: Vec<TranscriptMessage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_trace: Option<RolloutTokenTrace>,
 }
 
 /// Output returned after persisting and committing a [`ConversationTranscript`].
@@ -1524,5 +1555,43 @@ mod tests {
         let parsed: ListDirArgs = serde_json::from_str(r#"{"path":"/tmp"}"#).unwrap();
         assert_eq!(parsed.path, "/tmp");
         assert!(!parsed.show_hidden);
+    }
+
+    #[test]
+    fn conversation_transcript_token_trace_serde_and_legacy_compat() {
+        let legacy_json = serde_json::json!({
+            "id": "tr-1",
+            "role": "requester",
+            "phase": "plan_experiment",
+            "started_at": "2026-12-25T00:00:00Z",
+            "finished_at": "2026-12-25T00:00:01Z",
+            "outcome": "succeeded",
+            "messages": []
+        });
+        let legacy: ConversationTranscript = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(legacy.token_trace, None);
+        assert!(serde_json::to_value(&legacy).unwrap().get("token_trace").is_none());
+
+        let mut with_trace = legacy;
+        with_trace.token_trace = Some(RolloutTokenTrace {
+            token_ids: vec![10, 20, 30, 40],
+            assistant_mask: vec![false, false, true, true],
+            student_logprobs: vec![-0.5, -1.25],
+        });
+        let val = serde_json::to_value(&with_trace).unwrap();
+        let decoded: ConversationTranscript = serde_json::from_value(val).unwrap();
+        assert_eq!(decoded, with_trace);
+
+        let no_lp = RolloutTokenTrace {
+            token_ids: vec![1, 2],
+            assistant_mask: vec![false, true],
+            student_logprobs: Vec::new(),
+        };
+        let no_lp_val = serde_json::to_value(&no_lp).unwrap();
+        assert!(no_lp_val.get("student_logprobs").is_none());
+        assert_eq!(
+            serde_json::from_value::<RolloutTokenTrace>(no_lp_val).unwrap(),
+            no_lp
+        );
     }
 }

@@ -2,8 +2,8 @@ use std::path::Path;
 
 use droska_infer_proto::tokenizer::ParsedAssistantResponse;
 use droska_protocol::{
-    ConversationTranscript, Role, TranscriptMessage, TranscriptMessageRole, TranscriptOutcome,
-    TranscriptToolCall,
+    ConversationTranscript, Role, RolloutTokenTrace, TranscriptMessage, TranscriptMessageRole,
+    TranscriptOutcome, TranscriptToolCall,
 };
 use jiff::Timestamp;
 
@@ -20,6 +20,7 @@ pub struct TranscriptRecorder {
     started_at: String,
     tools: Vec<serde_json::Value>,
     messages: Vec<TranscriptMessage>,
+    token_trace: Option<RolloutTokenTrace>,
 }
 
 impl TranscriptRecorder {
@@ -36,6 +37,7 @@ impl TranscriptRecorder {
             started_at: Timestamp::now().to_string(),
             tools: Vec::new(),
             messages: Vec::new(),
+            token_trace: None,
         }
     }
 
@@ -62,6 +64,10 @@ impl TranscriptRecorder {
 
     pub fn set_tools(&mut self, tools: Vec<serde_json::Value>) {
         self.tools = tools;
+    }
+
+    pub fn set_token_trace(&mut self, token_trace: Option<RolloutTokenTrace>) {
+        self.token_trace = token_trace;
     }
 
     pub fn push_system(&mut self, content: impl Into<String>) {
@@ -169,6 +175,7 @@ impl TranscriptRecorder {
             error,
             tools: self.tools,
             messages: self.messages,
+            token_trace: self.token_trace,
         };
         if let Err(err) = droska_store::transcript::record_transcript(repo_root, &transcript) {
             eprintln!(

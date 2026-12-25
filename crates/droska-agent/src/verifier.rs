@@ -547,6 +547,18 @@ fn run_verifier_turns(
     recorder: &mut TranscriptRecorder,
     on_chunk: &mut dyn FnMut(&str),
 ) -> (Result<Verdict, AgentError>, usize) {
+    let res = run_verifier_turns_inner(registry, prepared, backend, recorder, on_chunk);
+    recorder.set_token_trace(backend.take_token_trace());
+    res
+}
+
+fn run_verifier_turns_inner(
+    registry: &ToolRegistry,
+    prepared: &PreparedReview,
+    backend: &mut dyn ChatBackend,
+    recorder: &mut TranscriptRecorder,
+    on_chunk: &mut dyn FnMut(&str),
+) -> (Result<Verdict, AgentError>, usize) {
     let root_str = prepared.root_str.as_str();
     let tools = verifier_tool_schemas(registry);
     recorder.set_tools(tools.clone());

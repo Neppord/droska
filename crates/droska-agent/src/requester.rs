@@ -637,6 +637,22 @@ fn run_terminal_requester_turns<T>(
     recorder: &mut TranscriptRecorder,
     on_chunk: &mut dyn FnMut(&str),
 ) -> Result<T, AgentError> {
+    let res = run_terminal_requester_turns_inner(
+        registry, repo_root, spec, validate, backend, recorder, on_chunk,
+    );
+    recorder.set_token_trace(backend.take_token_trace());
+    res
+}
+
+fn run_terminal_requester_turns_inner<T>(
+    registry: &ToolRegistry,
+    repo_root: &Path,
+    spec: &RequesterTurnSpec<'_>,
+    validate: impl Fn(&[&droska_infer_proto::tokenizer::ToolCall]) -> Result<T, TerminalValidationError>,
+    backend: &mut dyn ChatBackend,
+    recorder: &mut TranscriptRecorder,
+    on_chunk: &mut dyn FnMut(&str),
+) -> Result<T, AgentError> {
     let terminal_label = spec.terminal_label;
     let allowed_tools = schema_tool_names(spec.schemas);
     recorder.push_system(spec.system_prompt);

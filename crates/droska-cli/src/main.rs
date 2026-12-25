@@ -1923,6 +1923,7 @@ mod tests {
                 error: None,
                 tools: Vec::new(),
                 messages: Vec::new(),
+                token_trace: None,
             }
         };
 
@@ -2265,6 +2266,7 @@ mod tests {
                 error: None,
                 tools: Vec::new(),
                 messages: Vec::new(),
+                token_trace: None,
             }
         };
         transcript::record_transcript(

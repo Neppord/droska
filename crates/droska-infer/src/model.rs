@@ -1748,6 +1748,13 @@ impl Qwen4Model {
         self.lm_head.matvec(hidden, out_logits);
     }
 
+    /// Project a batch of hidden states `[n_rows, hidden_size]` through `lm_head` into `out_logits` (`[n_rows, lm_head_vocab_size]`).
+    pub fn logits_batch_into(&self, hidden: &[f32], n_rows: usize, out_logits: &mut [f32]) {
+        assert_eq!(hidden.len(), n_rows * self.config.hidden_size);
+        assert_eq!(out_logits.len(), n_rows * self.config.lm_head_vocab_size);
+        self.lm_head.matmat(hidden, n_rows, out_logits);
+    }
+
     /// Project a vocabulary-space signal `[lm_head_vocab_size]` through `lm_head^T` into `out_hidden` (`[hidden_size]`).
     pub fn lm_head_transpose_into(&self, vocab_vec: &[f32], out_hidden: &mut [f32]) {
         let h = self.config.hidden_size;
@@ -2149,6 +2156,84 @@ impl Qwen4Model {
         cache.spec_scratch = Some(b);
     }
 
+    /// Prefill `token_ids` in batched chunks and write post-`final_hc` hidden states into
+    /// `out_hidden` (`[positions.len(), hidden_size]`) only at the sorted `positions`.
+    pub fn forward_hidden_at_positions_into(
+        &self,
+        cache: &mut DecodeCache,
+        token_ids: &[u32],
+        sorted_positions: &[usize],
+        out_hidden: &mut [f32],
+    ) {
+        const PREFILL_CHUNK: usize = 256;
+        assert!(
+            !token_ids.is_empty(),
+            "forward_hidden_at_positions_into requires at least one token"
+        );
+        let cfg = &self.config;
+        let hidden = cfg.hidden_size;
+        let hc_hidden = cfg.hc_count * hidden;
+        assert_eq!(out_hidden.len(), sorted_positions.len() * hidden);
+        if sorted_positions.is_empty() {
+            return;
+        }
+        let max_pos = *sorted_positions.last().unwrap();
+        assert!(
+            max_pos < token_ids.len(),
+            "score position {max_pos} >= token len {}",
+            token_ids.len()
+        );
+        let prefill = &token_ids[..=max_pos];
+        if prefill.len() == 1 {
+            self.forward_hidden_into(cache, prefill[0], &mut out_hidden[..hidden]);
+            for row in 1..sorted_positions.len() {
+                out_hidden.copy_within(0..hidden, row * hidden);
+            }
+            return;
+        }
+
+        let rope_half = self.rope_inv_freq.len();
+        let max_t = prefill.len().clamp(8, PREFILL_CHUNK);
+        let mut b = cache
+            .spec_scratch
+            .take()
+            .filter(|s| s.max_t >= max_t)
+            .unwrap_or_else(|| BatchScratch::new(cfg, max_t, rope_half));
+
+        let mut chunk_start = 0usize;
+        let mut pos_idx = 0usize;
+        for chunk in prefill.chunks(PREFILL_CHUNK) {
+            let t_len = chunk.len();
+            let chunk_end = chunk_start + t_len;
+            self.forward_chunk_layers(cache, chunk, &mut b);
+            let s = &mut cache.scratch;
+            while pos_idx < sorted_positions.len() && sorted_positions[pos_idx] < chunk_end {
+                let p = sorted_positions[pos_idx];
+                assert!(
+                    p >= chunk_start,
+                    "sorted_positions must be non-decreasing (saw {p} after {chunk_start})"
+                );
+                let local_t = p - chunk_start;
+                let h_t = &b.h_buf[local_t * hc_hidden..(local_t + 1) * hc_hidden];
+                hc_mix_only(
+                    cfg,
+                    &self.final_hc,
+                    h_t,
+                    &mut s.hc_norm_buf,
+                    &mut s.hc_norm_rot_buf,
+                    &mut s.hc_down_buf,
+                    &mut s.hc_down_rot_buf,
+                    &mut s.hc_up_buf,
+                    &mut out_hidden[pos_idx * hidden..(pos_idx + 1) * hidden],
+                    None,
+                );
+                pos_idx += 1;
+            }
+            chunk_start = chunk_end;
+        }
+        cache.spec_scratch = Some(b);
+    }
+
     /// Allocate reusable batch buffers for [`Self::forward_multi_slot_into`].
     pub fn new_multi_slot_scratch(&self, max_tokens: usize) -> MultiSlotScratch {
         assert!(max_tokens > 0, "max_tokens must be positive");
@@ -2168,8 +2253,33 @@ impl Qwen4Model {
         scratch: &mut MultiSlotScratch,
         out_logits: &mut [f32],
     ) {
+        self.forward_multi_slot_inner(slots, scratch, None, out_logits);
+    }
+
+    /// Same as [`Self::forward_multi_slot_into`], also copying the post-`final_hc` hidden states
+    /// (`[n_out, hidden_size]`) into `out_hidden` so callers can apply output-head adapters.
+    pub fn forward_multi_slot_with_hidden_into(
+        &self,
+        slots: &mut [SlotForwardItem<'_>],
+        scratch: &mut MultiSlotScratch,
+        out_hidden: &mut [f32],
+        out_logits: &mut [f32],
+    ) {
+        self.forward_multi_slot_inner(slots, scratch, Some(out_hidden), out_logits);
+    }
+
+    fn forward_multi_slot_inner(
+        &self,
+        slots: &mut [SlotForwardItem<'_>],
+        scratch: &mut MultiSlotScratch,
+        out_hidden: Option<&mut [f32]>,
+        out_logits: &mut [f32],
+    ) {
         if slots.is_empty() {
             assert!(out_logits.is_empty());
+            if let Some(oh) = out_hidden {
+                assert!(oh.is_empty());
+            }
             return;
         }
         let cfg = &self.config;
@@ -2204,9 +2314,17 @@ impl Qwen4Model {
             b.max_t
         );
         assert_eq!(out_logits.len(), n_out * vocab);
+        if let Some(oh) = out_hidden.as_deref() {
+            assert_eq!(oh.len(), n_out * hidden);
+        }
 
         if slots.len() == 1 && slots[0].tokens.len() == 1 && slots[0].logits_start == 0 {
-            self.forward_logits_into(slots[0].cache, slots[0].tokens[0], out_logits);
+            if let Some(oh) = out_hidden {
+                self.forward_hidden_into(slots[0].cache, slots[0].tokens[0], oh);
+                self.logits_into(oh, out_logits);
+            } else {
+                self.forward_logits_into(slots[0].cache, slots[0].tokens[0], out_logits);
+            }
             return;
         }
 
@@ -2304,6 +2422,9 @@ impl Qwen4Model {
         }
 
         hc_mix_batch(cfg, &self.final_hc, n_out, b, false);
+        if let Some(oh) = out_hidden {
+            oh.copy_from_slice(&b.mixed_all[..n_out * hidden]);
+        }
         self.lm_head
             .matmat(&b.mixed_all[..n_out * hidden], n_out, out_logits);
     }

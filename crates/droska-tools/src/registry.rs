@@ -1912,6 +1912,7 @@ mod tests {
             outcome: TranscriptOutcome::Succeeded,
             error: None,
             tools: Vec::new(),
+            token_trace: None,
             messages: vec![
                 TranscriptMessage {
                     role: TranscriptMessageRole::System,

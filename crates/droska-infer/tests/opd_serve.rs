@@ -1,0 +1,1031 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use droska_infer::lora::{LoraConfig, Qwen4LoraAdapter};
+use droska_infer::model::Qwen4Model;
+use droska_infer::ops::f32_to_bf16;
+use droska_infer::serve::{ClientRequest, ServerEvent, start_server_with_model};
+use droska_infer::tokenizer::{Qwen4Tokenizer, ReasoningEffort};
+use droska_infer::train::log_softmax_at;
+
+fn make_temp_dir(label: &str) -> PathBuf {
+    let mut rnd = [0u8; 4];
+    getrandom::fill(&mut rnd).unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "droska_opd_serve_{label}_{}",
+        u32::from_le_bytes(rnd)
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+struct TensorBuilder {
+    tensors: BTreeMap<String, (&'static str, Vec<usize>, Vec<u8>)>,
+}
+
+impl TensorBuilder {
+    fn new() -> Self {
+        Self {
+            tensors: BTreeMap::new(),
+        }
+    }
+
+    fn add_bf16_scaled(
+        &mut self,
+        name: impl Into<String>,
+        shape: Vec<usize>,
+        seed: u64,
+        scale: f32,
+    ) {
+        let numel: usize = shape.iter().product();
+        let mut bytes = Vec::with_capacity(numel * 2);
+        let mut s = seed ^ 0x9E37_79B9_7F4A_7C15;
+        for _ in 0..numel {
+            s ^= s >> 12;
+            s ^= s << 25;
+            s ^= s >> 27;
+            let raw = s.wrapping_mul(0x2545_F491_4F6C_DD1D);
+            let f = ((((raw & 0xFFFF) as f32) / 65535.0 - 0.5) * 0.25) * scale;
+            bytes.extend_from_slice(&f32_to_bf16(f).to_le_bytes());
+        }
+        self.tensors.insert(name.into(), ("BF16", shape, bytes));
+    }
+
+    fn add_bf16(&mut self, name: impl Into<String>, shape: Vec<usize>, seed: u64) {
+        self.add_bf16_scaled(name, shape, seed, 1.0);
+    }
+
+    fn add_i64(&mut self, name: impl Into<String>, data: &[i64]) {
+        let mut bytes = Vec::with_capacity(data.len() * 8);
+        for &v in data {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        self.tensors
+            .insert(name.into(), ("I64", vec![data.len()], bytes));
+    }
+
+    fn write(self, path: &Path) {
+        let mut header = serde_json::Map::new();
+        let mut offset = 0usize;
+        let mut blobs = Vec::new();
+        for (name, (dtype, shape, data)) in self.tensors {
+            let end = offset + data.len();
+            header.insert(
+                name,
+                serde_json::json!({
+                    "dtype": dtype,
+                    "shape": shape,
+                    "data_offsets": [offset, end],
+                }),
+            );
+            offset = end;
+            blobs.extend_from_slice(&data);
+        }
+        let mut hdr_bytes = serde_json::to_vec(&header).unwrap();
+        while !hdr_bytes.len().is_multiple_of(8) {
+            hdr_bytes.push(b' ');
+        }
+        let hlen = (hdr_bytes.len() as u64).to_le_bytes();
+        let mut file_bytes = Vec::with_capacity(8 + hdr_bytes.len() + blobs.len());
+        file_bytes.extend_from_slice(&hlen);
+        file_bytes.extend_from_slice(&hdr_bytes);
+        file_bytes.extend_from_slice(&blobs);
+        fs::write(path, file_bytes).unwrap();
+    }
+}
+
+fn write_byte_tokenizer(dir: &Path) {
+    let mut lines = Vec::new();
+    for b in 0u8..=255 {
+        lines.push(format!("{} {b}", BASE64.encode([b])));
+    }
+    fs::write(dir.join("tiktoken.model"), lines.join("\n")).unwrap();
+    fs::write(
+        dir.join("tokenizer_config.json"),
+        serde_json::json!({
+            "added_tokens_decoder": {
+                "256": { "content": "<|im_start|>" },
+                "257": { "content": "<|im_end|>" },
+                "258": { "content": "<tool_call>" },
+                "259": { "content": "</tool_call>" },
+                "260": { "content": "<think>" },
+                "261": { "content": "</think>" },
+                "262": { "content": "<|endoftext|>" },
+                "263": { "content": "<|pad|>" }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+fn build_synth_model(
+    dir: &Path,
+    vocab: usize,
+    dropped_attn_layers: &[usize],
+    kept_ids: Option<&[i64]>,
+) {
+    let lm_vocab = kept_ids.map_or(vocab, |ids| ids.len());
+    let hidden = 8usize;
+    let hc_count = 2usize;
+    let hc_hidden = hc_count * hidden;
+    let hc_lowrank = 4usize;
+    let n_layers = 4usize;
+
+    let l_conv_k = 4usize;
+    let l_nk = 2usize;
+    let l_nv = 4usize;
+    let l_dk = 4usize;
+    let l_dv = 4usize;
+    let conv_dim = l_nk * l_dk * 2 + l_nv * l_dv;
+    let val_dim = l_nv * l_dv;
+
+    let n_q = 4usize;
+    let n_kv = 2usize;
+    let hd = 8usize;
+    let i_nq = 2usize;
+    let i_kv = 1usize;
+    let i_hd = 4usize;
+    let i_budget = 8usize;
+    let i_comp = 4usize;
+
+    let n_exp = 4usize;
+    let k_exp = 2usize;
+    let i_moe = 6usize;
+    let i_sh = 6usize;
+
+    let mut text_cfg = serde_json::json!({
+        "vocab_size": vocab,
+        "lm_head_vocab_size": lm_vocab,
+        "hidden_size": hidden,
+        "num_hidden_layers": n_layers,
+        "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+        "rms_norm_eps": 1e-6,
+        "hc_count": hc_count,
+        "hc_lowrank": hc_lowrank,
+        "ple_layer_ids": [2],
+        "ple_embed_dim": 8,
+        "ple_conv_kernel_size": 4,
+        "ngram_size": 3,
+        "heads_per_ngram": 2,
+        "split_ngram_parts": 2,
+        "eos_token_id": 257.min(vocab - 1),
+        "linear_conv_kernel_dim": l_conv_k,
+        "linear_key_head_dim": l_dk,
+        "linear_value_head_dim": l_dv,
+        "linear_num_key_heads": l_nk,
+        "linear_num_value_heads": l_nv,
+        "output_gate_type": "sigmoid",
+        "num_attention_heads": n_q,
+        "num_key_value_heads": n_kv,
+        "head_dim": hd,
+        "partial_rotary_factor": 0.5,
+        "rope_parameters": { "rope_theta": 10000.0, "partial_rotary_factor": 0.5 },
+        "indexer_n_heads": i_nq,
+        "indexer_kv_heads": i_kv,
+        "indexer_head_dim": i_hd,
+        "indexer_budget": i_budget,
+        "indexer_compress_ratio": i_comp,
+        "num_experts": n_exp,
+        "num_experts_per_tok": k_exp,
+        "moe_intermediate_size": i_moe,
+        "shared_expert_intermediate_size": i_sh,
+    });
+    if !dropped_attn_layers.is_empty() {
+        text_cfg["dropped_attn_layers"] = serde_json::json!(dropped_attn_layers);
+    }
+    let cfg = serde_json::json!({
+        "architectures": ["Qwen4MoeForConditionalGeneration"],
+        "text_config": text_cfg,
+    });
+    fs::write(dir.join("config.json"), cfg.to_string()).unwrap();
+    let eos_ids = if vocab >= 264 {
+        vec![257usize, 262usize]
+    } else {
+        vec![vocab - 2, vocab - 1]
+    };
+    fs::write(
+        dir.join("generation_config.json"),
+        serde_json::json!({ "eos_token_id": eos_ids }).to_string(),
+    )
+    .unwrap();
+
+    let mut tb = TensorBuilder::new();
+    let mut seed = 10u64;
+    let mut next_seed = || {
+        seed += 1;
+        seed
+    };
+
+    tb.add_bf16(
+        "model.language_model.embed_tokens.weight",
+        vec![vocab, hidden],
+        next_seed(),
+    );
+    tb.add_bf16_scaled("lm_head.weight", vec![lm_vocab, hidden], next_seed(), 4.0);
+    if let Some(ids) = kept_ids {
+        tb.add_i64("lm_head.kept_ids", ids);
+    }
+
+    tb.add_bf16(
+        "model.language_model.hyper_connection_mixer.hc_norm.weight",
+        vec![hc_hidden],
+        next_seed(),
+    );
+    tb.add_bf16(
+        "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight",
+        vec![hc_lowrank, hc_hidden],
+        next_seed(),
+    );
+    tb.add_bf16(
+        "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight",
+        vec![hc_hidden, hc_lowrank],
+        next_seed(),
+    );
+
+    for l in 0..n_layers {
+        let lp = format!("model.language_model.layers.{l}");
+        let is_dropped = dropped_attn_layers.contains(&l);
+        if !is_dropped {
+            let hc = "attn_hyper_connection";
+            tb.add_bf16(
+                format!("{lp}.{hc}.hc_norm.weight"),
+                vec![hc_hidden],
+                next_seed(),
+            );
+            tb.add_bf16(
+                format!("{lp}.{hc}.input_mix_weight_down.weight"),
+                vec![hc_lowrank, hc_hidden],
+                next_seed(),
+            );
+            tb.add_bf16(
+                format!("{lp}.{hc}.input_mix_weight_up.weight"),
+                vec![hc_hidden, hc_lowrank],
+                next_seed(),
+            );
+            tb.add_bf16(
+                format!("{lp}.{hc}.block_inject_weight.weight"),
+                vec![hc_count, hc_hidden],
+                next_seed(),
+            );
+        }
+        {
+            let hc = "mlp_hyper_connection";
+            tb.add_bf16(
+                format!("{lp}.{hc}.hc_norm.weight"),
+                vec![hc_hidden],
+                next_seed(),
+            );
+            tb.add_bf16(
+                format!("{lp}.{hc}.input_mix_weight_down.weight"),
+                vec![hc_lowrank, hc_hidden],
+                next_seed(),
+            );
+            tb.add_bf16(
+                format!("{lp}.{hc}.input_mix_weight_up.weight"),
+                vec![hc_hidden, hc_lowrank],
+                next_seed(),
+            );
+            tb.add_bf16(
+                format!("{lp}.{hc}.block_inject_weight.weight"),
+                vec![hc_count, hc_hidden],
+                next_seed(),
+            );
+        }
+
+        if l == 1 {
+            tb.add_bf16(
+                format!("{lp}.ple.key_proj.weight"),
+                vec![hc_hidden, 8],
+                next_seed(),
+            );
+            tb.add_bf16(
+                format!("{lp}.ple.value_proj.weight"),
+                vec![hidden, 8],
+                next_seed(),
+            );
+            tb.add_bf16(
+                format!("{lp}.ple.norm_key.weight"),
+                vec![hc_hidden],
+                next_seed(),
+            );
+            tb.add_bf16(
+                format!("{lp}.ple.norm_query.weight"),
+                vec![hc_hidden],
+                next_seed(),
+            );
+            tb.add_bf16(
+                format!("{lp}.ple.norm_conv.weight"),
+                vec![hc_hidden],
+                next_seed(),
+            );
+            tb.add_bf16(
+                format!("{lp}.ple.conv1d.weight"),
+                vec![hc_hidden, 1, 4],
+                next_seed(),
+            );
+            tb.add_i64(
+                format!("{lp}.ple.ple_embedding.layer_multipliers"),
+                &[101, 203, 307],
+            );
+            tb.add_i64(
+                format!("{lp}.ple.ple_embedding.ngram_heads_vocab_sizes"),
+                &[7_i64, 11, 13, 17],
+            );
+            tb.add_i64(
+                format!("{lp}.ple.ple_embedding.ngram_heads_offsets"),
+                &[0_i64, 7, 18, 31],
+            );
+            tb.add_bf16(
+                format!("{lp}.ple.ple_embedding.ngram_embedding.shard_0.weight"),
+                vec![24, 2],
+                next_seed(),
+            );
+            tb.add_bf16(
+                format!("{lp}.ple.ple_embedding.ngram_embedding.shard_1.weight"),
+                vec![24, 2],
+                next_seed(),
+            );
+        }
+
+        if !is_dropped {
+            if l < 3 {
+                tb.add_bf16(
+                    format!("{lp}.linear_attn.in_proj_qkv.weight"),
+                    vec![conv_dim, hidden],
+                    next_seed(),
+                );
+                tb.add_bf16(
+                    format!("{lp}.linear_attn.in_proj_z.weight"),
+                    vec![val_dim, hidden],
+                    next_seed(),
+                );
+                tb.add_bf16(
+                    format!("{lp}.linear_attn.in_proj_b.weight"),
+                    vec![l_nv, hidden],
+                    next_seed(),
+                );
+                tb.add_bf16(
+                    format!("{lp}.linear_attn.in_proj_a.weight"),
+                    vec![l_nv, hidden],
+                    next_seed(),
+                );
+                tb.add_bf16(
+                    format!("{lp}.linear_attn.conv1d.weight"),
+                    vec![conv_dim, 1, l_conv_k],
+                    next_seed(),
+                );
+                tb.add_bf16(format!("{lp}.linear_attn.A_log"), vec![l_nv], next_seed());
+                tb.add_bf16(format!("{lp}.linear_attn.dt_bias"), vec![l_nv], next_seed());
+                tb.add_bf16(format!("{lp}.linear_attn.norm.weight"), vec![l_dv], next_seed());
+                tb.add_bf16(
+                    format!("{lp}.linear_attn.out_proj.weight"),
+                    vec![hidden, val_dim],
+                    next_seed(),
+                );
+            } else {
+                tb.add_bf16(
+                    format!("{lp}.self_attn.q_proj.weight"),
+                    vec![n_q * hd * 2, hidden],
+                    next_seed(),
+                );
+                tb.add_bf16(
+                    format!("{lp}.self_attn.k_proj.weight"),
+                    vec![n_kv * hd, hidden],
+                    next_seed(),
+                );
+                tb.add_bf16(
+                    format!("{lp}.self_attn.v_proj.weight"),
+                    vec![n_kv * hd, hidden],
+                    next_seed(),
+                );
+                tb.add_bf16(
+                    format!("{lp}.self_attn.o_proj.weight"),
+                    vec![hidden, n_q * hd],
+                    next_seed(),
+                );
+                tb.add_bf16(format!("{lp}.self_attn.q_norm.weight"), vec![hd], next_seed());
+                tb.add_bf16(format!("{lp}.self_attn.k_norm.weight"), vec![hd], next_seed());
+                tb.add_bf16(
+                    format!("{lp}.self_attn.indexer.index_qk_proj.weight"),
+                    vec![(i_nq + i_kv) * i_hd, hidden],
+                    next_seed(),
+                );
+                tb.add_bf16(
+                    format!("{lp}.self_attn.indexer.q_layernorm.weight"),
+                    vec![i_hd],
+                    next_seed(),
+                );
+                tb.add_bf16(
+                    format!("{lp}.self_attn.indexer.k_layernorm.weight"),
+                    vec![i_hd],
+                    next_seed(),
+                );
+            }
+        }
+
+        tb.add_bf16(
+            format!("{lp}.mlp.gate.weight"),
+            vec![n_exp, hidden],
+            next_seed(),
+        );
+        tb.add_bf16(
+            format!("{lp}.mlp.experts.gate_up_proj"),
+            vec![n_exp, 2 * i_moe, hidden],
+            next_seed(),
+        );
+        tb.add_bf16(
+            format!("{lp}.mlp.experts.down_proj"),
+            vec![n_exp, hidden, i_moe],
+            next_seed(),
+        );
+        tb.add_bf16(
+            format!("{lp}.mlp.shared_expert.gate_proj.weight"),
+            vec![i_sh, hidden],
+            next_seed(),
+        );
+        tb.add_bf16(
+            format!("{lp}.mlp.shared_expert.up_proj.weight"),
+            vec![i_sh, hidden],
+            next_seed(),
+        );
+        tb.add_bf16(
+            format!("{lp}.mlp.shared_expert.down_proj.weight"),
+            vec![hidden, i_sh],
+            next_seed(),
+        );
+        tb.add_bf16(
+            format!("{lp}.mlp.shared_expert_gate.weight"),
+            vec![1, hidden],
+            next_seed(),
+        );
+    }
+
+    tb.write(&dir.join("model.safetensors"));
+}
+
+fn send_recv(
+    stream: &mut TcpStream,
+    reader: &mut BufReader<TcpStream>,
+    req: &ClientRequest,
+) -> ServerEvent {
+    let s = serde_json::to_string(req).unwrap();
+    stream.write_all(s.as_bytes()).unwrap();
+    stream.write_all(b"\n").unwrap();
+    stream.flush().unwrap();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).unwrap();
+        assert!(n > 0, "server closed connection prematurely");
+        let ev: ServerEvent = serde_json::from_str(line.trim()).unwrap();
+        if matches!(
+            ev,
+            ServerEvent::Pong { .. }
+                | ServerEvent::Done { .. }
+                | ServerEvent::SequenceScores { .. }
+                | ServerEvent::AdapterReloaded { .. }
+                | ServerEvent::TurnError { .. }
+                | ServerEvent::Error { .. }
+        ) {
+            return ev;
+        }
+    }
+}
+
+fn send_close(stream: &mut TcpStream) {
+    let s = serde_json::to_string(&ClientRequest::Close).unwrap();
+    stream.write_all(s.as_bytes()).unwrap();
+    stream.write_all(b"\n").unwrap();
+    stream.flush().unwrap();
+}
+
+fn reference_scores(
+    logits: &[f32],
+    target_local: usize,
+    top_k: usize,
+    model: &Qwen4Model,
+) -> (f32, f32, Vec<u32>, Vec<f32>) {
+    let max_v = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let sum_exp: f64 = logits.iter().map(|&v| ((v - max_v) as f64).exp()).sum();
+    let ln_sum_exp = sum_exp.ln();
+    let log_z = (max_v as f64 + ln_sum_exp) as f32;
+    let target_lp = ((logits[target_local] as f64 - max_v as f64) - ln_sum_exp) as f32;
+    if top_k == 0 {
+        return (target_lp, log_z, Vec::new(), Vec::new());
+    }
+    let mut pairs: Vec<(u32, f32)> = logits
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| (model.map_local_to_global(i as u32), v))
+        .collect();
+    pairs.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    pairs.truncate(top_k);
+    (
+        target_lp,
+        log_z,
+        pairs.iter().map(|&(id, _)| id).collect(),
+        pairs.iter().map(|&(_, v)| v).collect(),
+    )
+}
+
+#[test]
+fn multiturn_token_trace_matches_direct_model_logits() {
+    let dir = make_temp_dir("multiturn_trace");
+    // Restrict lm_head via kept_ids to {b'a', b'b', b'c', <|im_end|>} so random sampling emits
+    // non-EOS tokens and reliably terminates on <|im_end|> within a handful of tokens per turn.
+    let kept_ids: [i64; 4] = [b'a' as i64, b'b' as i64, b'c' as i64, 257];
+    build_synth_model(&dir, 264, &[], Some(&kept_ids));
+    write_byte_tokenizer(&dir);
+
+    let model = Arc::new(Qwen4Model::load(&dir).unwrap());
+    let tok = Arc::new(Qwen4Tokenizer::load(&dir).unwrap());
+    let (addr, _accept, _sched) =
+        start_server_with_model(Arc::clone(&model), Arc::clone(&tok), "127.0.0.1:0", 2).unwrap();
+
+    // 1. Legacy mode (return_token_trace: false) omits token_trace.
+    let mut stream_off = TcpStream::connect(addr).unwrap();
+    let mut reader_off = BufReader::new(stream_off.try_clone().unwrap());
+    let ev_off = send_recv(
+        &mut stream_off,
+        &mut reader_off,
+        &ClientRequest::StartTurn {
+            system: "sys".to_owned(),
+            history: Vec::new(),
+            user: "hi".to_owned(),
+            tools: Vec::new(),
+            effort: "off".to_owned(),
+            max_tokens: 64,
+            temperature: Some(1.0),
+            return_token_trace: false,
+            include_logprobs: false,
+        },
+    );
+    match ev_off {
+        ServerEvent::Done { token_trace, .. } => assert_eq!(token_trace, None),
+        other => panic!("expected Done, got {other:?}"),
+    }
+    send_close(&mut stream_off);
+
+    // 2. Multi-turn StartTurn -> ContinueToolResults -> ContinueUser with trace + logprobs.
+    let mut stream = TcpStream::connect(addr).unwrap();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let im_end = 257u32;
+
+    let ev1 = send_recv(
+        &mut stream,
+        &mut reader,
+        &ClientRequest::StartTurn {
+            system: "sys".to_owned(),
+            history: Vec::new(),
+            user: "ask".to_owned(),
+            tools: Vec::new(),
+            effort: "off".to_owned(),
+            max_tokens: 128,
+            temperature: Some(1.0),
+            return_token_trace: true,
+            include_logprobs: true,
+        },
+    );
+    let t1 = match ev1 {
+        ServerEvent::Done { token_trace, .. } => token_trace.expect("trace 1"),
+        other => panic!("expected Done for turn 1, got {other:?}"),
+    };
+    let ev2 = send_recv(
+        &mut stream,
+        &mut reader,
+        &ClientRequest::ContinueToolResults {
+            outputs: vec!["ok".to_owned()],
+            call_ids: vec![None],
+        },
+    );
+    let t2 = match ev2 {
+        ServerEvent::Done { token_trace, .. } => token_trace.expect("trace 2"),
+        other => panic!("expected Done for turn 2, got {other:?}"),
+    };
+    let ev3 = send_recv(
+        &mut stream,
+        &mut reader,
+        &ClientRequest::ContinueUser {
+            message: "next".to_owned(),
+        },
+    );
+    let t3 = match ev3 {
+        ServerEvent::Done { token_trace, .. } => token_trace.expect("trace 3"),
+        other => panic!("expected Done for turn 3, got {other:?}"),
+    };
+    send_close(&mut stream);
+
+    let expected_start = tok
+        .encode_chat(
+            &[
+                droska_infer::tokenizer::ChatMessage::system("sys"),
+                droska_infer::tokenizer::ChatMessage::user("ask"),
+            ],
+            &[],
+            true,
+            ReasoningEffort::Off,
+            true,
+        )
+        .unwrap();
+    let expected_tool_suffix = tok
+        .encode_tool_turns_suffix(&["ok"], ReasoningEffort::Off)
+        .unwrap();
+    let expected_user_suffix = tok
+        .encode_user_turn_suffix("next", ReasoningEffort::Off)
+        .unwrap();
+    assert_eq!(t1.prompt_ids, expected_start);
+    assert_eq!(t2.prompt_ids[0], im_end);
+    assert_eq!(&t2.prompt_ids[1..], expected_tool_suffix.as_slice());
+    assert_eq!(t3.prompt_ids[0], im_end);
+    assert_eq!(&t3.prompt_ids[1..], expected_user_suffix.as_slice());
+
+    // Build concatenated rollout token_ids + assistant_mask + student_logprobs and verify against direct forward.
+    let mut token_ids = Vec::new();
+    let mut assistant_mask = Vec::new();
+    let mut student_logprobs = Vec::new();
+    for tr in [&t1, &t2, &t3] {
+        assert_eq!(tr.generated_ids.len(), tr.generated_logprobs.len());
+        token_ids.extend_from_slice(&tr.prompt_ids);
+        assistant_mask.resize(assistant_mask.len() + tr.prompt_ids.len(), false);
+        token_ids.extend_from_slice(&tr.generated_ids);
+        assistant_mask.resize(assistant_mask.len() + tr.generated_ids.len(), true);
+        student_logprobs.extend_from_slice(&tr.generated_logprobs);
+    }
+    let score_positions: Vec<usize> = (1..token_ids.len())
+        .filter(|&i| assistant_mask[i])
+        .map(|i| i - 1)
+        .collect();
+    assert_eq!(score_positions.len(), student_logprobs.len());
+
+    let vocab = model.config.lm_head_vocab_size;
+    let mut cache = model.new_cache();
+    let mut direct_logits = vec![0.0_f32; token_ids.len() * vocab];
+    model.forward_logits_batch_into(&mut cache, &token_ids, &mut direct_logits);
+
+    for (idx, &pos) in score_positions.iter().enumerate() {
+        let target_global = token_ids[pos + 1];
+        let target_local = model.map_global_to_local(target_global).unwrap() as usize;
+        let ref_lp = log_softmax_at(&direct_logits[pos * vocab..(pos + 1) * vocab], target_local);
+        let diff = (student_logprobs[idx] - ref_lp).abs();
+        assert!(
+            diff < 1e-4,
+            "turn trace logprob mismatch at pos={pos}: got={} ref={ref_lp} diff={diff}",
+            student_logprobs[idx]
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn score_sequence_matches_direct_model_full_and_dropped_attn() {
+    struct Case {
+        label: &'static str,
+        dropped: &'static [usize],
+        kept: Option<&'static [i64]>,
+    }
+    let cases = [
+        Case {
+            label: "full",
+            dropped: &[],
+            kept: None,
+        },
+        Case {
+            label: "dropped_kept",
+            dropped: &[3],
+            kept: Some(&[0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 31]),
+        },
+    ];
+
+    for Case {
+        label,
+        dropped,
+        kept,
+    } in cases
+    {
+        let dir = make_temp_dir(&format!("score_{label}"));
+        build_synth_model(&dir, 32, dropped, kept);
+        write_byte_tokenizer(&dir);
+
+        let model = Arc::new(Qwen4Model::load(&dir).unwrap());
+        let tok = Arc::new(Qwen4Tokenizer::load(&dir).unwrap());
+        let (addr, _accept, _sched) =
+            start_server_with_model(Arc::clone(&model), Arc::clone(&tok), "127.0.0.1:0", 1)
+                .unwrap();
+
+        let mut stream = TcpStream::connect(addr).unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+
+        // Crosses PREFILL_CHUNK=256 boundary; all tokens exist in `kept` when set.
+        let token_ids: Vec<u32> = (0..270)
+            .map(|i| match kept {
+                Some(ids) => ids[i % ids.len()] as u32,
+                None => (i % 32) as u32,
+            })
+            .collect();
+        // Intentionally unsorted score_positions.
+        let score_positions = vec![268usize, 0, 255, 127, 256];
+
+        let vocab = model.config.lm_head_vocab_size;
+        let mut cache = model.new_cache();
+        let mut direct_logits = vec![0.0_f32; token_ids.len() * vocab];
+        model.forward_logits_batch_into(&mut cache, &token_ids, &mut direct_logits);
+
+        for top_k in [0usize, 8] {
+            let ev = send_recv(
+                &mut stream,
+                &mut reader,
+                &ClientRequest::ScoreSequence {
+                    token_ids: token_ids.clone(),
+                    score_positions: score_positions.clone(),
+                    top_k,
+                },
+            );
+            let ServerEvent::SequenceScores {
+                scores, pp_tokens, ..
+            } = ev
+            else {
+                panic!("[{label}] expected SequenceScores, got {ev:?}");
+            };
+            assert_eq!(pp_tokens, 269);
+            assert_eq!(scores.len(), score_positions.len());
+
+            for (s, &pos) in scores.iter().zip(&score_positions) {
+                assert_eq!(s.position, pos);
+                let target = token_ids[pos + 1];
+                assert_eq!(s.target_token, target);
+                let target_local = model.map_global_to_local(target).unwrap() as usize;
+                let (ref_lp, ref_log_z, ref_ids, ref_logits) = reference_scores(
+                    &direct_logits[pos * vocab..(pos + 1) * vocab],
+                    target_local,
+                    top_k,
+                    &model,
+                );
+                assert!(
+                    (s.target_logprob - ref_lp).abs() < 1e-4,
+                    "[{label}] top_k={top_k} pos={pos} lp got={} ref={ref_lp}",
+                    s.target_logprob
+                );
+                assert!(
+                    (s.log_z - ref_log_z).abs() < 1e-4,
+                    "[{label}] top_k={top_k} pos={pos} log_z got={} ref={ref_log_z}",
+                    s.log_z
+                );
+                assert_eq!(s.top_k_ids, ref_ids, "[{label}] top_k_ids mismatch at pos={pos}");
+                assert_eq!(s.top_k_logits.len(), ref_logits.len());
+                for (&g, &r) in s.top_k_logits.iter().zip(&ref_logits) {
+                    assert!(
+                        (g - r).abs() < 1e-4,
+                        "[{label}] top_k_logit mismatch at pos={pos}: got={g} ref={r}"
+                    );
+                }
+            }
+        }
+
+        // Validation: pos + 1 >= token_ids.len() returns Error.
+        assert!(matches!(
+            send_recv(
+                &mut stream,
+                &mut reader,
+                &ClientRequest::ScoreSequence {
+                    token_ids: token_ids[..4].to_vec(),
+                    score_positions: vec![3],
+                    top_k: 0,
+                },
+            ),
+            ServerEvent::Error { .. }
+        ));
+        if kept.is_some() {
+            // Validation: target token absent from kept_ids (token 1 is odd, excluded) returns Error.
+            assert!(matches!(
+                send_recv(
+                    &mut stream,
+                    &mut reader,
+                    &ClientRequest::ScoreSequence {
+                        token_ids: vec![0, 1],
+                        score_positions: vec![0],
+                        top_k: 0,
+                    },
+                ),
+                ServerEvent::Error { .. }
+            ));
+        }
+
+        send_close(&mut stream);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn reload_adapter_swaps_applies_delta_and_restores_base() {
+    let dir = make_temp_dir("reload_adapter");
+    let kept_ids: [i64; 4] = [b'a' as i64, b'b' as i64, b'c' as i64, 257];
+    build_synth_model(&dir, 264, &[], Some(&kept_ids));
+    write_byte_tokenizer(&dir);
+
+    let model = Arc::new(Qwen4Model::load(&dir).unwrap());
+    let tok = Arc::new(Qwen4Tokenizer::load(&dir).unwrap());
+
+    // Build a non-zero DRSKLR01 adapter so the logit delta is clearly measurable.
+    let mut adapter = Qwen4LoraAdapter::new(
+        &model,
+        LoraConfig {
+            rank: 4,
+            alpha: 8.0,
+            seed: 7,
+        },
+    );
+    for (i, b) in adapter.lm_head.b.iter_mut().enumerate() {
+        *b = ((i as f32) * 0.37).sin() * 2.5;
+    }
+    let lora_path = dir.join("test_v1.lora");
+    adapter.save_to_file(&lora_path).unwrap();
+    let lora_path_str = lora_path.to_str().unwrap().to_owned();
+
+    let (addr, _accept, _sched) =
+        start_server_with_model(Arc::clone(&model), Arc::clone(&tok), "127.0.0.1:0", 1).unwrap();
+    let mut stream = TcpStream::connect(addr).unwrap();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+
+    let seq: Vec<u32> = vec![b'a' as u32, b'b' as u32, b'c' as u32, b'a' as u32, 257];
+    let positions = vec![0usize, 1, 2, 3];
+
+    let base_scores = match send_recv(
+        &mut stream,
+        &mut reader,
+        &ClientRequest::ScoreSequence {
+            token_ids: seq.clone(),
+            score_positions: positions.clone(),
+            top_k: 4,
+        },
+    ) {
+        ServerEvent::SequenceScores { scores, .. } => scores,
+        other => panic!("expected base SequenceScores, got {other:?}"),
+    };
+
+    // Load DRSKLR01 adapter.
+    match send_recv(
+        &mut stream,
+        &mut reader,
+        &ClientRequest::ReloadAdapter {
+            path: Some(lora_path_str.clone()),
+        },
+    ) {
+        ServerEvent::AdapterReloaded { path, format } => {
+            assert_eq!(path.as_deref(), Some(lora_path_str.as_str()));
+            assert_eq!(format.as_deref(), Some("DRSKLR01"));
+        }
+        other => panic!("expected AdapterReloaded, got {other:?}"),
+    }
+
+    let adapter_scores = match send_recv(
+        &mut stream,
+        &mut reader,
+        &ClientRequest::ScoreSequence {
+            token_ids: seq.clone(),
+            score_positions: positions.clone(),
+            top_k: 4,
+        },
+    ) {
+        ServerEvent::SequenceScores { scores, .. } => scores,
+        other => panic!("expected adapter SequenceScores, got {other:?}"),
+    };
+
+    // Verify adapter scores match direct forward_hidden + lm_head + adapter.lm_head.forward_add.
+    let hidden = model.config.hidden_size;
+    let vocab = model.config.lm_head_vocab_size;
+    let mut cache = model.new_cache();
+    let mut h_all = vec![0.0_f32; positions.len() * hidden];
+    model.forward_hidden_at_positions_into(&mut cache, &seq[..4], &positions, &mut h_all);
+    let mut any_changed = false;
+    for (r, s) in adapter_scores.iter().enumerate() {
+        let h_row = &h_all[r * hidden..(r + 1) * hidden];
+        let mut logits = vec![0.0_f32; vocab];
+        model.logits_into(h_row, &mut logits);
+        let _ = adapter.lm_head.forward_add(h_row, &mut logits);
+        let target_local = model.map_global_to_local(s.target_token).unwrap() as usize;
+        let (ref_lp, ref_log_z, ref_ids, ref_logits) =
+            reference_scores(&logits, target_local, 4, &model);
+        assert!((s.target_logprob - ref_lp).abs() < 1e-4);
+        assert!((s.log_z - ref_log_z).abs() < 1e-4);
+        assert_eq!(s.top_k_ids, ref_ids);
+        for (&g, &re) in s.top_k_logits.iter().zip(&ref_logits) {
+            assert!((g - re).abs() < 1e-4);
+        }
+        if (s.target_logprob - base_scores[r].target_logprob).abs() > 1e-3 {
+            any_changed = true;
+        }
+    }
+    assert!(any_changed, "expected non-zero adapter to shift logits");
+
+    // Verify generation turn also applies the active adapter (retry if immediate EOS).
+    let gen_trace = (0..16)
+        .find_map(|attempt| {
+            let ev = send_recv(
+                &mut stream,
+                &mut reader,
+                &ClientRequest::StartTurn {
+                    system: "sys".to_owned(),
+                    history: Vec::new(),
+                    user: format!("hi{attempt}"),
+                    tools: Vec::new(),
+                    effort: "off".to_owned(),
+                    max_tokens: 128,
+                    temperature: Some(1.0),
+                    return_token_trace: true,
+                    include_logprobs: true,
+                },
+            );
+            match ev {
+                ServerEvent::Done { token_trace, .. } => {
+                    let tr = token_trace.expect("gen trace");
+                    (!tr.generated_ids.is_empty()).then_some(tr)
+                }
+                other => panic!("expected Done with adapter, got {other:?}"),
+            }
+        })
+        .expect("expected at least one non-empty generated turn");
+    let mut full_gen = gen_trace.prompt_ids.clone();
+    full_gen.extend_from_slice(&gen_trace.generated_ids);
+    let gen_pos: Vec<usize> = (0..gen_trace.generated_ids.len())
+        .map(|i| gen_trace.prompt_ids.len() - 1 + i)
+        .collect();
+    let mut g_cache = model.new_cache();
+    let mut g_hidden = vec![0.0_f32; gen_pos.len() * hidden];
+    let p_end = gen_pos[gen_pos.len() - 1] + 1;
+    model.forward_hidden_at_positions_into(&mut g_cache, &full_gen[..p_end], &gen_pos, &mut g_hidden);
+    for (i, &target_tok) in gen_trace.generated_ids.iter().enumerate() {
+        let h_row = &g_hidden[i * hidden..(i + 1) * hidden];
+        let mut logits = vec![0.0_f32; vocab];
+        model.logits_into(h_row, &mut logits);
+        let _ = adapter.lm_head.forward_add(h_row, &mut logits);
+        let target_local = model.map_global_to_local(target_tok).unwrap() as usize;
+        let ref_lp = log_softmax_at(&logits, target_local);
+        assert!(
+            (gen_trace.generated_logprobs[i] - ref_lp).abs() < 1e-4,
+            "adapter gen logprob mismatch at step {i}: got={} ref={ref_lp}",
+            gen_trace.generated_logprobs[i]
+        );
+    }
+
+    // Invalid reload returns Error and keeps existing adapter active.
+    assert!(matches!(
+        send_recv(
+            &mut stream,
+            &mut reader,
+            &ClientRequest::ReloadAdapter {
+                path: Some(dir.join("missing.lora").to_str().unwrap().to_owned()),
+            },
+        ),
+        ServerEvent::Error { .. }
+    ));
+    let still_adapter_scores = match send_recv(
+        &mut stream,
+        &mut reader,
+        &ClientRequest::ScoreSequence {
+            token_ids: seq.clone(),
+            score_positions: positions.clone(),
+            top_k: 4,
+        },
+    ) {
+        ServerEvent::SequenceScores { scores, .. } => scores,
+        other => panic!("expected SequenceScores after failed reload, got {other:?}"),
+    };
+    assert_eq!(still_adapter_scores, adapter_scores);
+
+    // Unload adapter -> exact restoration of base scores.
+    match send_recv(
+        &mut stream,
+        &mut reader,
+        &ClientRequest::ReloadAdapter { path: None },
+    ) {
+        ServerEvent::AdapterReloaded { path, format } => {
+            assert_eq!(path, None);
+            assert_eq!(format, None);
+        }
+        other => panic!("expected AdapterReloaded(None), got {other:?}"),
+    }
+    let restored_scores = match send_recv(
+        &mut stream,
+        &mut reader,
+        &ClientRequest::ScoreSequence {
+            token_ids: seq,
+            score_positions: positions,
+            top_k: 4,
+        },
+    ) {
+        ServerEvent::SequenceScores { scores, .. } => scores,
+        other => panic!("expected restored SequenceScores, got {other:?}"),
+    };
+    assert_eq!(restored_scores, base_scores);
+
+    send_close(&mut stream);
+    let _ = fs::remove_dir_all(&dir);
+}
