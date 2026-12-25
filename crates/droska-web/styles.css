@@ -903,7 +903,7 @@ body {
   padding: 8px 14px;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
 }
 
 .cursor-interview-msg {
@@ -912,6 +912,11 @@ body {
   gap: 2px;
   font-size: 12.5px;
   line-height: 1.4;
+}
+
+.cursor-interview-msg + .cursor-interview-msg {
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 8px;
 }
 
 .cursor-interview-msg.user {

@@ -158,7 +158,8 @@ pub fn initial_values(
                 let default_text = match (tool_name, field.name.as_str()) {
                     ("bash", "cwd")
                     | (
-                        "rust__rename_symbol"
+                        "python__rename_identifier"
+                        | "rust__rename_symbol"
                         | "rust__diagnostics"
                         | "rust__find_references"
                         | "droska__list_wizard_examples"
@@ -737,5 +738,23 @@ mod tests {
         assert_eq!(built["new_text"], "");
         assert_eq!(built["include_declaration"], true);
         assert!(built.get("role").is_none());
+
+        let rename_schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "root": { "type": "string" },
+                "file": { "type": "string" },
+                "line": { "type": "integer", "minimum": 1 },
+                "col": { "type": "integer", "minimum": 1 },
+                "new_name": { "type": "string" }
+            },
+            "required": ["root", "file", "line", "col", "new_name"]
+        });
+        let rename_fields = parse_tool_params(&rename_schema);
+        let py_rename_values = initial_values("python__rename_identifier", &rename_fields, "/repo");
+        assert_eq!(
+            py_rename_values.get("root"),
+            Some(&FieldValue::Text("/repo".to_owned()))
+        );
     }
 }

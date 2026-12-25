@@ -2444,6 +2444,7 @@ mod tests {
             "git__log",
             "grep",
             "list_dir",
+            "python__rename_identifier",
             "read_file",
             "recursive_grep",
             "touch_file",
@@ -2508,6 +2509,27 @@ mod tests {
         assert_eq!(del_desc.allowed_tools, vec!["bash"]);
         assert!(del_desc.requires_ticket);
 
+        let py_rename_desc = all_catalog
+            .tools
+            .iter()
+            .find(|t| t.name == "python__rename_identifier")
+            .unwrap();
+        assert_eq!(py_rename_desc.backend, ToolBackendKind::MultiShotWizard);
+        assert_eq!(py_rename_desc.namespace.as_deref(), Some("python"));
+        assert_eq!(py_rename_desc.tags, vec![ToolTag::Read, ToolTag::Write]);
+        assert_eq!(
+            py_rename_desc.allowed_tools,
+            vec![
+                "read_file",
+                "edit_file",
+                "grep",
+                "recursive_grep",
+                "find_files",
+                "bash"
+            ]
+        );
+        assert!(py_rename_desc.requires_ticket);
+
         assert!(all_catalog.tools.iter().any(|t| t.name == "bash"));
 
         let req_resp = app
@@ -2561,6 +2583,7 @@ mod tests {
         for denied in [
             "droska__create_multi_shot_wizard_tool",
             "droska__create_single_shot_wizard_tool",
+            "python__rename_identifier",
             "touch_file",
             "delete_lines",
         ] {
@@ -2590,6 +2613,7 @@ mod tests {
             "delete_lines",
             "droska__create_multi_shot_wizard_tool",
             "droska__create_single_shot_wizard_tool",
+            "python__rename_identifier",
             "touch_file",
         ] {
             assert!(

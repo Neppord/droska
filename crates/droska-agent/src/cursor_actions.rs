@@ -432,9 +432,9 @@ return ONLY valid JSON of the form:\n\
 Rules:\n\
 - ONLY suggest tools listed in the candidate tools below.\n\
 - ONLY suggest a tool if it is genuinely valid and useful at this exact cursor position. \
-For example, do NOT suggest symbol tools like `rust__find_references` or `rust__rename_symbol` on whitespace, keywords, punctuation, comments, or string literals — only on real identifiers/symbols.\n\
+For example, do NOT suggest symbol tools like `rust__find_references`, `rust__rename_symbol`, or `python__rename_identifier` on whitespace, keywords, punctuation, comments, or string literals — only on real identifiers/symbols.\n\
 - Pre-fill every argument determinable from context (root, file, line, col, path, package, etc.). Use workspace-relative file paths when possible.\n\
-- For any required argument the user must supply (e.g. `new_name` in `rust__rename_symbol`), set its value in `args` to \"<param_name>\" and list it in `missing_params` with a clear question in `prompt`.\n\
+- For any required argument the user must supply (e.g. `new_name` in `rust__rename_symbol` or `python__rename_identifier`), set its value in `args` to \"<param_name>\" and list it in `missing_params` with a clear question in `prompt`.\n\
 - If no tool makes sense at this cursor position, return {\"suggestions\":[]}.\n\
 - Do NOT wrap prose around the JSON.";
 
@@ -1244,7 +1244,9 @@ mod tests {
 
         let (py_lang, py_tools) = candidate_tools_for_file(&reg, "solution.py");
         assert_eq!(py_lang, Some("python"));
-        assert!(py_tools.iter().any(|t| t.name == "python__run_doctests"));
+        let py_names: Vec<&str> = py_tools.iter().map(|t| t.name.as_str()).collect();
+        assert!(py_names.contains(&"python__run_doctests"));
+        assert!(py_names.contains(&"python__rename_identifier"));
 
         let (txt_lang, txt_tools) = candidate_tools_for_file(&reg, "notes.txt");
         assert_eq!(txt_lang, None);

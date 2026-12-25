@@ -1140,6 +1140,60 @@ impl ToolRegistry {
         )?;
 
         self.register_multi_shot_wizard(
+            "python__rename_identifier",
+            "Semantically rename a Python identifier at (file, line, col) by exact reference/binding across its lexical scope (and importing modules for module-level symbols), keeping unrelated variables with the same name untouched (write mode / ticket execution only).",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "root": {
+                        "type": "string",
+                        "description": "Workspace or Python project root path."
+                    },
+                    "file": {
+                        "type": "string",
+                        "description": "Path to the Python source file containing the identifier (absolute or relative to root)."
+                    },
+                    "line": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "1-based line number of the identifier to rename."
+                    },
+                    "col": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "1-based column number of the identifier to rename."
+                    },
+                    "new_name": {
+                        "type": "string",
+                        "description": "New valid Python identifier name."
+                    }
+                },
+                "required": ["root", "file", "line", "col", "new_name"]
+            }),
+            vec![
+                "read_file".to_owned(),
+                "edit_file".to_owned(),
+                "grep".to_owned(),
+                "recursive_grep".to_owned(),
+                "find_files".to_owned(),
+                "bash".to_owned(),
+            ],
+            "Rename ONLY the exact Python identifier binding referenced at (`file`, `line`, `col`) under `root` to `new_name`, keeping every other variable, parameter, attribute, or symbol with the same name untouched:\n\
+             1. Resolve `file` relative to `root` if not absolute. Validate that `new_name` is a valid Python identifier (`new_name.isidentifier()` and not a Python keyword). Inspect (`file`, `line`, `col`) (1-based line and column) and confirm the token under that position is a Python identifier (`old_name`)—not whitespace, punctuation, keyword, comment, or string literal. If invalid, abort without modifying any files and explain why. If `old_name == new_name`, make no edits and report no-op.\n\
+             2. Use `python3 -B` via `bash` with Python's `ast`, `symtable`, and `tokenize` modules (always pass `-B` so no `__pycache__` or `.pyc` files are created) to resolve the exact lexical binding and defining scope of the occurrence at (`file`, `line`, `col`), and collect the exact `(line, col_start, col_end)` spans of ONLY references bound to that same definition:\n\
+                - Local / parameter / comprehension / `except ... as` / walrus `:=` / `match` pattern variable: rename the defining binding and all bound reads/writes within that defining scope plus any nested scopes that capture it as a free/`nonlocal` variable, stopping at any inner scope that re-binds or shadows `old_name`. For a non-positional-only function parameter, also rename keyword-argument names ONLY at statically verifiable call sites to that exact function.\n\
+                - Closure (`nonlocal` / free variable): resolve upward to the defining enclosing scope and rename that binding, any `nonlocal` declarations for it, and all references bound to that same cell.\n\
+                - Module-level (`global`) variable, function, or class: rename module-level definitions/references and matching `global <old_name>` declarations in the defining module, then locate workspace `.py`/`.pyi` files under `root` (skipping `.git`, `.droska`, `__pycache__`, `.venv`, `venv`, `node_modules`) using `recursive_grep`/`find_files` and inspect their ASTs to rename ONLY verified cross-module references: unaliased `from <mod> import <old_name>` (both the import clause and non-shadowed local references bound to it), aliased `from <mod> import <old_name> as <alias>` (rename ONLY `<old_name>` in the import clause and keep `<alias>` untouched), `import <mod> [as m]` attribute accesses `<mod>.<old_name>` / `m.<old_name>` on receivers bound to that module, resolved relative imports, and `__all__` string entries if the module explicitly exports `old_name`.\n\
+                - Import alias (`import x as alias` or `from m import x as alias` when cursor is on `alias`): rename ONLY the local alias binding and references bound to it in the current scope/file, never the original symbol.\n\
+                - Class attribute or method (`self.attr`, `cls.attr`, `Class.attr`, or `def method`): rename ONLY references to that class's attribute/method binding (including `super()` and subclass overrides of that class), never unrelated objects or bare variables.\n\
+             3. Strictly do NOT rename: other variables/parameters/functions/classes/comprehensions sharing the same name in different scopes, inner scopes that shadow `old_name`, unrelated attributes (`other.old_name`) or bare variables when renaming an attribute, keyword arguments to unrelated functions, dictionary keys, comments, or string literals (DO rename bound identifier references inside f-string `{...}` interpolation expressions).\n\
+             4. Before editing, check every affected scope for name collisions or accidental shadowing with `new_name`; if an unsafe collision exists, abort without editing and report the conflict.\n\
+             5. Apply minimal, exact span-based edits (via `edit_file` or a verified `python3 -B` script applying exact reverse-ordered `(line, col)` token-span replacements—NEVER blind `sed`, regex, or global text replace), preserving formatting, comments, and line endings.\n\
+             6. Verify every modified file parses cleanly with `python3 -B -c \"import ast, pathlib; ...\"` (never `py_compile`, which writes `__pycache__`) and confirm unrelated same-named identifiers remained unchanged.\n\
+             7. Return a concise objective summary stating the resolved binding/scope (`old_name` -> `new_name`), modified files with line numbers and edit counts, any same-named variables intentionally left untouched, and syntax verification status.",
+        )?;
+
+        self.register_multi_shot_wizard(
             "droska__promote_wizard_to_native",
             "Convert an existing Markdown wizard tool (.wizards/<wizard_name>.md) into a native compiled Rust tool in droska-protocol and droska-tools, register it in ToolRegistry, add unit tests, and remove the wizard Markdown file.",
             serde_json::json!({
@@ -1509,6 +1563,7 @@ mod tests {
             "git__log",
             "grep",
             "list_dir",
+            "python__rename_identifier",
             "read_file",
             "recursive_grep",
             "touch_file",
@@ -1540,6 +1595,28 @@ mod tests {
         assert_eq!(create_desc.backend, ToolBackendKind::Rust);
         assert_eq!(create_desc.tags, vec![ToolTag::Read, ToolTag::Write]);
         assert!(create_desc.requires_ticket);
+
+        let py_rename_desc = reg.descriptor("python__rename_identifier").unwrap();
+        assert_eq!(py_rename_desc.namespace.as_deref(), Some("python"));
+        assert_eq!(py_rename_desc.backend, ToolBackendKind::MultiShotWizard);
+        assert_eq!(py_rename_desc.tags, vec![ToolTag::Read, ToolTag::Write]);
+        assert!(py_rename_desc.requires_ticket);
+        assert_eq!(
+            py_rename_desc.allowed_tools,
+            vec![
+                "read_file",
+                "edit_file",
+                "grep",
+                "recursive_grep",
+                "find_files",
+                "bash"
+            ]
+        );
+        assert_eq!(
+            py_rename_desc.parameters["required"],
+            serde_json::json!(["root", "file", "line", "col", "new_name"])
+        );
+        assert!(reg.wizard_spec("python__rename_identifier").is_some());
 
         for name in ["grep", "recursive_grep"] {
             let desc = reg.descriptor(name).unwrap();
@@ -1864,6 +1941,7 @@ mod tests {
             vec![
                 "edit_file",
                 "list_dir",
+                "python__rename_identifier",
                 "python__run_doctests",
                 "read_file",
                 "write_file"

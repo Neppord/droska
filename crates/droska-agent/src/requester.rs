@@ -1519,6 +1519,7 @@ mod tests {
         assert!(names.contains(&"ticket__delete_lines"));
         assert!(names.contains(&"ticket__touch_file"));
         assert!(names.contains(&"ticket__edit_file"));
+        assert!(names.contains(&"ticket__python__rename_identifier"));
         assert!(!names.contains(&"bash"));
         assert!(!names.contains(&"ticket__bash"));
         assert!(!names.contains(&"edit_file"));
@@ -2422,6 +2423,7 @@ mod tests {
                 "python__run_doctests",
                 "read_file",
                 "ticket__edit_file",
+                "ticket__python__rename_identifier",
                 "ticket__write_file"
             ]
         );
@@ -2429,7 +2431,10 @@ mod tests {
             .into_iter()
             .map(|d| d.name)
             .collect();
-        assert_eq!(write_names, vec!["edit_file", "write_file"]);
+        assert_eq!(
+            write_names,
+            vec!["edit_file", "python__rename_identifier", "write_file"]
+        );
 
         let mut backend = ScriptedRequesterBackend::new(vec![
             resp_call("rust__diagnostics", serde_json::json!({ "root": dir.to_string_lossy() })),
