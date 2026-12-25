@@ -991,66 +991,75 @@ fn execute_bash_prompt_and_mark_executed(
         .with_tools(vec![single_shot_wizard_bash_tool_schema()]);
     recorder.push_system(SINGLE_SHOT_WIZARD_SYSTEM_PROMPT);
     recorder.push_user(user_prompt);
-    let command = match generate_single_bash_command(SINGLE_SHOT_WIZARD_SYSTEM_PROMPT, user_prompt, backend, on_chunk) {
-        Ok(cmd) => {
-            recorder.push_assistant_parsed(&ParsedAssistantResponse {
-                reasoning_content: None,
-                content: None,
-                tool_calls: vec![droska_infer_proto::tokenizer::ToolCall {
-                    id: None,
-                    name: "bash".to_owned(),
-                    arguments: serde_json::json!({ "command": cmd }),
-                }],
-            });
-            cmd
-        }
-        Err(err) => {
-            if let Some((desc, instructions, args, started_at, started_instant, pre_snapshot)) =
-                capture
-            {
-                let tool_err = ToolError {
-                    code: match &err {
-                        AgentError::Tool(e) => e.code,
-                        AgentError::InvalidArgs(_) | AgentError::ContractViolation(_) => {
-                            ToolErrorCode::InvalidInput
-                        }
-                        _ => ToolErrorCode::IoError,
-                    },
-                    message: match &err {
-                        AgentError::Tool(e) => e.message.clone(),
-                        other => other.to_string(),
-                    },
-                };
-                if let Err(rec_err) = droska_store::wizard_examples::record_wizard_example(
-                    droska_store::wizard_examples::RecordWizardExampleInput {
-                        repo_root,
-                        descriptor: desc,
-                        instructions,
-                        role: Role::ToolExecutor,
-                        cwd: Some(repo_root),
-                        git_head: pre_snapshot.git_head,
-                        started_at,
-                        finished_at: droska_store::wizard_examples::now_timestamp(),
-                        duration_ms: started_instant.elapsed().as_millis() as u64,
-                        args,
-                        result: Err(&tool_err),
-                        workspace_diff: None,
-                    },
-                ) {
-                    eprintln!(
-                        "[wizard_examples] failed to record '{}' in {}: {}",
-                        desc.name,
-                        repo_root.display(),
-                        rec_err.message
-                    );
-                }
+    let command = {
+        let cmd_res = generate_single_bash_command(
+            SINGLE_SHOT_WIZARD_SYSTEM_PROMPT,
+            user_prompt,
+            backend,
+            on_chunk,
+        );
+        recorder.set_token_trace(backend.take_token_trace());
+        match cmd_res {
+            Ok(cmd) => {
+                recorder.push_assistant_parsed(&ParsedAssistantResponse {
+                    reasoning_content: None,
+                    content: None,
+                    tool_calls: vec![droska_infer_proto::tokenizer::ToolCall {
+                        id: None,
+                        name: "bash".to_owned(),
+                        arguments: serde_json::json!({ "command": cmd }),
+                    }],
+                });
+                cmd
             }
-            recorder.finish_and_record(
-                repo_root,
-                droska_protocol::TranscriptOutcome::Failed,
-                Some(err.to_string()),
-            );
-            return Err(err);
+            Err(err) => {
+                if let Some((desc, instructions, args, started_at, started_instant, pre_snapshot)) =
+                    capture
+                {
+                    let tool_err = ToolError {
+                        code: match &err {
+                            AgentError::Tool(e) => e.code,
+                            AgentError::InvalidArgs(_) | AgentError::ContractViolation(_) => {
+                                ToolErrorCode::InvalidInput
+                            }
+                            _ => ToolErrorCode::IoError,
+                        },
+                        message: match &err {
+                            AgentError::Tool(e) => e.message.clone(),
+                            other => other.to_string(),
+                        },
+                    };
+                    if let Err(rec_err) = droska_store::wizard_examples::record_wizard_example(
+                        droska_store::wizard_examples::RecordWizardExampleInput {
+                            repo_root,
+                            descriptor: desc,
+                            instructions,
+                            role: Role::ToolExecutor,
+                            cwd: Some(repo_root),
+                            git_head: pre_snapshot.git_head,
+                            started_at,
+                            finished_at: droska_store::wizard_examples::now_timestamp(),
+                            duration_ms: started_instant.elapsed().as_millis() as u64,
+                            args,
+                            result: Err(&tool_err),
+                            workspace_diff: None,
+                        },
+                    ) {
+                        eprintln!(
+                            "[wizard_examples] failed to record '{}' in {}: {}",
+                            desc.name,
+                            repo_root.display(),
+                            rec_err.message
+                        );
+                    }
+                }
+                recorder.finish_and_record(
+                    repo_root,
+                    droska_protocol::TranscriptOutcome::Failed,
+                    Some(err.to_string()),
+                );
+                return Err(err);
+            }
         }
     };
 

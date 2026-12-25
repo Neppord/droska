@@ -517,14 +517,17 @@ fn reference_scores(
     target_local: usize,
     top_k: usize,
     model: &Qwen4Model,
-) -> (f32, f32, Vec<u32>, Vec<f32>) {
-    let max_v = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let sum_exp: f64 = logits.iter().map(|&v| ((v - max_v) as f64).exp()).sum();
+) -> (f32, f64, Option<f64>, Vec<u32>, Vec<f32>) {
+    let max_v = logits
+        .iter()
+        .copied()
+        .fold(f64::NEG_INFINITY, |m, v| m.max(v as f64));
+    let sum_exp: f64 = logits.iter().map(|&v| ((v as f64) - max_v).exp()).sum();
     let ln_sum_exp = sum_exp.ln();
-    let log_z = (max_v as f64 + ln_sum_exp) as f32;
-    let target_lp = ((logits[target_local] as f64 - max_v as f64) - ln_sum_exp) as f32;
+    let log_z = max_v + ln_sum_exp;
+    let target_lp = ((logits[target_local] as f64 - max_v) - ln_sum_exp) as f32;
     if top_k == 0 {
-        return (target_lp, log_z, Vec::new(), Vec::new());
+        return (target_lp, log_z, None, Vec::new(), Vec::new());
     }
     let mut pairs: Vec<(u32, f32)> = logits
         .iter()
@@ -532,10 +535,21 @@ fn reference_scores(
         .map(|(i, &v)| (model.map_local_to_global(i as u32), v))
         .collect();
     pairs.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let log_tail_z = if top_k < pairs.len() {
+        let tail = &pairs[top_k..];
+        let tail_max = tail
+            .iter()
+            .fold(f64::NEG_INFINITY, |m, &(_, v)| m.max(v as f64));
+        let tail_sum: f64 = tail.iter().map(|&(_, v)| ((v as f64) - tail_max).exp()).sum();
+        Some(tail_max + tail_sum.ln())
+    } else {
+        None
+    };
     pairs.truncate(top_k);
     (
         target_lp,
         log_z,
+        log_tail_z,
         pairs.iter().map(|&(id, _)| id).collect(),
         pairs.iter().map(|&(_, v)| v).collect(),
     )
@@ -647,10 +661,11 @@ fn multiturn_token_trace_matches_direct_model_logits() {
         .encode_user_turn_suffix("next", ReasoningEffort::Off)
         .unwrap();
     assert_eq!(t1.prompt_ids, expected_start);
-    assert_eq!(t2.prompt_ids[0], im_end);
-    assert_eq!(&t2.prompt_ids[1..], expected_tool_suffix.as_slice());
-    assert_eq!(t3.prompt_ids[0], im_end);
-    assert_eq!(&t3.prompt_ids[1..], expected_user_suffix.as_slice());
+    assert_eq!(t1.generated_ids.last().copied(), Some(im_end));
+    assert_eq!(t2.prompt_ids, expected_tool_suffix);
+    assert_eq!(t2.generated_ids.last().copied(), Some(im_end));
+    assert_eq!(t3.prompt_ids, expected_user_suffix);
+    assert_eq!(t3.generated_ids.last().copied(), Some(im_end));
 
     // Build concatenated rollout token_ids + assistant_mask + student_logprobs and verify against direct forward.
     let mut token_ids = Vec::new();
@@ -744,7 +759,7 @@ fn score_sequence_matches_direct_model_full_and_dropped_attn() {
         let mut direct_logits = vec![0.0_f32; token_ids.len() * vocab];
         model.forward_logits_batch_into(&mut cache, &token_ids, &mut direct_logits);
 
-        for top_k in [0usize, 8] {
+        for top_k in [0usize, 8, vocab] {
             let ev = send_recv(
                 &mut stream,
                 &mut reader,
@@ -768,7 +783,7 @@ fn score_sequence_matches_direct_model_full_and_dropped_attn() {
                 let target = token_ids[pos + 1];
                 assert_eq!(s.target_token, target);
                 let target_local = model.map_global_to_local(target).unwrap() as usize;
-                let (ref_lp, ref_log_z, ref_ids, ref_logits) = reference_scores(
+                let (ref_lp, ref_log_z, ref_tail_z, ref_ids, ref_logits) = reference_scores(
                     &direct_logits[pos * vocab..(pos + 1) * vocab],
                     target_local,
                     top_k,
@@ -784,6 +799,16 @@ fn score_sequence_matches_direct_model_full_and_dropped_attn() {
                     "[{label}] top_k={top_k} pos={pos} log_z got={} ref={ref_log_z}",
                     s.log_z
                 );
+                match (s.log_tail_z, ref_tail_z) {
+                    (None, None) => {}
+                    (Some(g), Some(r)) => assert!(
+                        (g - r).abs() < 1e-4,
+                        "[{label}] top_k={top_k} pos={pos} log_tail_z got={g} ref={r}"
+                    ),
+                    (g, r) => panic!(
+                        "[{label}] top_k={top_k} pos={pos} log_tail_z presence mismatch: got={g:?} ref={r:?}"
+                    ),
+                }
                 assert_eq!(s.top_k_ids, ref_ids, "[{label}] top_k_ids mismatch at pos={pos}");
                 assert_eq!(s.top_k_logits.len(), ref_logits.len());
                 for (&g, &r) in s.top_k_logits.iter().zip(&ref_logits) {
@@ -917,10 +942,11 @@ fn reload_adapter_swaps_applies_delta_and_restores_base() {
         model.logits_into(h_row, &mut logits);
         let _ = adapter.lm_head.forward_add(h_row, &mut logits);
         let target_local = model.map_global_to_local(s.target_token).unwrap() as usize;
-        let (ref_lp, ref_log_z, ref_ids, ref_logits) =
+        let (ref_lp, ref_log_z, ref_tail_z, ref_ids, ref_logits) =
             reference_scores(&logits, target_local, 4, &model);
         assert!((s.target_logprob - ref_lp).abs() < 1e-4);
         assert!((s.log_z - ref_log_z).abs() < 1e-4);
+        assert_eq!(s.log_tail_z, ref_tail_z);
         assert_eq!(s.top_k_ids, ref_ids);
         for (&g, &re) in s.top_k_logits.iter().zip(&ref_logits) {
             assert!((g - re).abs() < 1e-4);
@@ -1120,7 +1146,7 @@ fn reload_and_startup_load_drsklr02_matches_direct_backbone_lora_forward() {
     let mut any_changed = false;
     for (r, s) in v2_scores.iter().enumerate() {
         let target_local = model.map_global_to_local(s.target_token).unwrap() as usize;
-        let (ref_lp, ref_log_z, ref_ids, ref_top_logits) = reference_scores(
+        let (ref_lp, ref_log_z, ref_tail_z, ref_ids, ref_top_logits) = reference_scores(
             &ref_logits[r * vocab..(r + 1) * vocab],
             target_local,
             4,
@@ -1128,6 +1154,7 @@ fn reload_and_startup_load_drsklr02_matches_direct_backbone_lora_forward() {
         );
         assert!((s.target_logprob - ref_lp).abs() < 1e-4);
         assert!((s.log_z - ref_log_z).abs() < 1e-4);
+        assert_eq!(s.log_tail_z, ref_tail_z);
         assert_eq!(s.top_k_ids, ref_ids);
         for (&g, &re) in s.top_k_logits.iter().zip(&ref_top_logits) {
             assert!((g - re).abs() < 1e-4);
@@ -1303,5 +1330,220 @@ fn reload_and_startup_load_drsklr02_matches_direct_backbone_lora_forward() {
     let _ = child.kill();
     let _ = child.wait();
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn turn_error_trace_eos_rollback_parity_and_stale_epoch_rejection() {
+    use droska_infer::serve::TurnErrorKind;
+    use droska_infer::tokenizer::ChatMessage;
+
+    let dir = make_temp_dir("turn_err_epoch");
+    build_synth_model(&dir, 264, &[], None);
+    write_byte_tokenizer(&dir);
+
+    let tok = Arc::new(Qwen4Tokenizer::load(&dir).unwrap());
+    let im_end = tok.special_token_id("<|im_end|>").unwrap();
+    let think_c = tok.special_token_id("</think>").unwrap();
+
+    // Probe a High-effort prompt whose greedy first token != im_end so we can force Malformed EOS on turn 1.
+    let probe_model = Qwen4Model::load(&dir).unwrap();
+    let (user_high, prompt_high, first_tok) = (0..32)
+        .find_map(|i| {
+            let u = format!("hello{i}");
+            let prompt = tok
+                .encode_chat(
+                    &[ChatMessage::system("sys"), ChatMessage::user(u.clone())],
+                    &[],
+                    true,
+                    ReasoningEffort::High,
+                    true,
+                )
+                .unwrap();
+            let mut p_cache = probe_model.new_cache();
+            let mut p_h = vec![0.0_f32; probe_model.config.hidden_size];
+            let mut p_logits = vec![0.0_f32; probe_model.config.lm_head_vocab_size];
+            probe_model.prefill_tokens_into(&mut p_cache, &prompt, &mut p_h);
+            probe_model.logits_into(&p_h, &mut p_logits);
+            let tok_id =
+                probe_model.map_local_to_global(droska_infer::generate::argmax_first(&p_logits));
+            (tok_id != im_end).then_some((u, prompt, tok_id))
+        })
+        .expect("found prompt with non-im_end greedy first token");
+    assert_ne!(first_tok, im_end);
+
+    fs::write(
+        dir.join("generation_config.json"),
+        serde_json::json!({ "eos_token_id": [im_end, first_tok] }).to_string(),
+    )
+    .unwrap();
+
+    let model = Arc::new(Qwen4Model::load(&dir).unwrap());
+    let (addr, _accept, _sched) =
+        start_server_with_model(Arc::clone(&model), Arc::clone(&tok), "127.0.0.1:0", 2).unwrap();
+
+    let mut s1 = TcpStream::connect(addr).unwrap();
+    let mut r1 = BufReader::new(s1.try_clone().unwrap());
+
+    // 1. High-effort immediate secondary EOS -> Malformed TurnError carrying token_trace.
+    let ev1 = send_recv(
+        &mut s1,
+        &mut r1,
+        &ClientRequest::StartTurn {
+            system: "sys".to_owned(),
+            history: Vec::new(),
+            user: user_high,
+            tools: Vec::new(),
+            effort: "high".to_owned(),
+            max_tokens: 4,
+            temperature: Some(0.0),
+            return_token_trace: true,
+            include_logprobs: true,
+        },
+    );
+    match ev1 {
+        ServerEvent::TurnError {
+            kind: TurnErrorKind::Malformed,
+            token_trace,
+            ..
+        } => {
+            let tr = token_trace.expect("malformed trace");
+            assert_eq!(tr.prompt_ids, prompt_high);
+            assert!(tr.generated_ids.is_empty());
+            assert!(tr.generated_logprobs.is_empty());
+        }
+        other => panic!("expected Malformed TurnError, got {other:?}"),
+    }
+
+    // 2. Retry after rollback preserves [prompt_high, </think>, im_end, retry_suffix] verbatim,
+    //    and MaxTokens TurnError captures generated_ids + matching pre-sampling logprobs.
+    let retry_suffix = tok
+        .encode_user_turn_suffix("retry", ReasoningEffort::High)
+        .unwrap();
+    let mut expected_retry_prompt = prompt_high.clone();
+    expected_retry_prompt.extend_from_slice(&[think_c, im_end]);
+    expected_retry_prompt.extend_from_slice(&retry_suffix);
+    let ev2 = send_recv(
+        &mut s1,
+        &mut r1,
+        &ClientRequest::ContinueUser {
+            message: "retry".to_owned(),
+        },
+    );
+    let retry_trace = match ev2 {
+        ServerEvent::Done { token_trace, .. } | ServerEvent::TurnError { token_trace, .. } => {
+            token_trace.expect("retry trace")
+        }
+        other => panic!("expected Done/TurnError on retry, got {other:?}"),
+    };
+    assert_eq!(retry_trace.prompt_ids, expected_retry_prompt);
+    assert_eq!(
+        retry_trace.generated_ids.len(),
+        retry_trace.generated_logprobs.len()
+    );
+
+    // 3. Dedicated MaxTokens TurnError check (force max_tokens=2 on Off effort).
+    let mut s2 = TcpStream::connect(addr).unwrap();
+    let mut r2 = BufReader::new(s2.try_clone().unwrap());
+    let prompt_off = tok
+        .encode_chat(
+            &[ChatMessage::system("sys"), ChatMessage::user("off")],
+            &[],
+            true,
+            ReasoningEffort::Off,
+            true,
+        )
+        .unwrap();
+    let mut off_cache = model.new_cache();
+    let mut off_h = vec![0.0_f32; model.config.hidden_size];
+    let mut off_logits = vec![0.0_f32; model.config.lm_head_vocab_size];
+    model.prefill_tokens_into(&mut off_cache, &prompt_off, &mut off_h);
+    model.logits_into(&off_h, &mut off_logits);
+    let mut adapter = Qwen4LoraAdapter::new(
+        &model,
+        LoraConfig {
+            rank: 2,
+            alpha: 4.0,
+            seed: 5,
+        },
+    );
+    for (i, b) in adapter.lm_head.b.iter_mut().enumerate() {
+        *b = if i < 2 { -10.0 } else { 0.0 };
+    }
+    let lora_path = dir.join("push_away_eos.lora");
+    adapter.save_to_file(&lora_path).unwrap();
+    // Run StartTurn with max_tokens=1 on Off effort after reload so we verify non-EOS EOS or MaxTokens.
+    let mut s3 = TcpStream::connect(addr).unwrap();
+    let mut r3 = BufReader::new(s3.try_clone().unwrap());
+    let ev_mt = send_recv(
+        &mut s2,
+        &mut r2,
+        &ClientRequest::StartTurn {
+            system: "sys".to_owned(),
+            history: Vec::new(),
+            user: "off".to_owned(),
+            tools: Vec::new(),
+            effort: "off".to_owned(),
+            max_tokens: 1,
+            temperature: Some(0.0),
+            return_token_trace: true,
+            include_logprobs: true,
+        },
+    );
+    match ev_mt {
+        ServerEvent::Done { token_trace, .. } => {
+            let tr = token_trace.expect("off done trace");
+            assert_eq!(tr.prompt_ids, prompt_off);
+            assert_eq!(tr.generated_ids, vec![im_end]);
+            let im_end_local = model.map_global_to_local(im_end).unwrap() as usize;
+            let ref_lp = log_softmax_at(&off_logits, im_end_local);
+            assert!(
+                (tr.generated_logprobs[0] - ref_lp).abs() < 1e-4,
+                "secondary EOS mapped to im_end logprob mismatch: got={} ref={ref_lp}",
+                tr.generated_logprobs[0]
+            );
+        }
+        ServerEvent::TurnError {
+            kind: TurnErrorKind::MaxTokens,
+            token_trace,
+            ..
+        } => {
+            let tr = token_trace.expect("max_tokens trace");
+            assert_eq!(tr.prompt_ids, prompt_off);
+            assert_eq!(tr.generated_ids.len(), 1);
+            let local = model.map_global_to_local(tr.generated_ids[0]).unwrap() as usize;
+            let ref_lp = log_softmax_at(&off_logits, local);
+            assert!((tr.generated_logprobs[0] - ref_lp).abs() < 1e-4);
+        }
+        other => panic!("expected Done or MaxTokens, got {other:?}"),
+    }
+
+    // 4. ReloadAdapter increments adapter_epoch and rejects stale ContinueUser on s1 and s2.
+    assert!(matches!(
+        send_recv(
+            &mut s3,
+            &mut r3,
+            &ClientRequest::ReloadAdapter {
+                path: Some(lora_path.to_str().unwrap().to_owned()),
+            },
+        ),
+        ServerEvent::AdapterReloaded { .. }
+    ));
+    match send_recv(
+        &mut s2,
+        &mut r2,
+        &ClientRequest::ContinueUser {
+            message: "stale".to_owned(),
+        },
+    ) {
+        ServerEvent::Error { message } => {
+            assert!(message.contains("adapter reloaded"), "unexpected: {message}");
+        }
+        other => panic!("expected stale-epoch Error, got {other:?}"),
+    }
+
+    send_close(&mut s1);
+    send_close(&mut s2);
+    send_close(&mut s3);
     let _ = fs::remove_dir_all(&dir);
 }

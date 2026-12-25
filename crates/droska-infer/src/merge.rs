@@ -18,6 +18,7 @@ use crate::quant::{W8_BLOCK_BYTES, W8_GROUP, decode_row_w8_g64, w8_row_bytes};
 use crate::train::LoraLinear;
 
 const MAX_SHARD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MERGE_ROW_CHUNK: usize = 64;
 const COPY_FILES: &[&str] = &["generation_config.json", "tiktoken.model", "tokenizer_config.json"];
 
 /// Output weight encoding produced by [`merge_adapter_into_checkpoint`].
@@ -228,8 +229,13 @@ fn strip_quant_suffix(name: &str) -> (&str, SourceEncoding) {
 }
 
 fn is_quantizable_base_name(base: &str) -> bool {
-    base == "lm_head.weight"
-        || base.ends_with(".input_mix_weight_down.weight")
+    if base == "lm_head.weight" {
+        return true;
+    }
+    if !base.starts_with("model.language_model.") {
+        return false;
+    }
+    base.ends_with(".input_mix_weight_down.weight")
         || base.ends_with(".input_mix_weight_up.weight")
         || base.ends_with(".linear_attn.in_proj_qkv.weight")
         || base.ends_with(".linear_attn.in_proj_z.weight")
@@ -243,6 +249,10 @@ fn is_quantizable_base_name(base: &str) -> bool {
         || base.ends_with(".mlp.shared_expert.gate_proj.weight")
         || base.ends_with(".mlp.shared_expert.up_proj.weight")
         || base.ends_with(".mlp.shared_expert.down_proj.weight")
+}
+
+fn is_skipped_tensor(name: &str) -> bool {
+    name.starts_with("model.visual.") || name.starts_with("mtp.") || name.starts_with("rotary_emb")
 }
 
 fn is_ngram_shard_tensor(name: &str) -> bool {
@@ -291,7 +301,7 @@ fn pack_row_w8_g64(src: &[f32], dst: &mut [u8]) {
         blk[0] = b0;
         blk[1] = b1;
         for (q_dst, &w) in blk[2..66].iter_mut().zip(grp.iter()) {
-            *q_dst = (w / sc_f32).round().clamp(-127.0, 127.0) as i8 as u8;
+            *q_dst = (w / sc_f32).round_ties_even().clamp(-127.0, 127.0) as i8 as u8;
         }
     }
 }
@@ -303,6 +313,43 @@ struct TransformedTensor {
     data: Vec<u8>,
 }
 
+#[derive(Clone, Copy)]
+enum SupportedEnc {
+    Bf16,
+    W8G64,
+}
+
+impl SupportedEnc {
+    fn from_source(enc: SourceEncoding, name: &str) -> Result<Self, InferError> {
+        match enc {
+            SourceEncoding::Bf16 => Ok(Self::Bf16),
+            SourceEncoding::W8G64 => Ok(Self::W8G64),
+            SourceEncoding::Fwht => Err(InferError::InvalidWeights(format!(
+                "cannot merge or re-encode FWHT tensor '{name}'; only BF16 and w8_g64 weights are supported"
+            ))),
+            SourceEncoding::Other => Err(InferError::InvalidWeights(format!(
+                "unsupported encoding/dtype for tensor '{name}'; expected BF16 or U8 w8_g64"
+            ))),
+        }
+    }
+
+    fn row_bytes(self, cols: usize, name: &str) -> Result<usize, InferError> {
+        match self {
+            Self::Bf16 => cols.checked_mul(2).ok_or_else(|| {
+                InferError::InvalidWeights(format!("row byte size overflow for tensor '{name}'"))
+            }),
+            Self::W8G64 => {
+                let n_groups = cols / W8_GROUP;
+                n_groups.checked_mul(W8_BLOCK_BYTES).ok_or_else(|| {
+                    InferError::InvalidWeights(format!(
+                        "w8_g64 row byte size overflow for tensor '{name}'"
+                    ))
+                })
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn transform_weight_tensor(
     name: &str,
@@ -312,34 +359,44 @@ fn transform_weight_tensor(
     src_bytes: &[u8],
     out_enc: SourceEncoding,
     target: Option<&MergeTarget>,
+    writer: &mut ShardWriter,
 ) -> Result<TransformedTensor, InferError> {
-    if src_enc == SourceEncoding::Fwht {
-        return Err(InferError::InvalidWeights(format!(
-            "cannot merge or re-encode FWHT tensor '{name}'; only BF16 and w8_g64 weights are supported"
-        )));
-    }
+    let src_kind = SupportedEnc::from_source(src_enc, name)?;
+    let out_kind = SupportedEnc::from_source(out_enc, base_name)?;
     let (num_mats, rows, cols) = match src_shape {
         [r, c_raw] => {
-            let c = if src_enc == SourceEncoding::W8G64 {
+            let c = if matches!(src_kind, SupportedEnc::W8G64) {
                 if !c_raw.is_multiple_of(W8_BLOCK_BYTES) {
                     return Err(InferError::ShapeMismatch(format!(
                         "w8_g64 tensor '{name}' row bytes {c_raw} not divisible by {W8_BLOCK_BYTES}"
                     )));
                 }
-                (c_raw / W8_BLOCK_BYTES) * W8_GROUP
+                (c_raw / W8_BLOCK_BYTES)
+                    .checked_mul(W8_GROUP)
+                    .ok_or_else(|| {
+                        InferError::InvalidWeights(format!(
+                            "column count overflow for w8_g64 tensor '{name}'"
+                        ))
+                    })?
             } else {
                 *c_raw
             };
             (1usize, *r, c)
         }
         [n_exp, r, c_raw] => {
-            let c = if src_enc == SourceEncoding::W8G64 {
+            let c = if matches!(src_kind, SupportedEnc::W8G64) {
                 if !c_raw.is_multiple_of(W8_BLOCK_BYTES) {
                     return Err(InferError::ShapeMismatch(format!(
                         "w8_g64 tensor '{name}' row bytes {c_raw} not divisible by {W8_BLOCK_BYTES}"
                     )));
                 }
-                (c_raw / W8_BLOCK_BYTES) * W8_GROUP
+                (c_raw / W8_BLOCK_BYTES)
+                    .checked_mul(W8_GROUP)
+                    .ok_or_else(|| {
+                        InferError::InvalidWeights(format!(
+                            "column count overflow for w8_g64 tensor '{name}'"
+                        ))
+                    })?
             } else {
                 *c_raw
             };
@@ -352,7 +409,7 @@ fn transform_weight_tensor(
         }
     };
 
-    if out_enc == SourceEncoding::W8G64 && !cols.is_multiple_of(W8_GROUP) {
+    if matches!(out_kind, SupportedEnc::W8G64) && !cols.is_multiple_of(W8_GROUP) {
         return Err(InferError::ShapeMismatch(format!(
             "cannot pack tensor '{base_name}' with cols={cols} into w8_g64 (must be divisible by {W8_GROUP})"
         )));
@@ -386,48 +443,72 @@ fn transform_weight_tensor(
         }
     }
 
-    let src_rb = match src_enc {
-        SourceEncoding::Bf16 => cols * 2,
-        SourceEncoding::W8G64 => w8_row_bytes(cols),
-        _ => unreachable!(),
-    };
-    let dst_rb = match out_enc {
-        SourceEncoding::Bf16 => cols * 2,
-        SourceEncoding::W8G64 => w8_row_bytes(cols),
-        _ => unreachable!(),
-    };
+    let src_rb = src_kind.row_bytes(cols, name)?;
+    let dst_rb = out_kind.row_bytes(cols, base_name)?;
+    let total_rows = num_mats.checked_mul(rows).ok_or_else(|| {
+        InferError::InvalidWeights(format!("row count overflow for tensor '{name}'"))
+    })?;
+    let expected_src_bytes = total_rows.checked_mul(src_rb).ok_or_else(|| {
+        InferError::InvalidWeights(format!("source byte size overflow for tensor '{name}'"))
+    })?;
+    if src_bytes.len() != expected_src_bytes {
+        return Err(InferError::InvalidWeights(format!(
+            "tensor '{name}' byte length {} != expected {expected_src_bytes} for shape {src_shape:?}",
+            src_bytes.len()
+        )));
+    }
+    let total_dst_bytes = total_rows.checked_mul(dst_rb).ok_or_else(|| {
+        InferError::InvalidWeights(format!("output byte size overflow for tensor '{name}'"))
+    })?;
 
-    let total_rows = num_mats * rows;
-    let mut out_bytes = vec![0u8; total_rows * dst_rb];
-    pool::par_chunks_mut(&mut out_bytes, dst_rb, |global_r, dst_row| {
-        let mat_idx = global_r / rows;
-        let local_r = global_r % rows;
-        let src_row = &src_bytes[global_r * src_rb..(global_r + 1) * src_rb];
+    writer.maybe_flush_for(total_dst_bytes as u64)?;
+    let mut out_bytes = vec![0u8; total_dst_bytes];
+    let n_chunks = total_rows.div_ceil(MERGE_ROW_CHUNK);
+    let out_base = out_bytes.as_mut_ptr() as usize;
+    pool::parallel_for_static(n_chunks, |tid, active| {
         let mut row_f32 = vec![0.0_f32; cols];
-        match src_enc {
-            SourceEncoding::Bf16 => decode_bf16_slice(src_row, &mut row_f32),
-            SourceEncoding::W8G64 => decode_row_w8_g64(src_row, cols, &mut row_f32),
-            _ => unreachable!(),
-        }
-        if let Some(t) = target {
-            match t {
-                MergeTarget::Dense(lora) => lora_add_row(lora, local_r, &mut row_f32),
-                MergeTarget::Experts(map) => {
-                    if let Some(lora) = map.get(&mat_idx) {
-                        lora_add_row(lora, local_r, &mut row_f32);
+        let mut ci = tid;
+        while ci < n_chunks {
+            let r_start = ci * MERGE_ROW_CHUNK;
+            let r_end = (r_start + MERGE_ROW_CHUNK).min(total_rows);
+            for global_r in r_start..r_end {
+                let mat_idx = global_r / rows;
+                let local_r = global_r % rows;
+                let src_row = &src_bytes[global_r * src_rb..(global_r + 1) * src_rb];
+                // SAFETY: Every `global_r` belongs to a unique chunk `ci`, and `ci` values are
+                // partitioned disjointly across workers `tid` in `0..active` by `ci += active`.
+                // `parallel_for_static` joins all workers before returning.
+                let dst_row = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        (out_base as *mut u8).add(global_r * dst_rb),
+                        dst_rb,
+                    )
+                };
+                match src_kind {
+                    SupportedEnc::Bf16 => decode_bf16_slice(src_row, &mut row_f32),
+                    SupportedEnc::W8G64 => decode_row_w8_g64(src_row, cols, &mut row_f32),
+                }
+                if let Some(t) = target {
+                    match t {
+                        MergeTarget::Dense(lora) => lora_add_row(lora, local_r, &mut row_f32),
+                        MergeTarget::Experts(map) => {
+                            if let Some(lora) = map.get(&mat_idx) {
+                                lora_add_row(lora, local_r, &mut row_f32);
+                            }
+                        }
                     }
                 }
+                match out_kind {
+                    SupportedEnc::Bf16 => pack_row_bf16(&row_f32, dst_row),
+                    SupportedEnc::W8G64 => pack_row_w8_g64(&row_f32, dst_row),
+                }
             }
-        }
-        match out_enc {
-            SourceEncoding::Bf16 => pack_row_bf16(&row_f32, dst_row),
-            SourceEncoding::W8G64 => pack_row_w8_g64(&row_f32, dst_row),
-            _ => unreachable!(),
+            ci += active;
         }
     });
 
-    let (out_name, out_dtype, out_shape) = match out_enc {
-        SourceEncoding::Bf16 => (
+    let (out_name, out_dtype, out_shape) = match out_kind {
+        SupportedEnc::Bf16 => (
             base_name.to_owned(),
             "BF16",
             if src_shape.len() == 2 {
@@ -436,7 +517,7 @@ fn transform_weight_tensor(
                 vec![num_mats, rows, cols]
             },
         ),
-        SourceEncoding::W8G64 => (
+        SupportedEnc::W8G64 => (
             format!("{base_name}.w8_g64"),
             "U8",
             if src_shape.len() == 2 {
@@ -445,7 +526,6 @@ fn transform_weight_tensor(
                 vec![num_mats, rows, dst_rb]
             },
         ),
-        _ => unreachable!(),
     };
     Ok(TransformedTensor {
         name: out_name,
@@ -481,12 +561,24 @@ impl ShardWriter {
         }
     }
 
-    fn push(&mut self, name: String, dtype: String, shape: Vec<usize>, data: Vec<u8>) -> Result<(), InferError> {
-        let len = data.len() as u64;
-        if !self.pending.is_empty() && self.pending_bytes + len > MAX_SHARD_BYTES {
+    fn maybe_flush_for(&mut self, next_bytes: u64) -> Result<(), InferError> {
+        if !self.pending.is_empty()
+            && self
+                .pending_bytes
+                .checked_add(next_bytes)
+                .is_none_or(|sum| sum > MAX_SHARD_BYTES)
+        {
             self.flush_shard()?;
         }
-        self.pending_bytes += len;
+        Ok(())
+    }
+
+    fn push(&mut self, name: String, dtype: String, shape: Vec<usize>, data: Vec<u8>) -> Result<(), InferError> {
+        let len = data.len() as u64;
+        self.maybe_flush_for(len)?;
+        self.pending_bytes = self.pending_bytes.checked_add(len).ok_or_else(|| {
+            InferError::InvalidWeights("pending shard byte size overflow".into())
+        })?;
         self.pending.push(PendingTensor {
             name,
             dtype,
@@ -506,7 +598,9 @@ impl ShardWriter {
         let mut offset = 0usize;
         let mut names = Vec::with_capacity(self.pending.len());
         for t in &self.pending {
-            let end = offset + t.data.len();
+            let end = offset.checked_add(t.data.len()).ok_or_else(|| {
+                InferError::InvalidWeights("shard byte offset overflow".into())
+            })?;
             header.insert(
                 t.name.clone(),
                 serde_json::json!({
@@ -529,7 +623,9 @@ impl ShardWriter {
             w.write_all(&t.data)?;
         }
         w.flush()?;
-        self.total_bytes += offset as u64;
+        self.total_bytes = self.total_bytes.checked_add(offset as u64).ok_or_else(|| {
+            InferError::InvalidWeights("total output byte size overflow".into())
+        })?;
         self.shard_paths.push((tmp_path, names));
         self.pending.clear();
         self.pending_bytes = 0;
@@ -626,6 +722,42 @@ fn discover_shards(base_model_dir: &Path) -> Result<Vec<(String, PathBuf)>, Infe
     Ok(out)
 }
 
+fn clean_stale_output_files(out_dir: &Path) -> Result<(), InferError> {
+    for entry in fs::read_dir(out_dir)? {
+        let entry = entry?;
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let is_stale_model =
+            name.starts_with("model") && (name.contains(".safetensors") || name.ends_with(".tmp"));
+        let ft = entry.file_type()?;
+        if is_stale_model && (ft.is_file() || ft.is_symlink()) {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_w8_passthrough_len(
+    name: &str,
+    shape: &[usize],
+    actual_len: usize,
+) -> Result<(), InferError> {
+    let expected = shape
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| {
+            InferError::InvalidWeights(format!("byte length overflow for tensor '{name}'"))
+        })?;
+    if actual_len != expected {
+        return Err(InferError::InvalidWeights(format!(
+            "w8_g64 tensor '{name}' byte length {actual_len} != expected {expected} for shape {shape:?}"
+        )));
+    }
+    Ok(())
+}
+
 /// Merge a `DRSKLR01` or `DRSKLR02` LoRA adapter into a standalone Qwen4 safetensors checkpoint
 /// written to `out_dir`, streaming source shards one at a time.
 pub fn merge_adapter_into_checkpoint(
@@ -665,6 +797,7 @@ pub fn merge_adapter_into_checkpoint(
         .map(str::to_owned);
 
     fs::create_dir_all(out_dir)?;
+    clean_stale_output_files(out_dir)?;
     let mut writer = ShardWriter::new(out_dir);
     let mut matched_targets: HashSet<String> = HashSet::new();
     let mut saw_ngram_shard = false;
@@ -700,13 +833,24 @@ pub fn merge_adapter_into_checkpoint(
                 saw_ngram_shard = true;
                 continue;
             }
+            if is_skipped_tensor(&name) {
+                continue;
+            }
             if format != MergeOutputFormat::Preserve && name == "quant.fwht_reg_d4_k256.c_i8" {
                 continue;
             }
             let meta: RawTensorMeta = serde_json::from_value(val)?;
             let [off0, off1] = meta.data_offsets;
-            let byte_start = data_base + off0;
-            let byte_end = data_base + off1;
+            let byte_start = data_base.checked_add(off0).ok_or_else(|| {
+                InferError::InvalidWeights(format!(
+                    "data_offsets overflow [{off0}, {off1}] for {name} in {shard_name}"
+                ))
+            })?;
+            let byte_end = data_base.checked_add(off1).ok_or_else(|| {
+                InferError::InvalidWeights(format!(
+                    "data_offsets overflow [{off0}, {off1}] for {name} in {shard_name}"
+                ))
+            })?;
             if byte_end < byte_start || byte_end > mmap.len() {
                 return Err(InferError::InvalidWeights(format!(
                     "invalid data_offsets [{off0}, {off1}] for {name} in {shard_name}"
@@ -717,6 +861,15 @@ pub fn merge_adapter_into_checkpoint(
             let (base_name, suf_enc) = strip_quant_suffix(&name);
             let src_enc = match suf_enc {
                 SourceEncoding::Other if meta.dtype == "BF16" => SourceEncoding::Bf16,
+                SourceEncoding::W8G64 => {
+                    if meta.dtype != "U8" {
+                        return Err(InferError::InvalidWeights(format!(
+                            "w8_g64 tensor '{name}' in {shard_name} has dtype '{}', expected 'U8'",
+                            meta.dtype
+                        )));
+                    }
+                    SourceEncoding::W8G64
+                }
                 other => other,
             };
             let target = targets.get(base_name);
@@ -741,6 +894,7 @@ pub fn merge_adapter_into_checkpoint(
                     src_bytes,
                     out_enc,
                     Some(tgt),
+                    &mut writer,
                 )?;
                 writer.push(
                     transformed.name,
@@ -749,13 +903,18 @@ pub fn merge_adapter_into_checkpoint(
                     transformed.data,
                 )?;
                 tensors_merged += 1;
-            } else if quantizable && format != MergeOutputFormat::Preserve {
-                let out_enc = match format {
-                    MergeOutputFormat::Bf16 => SourceEncoding::Bf16,
-                    MergeOutputFormat::W8 => SourceEncoding::W8G64,
-                    MergeOutputFormat::Preserve => unreachable!(),
-                };
+            } else if quantizable
+                && let Some(out_enc) = match format {
+                    MergeOutputFormat::Preserve => None,
+                    MergeOutputFormat::Bf16 => Some(SourceEncoding::Bf16),
+                    MergeOutputFormat::W8 => Some(SourceEncoding::W8G64),
+                }
+            {
                 if src_enc == out_enc {
+                    if src_enc == SourceEncoding::W8G64 {
+                        validate_w8_passthrough_len(&name, &meta.shape, src_bytes.len())?;
+                    }
+                    writer.maybe_flush_for(src_bytes.len() as u64)?;
                     writer.push(name, meta.dtype, meta.shape, src_bytes.to_vec())?;
                     tensors_copied += 1;
                 } else {
@@ -767,6 +926,7 @@ pub fn merge_adapter_into_checkpoint(
                         src_bytes,
                         out_enc,
                         None,
+                        &mut writer,
                     )?;
                     writer.push(
                         transformed.name,
@@ -777,6 +937,10 @@ pub fn merge_adapter_into_checkpoint(
                     tensors_copied += 1;
                 }
             } else {
+                if src_enc == SourceEncoding::W8G64 {
+                    validate_w8_passthrough_len(&name, &meta.shape, src_bytes.len())?;
+                }
+                writer.maybe_flush_for(src_bytes.len() as u64)?;
                 writer.push(name, meta.dtype, meta.shape, src_bytes.to_vec())?;
                 tensors_copied += 1;
             }
@@ -839,4 +1003,289 @@ pub fn merge_adapter_into_checkpoint(
         output_bytes,
         ple_base_snapshot: final_ple_snap,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_temp_dir(label: &str) -> PathBuf {
+        let mut rnd = [0u8; 4];
+        getrandom::fill(&mut rnd).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "droska_merge_test_{label}_{}",
+            u32::from_le_bytes(rnd)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_safetensors(path: &Path, tensors: &[(&str, &str, Vec<usize>, Vec<u8>)]) {
+        let mut header = serde_json::Map::new();
+        let mut offset = 0usize;
+        let mut blobs = Vec::new();
+        for (name, dtype, shape, data) in tensors {
+            let end = offset + data.len();
+            header.insert(
+                (*name).to_owned(),
+                serde_json::json!({
+                    "dtype": dtype,
+                    "shape": shape,
+                    "data_offsets": [offset, end],
+                }),
+            );
+            offset = end;
+            blobs.extend_from_slice(data);
+        }
+        let mut hdr_bytes = serde_json::to_vec(&header).unwrap();
+        while !hdr_bytes.len().is_multiple_of(8) {
+            hdr_bytes.push(b' ');
+        }
+        let mut bytes = Vec::with_capacity(8 + hdr_bytes.len() + blobs.len());
+        bytes.extend_from_slice(&(hdr_bytes.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&hdr_bytes);
+        bytes.extend_from_slice(&blobs);
+        fs::write(path, bytes).unwrap();
+    }
+
+    fn write_minimal_config_and_v1_adapter(dir: &Path, hidden: usize, vocab: usize) -> PathBuf {
+        let cfg = serde_json::json!({
+            "architectures": ["Qwen4MoeForConditionalGeneration"],
+            "text_config": {
+                "vocab_size": vocab,
+                "lm_head_vocab_size": vocab,
+                "hidden_size": hidden,
+                "num_hidden_layers": 1,
+                "layer_types": ["full_attention"],
+                "rms_norm_eps": 1e-6,
+                "hc_count": 2,
+                "hc_lowrank": 4,
+                "ple_layer_ids": [],
+                "ple_embed_dim": 8,
+                "ple_conv_kernel_size": 4,
+                "ngram_size": 3,
+                "heads_per_ngram": 2,
+                "split_ngram_parts": 1,
+                "eos_token_id": 0,
+                "linear_conv_kernel_dim": 4,
+                "linear_key_head_dim": 4,
+                "linear_value_head_dim": 4,
+                "linear_num_key_heads": 2,
+                "linear_num_value_heads": 4,
+                "output_gate_type": "sigmoid",
+                "num_attention_heads": 2,
+                "num_key_value_heads": 1,
+                "head_dim": 4,
+                "partial_rotary_factor": 0.5,
+                "rope_parameters": { "rope_theta": 10000.0, "partial_rotary_factor": 0.5 },
+                "indexer_n_heads": 1,
+                "indexer_kv_heads": 1,
+                "indexer_head_dim": 4,
+                "indexer_budget": 8,
+                "indexer_compress_ratio": 4,
+                "num_experts": 2,
+                "num_experts_per_tok": 1,
+                "moe_intermediate_size": 4,
+                "shared_expert_intermediate_size": 4,
+            }
+        });
+        fs::write(dir.join("config.json"), cfg.to_string()).unwrap();
+
+        let adapter = Qwen4LoraAdapter {
+            lm_head: LoraLinear {
+                in_dim: hidden,
+                out_dim: vocab,
+                rank: 2,
+                scale: 1.0,
+                a: vec![0.1_f32; 2 * hidden],
+                b: vec![0.2_f32; vocab * 2],
+                grad_a: vec![0.0_f32; 2 * hidden],
+                grad_b: vec![0.0_f32; vocab * 2],
+            },
+        };
+        let path = dir.join("adapter.lora");
+        adapter.save_to_file(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn pack_row_w8_g64_uses_round_ties_even() {
+        // With absmax = 127.0, scale is exact BF16 1.0 so ties at .5 exercise round_ties_even directly.
+        let mut src = vec![0.0_f32; W8_GROUP];
+        src[0] = 127.0;
+        src[1] = 0.5;
+        src[2] = 1.5;
+        src[3] = 2.5;
+        src[4] = -0.5;
+        src[5] = -1.5;
+        src[6] = -2.5;
+        let mut dst = vec![0u8; W8_BLOCK_BYTES];
+        pack_row_w8_g64(&src, &mut dst);
+        let q = &dst[2..66];
+        assert_eq!(q[0] as i8, 127);
+        assert_eq!(q[1] as i8, 0);
+        assert_eq!(q[2] as i8, 2);
+        assert_eq!(q[3] as i8, 2);
+        assert_eq!(q[4] as i8, 0);
+        assert_eq!(q[5] as i8, -2);
+        assert_eq!(q[6] as i8, -2);
+    }
+
+    #[test]
+    fn merge_skips_unused_tensors_guards_quantizable_and_cleans_stale_outputs() {
+        let base_dir = make_temp_dir("skip_base");
+        let out_dir = make_temp_dir("skip_out");
+        let hidden = 64usize;
+        let vocab = 4usize;
+        let adapter_path = write_minimal_config_and_v1_adapter(&base_dir, hidden, vocab);
+
+        let bf16_zeros = |n: usize| vec![0u8; n * 2];
+        write_safetensors(
+            &base_dir.join("model.safetensors"),
+            &[
+                ("lm_head.weight", "BF16", vec![vocab, hidden], bf16_zeros(vocab * hidden)),
+                (
+                    "model.language_model.layers.0.self_attn.q_proj.weight",
+                    "BF16",
+                    vec![2, hidden],
+                    bf16_zeros(2 * hidden),
+                ),
+                ("model.visual.patch_embed.weight", "BF16", vec![2, hidden], bf16_zeros(2 * hidden)),
+                ("mtp.layers.0.self_attn.q_proj.weight", "BF16", vec![2, hidden], bf16_zeros(2 * hidden)),
+                ("rotary_emb.inv_freq", "F32", vec![4], vec![0u8; 16]),
+                ("other.prefix.self_attn.q_proj.weight", "BF16", vec![2, hidden], bf16_zeros(2 * hidden)),
+            ],
+        );
+        assert!(!is_quantizable_base_name("mtp.layers.0.self_attn.q_proj.weight"));
+        assert!(!is_quantizable_base_name("other.prefix.self_attn.q_proj.weight"));
+        assert!(is_quantizable_base_name("lm_head.weight"));
+        assert!(is_quantizable_base_name(
+            "model.language_model.layers.0.self_attn.q_proj.weight"
+        ));
+
+        // Seed stale files that must be removed on overwrite, plus one unrelated file that stays.
+        fs::write(out_dir.join("model.safetensors.index.json"), "{}").unwrap();
+        fs::write(out_dir.join("model-00001-of-00002.safetensors"), b"stale").unwrap();
+        fs::write(out_dir.join("model-00001.tmp"), b"stale").unwrap();
+        fs::write(out_dir.join("keep.txt"), b"keep").unwrap();
+
+        let summary = merge_adapter_into_checkpoint(
+            &base_dir,
+            &adapter_path,
+            &out_dir,
+            MergeOutputFormat::W8,
+        )
+        .unwrap();
+        assert_eq!(summary.tensors_merged, 1);
+        assert_eq!(summary.tensors_copied, 2); // q_proj (re-encoded to w8) + other.prefix (copied verbatim)
+        assert_eq!(summary.num_shards, 1);
+
+        assert!(!out_dir.join("model.safetensors.index.json").exists());
+        assert!(!out_dir.join("model-00001-of-00002.safetensors").exists());
+        assert!(!out_dir.join("model-00001.tmp").exists());
+        assert!(out_dir.join("keep.txt").exists());
+
+        let out_bytes = fs::read(out_dir.join("model.safetensors")).unwrap();
+        let hlen = u64::from_le_bytes(out_bytes[0..8].try_into().unwrap()) as usize;
+        let hdr: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_slice(&out_bytes[8..8 + hlen]).unwrap();
+        assert!(hdr.contains_key("lm_head.weight.w8_g64"));
+        assert!(hdr.contains_key("model.language_model.layers.0.self_attn.q_proj.weight.w8_g64"));
+        assert!(hdr.contains_key("other.prefix.self_attn.q_proj.weight"));
+        assert!(!hdr.contains_key("other.prefix.self_attn.q_proj.weight.w8_g64"));
+        assert!(!hdr.contains_key("model.visual.patch_embed.weight"));
+        assert!(!hdr.contains_key("mtp.layers.0.self_attn.q_proj.weight"));
+        assert!(!hdr.contains_key("rotary_emb.inv_freq"));
+
+        let _ = fs::remove_dir_all(&base_dir);
+        let _ = fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn merge_rejects_invalid_dtypes_truncated_tensors_and_offset_overflow() {
+        let hidden = 64usize;
+        let vocab = 4usize;
+
+        // 1. Wrong dtype for .w8_g64 tensor (BF16 instead of U8).
+        let dir1 = make_temp_dir("bad_dtype");
+        let out1 = make_temp_dir("bad_dtype_out");
+        let a1 = write_minimal_config_and_v1_adapter(&dir1, hidden, vocab);
+        write_safetensors(
+            &dir1.join("model.safetensors"),
+            &[(
+                "lm_head.weight.w8_g64",
+                "BF16",
+                vec![vocab, W8_BLOCK_BYTES],
+                vec![0u8; vocab * W8_BLOCK_BYTES],
+            )],
+        );
+        assert!(matches!(
+            merge_adapter_into_checkpoint(&dir1, &a1, &out1, MergeOutputFormat::Bf16),
+            Err(InferError::InvalidWeights(msg)) if msg.contains("expected 'U8'")
+        ));
+
+        // 2. Unsupported source dtype (F32) on merge target (must not panic on unreachable!).
+        let dir2 = make_temp_dir("bad_src_enc");
+        let out2 = make_temp_dir("bad_src_enc_out");
+        let a2 = write_minimal_config_and_v1_adapter(&dir2, hidden, vocab);
+        write_safetensors(
+            &dir2.join("model.safetensors"),
+            &[(
+                "lm_head.weight",
+                "F32",
+                vec![vocab, hidden],
+                vec![0u8; vocab * hidden * 4],
+            )],
+        );
+        assert!(matches!(
+            merge_adapter_into_checkpoint(&dir2, &a2, &out2, MergeOutputFormat::Bf16),
+            Err(InferError::InvalidWeights(msg)) if msg.contains("unsupported encoding/dtype")
+        ));
+
+        // 3. Truncated tensor byte length relative to shape.
+        let dir3 = make_temp_dir("bad_len");
+        let out3 = make_temp_dir("bad_len_out");
+        let a3 = write_minimal_config_and_v1_adapter(&dir3, hidden, vocab);
+        write_safetensors(
+            &dir3.join("model.safetensors"),
+            &[(
+                "lm_head.weight",
+                "BF16",
+                vec![vocab, hidden],
+                vec![0u8; vocab * hidden * 2 - 2],
+            )],
+        );
+        assert!(matches!(
+            merge_adapter_into_checkpoint(&dir3, &a3, &out3, MergeOutputFormat::Bf16),
+            Err(InferError::InvalidWeights(msg)) if msg.contains("byte length")
+        ));
+
+        // 4. Shard offset overflow (data_offsets near usize::MAX).
+        let dir4 = make_temp_dir("bad_off");
+        let out4 = make_temp_dir("bad_off_out");
+        let a4 = write_minimal_config_and_v1_adapter(&dir4, hidden, vocab);
+        let mut hdr = serde_json::to_vec(&serde_json::json!({
+            "lm_head.weight": {
+                "dtype": "BF16",
+                "shape": [vocab, hidden],
+                "data_offsets": [usize::MAX, usize::MAX],
+            }
+        }))
+        .unwrap();
+        while !hdr.len().is_multiple_of(8) {
+            hdr.push(b' ');
+        }
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
+        raw.extend_from_slice(&hdr);
+        fs::write(dir4.join("model.safetensors"), raw).unwrap();
+        assert!(matches!(
+            merge_adapter_into_checkpoint(&dir4, &a4, &out4, MergeOutputFormat::Bf16),
+            Err(InferError::InvalidWeights(msg)) if msg.contains("overflow")
+        ));
+
+        for d in [dir1, out1, dir2, out2, dir3, out3, dir4, out4] {
+            let _ = fs::remove_dir_all(&d);
+        }
+    }
 }

@@ -50,13 +50,15 @@ pub struct TurnTokenTrace {
     pub generated_logprobs: Vec<f32>,
 }
 
-/// Teacher logprob, log partition function, and optional top-k logits at one sequence position.
+/// Teacher logprob, log partition function, optional tail log partition function, and optional top-k logits at one sequence position.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TokenTeacherScore {
     pub position: usize,
     pub target_token: u32,
     pub target_logprob: f32,
-    pub log_z: f32,
+    pub log_z: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_tail_z: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub top_k_ids: Vec<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -126,6 +128,8 @@ pub enum ServerEvent {
         kind: TurnErrorKind,
         message: String,
         stats: TurnStats,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token_trace: Option<TurnTokenTrace>,
     },
     Error {
         message: String,
@@ -345,6 +349,7 @@ mod tests {
                     target_token: 20,
                     target_logprob: -0.5,
                     log_z: 2.5,
+                    log_tail_z: None,
                     top_k_ids: Vec::new(),
                     top_k_logits: Vec::new(),
                 },
@@ -353,6 +358,7 @@ mod tests {
                     target_token: 30,
                     target_logprob: -1.25,
                     log_z: 3.0,
+                    log_tail_z: Some(1.125),
                     top_k_ids: vec![30, 15],
                     top_k_logits: vec![1.75, 0.5],
                 },
@@ -361,8 +367,10 @@ mod tests {
             pp_ms: 4.5,
         };
         let scores_val = serde_json::to_value(&scores_ev).unwrap();
+        assert!(scores_val["scores"][0].get("log_tail_z").is_none());
         assert!(scores_val["scores"][0].get("top_k_ids").is_none());
         assert!(scores_val["scores"][0].get("top_k_logits").is_none());
+        assert_eq!(scores_val["scores"][1]["log_tail_z"], 1.125);
         match serde_json::from_value::<ServerEvent>(scores_val).unwrap() {
             ServerEvent::SequenceScores {
                 scores,
@@ -370,13 +378,56 @@ mod tests {
                 pp_ms,
             } => {
                 assert_eq!(scores.len(), 2);
+                assert_eq!(scores[0].log_tail_z, None);
                 assert!(scores[0].top_k_ids.is_empty());
+                assert_eq!(scores[1].log_tail_z, Some(1.125));
                 assert_eq!(scores[1].top_k_ids, vec![30, 15]);
                 assert_eq!(scores[1].top_k_logits, vec![1.75, 0.5]);
                 assert_eq!(pp_tokens, 2);
                 assert_eq!(pp_ms, 4.5);
             }
             other => panic!("expected SequenceScores, got {other:?}"),
+        }
+
+        // Legacy TurnError without token_trace deserializes cleanly; Some(trace) roundtrips.
+        let legacy_err = r#"{"type":"turn_error","kind":"max_tokens","message":"cap","stats":{"pp_tokens":1,"pp_ms":0.2,"tg_tokens":3,"tg_ms":0.4,"draft_steps":0,"draft_proposed":0,"draft_accepted":0}}"#;
+        match serde_json::from_str::<ServerEvent>(legacy_err).unwrap() {
+            ServerEvent::TurnError {
+                kind,
+                message,
+                token_trace,
+                ..
+            } => {
+                assert_eq!(kind, TurnErrorKind::MaxTokens);
+                assert_eq!(message, "cap");
+                assert_eq!(token_trace, None);
+            }
+            other => panic!("expected TurnError, got {other:?}"),
+        }
+        let err_with_trace = ServerEvent::TurnError {
+            kind: TurnErrorKind::Malformed,
+            message: "bad".to_owned(),
+            stats: TurnStats::default(),
+            token_trace: Some(TurnTokenTrace {
+                prompt_ids: vec![1],
+                generated_ids: vec![2],
+                generated_logprobs: vec![-0.4],
+            }),
+        };
+        let err_val = serde_json::to_value(&err_with_trace).unwrap();
+        assert_eq!(err_val["token_trace"]["generated_ids"], serde_json::json!([2]));
+        match serde_json::from_value::<ServerEvent>(err_val).unwrap() {
+            ServerEvent::TurnError { token_trace, .. } => {
+                assert_eq!(
+                    token_trace,
+                    Some(TurnTokenTrace {
+                        prompt_ids: vec![1],
+                        generated_ids: vec![2],
+                        generated_logprobs: vec![-0.4],
+                    })
+                );
+            }
+            other => panic!("expected TurnError, got {other:?}"),
         }
 
         // ReloadAdapter request & AdapterReloaded event.
