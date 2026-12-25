@@ -5,10 +5,13 @@ use std::process::Command;
 
 use droska_infer::autograd::{
     BackboneLoraConfig, BackboneLoraOptimizer, LayerAttnLora, Qwen4BackboneLora,
-    expert_transpose_add, forward_logits_batch_with_backbone_lora, linear_transpose_add,
-    opd_accumulate_backbone_lora,
+    expert_transpose_add, forward_hidden_at_positions_with_backbone_lora_into,
+    forward_logits_batch_with_backbone_lora, forward_multi_slot_with_backbone_lora_into,
+    linear_transpose_add, opd_accumulate_backbone_lora,
 };
-use droska_infer::model::Qwen4Model;
+use droska_infer::lora::{LoraConfig, Qwen4LoraAdapter};
+use droska_infer::merge::{MergeOutputFormat, merge_adapter_into_checkpoint};
+use droska_infer::model::{Qwen4Model, SlotForwardItem};
 use droska_infer::opd::{
     OpdLossMode, OpdTarget, ScoredOpdRollout, TokenTeacherScore, extract_topk_teacher_targets,
 };
@@ -1117,4 +1120,421 @@ fn train_opd_cli_smoke_test_scalar_rkl_and_topk_hybrid() {
 
     let _ = fs::remove_dir_all(&teacher_dir);
     let _ = fs::remove_dir_all(&student_dir);
+}
+
+fn build_synth_qwen4_aligned_bf16(dir: &Path, dropped_attn_layers: &[usize]) {
+    // Reuse W8-compatible 64-aligned dimensions with BF16 weights and embedded ngram shards.
+    let w8_dir = make_temp_dir("aligned_src");
+    build_synth_qwen4(&w8_dir, true, dropped_attn_layers);
+    let dummy_adapter = {
+        let model = Qwen4Model::load(&w8_dir).unwrap();
+        let adapter = Qwen4LoraAdapter::new(
+            &model,
+            LoraConfig {
+                rank: 2,
+                alpha: 4.0,
+                seed: 1,
+            },
+        );
+        let p = w8_dir.join("zero.lora");
+        adapter.save_to_file(&p).unwrap();
+        p
+    };
+    let _ = merge_adapter_into_checkpoint(&w8_dir, &dummy_adapter, dir, MergeOutputFormat::Bf16)
+        .unwrap();
+
+    // Combine BF16 tensors from `dir` with ngram shards from `w8_dir` and drop `ple_base_snapshot`.
+    let mut tb = TensorBuilder::new();
+    for (path, only_ngram) in [
+        (dir.join("model.safetensors"), false),
+        (w8_dir.join("model.safetensors"), true),
+    ] {
+        let raw = fs::read(&path).unwrap();
+        let hlen = u64::from_le_bytes(raw[0..8].try_into().unwrap()) as usize;
+        let base = 8 + hlen;
+        let header: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_slice(&raw[8..base]).unwrap();
+        for (name, val) in header {
+            if name == "__metadata__" {
+                continue;
+            }
+            let is_ngram = name.contains(".ple.ple_embedding.ngram_embedding.shard_");
+            if only_ngram != is_ngram {
+                continue;
+            }
+            let dtype: &'static str = match val["dtype"].as_str().unwrap() {
+                "BF16" => "BF16",
+                "I64" => "I64",
+                "I8" => "I8",
+                "U8" => "U8",
+                other => panic!("unexpected dtype {other}"),
+            };
+            let shape: Vec<usize> = val["shape"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_u64().unwrap() as usize)
+                .collect();
+            let off0 = val["data_offsets"][0].as_u64().unwrap() as usize;
+            let off1 = val["data_offsets"][1].as_u64().unwrap() as usize;
+            tb.tensors
+                .insert(name, (dtype, shape, raw[base + off0..base + off1].to_vec()));
+        }
+    }
+    tb.write(&dir.join("model.safetensors"));
+    let mut cfg_val: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(dir.join("config.json")).unwrap()).unwrap();
+    cfg_val["text_config"]
+        .as_object_mut()
+        .unwrap()
+        .remove("ple_base_snapshot");
+    fs::write(dir.join("config.json"), cfg_val.to_string()).unwrap();
+    let _ = fs::remove_dir_all(&w8_dir);
+}
+
+fn write_dummy_sidecar_files(dir: &Path) {
+    fs::write(dir.join("generation_config.json"), r#"{"eos_token_id": 31}"#).unwrap();
+    fs::write(dir.join("tiktoken.model"), "YQ== 0\n").unwrap();
+    fs::write(dir.join("tokenizer_config.json"), r#"{"added_tokens_decoder":{}}"#).unwrap();
+}
+
+#[test]
+fn incremental_decode_cache_with_backbone_lora_matches_batch_forward() {
+    let cases: &[(&str, bool, &[usize])] = &[
+        ("bf16_full", false, &[]),
+        ("bf16_dropped", false, &[0, 3]),
+        ("w8_full", true, &[]),
+        ("w8_dropped", true, &[0, 3]),
+    ];
+    let tokens = [2u32, 5, 9, 14, 3, 7, 11];
+
+    for &(label, use_w8, dropped) in cases {
+        let dir = make_temp_dir(&format!("inc_cache_{label}"));
+        build_synth_qwen4(&dir, use_w8, dropped);
+        let model = Qwen4Model::load(&dir).unwrap();
+        let mut adapter = Qwen4BackboneLora::new(
+            &model,
+            BackboneLoraConfig {
+                rank: 3,
+                alpha: 6.0,
+                seed: 41,
+                include_routed_experts: true,
+            },
+        );
+        randomize_lora_b(&mut adapter, 73, 0.08);
+
+        let vocab = model.config.lm_head_vocab_size;
+        let hidden = model.config.hidden_size;
+        let mut ref_logits = vec![0.0_f32; tokens.len() * vocab];
+        forward_logits_batch_with_backbone_lora(&model, &adapter, &tokens, &mut ref_logits);
+
+        // Step-by-step / chunked incremental cache forward.
+        let mut cache = model.new_cache();
+        let mut inc_logits = Vec::with_capacity(tokens.len() * vocab);
+        for chunk in [&tokens[..2], &tokens[2..4], &tokens[4..5], &tokens[5..]] {
+            let mut chunk_out = vec![0.0_f32; chunk.len() * vocab];
+            let mut items = [SlotForwardItem {
+                cache: &mut cache,
+                tokens: chunk,
+                logits_start: 0,
+            }];
+            forward_multi_slot_with_backbone_lora_into(&model, &adapter, &mut items, &mut chunk_out);
+            inc_logits.extend_from_slice(&chunk_out);
+        }
+        assert_eq!(cache.seq_len(), tokens.len());
+        assert_eq!(cache.fed_tokens(), &tokens);
+        let max_inc_diff = ref_logits
+            .iter()
+            .zip(&inc_logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(max_inc_diff < 1e-4, "{label}: incremental diff={max_inc_diff}");
+
+        // forward_hidden_at_positions_with_backbone_lora_into + lm_head + adapter.lm_head.
+        let positions = [0usize, 2, 4, 6];
+        let mut pos_cache = model.new_cache();
+        let mut pos_hidden = vec![0.0_f32; positions.len() * hidden];
+        forward_hidden_at_positions_with_backbone_lora_into(
+            &model,
+            &adapter,
+            &mut pos_cache,
+            &tokens,
+            &positions,
+            &mut pos_hidden,
+        );
+        for (i, &p) in positions.iter().enumerate() {
+            let h_row = &pos_hidden[i * hidden..(i + 1) * hidden];
+            let mut logits = vec![0.0_f32; vocab];
+            model.logits_into(h_row, &mut logits);
+            let _ = adapter.lm_head.forward_add(h_row, &mut logits);
+            let diff = logits
+                .iter()
+                .zip(&ref_logits[p * vocab..(p + 1) * vocab])
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(diff < 1e-4, "{label}: pos={p} diff={diff}");
+        }
+
+        // Multi-slot batching (2 slots with distinct lengths and logits_start).
+        let tok_a = &tokens[..5];
+        let tok_b = &tokens[1..6];
+        let mut ref_b = vec![0.0_f32; tok_b.len() * vocab];
+        forward_logits_batch_with_backbone_lora(&model, &adapter, tok_b, &mut ref_b);
+        let mut ca = model.new_cache();
+        let mut cb = model.new_cache();
+        let mut multi_out = vec![0.0_f32; (2 + 3) * vocab];
+        let mut items = [
+            SlotForwardItem {
+                cache: &mut ca,
+                tokens: tok_a,
+                logits_start: 3,
+            },
+            SlotForwardItem {
+                cache: &mut cb,
+                tokens: tok_b,
+                logits_start: 2,
+            },
+        ];
+        forward_multi_slot_with_backbone_lora_into(&model, &adapter, &mut items, &mut multi_out);
+        let diff_a = multi_out[..2 * vocab]
+            .iter()
+            .zip(&ref_logits[3 * vocab..5 * vocab])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        let diff_b = multi_out[2 * vocab..]
+            .iter()
+            .zip(&ref_b[2 * vocab..5 * vocab])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(diff_a < 1e-4 && diff_b < 1e-4, "{label}: multi diff_a={diff_a} diff_b={diff_b}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn merge_adapter_matches_backbone_lora_and_v1_for_bf16_and_w8_and_cli() {
+    let tokens = [2u32, 6, 10, 14, 4];
+
+    for &(label, base_w8, dropped) in &[
+        ("w8_full", true, &[0usize; 0][..]),
+        ("w8_dropped", true, &[0usize, 3][..]),
+        ("bf16_dropped", false, &[2usize][..]),
+    ] {
+        let base_dir = make_temp_dir(&format!("merge_base_{label}"));
+        if base_w8 {
+            build_synth_qwen4(&base_dir, true, dropped);
+        } else {
+            build_synth_qwen4_aligned_bf16(&base_dir, dropped);
+        }
+        write_dummy_sidecar_files(&base_dir);
+        let base = Qwen4Model::load(&base_dir).unwrap();
+        let vocab = base.config.lm_head_vocab_size;
+
+        // Train/randomize a non-zero DRSKLR02 adapter.
+        let mut v2 = Qwen4BackboneLora::new(
+            &base,
+            BackboneLoraConfig {
+                rank: 3,
+                alpha: 6.0,
+                seed: 29,
+                include_routed_experts: true,
+            },
+        );
+        randomize_lora_b(&mut v2, 31, 0.04);
+        let v2_path = base_dir.join("v2.drsklr02");
+        v2.save_to_file(&v2_path).unwrap();
+
+        let mut ref_v2 = vec![0.0_f32; tokens.len() * vocab];
+        forward_logits_batch_with_backbone_lora(&base, &v2, &tokens, &mut ref_v2);
+
+        for &(fmt, tol) in &[
+            (
+                MergeOutputFormat::Bf16,
+                if base_w8 { 5e-3_f32 } else { 1e-3_f32 },
+            ),
+            (MergeOutputFormat::W8, 5e-2_f32),
+        ] {
+            let out_dir = make_temp_dir(&format!("merge_out_{label}_{fmt:?}"));
+            let summary =
+                merge_adapter_into_checkpoint(&base_dir, &v2_path, &out_dir, fmt).unwrap();
+            assert_eq!(summary.adapter_format, "DRSKLR02");
+            assert!(summary.ple_base_snapshot.is_some());
+            assert!(out_dir.join("generation_config.json").is_file());
+            assert!(out_dir.join("tiktoken.model").is_file());
+            assert!(out_dir.join("tokenizer_config.json").is_file());
+
+            // Verify config.json quantization preset and preserved fields.
+            let out_cfg: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(out_dir.join("config.json")).unwrap())
+                    .unwrap();
+            let tc = &out_cfg["text_config"];
+            match fmt {
+                MergeOutputFormat::Bf16 => assert!(tc.get("quantization").is_none()),
+                MergeOutputFormat::W8 => assert_eq!(tc["quantization"]["preset"], "w8"),
+                MergeOutputFormat::Preserve => {}
+            }
+            assert_eq!(tc["dropped_attn_layers"], serde_json::json!(dropped));
+            assert_eq!(tc["ple_base_snapshot"], summary.ple_base_snapshot.unwrap());
+
+            // Verify ngram shards were not duplicated into out_dir.
+            let out_store = SafetensorsStore::open(&out_dir, |_| true).unwrap();
+            assert!(!out_store.contains(
+                "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight"
+            ));
+
+            let merged = Qwen4Model::load(&out_dir).unwrap();
+            let mut cache = merged.new_cache();
+            let mut got = vec![0.0_f32; tokens.len() * vocab];
+            merged.forward_logits_batch_into(&mut cache, &tokens, &mut got);
+            let max_diff = ref_v2
+                .iter()
+                .zip(&got)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_diff < tol,
+                "{label} {fmt:?}: max_diff={max_diff} >= tol={tol}"
+            );
+            let _ = fs::remove_dir_all(&out_dir);
+        }
+
+        // Verify merging an already-merged checkpoint (with ple_base_snapshot set) preserves it.
+        let preserve_in = make_temp_dir(&format!("merge_pres_in_{label}"));
+        let preserve_out = make_temp_dir(&format!("merge_pres_out_{label}"));
+        let s1 = merge_adapter_into_checkpoint(
+            &base_dir,
+            &v2_path,
+            &preserve_in,
+            MergeOutputFormat::Preserve,
+        )
+        .unwrap();
+        let s2 = merge_adapter_into_checkpoint(
+            &preserve_in,
+            &v2_path,
+            &preserve_out,
+            MergeOutputFormat::Preserve,
+        )
+        .unwrap();
+        assert_eq!(s1.ple_base_snapshot, s2.ple_base_snapshot);
+        let _ = fs::remove_dir_all(&preserve_in);
+        let _ = fs::remove_dir_all(&preserve_out);
+
+        // Also verify DRSKLR01 merge + CLI smoke test.
+        let mut v1 = Qwen4LoraAdapter::new(
+            &base,
+            LoraConfig {
+                rank: 3,
+                alpha: 6.0,
+                seed: 17,
+            },
+        );
+        for (i, b) in v1.lm_head.b.iter_mut().enumerate() {
+            *b = ((i as f32) * 0.29).sin() * 0.05;
+        }
+        let v1_path = base_dir.join("v1.drsklr01");
+        v1.save_to_file(&v1_path).unwrap();
+
+        let mut ref_v1 = vec![0.0_f32; tokens.len() * vocab];
+        {
+            let mut h_cache = base.new_cache();
+            let hidden = base.config.hidden_size;
+            let pos: Vec<usize> = (0..tokens.len()).collect();
+            let mut h_all = vec![0.0_f32; tokens.len() * hidden];
+            base.forward_hidden_at_positions_into(&mut h_cache, &tokens, &pos, &mut h_all);
+            base.logits_batch_into(&h_all, tokens.len(), &mut ref_v1);
+            for t in 0..tokens.len() {
+                let _ = v1
+                    .lm_head
+                    .forward_add(&h_all[t * hidden..(t + 1) * hidden], &mut ref_v1[t * vocab..(t + 1) * vocab]);
+            }
+        }
+        let cli_out = make_temp_dir(&format!("merge_cli_{label}"));
+        let bin = env!("CARGO_BIN_EXE_droska-infer");
+        let status = Command::new(bin)
+            .args([
+                "merge-adapter",
+                "--model-dir",
+                base_dir.to_str().unwrap(),
+                "--adapter",
+                v1_path.to_str().unwrap(),
+                "--out-dir",
+                cli_out.to_str().unwrap(),
+                "--format",
+                "bf16",
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let merged_v1 = Qwen4Model::load(&cli_out).unwrap();
+        let mut c1 = merged_v1.new_cache();
+        let mut got_v1 = vec![0.0_f32; tokens.len() * vocab];
+        merged_v1.forward_logits_batch_into(&mut c1, &tokens, &mut got_v1);
+        let v1_diff = ref_v1
+            .iter()
+            .zip(&got_v1)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        let v1_tol = if base_w8 { 5e-3_f32 } else { 1e-3_f32 };
+        assert!(v1_diff < v1_tol, "{label} DRSKLR01 CLI merge diff={v1_diff} >= {v1_tol}");
+
+        let _ = fs::remove_dir_all(&cli_out);
+        let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    // Verify FWHT tensors fail cleanly on merge/re-encode.
+    let fwht_dir = make_temp_dir("merge_fwht_src");
+    let fwht_out = make_temp_dir("merge_fwht_out");
+    build_synth_qwen4(&fwht_dir, true, &[]);
+    let model = Qwen4Model::load(&fwht_dir).unwrap();
+    let v1 = Qwen4LoraAdapter::new(
+        &model,
+        LoraConfig {
+            rank: 2,
+            alpha: 4.0,
+            seed: 5,
+        },
+    );
+    let v1_path = fwht_dir.join("v1.lora");
+    v1.save_to_file(&v1_path).unwrap();
+    let mut tb = TensorBuilder::new();
+    let raw = fs::read(fwht_dir.join("model.safetensors")).unwrap();
+    let hlen = u64::from_le_bytes(raw[0..8].try_into().unwrap()) as usize;
+    let base_off = 8 + hlen;
+    let header: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(&raw[8..base_off]).unwrap();
+    for (name, val) in header {
+        if name == "__metadata__" {
+            continue;
+        }
+        let dtype: &'static str = match val["dtype"].as_str().unwrap() {
+            "BF16" => "BF16",
+            "I64" => "I64",
+            "I8" => "I8",
+            "U8" => "U8",
+            other => panic!("unexpected dtype {other}"),
+        };
+        let shape: Vec<usize> = val["shape"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap() as usize)
+            .collect();
+        let off0 = val["data_offsets"][0].as_u64().unwrap() as usize;
+        let off1 = val["data_offsets"][1].as_u64().unwrap() as usize;
+        let key = if name == "lm_head.weight.w8_g64" {
+            "lm_head.weight.fwht_w4_g64".to_owned()
+        } else {
+            name
+        };
+        tb.tensors
+            .insert(key, (dtype, shape, raw[base_off + off0..base_off + off1].to_vec()));
+    }
+    tb.write(&fwht_dir.join("model.safetensors"));
+    assert!(matches!(
+        merge_adapter_into_checkpoint(&fwht_dir, &v1_path, &fwht_out, MergeOutputFormat::Preserve),
+        Err(droska_infer::error::InferError::InvalidWeights(_))
+    ));
+    let _ = fs::remove_dir_all(&fwht_dir);
+    let _ = fs::remove_dir_all(&fwht_out);
 }

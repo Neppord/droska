@@ -9,6 +9,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+use crate::autograd::{
+    Qwen4BackboneLora, forward_hidden_at_positions_with_backbone_lora_into,
+    forward_multi_slot_with_backbone_lora_into,
+};
 use crate::error::InferError;
 use crate::generate::{
     PromptLookupIndex, SamplingConfig, emit_token_utf8, init_rng, mark_seen_local,
@@ -32,35 +36,53 @@ pub use droska_infer_proto::serve::{
 enum LoadedAdapter {
     /// `DRSKLR01`: `lm_head`-only LoRA (`Qwen4LoraAdapter`).
     LoraV1(Qwen4LoraAdapter),
-    // Hook for `DRSKLR02` (multi-layer LoRA from OPD autograd): add a variant here once landed.
+    /// `DRSKLR02`: full-backbone LoRA (`Qwen4BackboneLora`).
+    LoraV2(Box<Qwen4BackboneLora>),
 }
 
 impl LoadedAdapter {
     fn format_name(&self) -> &'static str {
         match self {
             Self::LoraV1(_) => "DRSKLR01",
+            Self::LoraV2(_) => "DRSKLR02",
         }
     }
 
     fn load(path: &Path, model: &Qwen4Model) -> Result<Self, InferError> {
-        let adapter = Qwen4LoraAdapter::load_from_file(path)?;
-        if adapter.lm_head.in_dim != model.config.hidden_size
-            || adapter.lm_head.out_dim != model.config.lm_head_vocab_size
-        {
-            return Err(InferError::ShapeMismatch(format!(
-                "LoRA adapter dims ({} -> {}) do not match model ({} -> {})",
-                adapter.lm_head.in_dim,
-                adapter.lm_head.out_dim,
-                model.config.hidden_size,
-                model.config.lm_head_vocab_size,
-            )));
+        let mut magic = [0u8; 8];
+        std::fs::File::open(path)?.read_exact(&mut magic)?;
+        match &magic {
+            b"DRSKLR01" => {
+                let adapter = Qwen4LoraAdapter::load_from_file(path)?;
+                if adapter.lm_head.in_dim != model.config.hidden_size
+                    || adapter.lm_head.out_dim != model.config.lm_head_vocab_size
+                {
+                    return Err(InferError::ShapeMismatch(format!(
+                        "LoRA adapter dims ({} -> {}) do not match model ({} -> {})",
+                        adapter.lm_head.in_dim,
+                        adapter.lm_head.out_dim,
+                        model.config.hidden_size,
+                        model.config.lm_head_vocab_size,
+                    )));
+                }
+                Ok(Self::LoraV1(adapter))
+            }
+            b"DRSKLR02" => Ok(Self::LoraV2(Box::new(Qwen4BackboneLora::load_from_file(
+                path, model,
+            )?))),
+            _ => Err(InferError::InvalidConfig(format!(
+                "unsupported adapter magic in {}",
+                path.display()
+            ))),
         }
-        Ok(Self::LoraV1(adapter))
     }
 
     fn apply_logits(&self, hidden: &[f32], logits: &mut [f32]) {
         match self {
             Self::LoraV1(adapter) => {
+                let _ = adapter.lm_head.forward_add(hidden, logits);
+            }
+            Self::LoraV2(adapter) => {
                 let _ = adapter.lm_head.forward_add(hidden, logits);
             }
         }
@@ -634,12 +656,23 @@ fn handle_score_sequence(
     let n_scores = sorted_positions.len();
     let mut hidden_all = vec![0.0_f32; n_scores * hidden];
     let mut cache = caches.acquire_cache(model);
-    model.forward_hidden_at_positions_into(
-        &mut cache,
-        &token_ids[..pp_tokens],
-        &sorted_positions,
-        &mut hidden_all,
-    );
+    if let Some(LoadedAdapter::LoraV2(adapter)) = active_adapter {
+        forward_hidden_at_positions_with_backbone_lora_into(
+            model,
+            adapter,
+            &mut cache,
+            &token_ids[..pp_tokens],
+            &sorted_positions,
+            &mut hidden_all,
+        );
+    } else {
+        model.forward_hidden_at_positions_into(
+            &mut cache,
+            &token_ids[..pp_tokens],
+            &sorted_positions,
+            &mut hidden_all,
+        );
+    }
     caches.free_caches.push(cache);
 
     let mut scores: Vec<Option<TokenTeacherScore>> = vec![None; n_scores];
@@ -1165,6 +1198,7 @@ fn scheduler_loop(
     max_slots: usize,
     pool: Arc<SlotPool>,
     cmd_rx: Receiver<SchedCmd>,
+    initial_adapter: Option<LoadedAdapter>,
 ) {
     let vocab = model.config.lm_head_vocab_size;
     let hidden = model.config.hidden_size;
@@ -1175,7 +1209,7 @@ fn scheduler_loop(
     let mut scratch: MultiSlotScratch = model.new_multi_slot_scratch(DEFAULT_MAX_BATCH_TOKENS);
     let mut out_logits: Vec<f32> = Vec::new();
     let mut out_hidden: Vec<f32> = Vec::new();
-    let mut active_adapter: Option<LoadedAdapter> = None;
+    let mut active_adapter: Option<LoadedAdapter> = initial_adapter;
     let mut pending_reloads: VecDeque<(Option<String>, Sender<ServerEvent>)> = VecDeque::new();
     let mut deferred_cmds: VecDeque<SchedCmd> = VecDeque::new();
 
@@ -1409,22 +1443,33 @@ fn scheduler_loop(
                     logits_start: step.logits_start(),
                 })
                 .collect();
-            if let Some(adapter) = &active_adapter {
-                out_hidden.resize(total_out_rows * hidden, 0.0);
-                model.forward_multi_slot_with_hidden_into(
-                    &mut items,
-                    &mut scratch,
-                    &mut out_hidden,
-                    &mut out_logits,
-                );
-                for r in 0..total_out_rows {
-                    adapter.apply_logits(
-                        &out_hidden[r * hidden..(r + 1) * hidden],
-                        &mut out_logits[r * vocab..(r + 1) * vocab],
+            match &active_adapter {
+                Some(LoadedAdapter::LoraV2(adapter)) => {
+                    forward_multi_slot_with_backbone_lora_into(
+                        &model,
+                        adapter,
+                        &mut items,
+                        &mut out_logits,
                     );
                 }
-            } else {
-                model.forward_multi_slot_into(&mut items, &mut scratch, &mut out_logits);
+                Some(adapter @ LoadedAdapter::LoraV1(_)) => {
+                    out_hidden.resize(total_out_rows * hidden, 0.0);
+                    model.forward_multi_slot_with_hidden_into(
+                        &mut items,
+                        &mut scratch,
+                        &mut out_hidden,
+                        &mut out_logits,
+                    );
+                    for r in 0..total_out_rows {
+                        adapter.apply_logits(
+                            &out_hidden[r * hidden..(r + 1) * hidden],
+                            &mut out_logits[r * vocab..(r + 1) * vocab],
+                        );
+                    }
+                }
+                None => {
+                    model.forward_multi_slot_into(&mut items, &mut scratch, &mut out_logits);
+                }
             }
         }
         let step_ms = step_t0.elapsed().as_secs_f64() * 1000.0;
@@ -2060,12 +2105,22 @@ fn forward_turn_events(
 }
 
 /// Start a continuous-batching inference server using an already-loaded model and tokenizer.
-/// Returns the bound socket address and a shutdown sender + scheduler handle.
+/// Returns the bound socket address and accept + scheduler thread handles.
 pub fn start_server_with_model(
     model: Arc<Qwen4Model>,
     tokenizer: Arc<Qwen4Tokenizer>,
     listen_addr: &str,
     max_slots: usize,
+) -> Result<(SocketAddr, JoinHandle<()>, JoinHandle<()>), InferError> {
+    start_server_with_model_and_adapter(model, tokenizer, listen_addr, max_slots, None)
+}
+
+fn start_server_with_model_and_adapter(
+    model: Arc<Qwen4Model>,
+    tokenizer: Arc<Qwen4Tokenizer>,
+    listen_addr: &str,
+    max_slots: usize,
+    initial_adapter: Option<LoadedAdapter>,
 ) -> Result<(SocketAddr, JoinHandle<()>, JoinHandle<()>), InferError> {
     if max_slots == 0 {
         return Err(InferError::InvalidConfig("max_slots must be >= 1".into()));
@@ -2080,7 +2135,7 @@ pub fn start_server_with_model(
     let sched_pool = Arc::clone(&pool);
     let sched_tok = Arc::clone(&tokenizer);
     let sched_handle = thread::spawn(move || {
-        scheduler_loop(model, sched_tok, max_slots, sched_pool, cmd_rx);
+        scheduler_loop(model, sched_tok, max_slots, sched_pool, cmd_rx, initial_adapter);
     });
 
     let accept_handle = thread::spawn(move || {
@@ -2120,6 +2175,17 @@ pub fn start_server_with_model_on_unix(
     socket_path: &Path,
     max_slots: usize,
 ) -> Result<(PathBuf, JoinHandle<()>, JoinHandle<()>), InferError> {
+    start_server_with_model_on_unix_and_adapter(model, tokenizer, socket_path, max_slots, None)
+}
+
+#[cfg(unix)]
+fn start_server_with_model_on_unix_and_adapter(
+    model: Arc<Qwen4Model>,
+    tokenizer: Arc<Qwen4Tokenizer>,
+    socket_path: &Path,
+    max_slots: usize,
+    initial_adapter: Option<LoadedAdapter>,
+) -> Result<(PathBuf, JoinHandle<()>, JoinHandle<()>), InferError> {
     use std::os::unix::net::UnixListener;
 
     if max_slots == 0 {
@@ -2143,7 +2209,7 @@ pub fn start_server_with_model_on_unix(
     let sched_pool = Arc::clone(&pool);
     let sched_tok = Arc::clone(&tokenizer);
     let sched_handle = thread::spawn(move || {
-        scheduler_loop(model, sched_tok, max_slots, sched_pool, cmd_rx);
+        scheduler_loop(model, sched_tok, max_slots, sched_pool, cmd_rx, initial_adapter);
     });
 
     let accept_handle = thread::spawn(move || {
@@ -2176,9 +2242,32 @@ pub fn start_server_with_model_on_unix(
 
 /// Load Qwen4 from `model_dir`, bind `listen_addr` (`HOST:PORT` or `unix:PATH`), print `READY listen=<addr> max_slots=<n>` on stdout, and serve forever.
 pub fn run_server(model_dir: &Path, listen_addr: &str, max_slots: usize) -> Result<(), InferError> {
+    run_server_with_adapter(model_dir, listen_addr, max_slots, None)
+}
+
+/// Load Qwen4 from `model_dir`, optionally validate and preload `initial_adapter` (`DRSKLR01` or
+/// `DRSKLR02`) before printing `READY`, bind `listen_addr`, and serve forever.
+pub fn run_server_with_adapter(
+    model_dir: &Path,
+    listen_addr: &str,
+    max_slots: usize,
+    initial_adapter: Option<&Path>,
+) -> Result<(), InferError> {
     let load_start = Instant::now();
     let tokenizer = Arc::new(Qwen4Tokenizer::load(model_dir)?);
     let model = Arc::new(Qwen4Model::load(model_dir)?);
+    let loaded_adapter = match initial_adapter {
+        Some(path) => {
+            let adapter = LoadedAdapter::load(path, &model)?;
+            eprintln!(
+                "[droska-infer] loaded {} adapter from {}",
+                adapter.format_name(),
+                path.display()
+            );
+            Some(adapter)
+        }
+        None => None,
+    };
     let load_s = load_start.elapsed().as_secs_f64();
     eprintln!(
         "[droska-infer] loaded model from {} in {load_s:.2}s (max_slots={max_slots})",
@@ -2191,7 +2280,13 @@ pub fn run_server(model_dir: &Path, listen_addr: &str, max_slots: usize) -> Resu
         #[cfg(unix)]
         {
             let (bound_path, accept_handle, sched_handle) =
-                start_server_with_model_on_unix(model, tokenizer, Path::new(sock_str), max_slots)?;
+                start_server_with_model_on_unix_and_adapter(
+                    model,
+                    tokenizer,
+                    Path::new(sock_str),
+                    max_slots,
+                    loaded_adapter,
+                )?;
             (
                 format!("unix:{}", bound_path.display()),
                 accept_handle,
@@ -2206,8 +2301,13 @@ pub fn run_server(model_dir: &Path, listen_addr: &str, max_slots: usize) -> Resu
             ));
         }
     } else {
-        let (bound_addr, accept_handle, sched_handle) =
-            start_server_with_model(model, tokenizer, listen_addr, max_slots)?;
+        let (bound_addr, accept_handle, sched_handle) = start_server_with_model_and_adapter(
+            model,
+            tokenizer,
+            listen_addr,
+            max_slots,
+            loaded_adapter,
+        )?;
         (bound_addr.to_string(), accept_handle, sched_handle)
     };
     println!("READY listen={ready_listen} max_slots={max_slots}");
