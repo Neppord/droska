@@ -25,7 +25,7 @@ Running human actions and agent actions through a single shared tool boundary ma
 | 1 | `crates/droska-eval` | Eval run discovery, detail, and challenge log loader with typed `EvalError`. |
 | 2 | `crates/droska-agent` | Multi-role agent backends (remote Qwen4 over Unix socket, `pi`, OpenAI), requester/verifier/executor, proxy, chat, and lazy `droska-infer serve` supervisor (`SharedQwen4`). |
 | 2 | `crates/droska-loop` | Async `DroskaEventLoop` and runtime builders (`build_agent_runtime`, `build_local_qwen4_runtime`, `build_remote_qwen4_runtime`, `build_pi_agent_runtime`). |
-| 3 | `crates/droska-mcp` | Standalone `droska_mcp` MCP server binary over `droska-protocol`, `droska-store`, and `droska-tools`. |
+| 3 | `crates/droska-mcp` | Standalone `droska-mcp` MCP server binary over `droska-protocol`, `droska-store`, and `droska-tools`. |
 | 3 | `crates/droska-server` | Axum HTTP router and REST API library (`127.0.0.1:3000`) serving the compiled WASM frontend. |
 | 3 | `crates/droska-cli` | `droska` CLI binary (`serve`, `goal`, `log`, `proxy`, `run`; bare `droska` runs `droska serve`). |
 | 3 | `crates/droska-web` | Leptos 0.8 CSR frontend compiled to `wasm32-unknown-unknown` via Trunk (`Files` browser/reader + `Tickets` workbench). |

@@ -4,7 +4,7 @@ edition.workspace = true
 version.workspace = true
 
 [[bin]]
-name = "droska_mcp"
+name = "droska-mcp"
 path = "src/main.rs"
 
 [dependencies]
