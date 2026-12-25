@@ -26,10 +26,11 @@ use crate::ops::{
 use crate::quant::{
     ExpertWeight, FWHT_REG_D4_SUPER_BLOCK, FWHT_W4_GROUP, FwhtRegD4Codebook, LinearWeight,
     QuantAct16, W8_GROUP, decode_row_w8_g64, fwht_f32, fwht_f32_in_place, fwht_reg_d4_row_bytes,
-    fwht_w4_row_bytes, matmat_bf16, matmat_experts_indexed_par,
-    matmat_experts_indexed_prequant_par, matmat_experts_par, matmat_f32, matmat_fused_par,
-    matmat_fused_par_prequant, matvec_experts_par, matvec_experts_prequant_par, matvec_f32,
-    matvec_fused_par, matvec_fused_par_prequant, w8_row_bytes,
+    fwht_w4_row_bytes, matmat_bf16, matmat_experts_down_with_shared_par,
+    matmat_experts_indexed_par, matmat_experts_indexed_prequant_par, matmat_f32, matmat_fused_par,
+    matmat_fused_par_prequant, matmat_router_and_quantize_x_par,
+    matvec_experts_down_with_shared_par, matvec_experts_topk_par, matvec_f32, matvec_fused_par,
+    matvec_fused_par_prequant, step_moe_fused_experts_and_shared_par, w8_row_bytes,
 };
 use crate::safetensors::{Bf16Tensor, FileBf16Tensor, SafetensorsStore};
 
@@ -4066,7 +4067,6 @@ struct BatchScratch {
     moe_tok_pairs: Vec<(usize, f32)>,
     moe_tok_counts: Vec<usize>,
     moe_tok_indices: Vec<usize>,
-    moe_exp_x_all: Vec<f32>,
     moe_exp_gu_all: Vec<f32>,
     moe_exp_dn_in_all: Vec<f32>,
     moe_exp_out_all: Vec<f32>,
@@ -4129,7 +4129,6 @@ impl BatchScratch {
             moe_tok_pairs: vec![(0, 0.0); max_pairs],
             moe_tok_counts: vec![0; max_t],
             moe_tok_indices: vec![0; max_pairs],
-            moe_exp_x_all: vec![0.0; max_pairs * h],
             moe_exp_gu_all: vec![0.0; max_pairs * 2 * cfg.moe_intermediate_size],
             moe_exp_dn_in_all: vec![0.0; max_pairs * cfg.moe_intermediate_size],
             moe_exp_out_all: vec![0.0; max_pairs * h],
@@ -4266,6 +4265,8 @@ fn hc_inject_batch(cfg: &Qwen4Config, t_len: usize, b: &mut BatchScratch) {
     }
 }
 
+const FUSED_MOE_MIN_ACTIVE_EXPERTS: usize = 48;
+
 fn step_moe_batch(
     cfg: &Qwen4Config,
     moe: &MoeWeights,
@@ -4290,10 +4291,20 @@ fn step_moe_batch(
     let sh_gate_all = &mut b.moe_sh_gate_all[..t_len * i_sh];
     let sh_up_all = &mut b.moe_sh_up_all[..t_len * i_sh];
     let sh_out_all = &mut b.moe_sh_out_all[..t_len * h];
-    let reuse_x_act = !need_rot
-        && (moe.shared_gate.is_w8_r16() || moe.shared_up.is_w8_r16())
-        && moe.experts_gate_up.is_w8_r16();
-    if reuse_x_act {
+    let need_x_act = !need_rot
+        && (moe.shared_gate.is_w8_r16()
+            || moe.shared_up.is_w8_r16()
+            || moe.experts_gate_up.is_w8_r16());
+    let may_fuse_experts = t_len * k_exp >= FUSED_MOE_MIN_ACTIVE_EXPERTS
+        && n_exp >= FUSED_MOE_MIN_ACTIVE_EXPERTS;
+
+    if may_fuse_experts {
+        if need_x_act {
+            matmat_router_and_quantize_x_par(&moe.gate, x_all, t_len, router_all, &mut b.moe_x_act);
+        } else {
+            moe.gate.matmat(x_all, t_len, router_all);
+        }
+    } else if need_x_act {
         b.moe_x_act.quantize(x_all, t_len, h);
         matmat_fused_par_prequant(
             &mut [
@@ -4358,34 +4369,6 @@ fn step_moe_batch(
         }
     }
 
-    let sh_mid = &mut b.moe_sh_gate_rot_all[..t_len * i_sh];
-    swiglu_slice(sh_gate_all, sh_up_all, sh_mid);
-    let sh_dn_in = if moe.shared_down.is_fwht() {
-        fwht_f32_batch(sh_mid, i_sh, t_len, sh_gate_all);
-        &*sh_gate_all
-    } else {
-        &*sh_mid
-    };
-    moe.shared_down.matmat(sh_dn_in, t_len, sh_out_all);
-
-    for t in 0..t_len {
-        let sh_scale = sigmoid(dot_bf16_f32(
-            moe.shared_expert_gate.bytes(),
-            &x_all[t * h..(t + 1) * h],
-        ));
-        let src = &sh_out_all[t * h..(t + 1) * h];
-        let dst = &mut b.sub_out_all[t * h..(t + 1) * h];
-        for d in 0..h {
-            dst[d] = src[d] * sh_scale;
-        }
-    }
-
-    let x_exp_gu = if moe.experts_gate_up.is_fwht() {
-        &*x_rot
-    } else {
-        x_all
-    };
-    let use_indexed = moe.experts_gate_up.is_w8_r16();
     let specs = &mut b.moe_active_specs;
     specs.clear();
     let mut total_pairs = 0usize;
@@ -4397,12 +4380,7 @@ fn step_moe_batch(
         specs.push((exp_idx, total_pairs, n_tok));
         for (k, &(t, weight)) in entries.iter().enumerate() {
             let p = total_pairs + k;
-            if use_indexed {
-                b.moe_tok_indices[p] = t;
-            } else {
-                b.moe_exp_x_all[p * h..(p + 1) * h]
-                    .copy_from_slice(&x_exp_gu[t * h..(t + 1) * h]);
-            }
+            b.moe_tok_indices[p] = t;
             let slot_idx = b.moe_tok_counts[t];
             b.moe_tok_pairs[t * k_exp + slot_idx] = (p, weight);
             b.moe_tok_counts[t] = slot_idx + 1;
@@ -4410,34 +4388,112 @@ fn step_moe_batch(
         total_pairs += n_tok;
     }
 
-    let dn_fwht = moe.experts_down.is_fwht();
-    if use_indexed {
-        if reuse_x_act {
-            matmat_experts_indexed_prequant_par(
-                &moe.experts_gate_up,
-                specs,
+    if may_fuse_experts && specs.len() >= FUSED_MOE_MIN_ACTIVE_EXPERTS {
+        step_moe_fused_experts_and_shared_par(
+            &moe.experts_gate_up,
+            &moe.experts_down,
+            specs,
+            &b.moe_tok_indices[..total_pairs],
+            x_all,
+            need_rot.then_some(&*x_rot),
+            need_x_act.then_some(&b.moe_x_act),
+            t_len,
+            &mut b.moe_exp_out_all[..total_pairs * h],
+            &moe.shared_gate,
+            &moe.shared_up,
+            &moe.shared_down,
+            &moe.shared_expert_gate,
+            &mut b.sub_out_all[..t_len * h],
+        );
+
+        let exp_out_ro = &b.moe_exp_out_all[..total_pairs * h];
+        let tok_pairs_ro = &b.moe_tok_pairs[..t_len * k_exp];
+        let tok_counts_ro = &b.moe_tok_counts[..t_len];
+        if t_len >= 2 {
+            pool::par_chunks_mut(&mut b.sub_out_all[..t_len * h], h, |t, dst| {
+                let cnt = tok_counts_ro[t];
+                for &(p, weight) in &tok_pairs_ro[t * k_exp..t * k_exp + cnt] {
+                    let src = &exp_out_ro[p * h..(p + 1) * h];
+                    axpy_f32(dst, weight, src);
+                }
+            });
+        } else {
+            let dst = &mut b.sub_out_all[..h];
+            let cnt = tok_counts_ro[0];
+            for &(p, weight) in &tok_pairs_ro[..cnt] {
+                let src = &exp_out_ro[p * h..(p + 1) * h];
+                axpy_f32(dst, weight, src);
+            }
+        }
+        return;
+    }
+
+    // Degenerate fallback when `t_len * k_exp >= 48` activated fewer than 48 unique experts:
+    // compute deferred shared_gate/shared_up now and fall through to fine-grained row splitting.
+    if may_fuse_experts {
+        if need_x_act {
+            matmat_fused_par_prequant(
+                &mut [
+                    (&moe.shared_gate, x_all, sh_gate_all),
+                    (&moe.shared_up, x_all, sh_up_all),
+                ],
+                t_len,
+                x_all,
                 &b.moe_x_act,
-                &b.moe_tok_indices[..total_pairs],
-                &mut b.moe_exp_gu_all[..total_pairs * 2 * i_moe],
             );
         } else {
-            matmat_experts_indexed_par(
-                &moe.experts_gate_up,
-                specs,
-                x_exp_gu,
+            matmat_fused_par(
+                &mut [
+                    (
+                        &moe.shared_gate,
+                        if moe.shared_gate.is_fwht() { x_rot } else { x_all },
+                        sh_gate_all,
+                    ),
+                    (
+                        &moe.shared_up,
+                        if moe.shared_up.is_fwht() { x_rot } else { x_all },
+                        sh_up_all,
+                    ),
+                ],
                 t_len,
-                &b.moe_tok_indices[..total_pairs],
-                &mut b.moe_exp_gu_all[..total_pairs * 2 * i_moe],
             );
         }
+    }
+
+    let x_exp_gu = if moe.experts_gate_up.is_fwht() {
+        &*x_rot
     } else {
-        matmat_experts_par(
+        x_all
+    };
+    if need_x_act && moe.experts_gate_up.is_w8_r16() {
+        matmat_experts_indexed_prequant_par(
             &moe.experts_gate_up,
             specs,
-            &b.moe_exp_x_all[..total_pairs * h],
+            &b.moe_x_act,
+            &b.moe_tok_indices[..total_pairs],
+            &mut b.moe_exp_gu_all[..total_pairs * 2 * i_moe],
+        );
+    } else {
+        matmat_experts_indexed_par(
+            &moe.experts_gate_up,
+            specs,
+            x_exp_gu,
+            t_len,
+            &b.moe_tok_indices[..total_pairs],
             &mut b.moe_exp_gu_all[..total_pairs * 2 * i_moe],
         );
     }
+
+    let sh_mid = &mut b.moe_sh_gate_rot_all[..t_len * i_sh];
+    swiglu_slice(sh_gate_all, sh_up_all, sh_mid);
+    let sh_dn_in = if moe.shared_down.is_fwht() {
+        fwht_f32_batch(sh_mid, i_sh, t_len, sh_gate_all);
+        &*sh_gate_all
+    } else {
+        &*sh_mid
+    };
+
+    let dn_fwht = moe.experts_down.is_fwht();
     let gu_ro = &b.moe_exp_gu_all[..total_pairs * 2 * i_moe];
     if total_pairs >= 4 {
         pool::par_chunks_mut(&mut b.moe_exp_dn_in_all[..total_pairs * i_moe], i_moe, |p, d_p| {
@@ -4457,18 +4513,30 @@ fn step_moe_batch(
             }
         }
     }
-    matmat_experts_par(
+
+    matmat_experts_down_with_shared_par(
         &moe.experts_down,
         specs,
         &b.moe_exp_dn_in_all[..total_pairs * i_moe],
         &mut b.moe_exp_out_all[..total_pairs * h],
+        &moe.shared_down,
+        sh_dn_in,
+        t_len,
+        sh_out_all,
     );
 
+    let sh_gate_bytes = moe.shared_expert_gate.bytes();
+    let sh_out_ro = &b.moe_sh_out_all[..t_len * h];
     let exp_out_ro = &b.moe_exp_out_all[..total_pairs * h];
     let tok_pairs_ro = &b.moe_tok_pairs[..t_len * k_exp];
     let tok_counts_ro = &b.moe_tok_counts[..t_len];
     if t_len >= 2 {
         pool::par_chunks_mut(&mut b.sub_out_all[..t_len * h], h, |t, dst| {
+            let sh_scale = sigmoid(dot_bf16_f32(sh_gate_bytes, &x_all[t * h..(t + 1) * h]));
+            let sh_src = &sh_out_ro[t * h..(t + 1) * h];
+            for d in 0..h {
+                dst[d] = sh_src[d] * sh_scale;
+            }
             let cnt = tok_counts_ro[t];
             for &(p, weight) in &tok_pairs_ro[t * k_exp..t * k_exp + cnt] {
                 let src = &exp_out_ro[p * h..(p + 1) * h];
@@ -4477,6 +4545,11 @@ fn step_moe_batch(
         });
     } else {
         let dst = &mut b.sub_out_all[..h];
+        let sh_scale = sigmoid(dot_bf16_f32(sh_gate_bytes, &x_all[..h]));
+        let sh_src = &sh_out_ro[..h];
+        for d in 0..h {
+            dst[d] = sh_src[d] * sh_scale;
+        }
         let cnt = tok_counts_ro[0];
         for &(p, weight) in &tok_pairs_ro[..cnt] {
             let src = &exp_out_ro[p * h..(p + 1) * h];
@@ -5069,9 +5142,10 @@ fn step_moe(
     if need_rot {
         fwht_f32(x, &mut s.mixed_rot_buf);
     }
-    let reuse_x_act = !need_rot
-        && (moe.shared_gate.is_w8_r16() || moe.shared_up.is_w8_r16())
-        && moe.experts_gate_up.is_w8_r16();
+    let need_x_act = !need_rot
+        && (moe.shared_gate.is_w8_r16()
+            || moe.shared_up.is_w8_r16()
+            || moe.experts_gate_up.is_w8_r16());
     let x_sh_gate = if moe.shared_gate.is_fwht() {
         &s.mixed_rot_buf
     } else {
@@ -5088,7 +5162,7 @@ fn step_moe(
         x
     };
     let router = &mut s.moe_router_buf[..moe.num_experts];
-    if reuse_x_act {
+    if need_x_act {
         s.moe_x_act.quantize(x, 1, h);
         matvec_fused_par_prequant(
             &mut [
@@ -5133,15 +5207,43 @@ fn step_moe(
         }
     }
 
+    let k_active = s.moe_topk_buf.len();
+    matvec_experts_topk_par(
+        &moe.experts_gate_up,
+        &s.moe_topk_buf,
+        x_exp_gu,
+        (need_x_act && moe.experts_gate_up.is_w8_r16()).then_some(&s.moe_x_act),
+        &mut s.moe_exp_gu_buf[..k_active * 2 * i_moe],
+    );
+
     swiglu_in_place(&mut s.moe_sh_gate_buf[..i_sh], &s.moe_sh_up_buf[..i_sh]);
-    if moe.shared_down.is_fwht() {
+    let sh_dn_in = if moe.shared_down.is_fwht() {
         fwht_f32(&s.moe_sh_gate_buf[..i_sh], &mut s.moe_sh_gate_rot_buf[..i_sh]);
-        moe.shared_down
-            .matvec(&s.moe_sh_gate_rot_buf[..i_sh], &mut s.moe_sh_out_buf);
+        &s.moe_sh_gate_rot_buf[..i_sh]
     } else {
-        moe.shared_down
-            .matvec(&s.moe_sh_gate_buf[..i_sh], &mut s.moe_sh_out_buf);
+        &s.moe_sh_gate_buf[..i_sh]
+    };
+
+    let dn_fwht = moe.experts_down.is_fwht();
+    for gu_buf in s.moe_exp_gu_buf.chunks_mut(2 * i_moe).take(k_active) {
+        let (gate, up) = gu_buf.split_at_mut(i_moe);
+        swiglu_in_place(gate, up);
+        if dn_fwht {
+            fwht_f32_in_place(&mut gu_buf[..i_moe]);
+        }
     }
+
+    matvec_experts_down_with_shared_par(
+        &moe.experts_down,
+        &s.moe_topk_buf,
+        &s.moe_exp_gu_buf[..k_active * 2 * i_moe],
+        2 * i_moe,
+        &mut s.moe_exp_out_buf[..k_active * h],
+        &moe.shared_down,
+        sh_dn_in,
+        &mut s.moe_sh_out_buf[..h],
+    );
+
     let sh_scale = sigmoid(dot_bf16_f32(moe.shared_expert_gate.bytes(), x));
     if let Some(adapter) = hebbian {
         adapter.apply_and_record(
@@ -5155,40 +5257,7 @@ fn step_moe(
         s.sub_out_buf[d] = s.moe_sh_out_buf[d] * sh_scale;
     }
 
-    let topk = &s.moe_topk_buf;
-    let mut gu_jobs: Vec<(usize, &[f32], &mut [f32])> = s
-        .moe_exp_gu_buf
-        .chunks_mut(2 * i_moe)
-        .zip(topk.iter())
-        .map(|(gu_buf, &(exp_idx, _))| (exp_idx, x_exp_gu.as_slice(), gu_buf))
-        .collect();
-    if reuse_x_act {
-        matvec_experts_prequant_par(&moe.experts_gate_up, &mut gu_jobs, &s.moe_x_act);
-    } else {
-        matvec_experts_par(&moe.experts_gate_up, &mut gu_jobs);
-    }
-    drop(gu_jobs);
-
-    let dn_fwht = moe.experts_down.is_fwht();
-    for gu_buf in s.moe_exp_gu_buf.chunks_mut(2 * i_moe).take(topk.len()) {
-        let (gate, up) = gu_buf.split_at_mut(i_moe);
-        swiglu_in_place(gate, up);
-        if dn_fwht {
-            fwht_f32_in_place(&mut gu_buf[..i_moe]);
-        }
-    }
-
-    let mut dn_jobs: Vec<(usize, &[f32], &mut [f32])> = s
-        .moe_exp_gu_buf
-        .chunks(2 * i_moe)
-        .zip(s.moe_exp_out_buf.chunks_mut(h))
-        .zip(topk.iter())
-        .map(|((gu_buf, out_buf), &(exp_idx, _))| (exp_idx, &gu_buf[..i_moe], out_buf))
-        .collect();
-    matvec_experts_par(&moe.experts_down, &mut dn_jobs);
-    drop(dn_jobs);
-
-    for (slot, &(_exp_idx, weight)) in topk.iter().enumerate() {
+    for (slot, &(_exp_idx, weight)) in s.moe_topk_buf.iter().enumerate() {
         let out_buf = &s.moe_exp_out_buf[slot * h..(slot + 1) * h];
         for d in 0..h {
             s.sub_out_buf[d] += weight * out_buf[d];
@@ -5340,6 +5409,376 @@ mod tests {
                 max_o < 1e-5 && max_s < 1e-5,
                 "tiled GDN len={len} diff: out={max_o} state={max_s}"
             );
+        }
+    }
+
+    fn test_lcg(state: &mut u64) -> f32 {
+        *state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let bits = ((*state >> 40) as i32) - (1 << 23);
+        (bits as f32) / ((1 << 23) as f32)
+    }
+
+    fn make_bf16_linear(rows: usize, cols: usize, seed: &mut u64, scale: f32) -> LinearWeight {
+        let mut bytes = Vec::with_capacity(rows * cols * 2);
+        for _ in 0..(rows * cols) {
+            let bits = crate::ops::f32_to_bf16(test_lcg(seed) * scale);
+            bytes.extend_from_slice(&bits.to_le_bytes());
+        }
+        LinearWeight::Bf16(Bf16Tensor::from_bytes_for_test(bytes, vec![rows, cols]))
+    }
+
+    fn make_bf16_experts(
+        n_exp: usize,
+        rows: usize,
+        cols: usize,
+        seed: &mut u64,
+        scale: f32,
+    ) -> ExpertWeight {
+        let mut bytes = Vec::with_capacity(n_exp * rows * cols * 2);
+        for _ in 0..(n_exp * rows * cols) {
+            let bits = crate::ops::f32_to_bf16(test_lcg(seed) * scale);
+            bytes.extend_from_slice(&bits.to_le_bytes());
+        }
+        ExpertWeight::Bf16(Bf16Tensor::from_bytes_for_test(
+            bytes,
+            vec![n_exp, rows, cols],
+        ))
+    }
+
+    fn make_w8_raw(total_rows: usize, cols: usize, seed: &mut u64, scale: f32) -> Vec<u8> {
+        let rb = w8_row_bytes(cols);
+        let ng = cols / W8_GROUP;
+        let mut packed = vec![0u8; total_rows * rb];
+        for r in 0..total_rows {
+            for g in 0..ng {
+                let off = r * rb + g * 66;
+                let s_bits = crate::ops::f32_to_bf16(
+                    (test_lcg(seed).abs() * scale + 0.002).max(1e-4),
+                );
+                packed[off..off + 2].copy_from_slice(&s_bits.to_le_bytes());
+                for i in 0..W8_GROUP {
+                    let q = ((test_lcg(seed) * 127.0).round() as i32).clamp(-127, 127) as i8;
+                    packed[off + 2 + i] = q as u8;
+                }
+            }
+        }
+        packed
+    }
+
+    fn make_w8_linear(rows: usize, cols: usize, seed: &mut u64, scale: f32) -> LinearWeight {
+        let rb = w8_row_bytes(cols);
+        let raw = crate::safetensors::RawBytesTensor::from_bytes_for_test(
+            make_w8_raw(rows, cols, seed, scale),
+            vec![rows, rb],
+        );
+        LinearWeight::from_w8_g64(raw, rows, cols)
+    }
+
+    fn make_w8_experts(
+        n_exp: usize,
+        rows: usize,
+        cols: usize,
+        seed: &mut u64,
+        scale: f32,
+    ) -> ExpertWeight {
+        let rb = w8_row_bytes(cols);
+        let raw = crate::safetensors::RawBytesTensor::from_bytes_for_test(
+            make_w8_raw(n_exp * rows, cols, seed, scale),
+            vec![n_exp, rows, rb],
+        );
+        ExpertWeight::from_w8_g64(raw, n_exp, rows, cols)
+    }
+
+    fn make_test_moe_config(n_exp: usize, k_exp: usize, h: usize, i_moe: usize, i_sh: usize) -> Qwen4Config {
+        Qwen4Config {
+            vocab_size: 64,
+            lm_head_vocab_size: 64,
+            hidden_size: h,
+            num_hidden_layers: 1,
+            layer_types: vec![LayerType::MlpOnly],
+            dropped_attn_layers: vec![],
+            rms_norm_eps: 1e-6,
+            hc_count: 4,
+            hc_lowrank: 64,
+            ple_layer_ids: vec![],
+            ple_base_snapshot: None,
+            ple_embed_dim: 64,
+            ple_conv_kernel_size: 4,
+            ngram_size: 3,
+            heads_per_ngram: 1,
+            split_ngram_parts: 1,
+            eos_token_id: 0,
+            linear_conv_kernel_dim: 4,
+            linear_key_head_dim: 64,
+            linear_value_head_dim: 64,
+            linear_num_key_heads: 2,
+            linear_num_value_heads: 4,
+            output_gate_act: crate::config::GateActivation::Silu,
+            num_attention_heads: 4,
+            num_key_value_heads: 2,
+            head_dim: 64,
+            partial_rotary_factor: 0.25,
+            rope_theta: 10_000.0,
+            indexer_n_heads: 4,
+            indexer_kv_heads: 1,
+            indexer_head_dim: 64,
+            indexer_budget: 2048,
+            indexer_compress_ratio: 16,
+            num_experts: n_exp,
+            layer_num_experts: vec![n_exp],
+            num_experts_per_tok: k_exp,
+            moe_intermediate_size: i_moe,
+            shared_expert_intermediate_size: i_sh,
+            norm_topk_prob: true,
+            codebook_scale: None,
+        }
+    }
+
+    /// Naive unfused per-token reference MoE implementation using direct `matvec` calls.
+    fn step_moe_reference_per_token(
+        cfg: &Qwen4Config,
+        moe: &MoeWeights,
+        x_all: &[f32],
+        t_len: usize,
+    ) -> Vec<f32> {
+        let h = cfg.hidden_size;
+        let i_sh = cfg.shared_expert_intermediate_size;
+        let i_moe = cfg.moe_intermediate_size;
+        let n_exp = moe.num_experts;
+        let k_exp = cfg.num_experts_per_tok;
+        let mut out_all = vec![0.0_f32; t_len * h];
+        let mut router = vec![0.0_f32; n_exp];
+        let mut sh_gate = vec![0.0_f32; i_sh];
+        let mut sh_up = vec![0.0_f32; i_sh];
+        let mut sh_mid = vec![0.0_f32; i_sh];
+        let mut sh_out = vec![0.0_f32; h];
+        let mut exp_gu = vec![0.0_f32; 2 * i_moe];
+        let mut exp_mid = vec![0.0_f32; i_moe];
+        let mut exp_out = vec![0.0_f32; h];
+        let mut topk: Vec<(usize, f32)> = Vec::with_capacity(k_exp);
+
+        for t in 0..t_len {
+            let x = &x_all[t * h..(t + 1) * h];
+            moe.gate.matvec(x, &mut router);
+            softmax_in_place(&mut router);
+            topk.clear();
+            for (idx, &prob) in router.iter().enumerate() {
+                if topk.len() < k_exp {
+                    topk.push((idx, prob));
+                    if topk.len() == k_exp {
+                        topk.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                    }
+                } else if let Some(&last) = topk.last()
+                    && (prob > last.1 || (prob == last.1 && idx < last.0))
+                {
+                    topk[k_exp - 1] = (idx, prob);
+                    topk.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                }
+            }
+            if cfg.norm_topk_prob {
+                let sum: f32 = topk.iter().map(|&(_, w)| w).sum();
+                let inv = sum.recip();
+                for &mut (_, ref mut w) in &mut topk {
+                    *w *= inv;
+                }
+            }
+
+            moe.shared_gate.matvec(x, &mut sh_gate);
+            moe.shared_up.matvec(x, &mut sh_up);
+            swiglu_slice(&sh_gate, &sh_up, &mut sh_mid);
+            moe.shared_down.matvec(&sh_mid, &mut sh_out);
+            let sh_scale = sigmoid(dot_bf16_f32(moe.shared_expert_gate.bytes(), x));
+
+            let dst = &mut out_all[t * h..(t + 1) * h];
+            for d in 0..h {
+                dst[d] = sh_out[d] * sh_scale;
+            }
+            for &(exp_idx, weight) in &topk {
+                moe.experts_gate_up.matvec_expert_seq(exp_idx, x, &mut exp_gu);
+                swiglu_slice(&exp_gu[..i_moe], &exp_gu[i_moe..], &mut exp_mid);
+                moe.experts_down.matvec_expert_seq(exp_idx, &exp_mid, &mut exp_out);
+                for d in 0..h {
+                    dst[d] += weight * exp_out[d];
+                }
+            }
+        }
+        out_all
+    }
+
+    fn make_test_scratch(cfg: &Qwen4Config) -> Scratch {
+        let h = cfg.hidden_size;
+        let hc_hidden = cfg.hc_count * h;
+        Scratch {
+            h_buf: vec![0.0; hc_hidden],
+            h_next_buf: vec![0.0; hc_hidden],
+            hc_norm_buf: vec![0.0; hc_hidden],
+            hc_norm_rot_buf: vec![0.0; hc_hidden],
+            hc_down_buf: vec![0.0; cfg.hc_lowrank],
+            hc_down_rot_buf: vec![0.0; cfg.hc_lowrank],
+            hc_up_buf: vec![0.0; hc_hidden],
+            hc_inject_buf: vec![0.0; cfg.hc_count],
+            mixed_buf: vec![0.0; h],
+            mixed_rot_buf: vec![0.0; h],
+            sub_out_buf: vec![0.0; h],
+            cos_buf: vec![0.0; 16],
+            sin_buf: vec![0.0; 16],
+            cos_g_buf: vec![0.0; 16],
+            sin_g_buf: vec![0.0; 16],
+            ple_emb_buf: vec![0.0; cfg.ple_embed_dim],
+            ple_key_raw_buf: vec![0.0; hc_hidden],
+            ple_key_norm_buf: vec![0.0; hc_hidden],
+            ple_query_norm_buf: vec![0.0; hc_hidden],
+            ple_val_buf: vec![0.0; h],
+            ple_gated_buf: vec![0.0; hc_hidden],
+            ple_conv_in_buf: vec![0.0; hc_hidden],
+            ple_conv_out_buf: vec![0.0; hc_hidden],
+            gdn_qkv_buf: vec![0.0; 16],
+            gdn_z_buf: vec![0.0; 16],
+            gdn_b_buf: vec![0.0; 4],
+            gdn_a_buf: vec![0.0; 4],
+            gdn_heads_out_buf: vec![0.0; 16],
+            gdn_out_rot_buf: vec![0.0; 16],
+            qsa_qg_buf: vec![0.0; 16],
+            qsa_q_buf: vec![0.0; 16],
+            qsa_gate_buf: vec![0.0; 16],
+            qsa_k_buf: vec![0.0; 16],
+            qsa_v_buf: vec![0.0; 16],
+            qsa_iqk_buf: vec![0.0; 16],
+            qsa_iq_buf: vec![0.0; 16],
+            qsa_k_mean_buf: vec![0.0; 16],
+            qsa_k_comp_buf: vec![0.0; 16],
+            qsa_scores_buf: Vec::new(),
+            qsa_sel_pos_buf: Vec::new(),
+            qsa_attn_scores_buf: Vec::new(),
+            qsa_attn_out_buf: vec![0.0; 16],
+            qsa_out_rot_buf: vec![0.0; 16],
+            moe_router_buf: vec![0.0; cfg.max_experts()],
+            moe_topk_buf: Vec::with_capacity(cfg.num_experts_per_tok),
+            moe_sh_gate_buf: vec![0.0; cfg.shared_expert_intermediate_size],
+            moe_sh_gate_rot_buf: vec![0.0; cfg.shared_expert_intermediate_size],
+            moe_sh_up_buf: vec![0.0; cfg.shared_expert_intermediate_size],
+            moe_sh_out_buf: vec![0.0; h],
+            moe_exp_gu_buf: vec![0.0; cfg.num_experts_per_tok * 2 * cfg.moe_intermediate_size],
+            moe_exp_out_buf: vec![0.0; cfg.num_experts_per_tok * h],
+            moe_x_act: QuantAct16::new(),
+        }
+    }
+
+    #[test]
+    fn moe_fused_and_shared_match_reference_bf16_and_w8r16() {
+        let mut seed = 0x10_cafe_babe_0001_u64;
+        // 64 experts, top-8: B=1,4 exercise low-E_active (<48) row-split; B=32,64 exercise
+        // expert-fused + shared-fused (>=48) including outlier experts with n_tok > 16!
+        let n_exp = 64usize;
+        let k_exp = 8usize;
+        let h = 128usize;
+        let i_moe = 64usize;
+        let i_sh = 64usize;
+        let cfg = make_test_moe_config(n_exp, k_exp, h, i_moe, i_sh);
+
+        // Bias router row 0 positively on col 0 so expert 0 becomes a hot outlier (n_tok > 16) at B=32,64
+        // while keeping diverse activation across >= 52 experts.
+        let mut gate_bytes = Vec::with_capacity(n_exp * h * 2);
+        for e in 0..n_exp {
+            for c in 0..h {
+                let mut v = test_lcg(&mut seed) * 0.35;
+                if e == 0 && c == 0 {
+                    v = 4.0;
+                }
+                let bits = crate::ops::f32_to_bf16(v);
+                gate_bytes.extend_from_slice(&bits.to_le_bytes());
+            }
+        }
+        let mut sh_gate_vec_bytes = Vec::with_capacity(h * 2);
+        for _ in 0..h {
+            let bits = crate::ops::f32_to_bf16(test_lcg(&mut seed) * 0.25);
+            sh_gate_vec_bytes.extend_from_slice(&bits.to_le_bytes());
+        }
+
+        let moe_bf16 = MoeWeights {
+            num_experts: n_exp,
+            gate: LinearWeight::Bf16(Bf16Tensor::from_bytes_for_test(
+                gate_bytes.clone(),
+                vec![n_exp, h],
+            )),
+            experts_gate_up: make_bf16_experts(n_exp, 2 * i_moe, h, &mut seed, 0.15),
+            experts_down: make_bf16_experts(n_exp, h, i_moe, &mut seed, 0.15),
+            shared_gate: make_bf16_linear(i_sh, h, &mut seed, 0.15),
+            shared_up: make_bf16_linear(i_sh, h, &mut seed, 0.15),
+            shared_down: make_bf16_linear(h, i_sh, &mut seed, 0.15),
+            shared_expert_gate: Bf16Tensor::from_bytes_for_test(
+                sh_gate_vec_bytes.clone(),
+                vec![1, h],
+            ),
+        };
+
+        let moe_w8 = MoeWeights {
+            num_experts: n_exp,
+            gate: LinearWeight::Bf16(Bf16Tensor::from_bytes_for_test(
+                gate_bytes,
+                vec![n_exp, h],
+            )),
+            experts_gate_up: make_w8_experts(n_exp, 2 * i_moe, h, &mut seed, 0.0012),
+            experts_down: make_w8_experts(n_exp, h, i_moe, &mut seed, 0.0012),
+            shared_gate: make_w8_linear(i_sh, h, &mut seed, 0.0012),
+            shared_up: make_w8_linear(i_sh, h, &mut seed, 0.0012),
+            shared_down: make_w8_linear(h, i_sh, &mut seed, 0.0012),
+            shared_expert_gate: Bf16Tensor::from_bytes_for_test(sh_gate_vec_bytes, vec![1, h]),
+        };
+
+        let mut scratch = make_test_scratch(&cfg);
+        let mut batch_scratch = BatchScratch::new(&cfg, 64, 16);
+
+        for (label, moe) in [("BF16", &moe_bf16), ("W8R16", &moe_w8)] {
+            for &b_sz in &[1usize, 4, 32, 64] {
+                let mut x_all: Vec<f32> = (0..b_sz * h).map(|_| test_lcg(&mut seed)).collect();
+                for t in 0..b_sz {
+                    // Ensure col 0 is positive for half the tokens -> hot outlier expert > 16 at B=64.
+                    x_all[t * h] = if t % 2 == 0 { 1.5 } else { -0.5 };
+                }
+                let expected = step_moe_reference_per_token(&cfg, moe, &x_all, b_sz);
+
+                let got = if b_sz == 1 {
+                    scratch.mixed_buf.copy_from_slice(&x_all);
+                    step_moe(&cfg, 0, moe, &mut scratch, None);
+                    scratch.sub_out_buf.clone()
+                } else {
+                    batch_scratch.mixed_all[..b_sz * h].copy_from_slice(&x_all);
+                    step_moe_batch(&cfg, moe, b_sz, &mut batch_scratch);
+                    if b_sz >= 32 {
+                        assert!(
+                            batch_scratch.moe_active_specs.len() >= FUSED_MOE_MIN_ACTIVE_EXPERTS,
+                            "{label} B={b_sz} expected E_active >= 48, got {}",
+                            batch_scratch.moe_active_specs.len()
+                        );
+                        if b_sz == 64 {
+                            let max_n = batch_scratch
+                                .moe_active_specs
+                                .iter()
+                                .map(|&(_, _, n)| n)
+                                .max()
+                                .unwrap_or(0);
+                            assert!(
+                                max_n > 16,
+                                "{label} B=64 expected outlier expert with n_tok > 16, got {max_n}"
+                            );
+                        }
+                    }
+                    batch_scratch.sub_out_all[..b_sz * h].to_vec()
+                };
+
+                let max_diff = expected
+                    .iter()
+                    .zip(&got)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0_f32, f32::max);
+                assert!(
+                    max_diff < 1e-5,
+                    "{label} B={b_sz} MoE max_diff={max_diff} (expected < 1e-5)"
+                );
+            }
         }
     }
 }

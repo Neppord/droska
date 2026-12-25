@@ -846,6 +846,14 @@ impl QuantAct16 {
     }
 
     pub fn quantize(&mut self, x_batch: &[f32], batch: usize, cols: usize) {
+        self.quantize_inner(x_batch, batch, cols, true);
+    }
+
+    pub(crate) fn quantize_seq(&mut self, x_batch: &[f32], batch: usize, cols: usize) {
+        self.quantize_inner(x_batch, batch, cols, false);
+    }
+
+    fn quantize_inner(&mut self, x_batch: &[f32], batch: usize, cols: usize, parallel: bool) {
         assert!(cols.is_multiple_of(W8_GROUP) && cols > 0);
         assert_eq!(x_batch.len(), batch * cols);
         let n16 = cols / 16;
@@ -854,7 +862,7 @@ impl QuantAct16 {
         self.q.resize(batch * cols, 0);
         self.d.resize(batch * n16, 0.0);
         self.sum128.resize(batch * n16, 0);
-        if batch >= 2 && batch * cols >= 4_096 {
+        if parallel && batch >= 2 && batch * cols >= 4_096 {
             let q_ptr = SendI8MutPtr(self.q.as_mut_ptr());
             let d_ptr = SendMutPtr(self.d.as_mut_ptr());
             let s_ptr = SendI32MutPtr(self.sum128.as_mut_ptr());
@@ -1232,6 +1240,10 @@ impl QuantAct16Panels {
     }
 
     fn fill_planned(&mut self, src: &QuantAct16, tok_indices: &[usize]) {
+        self.fill_planned_inner(src, tok_indices, true);
+    }
+
+    fn fill_planned_inner(&mut self, src: &QuantAct16, tok_indices: &[usize], parallel: bool) {
         let ng = src.cols / W8_GROUP;
         let total_bytes = self
             .descs
@@ -1311,18 +1323,24 @@ impl QuantAct16Panels {
             }
         };
 
-        let n_threads = pool::num_threads();
-        if total_bytes >= 16_384 && descs.len() >= n_threads {
-            pool::parallel_for_dynamic(descs.len(), |di| write_panel_range(di, 0, ng));
-        } else if total_bytes >= 16_384 && ng >= 8 {
-            let g_splits = n_threads.div_ceil(descs.len()).clamp(2, ng / 4);
-            pool::parallel_for_dynamic(descs.len() * g_splits, |ti| {
-                let di = ti / g_splits;
-                let gi = ti % g_splits;
-                let g_start = (gi * ng) / g_splits;
-                let g_end = ((gi + 1) * ng) / g_splits;
-                write_panel_range(di, g_start, g_end);
-            });
+        if parallel && total_bytes >= 16_384 {
+            let n_threads = pool::num_threads();
+            if descs.len() >= n_threads {
+                pool::parallel_for_dynamic(descs.len(), |di| write_panel_range(di, 0, ng));
+            } else if ng >= 8 {
+                let g_splits = n_threads.div_ceil(descs.len()).clamp(2, ng / 4);
+                pool::parallel_for_dynamic(descs.len() * g_splits, |ti| {
+                    let di = ti / g_splits;
+                    let gi = ti % g_splits;
+                    let g_start = (gi * ng) / g_splits;
+                    let g_end = ((gi + 1) * ng) / g_splits;
+                    write_panel_range(di, g_start, g_end);
+                });
+            } else {
+                for di in 0..descs.len() {
+                    write_panel_range(di, 0, ng);
+                }
+            }
         } else {
             for di in 0..descs.len() {
                 write_panel_range(di, 0, ng);
@@ -1335,11 +1353,34 @@ impl QuantAct16Panels {
     /// Single-pass fused FP32 quantization + SIMD panel packing for contiguous batches (`batch >= 2`),
     /// eliminating the intermediate `QuantAct16` pass and saving one thread-pool barrier per projection.
     fn pack_f32_contiguous(&mut self, x_batch: &[f32], batch: usize, cols: usize) {
+        self.pack_f32_inner(x_batch, batch, cols, None, true);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn pack_f32_contiguous_seq(&mut self, x_batch: &[f32], batch: usize, cols: usize) {
+        self.pack_f32_inner(x_batch, batch, cols, None, false);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn pack_f32_indexed_seq(&mut self, x_all: &[f32], cols: usize, tok_indices: &[usize]) {
+        self.pack_f32_inner(x_all, tok_indices.len(), cols, Some(tok_indices), false);
+    }
+
+    fn pack_f32_inner(
+        &mut self,
+        x_all: &[f32],
+        batch: usize,
+        cols: usize,
+        tok_indices: Option<&[usize]>,
+        parallel: bool,
+    ) {
         assert!(cols.is_multiple_of(W8_GROUP) && cols > 0);
-        assert_eq!(x_batch.len(), batch * cols);
+        if tok_indices.is_none() {
+            assert_eq!(x_all.len(), batch * cols);
+        }
         self.clear();
         let ng = cols / W8_GROUP;
-        let _ = self.plan_tokens(ng, 0, batch, false);
+        let _ = self.plan_tokens(ng, 0, batch, tok_indices.is_some());
         let total_bytes = self
             .descs
             .last()
@@ -1349,7 +1390,7 @@ impl QuantAct16Panels {
         }
         self.bytes.reserve(total_bytes);
         let dst_base = SendU8MutPtr(self.bytes.spare_capacity_mut().as_mut_ptr() as *mut u8);
-        let x_ptr_raw = x_batch.as_ptr() as usize;
+        let x_ptr_raw = x_all.as_ptr() as usize;
         let descs = self.descs.as_slice();
         #[cfg(target_arch = "x86_64")]
         let use_avx512 = has_avx512f();
@@ -1357,13 +1398,23 @@ impl QuantAct16Panels {
         let pack_range = |di: usize, g_start: usize, g_end: usize| {
             let pd = descs[di];
             let p = pd.width;
+            let mut toks = [0usize; ACT_PANEL_MAX_P];
+            if let Some(idxs) = tok_indices {
+                for (s, slot) in toks[..p].iter_mut().enumerate() {
+                    *slot = idxs[pd.tok_off + s];
+                }
+            } else {
+                for (s, slot) in toks[..p].iter_mut().enumerate() {
+                    *slot = pd.tok_off + s;
+                }
+            }
             let xp = x_ptr_raw as *const f32;
             let base_dst = unsafe { { dst_base }.0.add(pd.byte_off) };
             #[cfg(target_arch = "x86_64")]
             if use_avx512 {
                 unsafe {
                     pack_panel_range_from_f32_avx512(
-                        xp, cols, pd.tok_off, p, g_start, g_end, base_dst,
+                        xp, cols, &toks, p, g_start, g_end, base_dst,
                     );
                 }
                 return;
@@ -1376,7 +1427,7 @@ impl QuantAct16Panels {
                 for s in 0..p {
                     let row = unsafe {
                         std::slice::from_raw_parts(
-                            xp.add((pd.tok_off + s) * cols + g * W8_GROUP),
+                            xp.add(toks[s] * cols + g * W8_GROUP),
                             W8_GROUP,
                         )
                     };
@@ -1417,8 +1468,8 @@ impl QuantAct16Panels {
             }
         };
 
-        let n_threads = pool::num_threads();
-        if batch * cols >= 4_096 {
+        if parallel && batch * cols >= 4_096 {
+            let n_threads = pool::num_threads();
             if descs.len() >= n_threads {
                 pool::parallel_for_dynamic(descs.len(), |di| pack_range(di, 0, ng));
             } else if ng >= 4 {
@@ -1449,6 +1500,22 @@ impl QuantAct16Panels {
         let ng = src.cols / W8_GROUP;
         let _ = self.plan_tokens(ng, t_start, n_tok, false);
         self.fill_planned(src, &[]);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn pack_contiguous_seq(&mut self, src: &QuantAct16, t_start: usize, n_tok: usize) {
+        self.clear();
+        let ng = src.cols / W8_GROUP;
+        let _ = self.plan_tokens(ng, t_start, n_tok, false);
+        self.fill_planned_inner(src, &[], false);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn pack_indexed_seq(&mut self, src: &QuantAct16, tok_indices: &[usize]) {
+        self.clear();
+        let ng = src.cols / W8_GROUP;
+        let _ = self.plan_tokens(ng, 0, tok_indices.len(), true);
+        self.fill_planned_inner(src, tok_indices, false);
     }
 
     fn pack_specs_contiguous(&mut self, src: &QuantAct16, specs: &[(usize, usize, usize)]) {
@@ -1568,7 +1635,7 @@ unsafe fn pack_panel_range_from_act_avx512(
 unsafe fn pack_panel_range_from_f32_avx512(
     xp: *const f32,
     cols: usize,
-    tok_off: usize,
+    toks: &[usize; ACT_PANEL_MAX_P],
     p: usize,
     g_start: usize,
     g_end: usize,
@@ -1578,10 +1645,10 @@ unsafe fn pack_panel_range_from_f32_avx512(
 
     let stride = ACT_PANEL_GROUP_BYTES * p;
     if p == 4 {
-        let x0 = unsafe { xp.add(tok_off * cols) };
-        let x1 = unsafe { xp.add((tok_off + 1) * cols) };
-        let x2 = unsafe { xp.add((tok_off + 2) * cols) };
-        let x3 = unsafe { xp.add((tok_off + 3) * cols) };
+        let x0 = unsafe { xp.add(toks[0] * cols) };
+        let x1 = unsafe { xp.add(toks[1] * cols) };
+        let x2 = unsafe { xp.add(toks[2] * cols) };
+        let x3 = unsafe { xp.add(toks[3] * cols) };
         for g in g_start..g_end {
             let k_base = g * W8_GROUP;
             unsafe {
@@ -1611,7 +1678,7 @@ unsafe fn pack_panel_range_from_f32_avx512(
         unsafe {
             for s in 0..p {
                 let (qv, sv, dv) =
-                    quantize_act16_group_avx512(xp.add((tok_off + s) * cols + k_base));
+                    quantize_act16_group_avx512(xp.add(toks[s] * cols + k_base));
                 q_vecs[s] = qv;
                 s_vecs[s] = sv;
                 d_vecs[s] = dv;
@@ -1639,6 +1706,34 @@ impl ActScratch {
     }
 }
 
+#[derive(Default)]
+struct FusedMoeTls {
+    #[cfg(target_arch = "x86_64")]
+    gu_panels: QuantAct16Panels,
+    #[cfg(target_arch = "x86_64")]
+    dn_act: QuantAct16,
+    #[cfg(target_arch = "x86_64")]
+    dn_panels: QuantAct16Panels,
+    gu_buf: Vec<f32>,
+    dn_in_buf: Vec<f32>,
+    sh_up_buf: Vec<f32>,
+    sh_out_buf: Vec<f32>,
+    w_tile: Vec<f32>,
+}
+
+#[derive(Clone, Copy)]
+enum FusedMoeTask {
+    Shared {
+        tok_start: usize,
+        n_tok: usize,
+    },
+    Expert {
+        exp_idx: usize,
+        tok_off: usize,
+        n_tok: usize,
+    },
+}
+
 type ExpertTask = (usize, usize, usize, usize, usize, usize);
 
 thread_local! {
@@ -1648,6 +1743,8 @@ thread_local! {
     static EXPERT_TASKS_TLS: RefCell<Vec<ExpertTask>> = const { RefCell::new(Vec::new()) };
     static FUSED_TASKS_TLS: RefCell<Vec<(usize, usize, usize)>> =
         const { RefCell::new(Vec::new()) };
+    static FUSED_MOE_TASKS_TLS: RefCell<Vec<FusedMoeTask>> = const { RefCell::new(Vec::new()) };
+    static FUSED_MOE_TLS: RefCell<FusedMoeTls> = RefCell::new(FusedMoeTls::default());
 }
 
 struct ActScratchGuard {
@@ -2794,15 +2891,48 @@ fn matmat_w8_g64_row_range_avx512(
     out_ptr: SendMutPtr,
     total_rows: usize,
 ) {
+    matmat_w8_g64_row_range_avx512_inner(
+        data,
+        rb,
+        cols,
+        x_batch,
+        None,
+        batch,
+        row_start,
+        n_rows,
+        out_ptr,
+        total_rows,
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
+fn matmat_w8_g64_row_range_avx512_inner(
+    data: &[u8],
+    rb: usize,
+    cols: usize,
+    x_all: &[f32],
+    tok_indices: Option<&[usize]>,
+    batch: usize,
+    row_start: usize,
+    n_rows: usize,
+    out_ptr: SendMutPtr,
+    total_rows: usize,
+) {
     assert!(cols.is_multiple_of(W8_GROUP));
     let n_groups = cols / W8_GROUP;
     assert_eq!(rb, n_groups * W8_BLOCK_BYTES);
     assert!(data.len() >= (row_start + n_rows) * rb);
-    assert_eq!(x_batch.len(), batch * cols);
+    if let Some(idxs) = tok_indices {
+        assert_eq!(idxs.len(), batch);
+    } else {
+        assert_eq!(x_all.len(), batch * cols);
+    }
+    let tok = |idx: usize| tok_indices.map_or(idx, |m| m[idx]);
 
     let r_end = row_start + n_rows;
     let base_ptr = data.as_ptr();
-    let x_base = x_batch.as_ptr();
+    let x_base = x_all.as_ptr();
     let out_raw = out_ptr.0;
     let mut r = row_start;
     while r + 4 <= r_end {
@@ -2814,10 +2944,10 @@ fn matmat_w8_g64_row_range_avx512(
         while t + 4 <= batch {
             let x_ptrs = unsafe {
                 [
-                    x_base.add(t * cols),
-                    x_base.add((t + 1) * cols),
-                    x_base.add((t + 2) * cols),
-                    x_base.add((t + 3) * cols),
+                    x_base.add(tok(t) * cols),
+                    x_base.add(tok(t + 1) * cols),
+                    x_base.add(tok(t + 2) * cols),
+                    x_base.add(tok(t + 3) * cols),
                 ]
             };
             let vals = unsafe { dot_w8_g64_4rows_xt_avx512(r0, r1, r2, r3, n_groups, x_ptrs) };
@@ -2836,9 +2966,9 @@ fn matmat_w8_g64_row_range_avx512(
         if rem == 3 {
             let x_ptrs = unsafe {
                 [
-                    x_base.add(t * cols),
-                    x_base.add((t + 1) * cols),
-                    x_base.add((t + 2) * cols),
+                    x_base.add(tok(t) * cols),
+                    x_base.add(tok(t + 1) * cols),
+                    x_base.add(tok(t + 2) * cols),
                 ]
             };
             let vals = unsafe { dot_w8_g64_4rows_xt_avx512(r0, r1, r2, r3, n_groups, x_ptrs) };
@@ -2852,7 +2982,7 @@ fn matmat_w8_g64_row_range_avx512(
                 }
             }
         } else if rem == 2 {
-            let x_ptrs = unsafe { [x_base.add(t * cols), x_base.add((t + 1) * cols)] };
+            let x_ptrs = unsafe { [x_base.add(tok(t) * cols), x_base.add(tok(t + 1) * cols)] };
             let vals = unsafe { dot_w8_g64_4rows_xt_avx512(r0, r1, r2, r3, n_groups, x_ptrs) };
             for (ti, v4) in vals.iter().enumerate() {
                 unsafe {
@@ -2864,13 +2994,14 @@ fn matmat_w8_g64_row_range_avx512(
                 }
             }
         } else if rem == 1 {
+            let ti = tok(t);
             let v4 = unsafe {
                 dot_w8_g64_4rows_avx512(
                     &data[r * rb..(r + 1) * rb],
                     &data[(r + 1) * rb..(r + 2) * rb],
                     &data[(r + 2) * rb..(r + 3) * rb],
                     &data[(r + 3) * rb..(r + 4) * rb],
-                    &x_batch[t * cols..(t + 1) * cols],
+                    &x_all[ti * cols..(ti + 1) * cols],
                 )
             };
             unsafe {
@@ -2885,10 +3016,10 @@ fn matmat_w8_g64_row_range_avx512(
         while t + 4 <= batch {
             let x_ptrs = unsafe {
                 [
-                    x_base.add(t * cols),
-                    x_base.add((t + 1) * cols),
-                    x_base.add((t + 2) * cols),
-                    x_base.add((t + 3) * cols),
+                    x_base.add(tok(t) * cols),
+                    x_base.add(tok(t + 1) * cols),
+                    x_base.add(tok(t + 2) * cols),
+                    x_base.add(tok(t + 3) * cols),
                 ]
             };
             let vals = unsafe { dot_w8_g64_1row_xt_avx512(r0, n_groups, x_ptrs) };
@@ -2903,9 +3034,9 @@ fn matmat_w8_g64_row_range_avx512(
         if rem == 3 {
             let x_ptrs = unsafe {
                 [
-                    x_base.add(t * cols),
-                    x_base.add((t + 1) * cols),
-                    x_base.add((t + 2) * cols),
+                    x_base.add(tok(t) * cols),
+                    x_base.add(tok(t + 1) * cols),
+                    x_base.add(tok(t + 2) * cols),
                 ]
             };
             let vals = unsafe { dot_w8_g64_1row_xt_avx512(r0, n_groups, x_ptrs) };
@@ -2915,7 +3046,7 @@ fn matmat_w8_g64_row_range_avx512(
                 }
             }
         } else if rem == 2 {
-            let x_ptrs = unsafe { [x_base.add(t * cols), x_base.add((t + 1) * cols)] };
+            let x_ptrs = unsafe { [x_base.add(tok(t) * cols), x_base.add(tok(t + 1) * cols)] };
             let vals = unsafe { dot_w8_g64_1row_xt_avx512(r0, n_groups, x_ptrs) };
             for (ti, &v) in vals.iter().enumerate() {
                 unsafe {
@@ -2923,10 +3054,11 @@ fn matmat_w8_g64_row_range_avx512(
                 }
             }
         } else if rem == 1 {
+            let ti = tok(t);
             let v = unsafe {
                 dot_w8_g64_row_avx512(
                     &data[r * rb..(r + 1) * rb],
-                    &x_batch[t * cols..(t + 1) * cols],
+                    &x_all[ti * cols..(ti + 1) * cols],
                 )
             };
             unsafe {
@@ -3283,13 +3415,15 @@ fn gemm_rows_f32_scalar(
     n_r: usize,
     cols: usize,
     x_batch: &[f32],
+    tok_indices: Option<&[usize]>,
     batch: usize,
     out_ptr: SendMutPtr,
     row_start: usize,
     total_rows: usize,
 ) {
     for t in 0..batch {
-        let xt = &x_batch[t * cols..(t + 1) * cols];
+        let ti = tok_indices.map_or(t, |m| m[t]);
+        let xt = &x_batch[ti * cols..(ti + 1) * cols];
         for r in 0..n_r {
             let wr = &w_tile[r * cols..(r + 1) * cols];
             let acc: f32 = wr.iter().zip(xt.iter()).map(|(a, b)| a * b).sum();
@@ -3308,6 +3442,7 @@ unsafe fn gemm_rows_f32_avx512(
     n_r: usize,
     cols: usize,
     x_batch: &[f32],
+    tok_indices: Option<&[usize]>,
     batch: usize,
     out_ptr: SendMutPtr,
     row_start: usize,
@@ -3318,10 +3453,15 @@ unsafe fn gemm_rows_f32_avx512(
     let w_ptr = w_tile.as_ptr();
     let x_ptr = x_batch.as_ptr();
     let out_raw = out_ptr.0;
+    let tok = |idx: usize| tok_indices.map_or(idx, |m| m[idx]);
     let mut t = 0usize;
 
     if n_r == 4 {
         while t + 4 <= batch {
+            let x0p = unsafe { x_ptr.add(tok(t) * cols) };
+            let x1p = unsafe { x_ptr.add(tok(t + 1) * cols) };
+            let x2p = unsafe { x_ptr.add(tok(t + 2) * cols) };
+            let x3p = unsafe { x_ptr.add(tok(t + 3) * cols) };
             let mut c00 = _mm512_setzero_ps();
             let mut c01 = _mm512_setzero_ps();
             let mut c02 = _mm512_setzero_ps();
@@ -3342,10 +3482,10 @@ unsafe fn gemm_rows_f32_avx512(
             let mut k = 0usize;
             while k < cols {
                 unsafe {
-                    let x0 = _mm512_loadu_ps(x_ptr.add(t * cols + k));
-                    let x1 = _mm512_loadu_ps(x_ptr.add((t + 1) * cols + k));
-                    let x2 = _mm512_loadu_ps(x_ptr.add((t + 2) * cols + k));
-                    let x3 = _mm512_loadu_ps(x_ptr.add((t + 3) * cols + k));
+                    let x0 = _mm512_loadu_ps(x0p.add(k));
+                    let x1 = _mm512_loadu_ps(x1p.add(k));
+                    let x2 = _mm512_loadu_ps(x2p.add(k));
+                    let x3 = _mm512_loadu_ps(x3p.add(k));
 
                     let w0 = _mm512_loadu_ps(w_ptr.add(k));
                     c00 = _mm512_fmadd_ps(w0, x0, c00);
@@ -3403,6 +3543,9 @@ unsafe fn gemm_rows_f32_avx512(
         }
         let rem = batch - t;
         if rem == 3 {
+            let x0p = unsafe { x_ptr.add(tok(t) * cols) };
+            let x1p = unsafe { x_ptr.add(tok(t + 1) * cols) };
+            let x2p = unsafe { x_ptr.add(tok(t + 2) * cols) };
             let mut c00 = _mm512_setzero_ps();
             let mut c01 = _mm512_setzero_ps();
             let mut c02 = _mm512_setzero_ps();
@@ -3418,9 +3561,9 @@ unsafe fn gemm_rows_f32_avx512(
             let mut k = 0usize;
             while k < cols {
                 unsafe {
-                    let x0 = _mm512_loadu_ps(x_ptr.add(t * cols + k));
-                    let x1 = _mm512_loadu_ps(x_ptr.add((t + 1) * cols + k));
-                    let x2 = _mm512_loadu_ps(x_ptr.add((t + 2) * cols + k));
+                    let x0 = _mm512_loadu_ps(x0p.add(k));
+                    let x1 = _mm512_loadu_ps(x1p.add(k));
+                    let x2 = _mm512_loadu_ps(x2p.add(k));
                     let w0 = _mm512_loadu_ps(w_ptr.add(k));
                     c00 = _mm512_fmadd_ps(w0, x0, c00);
                     c01 = _mm512_fmadd_ps(w0, x1, c01);
@@ -3459,6 +3602,8 @@ unsafe fn gemm_rows_f32_avx512(
             }
             return;
         } else if rem == 2 {
+            let x0p = unsafe { x_ptr.add(tok(t) * cols) };
+            let x1p = unsafe { x_ptr.add(tok(t + 1) * cols) };
             let mut c00 = _mm512_setzero_ps();
             let mut c01 = _mm512_setzero_ps();
             let mut c10 = _mm512_setzero_ps();
@@ -3470,8 +3615,8 @@ unsafe fn gemm_rows_f32_avx512(
             let mut k = 0usize;
             while k < cols {
                 unsafe {
-                    let x0 = _mm512_loadu_ps(x_ptr.add(t * cols + k));
-                    let x1 = _mm512_loadu_ps(x_ptr.add((t + 1) * cols + k));
+                    let x0 = _mm512_loadu_ps(x0p.add(k));
+                    let x1 = _mm512_loadu_ps(x1p.add(k));
                     let w0 = _mm512_loadu_ps(w_ptr.add(k));
                     c00 = _mm512_fmadd_ps(w0, x0, c00);
                     c01 = _mm512_fmadd_ps(w0, x1, c01);
@@ -3501,6 +3646,7 @@ unsafe fn gemm_rows_f32_avx512(
             }
             return;
         } else if rem == 1 {
+            let x0p = unsafe { x_ptr.add(tok(t) * cols) };
             let mut c0 = _mm512_setzero_ps();
             let mut c1 = _mm512_setzero_ps();
             let mut c2 = _mm512_setzero_ps();
@@ -3508,7 +3654,7 @@ unsafe fn gemm_rows_f32_avx512(
             let mut k = 0usize;
             while k < cols {
                 unsafe {
-                    let x0 = _mm512_loadu_ps(x_ptr.add(t * cols + k));
+                    let x0 = _mm512_loadu_ps(x0p.add(k));
                     c0 = _mm512_fmadd_ps(_mm512_loadu_ps(w_ptr.add(k)), x0, c0);
                     c1 = _mm512_fmadd_ps(_mm512_loadu_ps(w_ptr.add(cols + k)), x0, c1);
                     c2 = _mm512_fmadd_ps(_mm512_loadu_ps(w_ptr.add(2 * cols + k)), x0, c2);
@@ -3528,6 +3674,7 @@ unsafe fn gemm_rows_f32_avx512(
     }
 
     while t < batch {
+        let xtp = unsafe { x_ptr.add(tok(t) * cols) };
         for r in 0..n_r {
             let mut acc = _mm512_setzero_ps();
             let mut k = 0usize;
@@ -3535,7 +3682,7 @@ unsafe fn gemm_rows_f32_avx512(
                 unsafe {
                     acc = _mm512_fmadd_ps(
                         _mm512_loadu_ps(w_ptr.add(r * cols + k)),
-                        _mm512_loadu_ps(x_ptr.add(t * cols + k)),
+                        _mm512_loadu_ps(xtp.add(k)),
                         acc,
                     );
                 }
@@ -3561,6 +3708,22 @@ fn gemm_rows_f32(
     row_start: usize,
     total_rows: usize,
 ) {
+    gemm_rows_f32_inner(w_tile, n_r, cols, x_batch, None, batch, out_ptr, row_start, total_rows);
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn gemm_rows_f32_inner(
+    w_tile: &[f32],
+    n_r: usize,
+    cols: usize,
+    x_batch: &[f32],
+    tok_indices: Option<&[usize]>,
+    batch: usize,
+    out_ptr: SendMutPtr,
+    row_start: usize,
+    total_rows: usize,
+) {
     debug_assert!((1..=4).contains(&n_r));
     #[cfg(target_arch = "x86_64")]
     {
@@ -3568,14 +3731,30 @@ fn gemm_rows_f32(
             // SAFETY: Runtime check guarantees AVX-512F and cols is a multiple of 16.
             unsafe {
                 gemm_rows_f32_avx512(
-                    w_tile, n_r, cols, x_batch, batch, out_ptr, row_start, total_rows,
+                    w_tile,
+                    n_r,
+                    cols,
+                    x_batch,
+                    tok_indices,
+                    batch,
+                    out_ptr,
+                    row_start,
+                    total_rows,
                 );
             }
             return;
         }
     }
     gemm_rows_f32_scalar(
-        w_tile, n_r, cols, x_batch, batch, out_ptr, row_start, total_rows,
+        w_tile,
+        n_r,
+        cols,
+        x_batch,
+        tok_indices,
+        batch,
+        out_ptr,
+        row_start,
+        total_rows,
     );
 }
 
@@ -4443,73 +4622,125 @@ fn matvec_fused_par_inner(
     items: &mut [(&LinearWeight, &[f32], &mut [f32])],
     prequant: Option<(usize, usize, &QuantAct16)>,
 ) {
+    const STACK_MAX: usize = 8;
+    let n_items = items.len();
     let total_work: usize = items.iter().map(|(w, _, _)| w.rows() * w.cols()).sum();
     let any_r16 = items
         .iter()
         .any(|(w, _, _)| matches!(w, LinearWeight::W8R16 { .. }));
     if any_r16 {
-        let mut guards: Vec<ActScratchGuard> = Vec::new();
-        // `Some(usize::MAX)` references `prequant`; `Some(gi)` references `guards[gi]`.
-        let mut item_act: Vec<Option<usize>> = Vec::with_capacity(items.len());
-        let mut seen: Vec<(usize, usize, usize)> = Vec::new();
-        for (w, x, _) in items.iter() {
+        let mut g0: Option<ActScratchGuard> = None;
+        let mut g1: Option<ActScratchGuard> = None;
+        let mut extra_guards: Vec<ActScratchGuard> = Vec::new();
+        let mut guard_count = 0usize;
+        // `Some(usize::MAX)` references `prequant`; `Some(0)` -> `g0`, `Some(1)` -> `g1`, `Some(gi >= 2)` -> `extra_guards[gi - 2]`.
+        let mut item_act_stack = [None::<usize>; STACK_MAX];
+        let mut item_act_heap: Vec<Option<usize>> = if n_items > STACK_MAX {
+            vec![None; n_items]
+        } else {
+            Vec::new()
+        };
+        let item_act: &mut [Option<usize>] = if n_items <= STACK_MAX {
+            &mut item_act_stack[..n_items]
+        } else {
+            &mut item_act_heap
+        };
+        let mut seen_stack = [(0usize, 0usize, 0usize); STACK_MAX];
+        let mut seen_len = 0usize;
+        let mut seen_heap: Vec<(usize, usize, usize)> = Vec::new();
+        for (i, (w, x, _)) in items.iter().enumerate() {
             if matches!(w, LinearWeight::W8R16 { .. }) {
                 let key = (x.as_ptr() as usize, x.len());
                 if let Some((pp, pl, _)) = prequant
                     && (pp, pl) == key
                 {
-                    item_act.push(Some(usize::MAX));
-                } else if let Some(&(_, _, gi)) = seen.iter().find(|&&(p, l, _)| (p, l) == key) {
-                    item_act.push(Some(gi));
+                    item_act[i] = Some(usize::MAX);
+                } else if let Some(&(_, _, gi)) = if n_items <= STACK_MAX {
+                    seen_stack[..seen_len].iter().find(|&&(p, l, _)| (p, l) == key)
                 } else {
-                    let gi = guards.len();
-                    let mut g = if gi < 2 {
-                        ActScratchGuard::take(gi as u8)
-                    } else {
-                        ActScratchGuard {
-                            slot: 255,
-                            act: QuantAct16::new(),
-                            panels: QuantAct16Panels::new(),
+                    seen_heap.iter().find(|&&(p, l, _)| (p, l) == key)
+                } {
+                    item_act[i] = Some(gi);
+                } else {
+                    let gi = guard_count;
+                    guard_count += 1;
+                    match gi {
+                        0 => {
+                            let g = g0.insert(ActScratchGuard::take(0));
+                            g.act.quantize_seq(x, 1, w.cols());
                         }
-                    };
-                    g.act.quantize(x, 1, w.cols());
-                    guards.push(g);
-                    seen.push((key.0, key.1, gi));
-                    item_act.push(Some(gi));
+                        1 => {
+                            let g = g1.insert(ActScratchGuard::take(1));
+                            g.act.quantize_seq(x, 1, w.cols());
+                        }
+                        _ => {
+                            let mut g = ActScratchGuard {
+                                slot: 255,
+                                act: QuantAct16::new(),
+                                panels: QuantAct16Panels::new(),
+                            };
+                            g.act.quantize_seq(x, 1, w.cols());
+                            extra_guards.push(g);
+                        }
+                    }
+                    if n_items <= STACK_MAX {
+                        seen_stack[seen_len] = (key.0, key.1, gi);
+                        seen_len += 1;
+                    } else {
+                        seen_heap.push((key.0, key.1, gi));
+                    }
+                    item_act[i] = Some(gi);
                 }
-            } else {
-                item_act.push(None);
             }
         }
         let total_rows: usize = items.iter().map(|(w, _, _)| w.rows()).sum();
         let chunk_rows = par_chunk_rows_r16(total_rows, true);
         type FusedItem<'a> = (&'a LinearWeight, &'a [f32], SendMutPtr, usize, Option<usize>);
-        let meta: Vec<FusedItem<'_>> = items
-            .iter_mut()
-            .zip(item_act.iter())
-            .map(|((w, x, out), &gi)| {
-                let rows = w.rows();
-                assert_eq!(out.len(), rows);
-                (*w, *x, SendMutPtr(out.as_mut_ptr()), rows, gi)
-            })
-            .collect();
+        let mut meta_stack: [Option<FusedItem<'_>>; STACK_MAX] = [None; STACK_MAX];
+        let mut meta_heap: Vec<FusedItem<'_>> = if n_items > STACK_MAX {
+            Vec::with_capacity(n_items)
+        } else {
+            Vec::new()
+        };
+        for (i, ((w, x, out), &gi)) in items.iter_mut().zip(item_act.iter()).enumerate() {
+            let rows = w.rows();
+            assert_eq!(out.len(), rows);
+            let entry = (*w, *x, SendMutPtr(out.as_mut_ptr()), rows, gi);
+            if n_items <= STACK_MAX {
+                meta_stack[i] = Some(entry);
+            } else {
+                meta_heap.push(entry);
+            }
+        }
+        let get_meta = |idx: usize| -> FusedItem<'_> {
+            if n_items <= STACK_MAX {
+                meta_stack[idx].unwrap()
+            } else {
+                meta_heap[idx]
+            }
+        };
         let prequant_act = prequant.map(|(_, _, a)| a);
+        let get_act = |idx: usize| -> &QuantAct16 {
+            if idx == usize::MAX {
+                prequant_act.unwrap()
+            } else if idx == 0 {
+                &g0.as_ref().unwrap().act
+            } else if idx == 1 {
+                &g1.as_ref().unwrap().act
+            } else {
+                &extra_guards[idx - 2].act
+            }
+        };
         if total_work < PAR_WORK_THRESHOLD {
-            for (w, x, out_ptr, rows, gi) in meta {
+            for idx in 0..n_items {
+                let (w, x, out_ptr, rows, gi) = get_meta(idx);
                 #[cfg(target_arch = "x86_64")]
                 if let LinearWeight::W8R16 { r16, cols, .. } = w {
-                    let idx = gi.unwrap();
-                    let act = if idx == usize::MAX {
-                        prequant_act.unwrap()
-                    } else {
-                        &guards[idx].act
-                    };
-                    w8r16_1tok_row_range_avx512(
-                        r16, 0, *cols, act, 0, 0, rows, out_ptr,
-                    );
+                    let act = get_act(gi.unwrap());
+                    w8r16_1tok_row_range_avx512(r16, 0, *cols, act, 0, 0, rows, out_ptr);
                     continue;
                 }
-                let _ = gi;
+                let _ = (gi, &get_act);
                 // SAFETY: Single-threaded loop owns `out_ptr[0..rows]`.
                 let dst = unsafe { std::slice::from_raw_parts_mut(out_ptr.0, rows) };
                 w.matvec_row_range(x, 0, dst);
@@ -4520,45 +4751,39 @@ fn matvec_fused_par_inner(
         tasks.clear();
         // Schedule slower BF16/non-W8R16 projections first to prevent tail barrier stalls.
         let non_r16_chunk = 32usize;
-        for (idx, (_, _, _, rows, gi)) in meta.iter().enumerate() {
+        for idx in 0..n_items {
+            let (_, _, _, rows, gi) = get_meta(idx);
             if gi.is_none() {
                 let mut r = 0usize;
-                while r < *rows {
-                    let n_r = (*rows - r).min(non_r16_chunk);
+                while r < rows {
+                    let n_r = (rows - r).min(non_r16_chunk);
                     tasks.push((idx, r, n_r));
                     r += n_r;
                 }
             }
         }
-        for (idx, (_, _, _, rows, gi)) in meta.iter().enumerate() {
+        for idx in 0..n_items {
+            let (_, _, _, rows, gi) = get_meta(idx);
             if gi.is_some() {
                 let mut r = 0usize;
-                while r < *rows {
-                    let n_r = (*rows - r).min(chunk_rows);
+                while r < rows {
+                    let n_r = (rows - r).min(chunk_rows);
                     tasks.push((idx, r, n_r));
                     r += n_r;
                 }
             }
         }
-        let guards_ref = &guards;
         let tasks_ref = tasks.as_slice();
         pool::parallel_for_dynamic(tasks_ref.len(), |ti| {
             let (idx, row_start, n_rows) = tasks_ref[ti];
-            let (w, x, out_ptr, _rows, gi) = meta[idx];
+            let (w, x, out_ptr, _rows, gi) = get_meta(idx);
             #[cfg(target_arch = "x86_64")]
             if let LinearWeight::W8R16 { r16, cols, .. } = w {
-                let gidx = gi.unwrap();
-                let act = if gidx == usize::MAX {
-                    prequant_act.unwrap()
-                } else {
-                    &guards_ref[gidx].act
-                };
-                w8r16_1tok_row_range_avx512(
-                    r16, 0, *cols, act, 0, row_start, n_rows, out_ptr,
-                );
+                let act = get_act(gi.unwrap());
+                w8r16_1tok_row_range_avx512(r16, 0, *cols, act, 0, row_start, n_rows, out_ptr);
                 return;
             }
-            let _ = gi;
+            let _ = (gi, &get_act);
             // SAFETY: Each task owns disjoint `[row_start..row_start + n_rows)`.
             let dst = unsafe { std::slice::from_raw_parts_mut({ out_ptr }.0.add(row_start), n_rows) };
             w.matvec_row_range(x, row_start, dst);
@@ -4574,20 +4799,37 @@ fn matvec_fused_par_inner(
     }
     let total_rows: usize = items.iter().map(|(w, _, _)| w.rows()).sum();
     let chunk_rows = par_chunk_rows(total_rows);
-    let meta: Vec<(&LinearWeight, &[f32], SendMutPtr, usize)> = items
-        .iter_mut()
-        .map(|(w, x, out)| {
-            let rows = w.rows();
-            assert_eq!(out.len(), rows);
-            (*w, *x, SendMutPtr(out.as_mut_ptr()), rows)
-        })
-        .collect();
+    type PlainFusedItem<'a> = (&'a LinearWeight, &'a [f32], SendMutPtr, usize);
+    let mut meta_stack: [Option<PlainFusedItem<'_>>; STACK_MAX] = [None; STACK_MAX];
+    let mut meta_heap: Vec<PlainFusedItem<'_>> = if n_items > STACK_MAX {
+        Vec::with_capacity(n_items)
+    } else {
+        Vec::new()
+    };
+    for (i, (w, x, out)) in items.iter_mut().enumerate() {
+        let rows = w.rows();
+        assert_eq!(out.len(), rows);
+        let entry = (*w, *x, SendMutPtr(out.as_mut_ptr()), rows);
+        if n_items <= STACK_MAX {
+            meta_stack[i] = Some(entry);
+        } else {
+            meta_heap.push(entry);
+        }
+    }
+    let get_meta = |idx: usize| -> PlainFusedItem<'_> {
+        if n_items <= STACK_MAX {
+            meta_stack[idx].unwrap()
+        } else {
+            meta_heap[idx]
+        }
+    };
     let mut tasks = FUSED_TASKS_TLS.with(|c| std::mem::take(&mut *c.borrow_mut()));
     tasks.clear();
-    for (idx, (_, _, _, rows)) in meta.iter().enumerate() {
+    for idx in 0..n_items {
+        let (_, _, _, rows) = get_meta(idx);
         let mut r = 0usize;
-        while r < *rows {
-            let n_r = (*rows - r).min(chunk_rows);
+        while r < rows {
+            let n_r = (rows - r).min(chunk_rows);
             tasks.push((idx, r, n_r));
             r += n_r;
         }
@@ -4595,7 +4837,7 @@ fn matvec_fused_par_inner(
     let tasks_ref = tasks.as_slice();
     pool::parallel_for_dynamic(tasks_ref.len(), |ti| {
         let (idx, row_start, n_rows) = tasks_ref[ti];
-        let (w, x, out_ptr, _) = meta[idx];
+        let (w, x, out_ptr, _) = get_meta(idx);
         // SAFETY: Each task owns disjoint `[row_start..row_start + n_rows)`.
         let dst = unsafe { std::slice::from_raw_parts_mut({ out_ptr }.0.add(row_start), n_rows) };
         w.matvec_row_range(x, row_start, dst);
@@ -5255,6 +5497,24 @@ impl ExpertWeight {
         total_rows: usize,
         w_tile: &mut [f32],
     ) {
+        self.matmat_expert_row_range_indexed(
+            expert, x_batch, None, batch, row_start, n_rows, out_ptr, total_rows, w_tile,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn matmat_expert_row_range_indexed(
+        &self,
+        expert: usize,
+        x_all: &[f32],
+        tok_indices: Option<&[usize]>,
+        batch: usize,
+        row_start: usize,
+        n_rows: usize,
+        out_ptr: SendMutPtr,
+        total_rows: usize,
+        w_tile: &mut [f32],
+    ) {
         #[cfg(target_arch = "x86_64")]
         if let Self::W8G64 {
             data,
@@ -5268,11 +5528,12 @@ impl ExpertWeight {
             let rb = w8_row_bytes(*cols);
             let e_bytes = rows * rb;
             let slice = data.slice_bytes(expert * e_bytes, e_bytes);
-            matmat_w8_g64_row_range_avx512(
+            matmat_w8_g64_row_range_avx512_inner(
                 slice,
                 rb,
                 *cols,
-                x_batch,
+                x_all,
+                tok_indices,
                 batch,
                 row_start,
                 n_rows,
@@ -5348,10 +5609,290 @@ impl ExpertWeight {
                     }
                 }
             }
-            gemm_rows_f32(&w_tile[..4 * cols], n_r, cols, x_batch, batch, out_ptr, r, total_rows);
+            gemm_rows_f32_inner(
+                &w_tile[..4 * cols],
+                n_r,
+                cols,
+                x_all,
+                tok_indices,
+                batch,
+                out_ptr,
+                r,
+                total_rows,
+            );
             r += n_r;
         }
     }
+}
+
+/// Run single-token projections across `topk` MoE experts sharing one input vector `x`
+/// (with zero per-call heap allocations), writing contiguous `[topk.len(), rows]` into `out_all`.
+pub fn matvec_experts_topk_par(
+    weight: &ExpertWeight,
+    topk: &[(usize, f32)],
+    x: &[f32],
+    prequant: Option<&QuantAct16>,
+    out_all: &mut [f32],
+) {
+    if topk.is_empty() {
+        return;
+    }
+    let rows = weight.rows();
+    assert_eq!(out_all.len(), topk.len() * rows);
+    let out_ptr = SendMutPtr(out_all.as_mut_ptr());
+    #[cfg(target_arch = "x86_64")]
+    if let ExpertWeight::W8R16 {
+        r16: r16_buf,
+        num_experts,
+        cols,
+        ..
+    } = weight
+    {
+        let mut guard_opt: Option<ActScratchGuard> = None;
+        let act_ref: &QuantAct16 = if let Some(pq) = prequant {
+            pq
+        } else {
+            let guard = guard_opt.insert(ActScratchGuard::take(0));
+            guard.act.quantize_seq(x, 1, *cols);
+            &guard.act
+        };
+        let target = pool::num_threads() * 8;
+        let n_splits = target.div_ceil(topk.len()).max(1);
+        let raw_chunk = rows.div_ceil(n_splits);
+        let chunk_rows = if rows >= 64 && raw_chunk > 32 {
+            (raw_chunk.div_ceil(64) * 64).clamp(64, 256)
+        } else {
+            (raw_chunk.div_ceil(32) * 32).clamp(32, 256)
+        };
+        let mut tasks = EXPERT_TASKS_TLS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+        tasks.clear();
+        for (ji, &(exp_idx, _)) in topk.iter().enumerate() {
+            assert!(exp_idx < *num_experts);
+            let mut r = 0usize;
+            while r < rows {
+                let n_r = (rows - r).min(chunk_rows);
+                tasks.push((ji, exp_idx, 0, r, n_r, 0));
+                r += n_r;
+            }
+        }
+        let tasks_ref = tasks.as_slice();
+        pool::parallel_for_dynamic(tasks_ref.len(), |ti| {
+            let (ji, exp_idx, _, r, n_r, _) = tasks_ref[ti];
+            let sub_out = SendMutPtr(unsafe { { out_ptr }.0.add(ji * rows) });
+            w8r16_1tok_row_range_avx512(r16_buf, exp_idx, *cols, act_ref, 0, r, n_r, sub_out);
+        });
+        EXPERT_TASKS_TLS.with(|c| *c.borrow_mut() = tasks);
+        return;
+    }
+    let _ = prequant;
+    let target = pool::num_threads() * 8;
+    let n_splits = target.div_ceil(topk.len()).max(1);
+    let chunk_rows = (rows.div_ceil(n_splits).div_ceil(4) * 4).clamp(4, 256);
+    let mut tasks = FUSED_TASKS_TLS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    tasks.clear();
+    for (ji, _) in topk.iter().enumerate() {
+        let mut r = 0usize;
+        while r < rows {
+            let n_r = (rows - r).min(chunk_rows);
+            tasks.push((ji, r, n_r));
+            r += n_r;
+        }
+    }
+    let tasks_ref = tasks.as_slice();
+    pool::parallel_for_dynamic(tasks_ref.len(), |ti| {
+        let (ji, r, n_r) = tasks_ref[ti];
+        let exp_idx = topk[ji].0;
+        // SAFETY: Each task owns disjoint `[ji * rows + r .. ji * rows + r + n_r)`.
+        let chunk = unsafe { std::slice::from_raw_parts_mut({ out_ptr }.0.add(ji * rows + r), n_r) };
+        weight.matvec_expert_row_range(exp_idx, x, r, chunk);
+    });
+    FUSED_TASKS_TLS.with(|c| *c.borrow_mut() = tasks);
+}
+
+/// Fuse single-token `shared_down` and `topk` routed `experts_down` projections into ONE
+/// parallel dispatch with zero per-call heap allocations.
+#[allow(clippy::too_many_arguments)]
+pub fn matvec_experts_down_with_shared_par(
+    exp_down: &ExpertWeight,
+    topk: &[(usize, f32)],
+    exp_in_all: &[f32],
+    exp_in_stride: usize,
+    exp_out_all: &mut [f32],
+    sh_down: &LinearWeight,
+    sh_in: &[f32],
+    sh_out: &mut [f32],
+) {
+    let exp_rows = exp_down.rows();
+    let exp_cols = exp_down.cols();
+    let sh_rows = sh_down.rows();
+    let sh_cols = sh_down.cols();
+    assert_eq!(exp_out_all.len(), topk.len() * exp_rows);
+    assert!(exp_in_stride >= exp_cols);
+    assert!(
+        topk.is_empty() || (topk.len() - 1) * exp_in_stride + exp_cols <= exp_in_all.len(),
+        "exp_in_all too small for topk"
+    );
+    assert_eq!(sh_in.len(), sh_cols);
+    assert_eq!(sh_out.len(), sh_rows);
+
+    let exp_out_ptr = SendMutPtr(exp_out_all.as_mut_ptr());
+    let sh_out_ptr = SendMutPtr(sh_out.as_mut_ptr());
+
+    #[cfg(target_arch = "x86_64")]
+    let mut guard_exp: Option<ActScratchGuard> = None;
+    #[cfg(not(target_arch = "x86_64"))]
+    let guard_exp: Option<ActScratchGuard> = None;
+    #[cfg(target_arch = "x86_64")]
+    let mut guard_sh: Option<ActScratchGuard> = None;
+    #[cfg(not(target_arch = "x86_64"))]
+    let guard_sh: Option<ActScratchGuard> = None;
+    #[cfg(target_arch = "x86_64")]
+    if let ExpertWeight::W8R16 { num_experts, cols, .. } = exp_down {
+        for &(exp_idx, _) in topk {
+            assert!(exp_idx < *num_experts);
+        }
+        let g = guard_exp.insert(ActScratchGuard::take(0));
+        let n = topk.len();
+        let n16 = *cols / 16;
+        g.act.batch = n;
+        g.act.cols = *cols;
+        g.act.q.resize(n * *cols, 0);
+        g.act.d.resize(n * n16, 0.0);
+        g.act.sum128.resize(n * n16, 0);
+        if n >= 2 && n * *cols >= 32_768 {
+            let q_ptr = SendI8MutPtr(g.act.q.as_mut_ptr());
+            let d_ptr = SendMutPtr(g.act.d.as_mut_ptr());
+            let s_ptr = SendI32MutPtr(g.act.sum128.as_mut_ptr());
+            pool::parallel_for_dynamic(n, |ji| {
+                let x_row = &exp_in_all[ji * exp_in_stride..ji * exp_in_stride + *cols];
+                // SAFETY: Each `ji` writes disjoint `[ji * cols..]` / `[ji * n16..]` slices.
+                unsafe {
+                    let qt = std::slice::from_raw_parts_mut({ q_ptr }.0.add(ji * *cols), *cols);
+                    let dt = std::slice::from_raw_parts_mut({ d_ptr }.0.add(ji * n16), n16);
+                    let st = std::slice::from_raw_parts_mut({ s_ptr }.0.add(ji * n16), n16);
+                    quantize_act16_row(x_row, qt, dt, st);
+                }
+            });
+        } else {
+            for ji in 0..n {
+                let x_row = &exp_in_all[ji * exp_in_stride..ji * exp_in_stride + *cols];
+                quantize_act16_row(
+                    x_row,
+                    &mut g.act.q[ji * *cols..(ji + 1) * *cols],
+                    &mut g.act.d[ji * n16..(ji + 1) * n16],
+                    &mut g.act.sum128[ji * n16..(ji + 1) * n16],
+                );
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if let LinearWeight::W8R16 { cols, .. } = sh_down {
+        let g = guard_sh.insert(ActScratchGuard::take(1));
+        g.act.quantize_seq(sh_in, 1, *cols);
+    }
+
+    let n_jobs = topk.len() + 1;
+    let target = pool::num_threads() * 8;
+    let n_splits = target.div_ceil(n_jobs).max(1);
+    let exp_chunk = if exp_down.is_w8_r16() {
+        let raw = exp_rows.div_ceil(n_splits);
+        if exp_rows >= 64 && raw > 32 {
+            (raw.div_ceil(64) * 64).clamp(64, 256)
+        } else {
+            (raw.div_ceil(32) * 32).clamp(32, 256)
+        }
+    } else {
+        (exp_rows.div_ceil(n_splits).div_ceil(4) * 4).clamp(4, 256)
+    };
+    let sh_chunk = if sh_down.is_w8_r16() {
+        let raw = sh_rows.div_ceil(n_splits);
+        if sh_rows >= 64 && raw > 32 {
+            (raw.div_ceil(64) * 64).clamp(64, 256)
+        } else {
+            (raw.div_ceil(32) * 32).clamp(32, 256)
+        }
+    } else {
+        (sh_rows.div_ceil(n_splits).div_ceil(4) * 4).clamp(4, 256)
+    };
+
+    // `(ji, exp_idx, r, n_r, _, _)` with `ji == usize::MAX` tagging `sh_down`.
+    let mut tasks = EXPERT_TASKS_TLS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    tasks.clear();
+    let push_sh = |tasks: &mut Vec<ExpertTask>| {
+        let mut r = 0usize;
+        while r < sh_rows {
+            let n_r = (sh_rows - r).min(sh_chunk);
+            tasks.push((usize::MAX, 0, r, n_r, 0, 0));
+            r += n_r;
+        }
+    };
+    let push_exp = |tasks: &mut Vec<ExpertTask>| {
+        for (ji, &(exp_idx, _)) in topk.iter().enumerate() {
+            let mut r = 0usize;
+            while r < exp_rows {
+                let n_r = (exp_rows - r).min(exp_chunk);
+                tasks.push((ji, exp_idx, r, n_r, 0, 0));
+                r += n_r;
+            }
+        }
+    };
+    // Schedule non-W8R16 tasks first if mixed so slower formats never stall tail barrier.
+    if !sh_down.is_w8_r16() && exp_down.is_w8_r16() {
+        push_sh(&mut tasks);
+        push_exp(&mut tasks);
+    } else {
+        push_exp(&mut tasks);
+        push_sh(&mut tasks);
+    }
+
+    let exp_act = guard_exp.as_ref().map(|g| &g.act);
+    let sh_act = guard_sh.as_ref().map(|g| &g.act);
+    let tasks_ref = tasks.as_slice();
+    pool::parallel_for_dynamic(tasks_ref.len(), |ti| {
+        let (ji, exp_idx, r, n_r, _, _) = tasks_ref[ti];
+        if ji == usize::MAX {
+            #[cfg(target_arch = "x86_64")]
+            if let LinearWeight::W8R16 { r16, cols, .. } = sh_down {
+                w8r16_1tok_row_range_avx512(
+                    r16,
+                    0,
+                    *cols,
+                    sh_act.unwrap(),
+                    0,
+                    r,
+                    n_r,
+                    sh_out_ptr,
+                );
+                return;
+            }
+            let _ = sh_act;
+            // SAFETY: Each task owns disjoint `[r..r + n_r)` in `sh_out`.
+            let dst = unsafe { std::slice::from_raw_parts_mut({ sh_out_ptr }.0.add(r), n_r) };
+            sh_down.matvec_row_range(sh_in, r, dst);
+        } else {
+            let sub_out = SendMutPtr(unsafe { { exp_out_ptr }.0.add(ji * exp_rows) });
+            #[cfg(target_arch = "x86_64")]
+            if let ExpertWeight::W8R16 { r16, cols, .. } = exp_down {
+                w8r16_1tok_row_range_avx512(
+                    r16,
+                    exp_idx,
+                    *cols,
+                    exp_act.unwrap(),
+                    ji,
+                    r,
+                    n_r,
+                    sub_out,
+                );
+                return;
+            }
+            let _ = exp_act;
+            let x_row = &exp_in_all[ji * exp_in_stride..ji * exp_in_stride + exp_cols];
+            // SAFETY: Each task owns disjoint `[ji * exp_rows + r .. + n_r)`.
+            let dst = unsafe { std::slice::from_raw_parts_mut(sub_out.0.add(r), n_r) };
+            exp_down.matvec_expert_row_range(exp_idx, x_row, r, dst);
+        }
+    });
+    EXPERT_TASKS_TLS.with(|c| *c.borrow_mut() = tasks);
 }
 
 /// Run single-token projections across multiple MoE experts with row splitting in one dispatch.
@@ -5563,6 +6104,12 @@ fn matmat_experts_indexed_par_inner(
         tasks.clear();
         for (si, &(exp_idx, tok_off, n_tok)) in specs.iter().enumerate() {
             assert!(exp_idx < *num_experts);
+            let tok_end = tok_off.checked_add(n_tok).expect("tok_off + n_tok overflow");
+            assert!(tok_end <= tok_indices.len());
+            assert!(tok_end * *rows <= out_all.len());
+            for &t in &tok_indices[tok_off..tok_end] {
+                assert!(t < act_ref.batch);
+            }
             let n_splits = (target * n_tok).div_ceil(total_toks.max(1)).max(1);
             let raw_chunk = rows.div_ceil(n_splits);
             let chunk_rows = (raw_chunk.div_ceil(32) * 32).clamp(32, 256);
@@ -5608,8 +6155,1010 @@ fn matmat_experts_indexed_par_inner(
         EXPERT_TASKS_TLS.with(|c| *c.borrow_mut() = tasks);
         return;
     }
-    let _ = (x_opt, prequant, tok_indices, out_all);
-    unreachable!("matmat_experts_indexed_par called on non-w8_r16 expert weight");
+    let (x_all, x_count) = x_opt.expect("non-w8_r16 matmat_experts_indexed_par requires x_all");
+    let _ = prequant;
+    let rows = weight.rows();
+    let cols = weight.cols();
+    assert_eq!(x_all.len(), x_count * cols);
+    let total_toks: usize = specs.iter().map(|&(_, _, n)| n).sum();
+    let target = pool::num_threads() * 8;
+    let mut tasks = EXPERT_TASKS_TLS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    tasks.clear();
+    for &(exp_idx, tok_off, n_tok) in specs {
+        let tok_end = tok_off.checked_add(n_tok).expect("tok_off + n_tok overflow");
+        assert!(tok_end <= tok_indices.len());
+        assert!(tok_end * rows <= out_all.len());
+        for &t in &tok_indices[tok_off..tok_end] {
+            assert!(t < x_count);
+        }
+        let n_splits = (target * n_tok).div_ceil(total_toks.max(1)).max(1);
+        let chunk_rows = (rows.div_ceil(n_splits).div_ceil(4) * 4).clamp(4, 256);
+        let mut r = 0usize;
+        while r < rows {
+            let n_r = (rows - r).min(chunk_rows);
+            tasks.push((0, exp_idx, tok_off, n_tok, r, n_r));
+            r += n_r;
+        }
+    }
+    tasks.sort_unstable_by_key(|t| std::cmp::Reverse(t.3 * t.5));
+    let out_ptr = SendMutPtr(out_all.as_mut_ptr());
+    let need_tile = !(has_avx512f() && matches!(weight, ExpertWeight::W8G64 { .. }));
+    let tasks_ref = tasks.as_slice();
+    if need_tile {
+        pool::parallel_for_dynamic(tasks_ref.len(), |ti| {
+            W_TILE_TLS.with(|cell| {
+                let mut w_tile = cell.borrow_mut();
+                let need = 4 * cols;
+                if w_tile.len() < need {
+                    w_tile.resize(need, 0.0);
+                }
+                let (_, exp_idx, tok_off, n_tok, row_start, n_rows) = tasks_ref[ti];
+                let p = out_ptr;
+                if n_tok == 1 {
+                    let t0 = tok_indices[tok_off];
+                    let x_slice = &x_all[t0 * cols..(t0 + 1) * cols];
+                    // SAFETY: Each task owns a strictly disjoint `[row_start..row_start + n_rows)` slice for this `tok_off`.
+                    let dst = unsafe {
+                        std::slice::from_raw_parts_mut({ p }.0.add(tok_off * rows + row_start), n_rows)
+                    };
+                    weight.matvec_expert_row_range(exp_idx, x_slice, row_start, dst);
+                } else {
+                    let sub_out_ptr = SendMutPtr(unsafe { { p }.0.add(tok_off * rows) });
+                    weight.matmat_expert_row_range_indexed(
+                        exp_idx,
+                        x_all,
+                        Some(&tok_indices[tok_off..tok_off + n_tok]),
+                        n_tok,
+                        row_start,
+                        n_rows,
+                        sub_out_ptr,
+                        rows,
+                        &mut w_tile[..need],
+                    );
+                }
+            });
+        });
+    } else {
+        pool::parallel_for_dynamic(tasks_ref.len(), |ti| {
+            let (_, exp_idx, tok_off, n_tok, row_start, n_rows) = tasks_ref[ti];
+            let p = out_ptr;
+            if n_tok == 1 {
+                let t0 = tok_indices[tok_off];
+                let x_slice = &x_all[t0 * cols..(t0 + 1) * cols];
+                // SAFETY: Each task owns a strictly disjoint `[row_start..row_start + n_rows)` slice for this `tok_off`.
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut({ p }.0.add(tok_off * rows + row_start), n_rows)
+                };
+                weight.matvec_expert_row_range(exp_idx, x_slice, row_start, dst);
+            } else {
+                let sub_out_ptr = SendMutPtr(unsafe { { p }.0.add(tok_off * rows) });
+                weight.matmat_expert_row_range_indexed(
+                    exp_idx,
+                    x_all,
+                    Some(&tok_indices[tok_off..tok_off + n_tok]),
+                    n_tok,
+                    row_start,
+                    n_rows,
+                    sub_out_ptr,
+                    rows,
+                    &mut [],
+                );
+            }
+        });
+    }
+    EXPERT_TASKS_TLS.with(|c| *c.borrow_mut() = tasks);
+}
+
+/// Fuse non-W8R16 router `gate.matmat(x_all, batch, router_out)` with `x_act.quantize(x_all, batch, cols)`
+/// into a single parallel dispatch (saving one thread-pool barrier per MoE layer on W8 checkpoints).
+pub fn matmat_router_and_quantize_x_par(
+    gate: &LinearWeight,
+    x_all: &[f32],
+    batch: usize,
+    router_out: &mut [f32],
+    x_act: &mut QuantAct16,
+) {
+    let rows = gate.rows();
+    let cols = gate.cols();
+    assert_eq!(x_all.len(), batch * cols);
+    assert_eq!(router_out.len(), batch * rows);
+    if batch == 1 || gate.is_w8_r16() {
+        x_act.quantize(x_all, batch, cols);
+        if gate.is_w8_r16() {
+            matmat_fused_par_prequant(&mut [(gate, x_all, router_out)], batch, x_all, x_act);
+        } else {
+            gate.matmat(x_all, batch, router_out);
+        }
+        return;
+    }
+
+    assert!(cols.is_multiple_of(W8_GROUP) && cols > 0);
+    let n16 = cols / 16;
+    x_act.batch = batch;
+    x_act.cols = cols;
+    x_act.q.resize(batch * cols, 0);
+    x_act.d.resize(batch * n16, 0.0);
+    x_act.sum128.resize(batch * n16, 0);
+
+    let chunk_rows = par_chunk_rows(rows);
+    let n_gate_tasks = rows.div_ceil(chunk_rows);
+    let q_chunk = batch.div_ceil(pool::num_threads() * 2).clamp(1, 16);
+    let n_q_tasks = batch.div_ceil(q_chunk);
+    let total_tasks = n_gate_tasks + n_q_tasks;
+
+    let out_ptr = SendMutPtr(router_out.as_mut_ptr());
+    let q_ptr = SendI8MutPtr(x_act.q.as_mut_ptr());
+    let d_ptr = SendMutPtr(x_act.d.as_mut_ptr());
+    let s_ptr = SendI32MutPtr(x_act.sum128.as_mut_ptr());
+    let need_tile = !(has_avx512f() && matches!(gate, LinearWeight::W8G64 { .. }));
+
+    pool::parallel_for_dynamic(total_tasks, |ti| {
+        if ti < n_gate_tasks {
+            let r_start = ti * chunk_rows;
+            let n_r = (rows - r_start).min(chunk_rows);
+            if need_tile {
+                W_TILE_TLS.with(|cell| {
+                    let mut w_tile = cell.borrow_mut();
+                    let need = 4 * cols;
+                    if w_tile.len() < need {
+                        w_tile.resize(need, 0.0);
+                    }
+                    gate.matmat_row_range(
+                        x_all,
+                        batch,
+                        r_start,
+                        n_r,
+                        out_ptr,
+                        rows,
+                        &mut w_tile[..need],
+                    );
+                });
+            } else {
+                gate.matmat_row_range(x_all, batch, r_start, n_r, out_ptr, rows, &mut []);
+            }
+        } else {
+            let qi = ti - n_gate_tasks;
+            let t0 = qi * q_chunk;
+            let t1 = (t0 + q_chunk).min(batch);
+            for t in t0..t1 {
+                let x_row = &x_all[t * cols..(t + 1) * cols];
+                // SAFETY: Each `t` writes disjoint `[t * cols..]` / `[t * n16..]` slices.
+                let (qt, dt, st) = unsafe {
+                    (
+                        std::slice::from_raw_parts_mut({ q_ptr }.0.add(t * cols), cols),
+                        std::slice::from_raw_parts_mut({ d_ptr }.0.add(t * n16), n16),
+                        std::slice::from_raw_parts_mut({ s_ptr }.0.add(t * n16), n16),
+                    )
+                };
+                quantize_act16_row(x_row, qt, dt, st);
+            }
+        }
+    });
+}
+
+/// Fuse batched `experts_down` and `shared_down` projections with fine-grained row splitting
+/// into ONE parallel dispatch (used for low `E_active < 48` batches where all 16 cores stay saturated).
+#[allow(clippy::too_many_arguments)]
+pub fn matmat_experts_down_with_shared_par(
+    exp_down: &ExpertWeight,
+    specs: &[(usize, usize, usize)],
+    exp_in_all: &[f32],
+    exp_out_all: &mut [f32],
+    sh_down: &LinearWeight,
+    sh_in_all: &[f32],
+    t_len: usize,
+    sh_out_all: &mut [f32],
+) {
+    let exp_rows = exp_down.rows();
+    let exp_cols = exp_down.cols();
+    let sh_rows = sh_down.rows();
+    let sh_cols = sh_down.cols();
+    assert_eq!(sh_in_all.len(), t_len * sh_cols);
+    assert_eq!(sh_out_all.len(), t_len * sh_rows);
+    if t_len == 0 && specs.is_empty() {
+        return;
+    }
+    for &(exp_idx, tok_off, n_tok) in specs {
+        let tok_end = tok_off.checked_add(n_tok).expect("tok_off + n_tok overflow");
+        assert!(tok_end * exp_cols <= exp_in_all.len());
+        assert!(tok_end * exp_rows <= exp_out_all.len());
+        if let ExpertWeight::W8R16 { num_experts, .. } = exp_down {
+            assert!(exp_idx < *num_experts);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    let mut guard_exp: Option<ActScratchGuard> = None;
+    #[cfg(not(target_arch = "x86_64"))]
+    let guard_exp: Option<ActScratchGuard> = None;
+    #[cfg(target_arch = "x86_64")]
+    let mut guard_sh: Option<ActScratchGuard> = None;
+    #[cfg(not(target_arch = "x86_64"))]
+    let guard_sh: Option<ActScratchGuard> = None;
+
+    #[cfg(target_arch = "x86_64")]
+    if let ExpertWeight::W8R16 { cols, .. } = exp_down
+        && !specs.is_empty()
+    {
+        let total_pairs = exp_in_all.len() / *cols;
+        let g = guard_exp.insert(ActScratchGuard::take(0));
+        g.act.quantize_inner(exp_in_all, total_pairs, *cols, total_pairs * *cols >= 32_768);
+        g.panels.pack_specs_contiguous(&g.act, specs);
+    }
+    #[cfg(target_arch = "x86_64")]
+    if let LinearWeight::W8R16 { cols, .. } = sh_down
+        && t_len > 0
+    {
+        let g = guard_sh.insert(ActScratchGuard::take(1));
+        if t_len == 1 {
+            g.act.quantize_seq(sh_in_all, 1, *cols);
+        } else {
+            g.panels.pack_f32_inner(sh_in_all, t_len, *cols, None, t_len * *cols >= 16_384);
+        }
+    }
+
+    let total_toks: usize = specs.iter().map(|&(_, _, n)| n).sum::<usize>() + t_len;
+    let target = pool::num_threads() * 8;
+    // `(si, exp_idx, tok_off, n_tok, r, n_r)` with `si == usize::MAX` tagging `sh_down`.
+    let mut tasks = EXPERT_TASKS_TLS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    tasks.clear();
+    for (si, &(exp_idx, tok_off, n_tok)) in specs.iter().enumerate() {
+        let n_splits = (target * n_tok).div_ceil(total_toks.max(1)).max(1);
+        let chunk_rows = if exp_down.is_w8_r16() {
+            let raw = exp_rows.div_ceil(n_splits);
+            (raw.div_ceil(32) * 32).clamp(32, 256)
+        } else {
+            (exp_rows.div_ceil(n_splits).div_ceil(4) * 4).clamp(4, 256)
+        };
+        let mut r = 0usize;
+        while r < exp_rows {
+            let n_r = (exp_rows - r).min(chunk_rows);
+            tasks.push((si, exp_idx, tok_off, n_tok, r, n_r));
+            r += n_r;
+        }
+    }
+    if t_len > 0 {
+        let n_splits = (target * t_len).div_ceil(total_toks.max(1)).max(1);
+        let chunk_rows = if sh_down.is_w8_r16() {
+            let raw = sh_rows.div_ceil(n_splits);
+            (raw.div_ceil(32) * 32).clamp(32, 256)
+        } else {
+            (sh_rows.div_ceil(n_splits).div_ceil(4) * 4).clamp(4, 256)
+        };
+        let mut r = 0usize;
+        while r < sh_rows {
+            let n_r = (sh_rows - r).min(chunk_rows);
+            tasks.push((usize::MAX, 0, 0, t_len, r, n_r));
+            r += n_r;
+        }
+    }
+    tasks.sort_unstable_by_key(|t| std::cmp::Reverse(t.3 * t.5));
+
+    let exp_out_ptr = SendMutPtr(exp_out_all.as_mut_ptr());
+    let sh_out_ptr = SendMutPtr(sh_out_all.as_mut_ptr());
+    let exp_need_tile =
+        !exp_down.is_w8_r16() && !(has_avx512f() && matches!(exp_down, ExpertWeight::W8G64 { .. }));
+    let sh_need_tile =
+        !sh_down.is_w8_r16() && !(has_avx512f() && matches!(sh_down, LinearWeight::W8G64 { .. }));
+    let need_tile = exp_need_tile || sh_need_tile;
+    let max_cols = exp_cols.max(sh_cols);
+
+    let exp_act = guard_exp.as_ref().map(|g| &g.act);
+    let exp_panels = guard_exp.as_ref().map(|g| &g.panels);
+    let sh_act = guard_sh.as_ref().map(|g| &g.act);
+    let sh_panels = guard_sh.as_ref().map(|g| &g.panels);
+    let tasks_ref = tasks.as_slice();
+
+    let run_task = |ti: usize, w_tile: &mut [f32]| {
+        let (si, exp_idx, tok_off, n_tok, row_start, n_rows) = tasks_ref[ti];
+        if si == usize::MAX {
+            #[cfg(target_arch = "x86_64")]
+            if let LinearWeight::W8R16 { r16, cols, .. } = sh_down {
+                if t_len == 1 {
+                    w8r16_1tok_row_range_avx512(
+                        r16,
+                        0,
+                        *cols,
+                        sh_act.unwrap(),
+                        0,
+                        row_start,
+                        n_rows,
+                        sh_out_ptr,
+                    );
+                } else {
+                    let p = sh_panels.unwrap();
+                    w8r16_panels_row_range_avx512(
+                        r16,
+                        0,
+                        sh_rows,
+                        &p.bytes,
+                        &p.descs,
+                        row_start,
+                        n_rows,
+                        sh_out_ptr,
+                    );
+                }
+                return;
+            }
+            let _ = (sh_act, sh_panels);
+            if t_len == 1 {
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut({ sh_out_ptr }.0.add(row_start), n_rows)
+                };
+                sh_down.matvec_row_range(sh_in_all, row_start, dst);
+            } else {
+                sh_down.matmat_row_range(
+                    sh_in_all,
+                    t_len,
+                    row_start,
+                    n_rows,
+                    sh_out_ptr,
+                    sh_rows,
+                    if sh_need_tile {
+                        &mut w_tile[..4 * sh_cols]
+                    } else {
+                        &mut []
+                    },
+                );
+            }
+        } else {
+            let sub_out_ptr = SendMutPtr(unsafe { { exp_out_ptr }.0.add(tok_off * exp_rows) });
+            #[cfg(target_arch = "x86_64")]
+            if let ExpertWeight::W8R16 { r16, cols, .. } = exp_down {
+                if n_tok == 1 {
+                    w8r16_1tok_row_range_avx512(
+                        r16,
+                        exp_idx,
+                        *cols,
+                        exp_act.unwrap(),
+                        tok_off,
+                        row_start,
+                        n_rows,
+                        sub_out_ptr,
+                    );
+                } else {
+                    let p = exp_panels.unwrap();
+                    let (p_start, p_len) = p.spec_ranges[si];
+                    w8r16_panels_row_range_avx512(
+                        r16,
+                        exp_idx,
+                        exp_rows,
+                        &p.bytes,
+                        &p.descs[p_start..p_start + p_len],
+                        row_start,
+                        n_rows,
+                        sub_out_ptr,
+                    );
+                }
+                return;
+            }
+            let _ = (exp_act, exp_panels);
+            let x_slice = &exp_in_all[tok_off * exp_cols..(tok_off + n_tok) * exp_cols];
+            if n_tok == 1 {
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut(sub_out_ptr.0.add(row_start), n_rows)
+                };
+                exp_down.matvec_expert_row_range(exp_idx, x_slice, row_start, dst);
+            } else {
+                exp_down.matmat_expert_row_range(
+                    exp_idx,
+                    x_slice,
+                    n_tok,
+                    row_start,
+                    n_rows,
+                    sub_out_ptr,
+                    exp_rows,
+                    if exp_need_tile {
+                        &mut w_tile[..4 * exp_cols]
+                    } else {
+                        &mut []
+                    },
+                );
+            }
+        }
+    };
+
+    if need_tile {
+        pool::parallel_for_dynamic(tasks_ref.len(), |ti| {
+            W_TILE_TLS.with(|cell| {
+                let mut w_tile = cell.borrow_mut();
+                let need = 4 * max_cols;
+                if w_tile.len() < need {
+                    w_tile.resize(need, 0.0);
+                }
+                run_task(ti, &mut w_tile[..need]);
+            });
+        });
+    } else {
+        pool::parallel_for_dynamic(tasks_ref.len(), |ti| run_task(ti, &mut []));
+    }
+    EXPERT_TASKS_TLS.with(|c| *c.borrow_mut() = tasks);
+}
+
+/// Expert-fused + shared-expert-fused MoE dispatch (`E_active >= 48`):
+/// runs `shared_gate + shared_up + swiglu + shared_down + sh_scale` AND every active expert's
+/// `gate_up + swiglu + down` inside ONE parallel dispatch using L1/L2-resident thread-local
+/// intermediates (splitting outlier experts and shared chunks with `n_tok > 16` into balanced
+/// tasks so all cores stay load-balanced with zero intermediate DRAM thrash).
+#[allow(clippy::too_many_arguments)]
+pub fn step_moe_fused_experts_and_shared_par(
+    experts_gate_up: &ExpertWeight,
+    experts_down: &ExpertWeight,
+    specs: &[(usize, usize, usize)],
+    tok_indices: &[usize],
+    x_all: &[f32],
+    x_rot: Option<&[f32]>,
+    x_act: Option<&QuantAct16>,
+    t_len: usize,
+    exp_out_all: &mut [f32],
+    shared_gate: &LinearWeight,
+    shared_up: &LinearWeight,
+    shared_down: &LinearWeight,
+    shared_expert_gate: &Bf16Tensor,
+    sub_out_all: &mut [f32],
+) {
+    const MAX_FUSED_TOK: usize = 16;
+
+    let h = experts_gate_up.cols();
+    let i_moe = experts_down.cols();
+    let i_sh = shared_down.cols();
+    assert_eq!(experts_gate_up.rows(), 2 * i_moe);
+    assert_eq!(experts_down.rows(), h);
+    assert_eq!(shared_gate.rows(), i_sh);
+    assert_eq!(shared_gate.cols(), h);
+    assert_eq!(shared_up.rows(), i_sh);
+    assert_eq!(shared_up.cols(), h);
+    assert_eq!(shared_down.rows(), h);
+    assert_eq!(x_all.len(), t_len * h);
+    assert_eq!(sub_out_all.len(), t_len * h);
+    assert_eq!(shared_expert_gate.bytes().len(), h * 2);
+    if let Some(rot) = x_rot {
+        assert_eq!(rot.len(), t_len * h);
+    }
+    if let Some(act) = x_act {
+        assert!(act.batch >= t_len && act.cols == h);
+    }
+    if t_len == 0 {
+        return;
+    }
+    for &(exp_idx, tok_off, n_tok) in specs {
+        let tok_end = tok_off.checked_add(n_tok).expect("tok_off + n_tok overflow");
+        assert!(tok_end <= tok_indices.len());
+        assert!(tok_end * h <= exp_out_all.len());
+        for &t in &tok_indices[tok_off..tok_end] {
+            assert!(t < t_len);
+        }
+        if let ExpertWeight::W8R16 { num_experts, .. } = experts_gate_up {
+            assert!(exp_idx < *num_experts);
+        }
+        if let ExpertWeight::W8R16 { num_experts, .. } = experts_down {
+            assert!(exp_idx < *num_experts);
+        }
+    }
+    let _ = x_act;
+
+    let dn_fwht = experts_down.is_fwht();
+    let sh_dn_fwht = shared_down.is_fwht();
+    let x_exp_gu = if experts_gate_up.is_fwht() {
+        x_rot.expect("FWHT experts_gate_up requires x_rot")
+    } else {
+        x_all
+    };
+    let x_sh_gate = if shared_gate.is_fwht() {
+        x_rot.expect("FWHT shared_gate requires x_rot")
+    } else {
+        x_all
+    };
+    let x_sh_up = if shared_up.is_fwht() {
+        x_rot.expect("FWHT shared_up requires x_rot")
+    } else {
+        x_all
+    };
+
+    let mut tasks = FUSED_MOE_TASKS_TLS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    tasks.clear();
+
+    // Place shared-expert chunks first so all worker cores share the 3-6 MiB shared weights in L3.
+    let n_sh_chunks = t_len.div_ceil(MAX_FUSED_TOK);
+    let sh_base = t_len / n_sh_chunks;
+    let sh_rem = t_len % n_sh_chunks;
+    let mut sh_off = 0usize;
+    for ci in 0..n_sh_chunks {
+        let chunk_n = sh_base + usize::from(ci < sh_rem);
+        tasks.push(FusedMoeTask::Shared {
+            tok_start: sh_off,
+            n_tok: chunk_n,
+        });
+        sh_off += chunk_n;
+    }
+
+    let expert_start = tasks.len();
+    for &(exp_idx, tok_off, n_tok) in specs {
+        if n_tok <= MAX_FUSED_TOK {
+            tasks.push(FusedMoeTask::Expert {
+                exp_idx,
+                tok_off,
+                n_tok,
+            });
+        } else {
+            let n_chunks = n_tok.div_ceil(MAX_FUSED_TOK);
+            let base = n_tok / n_chunks;
+            let rem = n_tok % n_chunks;
+            let mut off = 0usize;
+            for ci in 0..n_chunks {
+                let chunk_n = base + usize::from(ci < rem);
+                tasks.push(FusedMoeTask::Expert {
+                    exp_idx,
+                    tok_off: tok_off + off,
+                    n_tok: chunk_n,
+                });
+                off += chunk_n;
+            }
+        }
+    }
+    tasks[expert_start..].sort_unstable_by_key(|task| match *task {
+        FusedMoeTask::Expert { exp_idx, n_tok, .. } => (std::cmp::Reverse(n_tok), exp_idx),
+        FusedMoeTask::Shared { .. } => unreachable!(),
+    });
+
+    let exp_out_ptr = SendMutPtr(exp_out_all.as_mut_ptr());
+    let sub_out_ptr = SendMutPtr(sub_out_all.as_mut_ptr());
+    let sh_gate_bytes = shared_expert_gate.bytes();
+    let tasks_ref = tasks.as_slice();
+
+    pool::parallel_for_dynamic(tasks_ref.len(), |ti| {
+        FUSED_MOE_TLS.with(|cell| {
+            let mut tls = cell.borrow_mut();
+            match tasks_ref[ti] {
+                FusedMoeTask::Shared { tok_start, n_tok } => {
+                    let sh_elems = n_tok * i_sh;
+                    let out_elems = n_tok * h;
+                    if tls.gu_buf.len() < sh_elems {
+                        tls.gu_buf.resize(sh_elems, 0.0);
+                    }
+                    if tls.sh_up_buf.len() < sh_elems {
+                        tls.sh_up_buf.resize(sh_elems, 0.0);
+                    }
+                    if tls.dn_in_buf.len() < sh_elems {
+                        tls.dn_in_buf.resize(sh_elems, 0.0);
+                    }
+                    if tls.sh_out_buf.len() < out_elems {
+                        tls.sh_out_buf.resize(out_elems, 0.0);
+                    }
+                    let tile_need = 4 * h.max(i_sh);
+                    if tls.w_tile.len() < tile_need {
+                        tls.w_tile.resize(tile_need, 0.0);
+                    }
+                    let tls = &mut *tls;
+
+                    let gate_ptr = SendMutPtr(tls.gu_buf.as_mut_ptr());
+                    let up_ptr = SendMutPtr(tls.sh_up_buf.as_mut_ptr());
+                    let sh_out_tls_ptr = SendMutPtr(tls.sh_out_buf.as_mut_ptr());
+
+                    // 1. shared_gate
+                    let (gate_done, packed_gu_shared) = {
+                        #[cfg(target_arch = "x86_64")]
+                        if let LinearWeight::W8R16 { r16, cols, .. } = shared_gate {
+                            let packed = if n_tok == 1 {
+                                if let Some(act) = x_act {
+                                    w8r16_1tok_row_range_avx512(
+                                        r16, 0, *cols, act, tok_start, 0, i_sh, gate_ptr,
+                                    );
+                                } else {
+                                    tls.dn_act.quantize_seq(
+                                        &x_sh_gate[tok_start * h..(tok_start + 1) * h],
+                                        1,
+                                        *cols,
+                                    );
+                                    w8r16_1tok_row_range_avx512(
+                                        r16, 0, *cols, &tls.dn_act, 0, 0, i_sh, gate_ptr,
+                                    );
+                                }
+                                false
+                            } else {
+                                if let Some(act) = x_act {
+                                    tls.gu_panels.pack_contiguous_seq(act, tok_start, n_tok);
+                                } else {
+                                    tls.gu_panels.pack_f32_contiguous_seq(
+                                        &x_sh_gate[tok_start * h..(tok_start + n_tok) * h],
+                                        n_tok,
+                                        *cols,
+                                    );
+                                }
+                                w8r16_panels_row_range_avx512(
+                                    r16,
+                                    0,
+                                    i_sh,
+                                    &tls.gu_panels.bytes,
+                                    &tls.gu_panels.descs,
+                                    0,
+                                    i_sh,
+                                    gate_ptr,
+                                );
+                                true
+                            };
+                            (true, packed)
+                        } else {
+                            (false, false)
+                        }
+                        #[cfg(not(target_arch = "x86_64"))]
+                        {
+                            (false, false)
+                        }
+                    };
+                    if !gate_done {
+                        let x_slice = &x_sh_gate[tok_start * h..(tok_start + n_tok) * h];
+                        if n_tok == 1 {
+                            shared_gate.matvec_row_range(x_slice, 0, &mut tls.gu_buf[..i_sh]);
+                        } else {
+                            shared_gate.matmat_row_range(
+                                x_slice,
+                                n_tok,
+                                0,
+                                i_sh,
+                                gate_ptr,
+                                i_sh,
+                                &mut tls.w_tile[..4 * h],
+                            );
+                        }
+                    }
+
+                    // 2. shared_up (reuses `tls.gu_panels` directly when both gate & up are W8R16)
+                    let up_done = {
+                        #[cfg(target_arch = "x86_64")]
+                        if let LinearWeight::W8R16 { r16, cols, .. } = shared_up {
+                            if n_tok == 1 {
+                                if let Some(act) = x_act {
+                                    w8r16_1tok_row_range_avx512(
+                                        r16, 0, *cols, act, tok_start, 0, i_sh, up_ptr,
+                                    );
+                                } else {
+                                    tls.dn_act.quantize_seq(
+                                        &x_sh_up[tok_start * h..(tok_start + 1) * h],
+                                        1,
+                                        *cols,
+                                    );
+                                    w8r16_1tok_row_range_avx512(
+                                        r16, 0, *cols, &tls.dn_act, 0, 0, i_sh, up_ptr,
+                                    );
+                                }
+                            } else {
+                                if !packed_gu_shared {
+                                    if let Some(act) = x_act {
+                                        tls.gu_panels.pack_contiguous_seq(act, tok_start, n_tok);
+                                    } else {
+                                        tls.gu_panels.pack_f32_contiguous_seq(
+                                            &x_sh_up[tok_start * h..(tok_start + n_tok) * h],
+                                            n_tok,
+                                            *cols,
+                                        );
+                                    }
+                                }
+                                w8r16_panels_row_range_avx512(
+                                    r16,
+                                    0,
+                                    i_sh,
+                                    &tls.gu_panels.bytes,
+                                    &tls.gu_panels.descs,
+                                    0,
+                                    i_sh,
+                                    up_ptr,
+                                );
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                        #[cfg(not(target_arch = "x86_64"))]
+                        {
+                            let _ = packed_gu_shared;
+                            false
+                        }
+                    };
+                    if !up_done {
+                        let x_slice = &x_sh_up[tok_start * h..(tok_start + n_tok) * h];
+                        if n_tok == 1 {
+                            shared_up.matvec_row_range(x_slice, 0, &mut tls.sh_up_buf[..i_sh]);
+                        } else {
+                            shared_up.matmat_row_range(
+                                x_slice,
+                                n_tok,
+                                0,
+                                i_sh,
+                                up_ptr,
+                                i_sh,
+                                &mut tls.w_tile[..4 * h],
+                            );
+                        }
+                    }
+
+                    // 3. SwiGLU (+ optional FWHT)
+                    crate::ops::swiglu_slice(
+                        &tls.gu_buf[..sh_elems],
+                        &tls.sh_up_buf[..sh_elems],
+                        &mut tls.dn_in_buf[..sh_elems],
+                    );
+                    if sh_dn_fwht {
+                        for k in 0..n_tok {
+                            fwht_f32_in_place(&mut tls.dn_in_buf[k * i_sh..(k + 1) * i_sh]);
+                        }
+                    }
+
+                    // 4. shared_down
+                    let dn_done = {
+                        #[cfg(target_arch = "x86_64")]
+                        if let LinearWeight::W8R16 { r16, cols, .. } = shared_down {
+                            if n_tok == 1 {
+                                tls.dn_act.quantize_seq(&tls.dn_in_buf[..i_sh], 1, *cols);
+                                w8r16_1tok_row_range_avx512(
+                                    r16, 0, *cols, &tls.dn_act, 0, 0, h, sh_out_tls_ptr,
+                                );
+                            } else {
+                                tls.dn_panels.pack_f32_contiguous_seq(
+                                    &tls.dn_in_buf[..sh_elems],
+                                    n_tok,
+                                    *cols,
+                                );
+                                w8r16_panels_row_range_avx512(
+                                    r16,
+                                    0,
+                                    h,
+                                    &tls.dn_panels.bytes,
+                                    &tls.dn_panels.descs,
+                                    0,
+                                    h,
+                                    sh_out_tls_ptr,
+                                );
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                        #[cfg(not(target_arch = "x86_64"))]
+                        {
+                            false
+                        }
+                    };
+                    if !dn_done {
+                        if n_tok == 1 {
+                            shared_down.matvec_row_range(
+                                &tls.dn_in_buf[..i_sh],
+                                0,
+                                &mut tls.sh_out_buf[..h],
+                            );
+                        } else {
+                            shared_down.matmat_row_range(
+                                &tls.dn_in_buf[..sh_elems],
+                                n_tok,
+                                0,
+                                h,
+                                sh_out_tls_ptr,
+                                h,
+                                &mut tls.w_tile[..4 * i_sh],
+                            );
+                        }
+                    }
+
+                    // 5. sh_scale + direct write to disjoint `sub_out_all[tok_start..tok_start+n_tok]`
+                    for k in 0..n_tok {
+                        let t = tok_start + k;
+                        let sh_scale = crate::ops::sigmoid(crate::ops::dot_bf16_f32(
+                            sh_gate_bytes,
+                            &x_all[t * h..(t + 1) * h],
+                        ));
+                        let src = &tls.sh_out_buf[k * h..(k + 1) * h];
+                        // SAFETY: Each `Shared` task owns strictly disjoint `[tok_start..tok_start + n_tok)`.
+                        let dst = unsafe {
+                            std::slice::from_raw_parts_mut({ sub_out_ptr }.0.add(t * h), h)
+                        };
+                        for d in 0..h {
+                            dst[d] = src[d] * sh_scale;
+                        }
+                    }
+                }
+                FusedMoeTask::Expert {
+                    exp_idx,
+                    tok_off,
+                    n_tok,
+                } => {
+                    let gu_elems = n_tok * 2 * i_moe;
+                    let dn_elems = n_tok * i_moe;
+                    if tls.gu_buf.len() < gu_elems {
+                        tls.gu_buf.resize(gu_elems, 0.0);
+                    }
+                    if tls.dn_in_buf.len() < dn_elems {
+                        tls.dn_in_buf.resize(dn_elems, 0.0);
+                    }
+                    let tile_need = 4 * h.max(i_moe);
+                    if tls.w_tile.len() < tile_need {
+                        tls.w_tile.resize(tile_need, 0.0);
+                    }
+                    let tls = &mut *tls;
+                    let tok_slice = &tok_indices[tok_off..tok_off + n_tok];
+                    let gu_ptr = SendMutPtr(tls.gu_buf.as_mut_ptr());
+
+                    // 1. experts_gate_up (indexed zero-copy gather -> TLS L1/L2 buffer)
+                    let gu_done = {
+                        #[cfg(target_arch = "x86_64")]
+                        if let ExpertWeight::W8R16 {
+                            r16,
+                            num_experts,
+                            rows,
+                            cols,
+                        } = experts_gate_up
+                        {
+                            assert!(exp_idx < *num_experts);
+                            if n_tok == 1 {
+                                if let Some(act) = x_act {
+                                    w8r16_1tok_row_range_avx512(
+                                        r16,
+                                        exp_idx,
+                                        *cols,
+                                        act,
+                                        tok_slice[0],
+                                        0,
+                                        *rows,
+                                        gu_ptr,
+                                    );
+                                } else {
+                                    let t0 = tok_slice[0];
+                                    tls.dn_act.quantize_seq(
+                                        &x_exp_gu[t0 * h..(t0 + 1) * h],
+                                        1,
+                                        *cols,
+                                    );
+                                    w8r16_1tok_row_range_avx512(
+                                        r16,
+                                        exp_idx,
+                                        *cols,
+                                        &tls.dn_act,
+                                        0,
+                                        0,
+                                        *rows,
+                                        gu_ptr,
+                                    );
+                                }
+                            } else {
+                                if let Some(act) = x_act {
+                                    tls.gu_panels.pack_indexed_seq(act, tok_slice);
+                                } else {
+                                    tls.gu_panels.pack_f32_indexed_seq(x_exp_gu, *cols, tok_slice);
+                                }
+                                w8r16_panels_row_range_avx512(
+                                    r16,
+                                    exp_idx,
+                                    *rows,
+                                    &tls.gu_panels.bytes,
+                                    &tls.gu_panels.descs,
+                                    0,
+                                    *rows,
+                                    gu_ptr,
+                                );
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                        #[cfg(not(target_arch = "x86_64"))]
+                        {
+                            false
+                        }
+                    };
+                    if !gu_done {
+                        if n_tok == 1 {
+                            let t0 = tok_slice[0];
+                            experts_gate_up.matvec_expert_row_range(
+                                exp_idx,
+                                &x_exp_gu[t0 * h..(t0 + 1) * h],
+                                0,
+                                &mut tls.gu_buf[..2 * i_moe],
+                            );
+                        } else {
+                            experts_gate_up.matmat_expert_row_range_indexed(
+                                exp_idx,
+                                x_exp_gu,
+                                Some(tok_slice),
+                                n_tok,
+                                0,
+                                2 * i_moe,
+                                gu_ptr,
+                                2 * i_moe,
+                                &mut tls.w_tile[..4 * h],
+                            );
+                        }
+                    }
+
+                    // 2. SwiGLU (+ optional FWHT) in L1/L2 TLS buffer
+                    for k in 0..n_tok {
+                        let gu_k = &tls.gu_buf[k * 2 * i_moe..(k + 1) * 2 * i_moe];
+                        let dn_k = &mut tls.dn_in_buf[k * i_moe..(k + 1) * i_moe];
+                        crate::ops::swiglu_slice(&gu_k[..i_moe], &gu_k[i_moe..], dn_k);
+                        if dn_fwht {
+                            fwht_f32_in_place(dn_k);
+                        }
+                    }
+
+                    // 3. experts_down -> write directly to disjoint `exp_out_all[tok_off..tok_off+n_tok]`
+                    let sub_exp_out_ptr = SendMutPtr(unsafe { { exp_out_ptr }.0.add(tok_off * h) });
+                    let dn_done = {
+                        #[cfg(target_arch = "x86_64")]
+                        if let ExpertWeight::W8R16 {
+                            r16,
+                            num_experts,
+                            rows,
+                            cols,
+                        } = experts_down
+                        {
+                            assert!(exp_idx < *num_experts);
+                            if n_tok == 1 {
+                                tls.dn_act.quantize_seq(&tls.dn_in_buf[..i_moe], 1, *cols);
+                                w8r16_1tok_row_range_avx512(
+                                    r16,
+                                    exp_idx,
+                                    *cols,
+                                    &tls.dn_act,
+                                    0,
+                                    0,
+                                    *rows,
+                                    sub_exp_out_ptr,
+                                );
+                            } else {
+                                tls.dn_panels.pack_f32_contiguous_seq(
+                                    &tls.dn_in_buf[..dn_elems],
+                                    n_tok,
+                                    *cols,
+                                );
+                                w8r16_panels_row_range_avx512(
+                                    r16,
+                                    exp_idx,
+                                    *rows,
+                                    &tls.dn_panels.bytes,
+                                    &tls.dn_panels.descs,
+                                    0,
+                                    *rows,
+                                    sub_exp_out_ptr,
+                                );
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                        #[cfg(not(target_arch = "x86_64"))]
+                        {
+                            false
+                        }
+                    };
+                    if !dn_done {
+                        if n_tok == 1 {
+                            // SAFETY: Each `Expert` task owns strictly disjoint `[tok_off * h..(tok_off + n_tok) * h)`.
+                            let dst = unsafe {
+                                std::slice::from_raw_parts_mut(sub_exp_out_ptr.0, h)
+                            };
+                            experts_down.matvec_expert_row_range(
+                                exp_idx,
+                                &tls.dn_in_buf[..i_moe],
+                                0,
+                                dst,
+                            );
+                        } else {
+                            experts_down.matmat_expert_row_range(
+                                exp_idx,
+                                &tls.dn_in_buf[..dn_elems],
+                                n_tok,
+                                0,
+                                h,
+                                sub_exp_out_ptr,
+                                h,
+                                &mut tls.w_tile[..4 * i_moe],
+                            );
+                        }
+                    }
+                }
+            }
+        });
+    });
+
+    FUSED_MOE_TASKS_TLS.with(|c| *c.borrow_mut() = tasks);
 }
 
 /// Run batched projections across active MoE experts in one load-balanced Rayon dispatch.
@@ -5641,6 +7190,9 @@ pub fn matmat_experts_par(
         tasks.clear();
         for (si, &(exp_idx, tok_off, n_tok)) in specs.iter().enumerate() {
             assert!(exp_idx < *num_experts);
+            let tok_end = tok_off.checked_add(n_tok).expect("tok_off + n_tok overflow");
+            assert!(tok_end <= total_pairs);
+            assert!(tok_end * *rows <= out_all.len());
             let n_splits = (target * n_tok).div_ceil(total_toks.max(1)).max(1);
             let raw_chunk = rows.div_ceil(n_splits);
             let chunk_rows = (raw_chunk.div_ceil(32) * 32).clamp(32, 256);
@@ -6725,5 +8277,130 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn bf16_indexed_experts_and_router_quantize_match_gathered_exact() {
+        let mut seed = 0xfeed_face_cafe_1010_u64;
+        let num_experts = 6usize;
+        let rows = 96usize;
+        let cols = 128usize;
+
+        let mut exp_bytes = Vec::with_capacity(num_experts * rows * cols * 2);
+        for _ in 0..(num_experts * rows * cols) {
+            let bits = f32_to_bf16(lcg_next(&mut seed) * 0.25);
+            exp_bytes.extend_from_slice(&bits.to_le_bytes());
+        }
+        let exp = ExpertWeight::Bf16(Bf16Tensor::from_bytes_for_test(
+            exp_bytes,
+            vec![num_experts, rows, cols],
+        ));
+
+        let x_count = 32usize;
+        let x_all: Vec<f32> = (0..x_count * cols).map(|_| lcg_next(&mut seed)).collect();
+        // Mix of n_tok = 1, 2, 3, 4, 7, 19 (including outlier > 16) with non-monotonic token indices.
+        let tok_lists: [Vec<usize>; 6] = [
+            vec![5],
+            vec![19, 3],
+            vec![0, 31, 14],
+            vec![7, 2, 28, 11],
+            vec![1, 4, 9, 12, 18, 22, 30],
+            (0..19).map(|i| (i * 7 + 3) % x_count).collect(),
+        ];
+        let mut specs = Vec::new();
+        let mut tok_indices = Vec::new();
+        let mut x_gathered = Vec::new();
+        let mut off = 0usize;
+        for (e, list) in tok_lists.iter().enumerate() {
+            specs.push((e, off, list.len()));
+            for &t in list {
+                tok_indices.push(t);
+                x_gathered.extend_from_slice(&x_all[t * cols..(t + 1) * cols]);
+            }
+            off += list.len();
+        }
+        let total_pairs = tok_indices.len();
+        let mut out_gathered = vec![0.0_f32; total_pairs * rows];
+        let mut out_indexed = vec![0.0_f32; total_pairs * rows];
+        matmat_experts_par(&exp, &specs, &x_gathered, &mut out_gathered);
+        matmat_experts_indexed_par(&exp, &specs, &x_all, x_count, &tok_indices, &mut out_indexed);
+        assert_eq!(
+            out_gathered, out_indexed,
+            "BF16 indexed expert gather must match gathered matmat_experts_par bit-exact"
+        );
+
+        // Verify fused router + x_act quantize matches separate calls bit-exact.
+        let gate_rows = 64usize;
+        let mut gate_bytes = Vec::with_capacity(gate_rows * cols * 2);
+        for _ in 0..(gate_rows * cols) {
+            let bits = f32_to_bf16(lcg_next(&mut seed) * 0.25);
+            gate_bytes.extend_from_slice(&bits.to_le_bytes());
+        }
+        let gate = LinearWeight::Bf16(Bf16Tensor::from_bytes_for_test(
+            gate_bytes,
+            vec![gate_rows, cols],
+        ));
+        let mut r_sep = vec![0.0_f32; x_count * gate_rows];
+        let mut r_fused = vec![0.0_f32; x_count * gate_rows];
+        let mut act_sep = QuantAct16::new();
+        let mut act_fused = QuantAct16::new();
+        gate.matmat(&x_all, x_count, &mut r_sep);
+        act_sep.quantize(&x_all, x_count, cols);
+        matmat_router_and_quantize_x_par(&gate, &x_all, x_count, &mut r_fused, &mut act_fused);
+        assert_eq!(r_sep, r_fused, "fused router matmat mismatch");
+        assert_eq!(act_sep.q, act_fused.q, "fused quantize q mismatch");
+        assert_eq!(act_sep.d, act_fused.d, "fused quantize d mismatch");
+        assert_eq!(act_sep.sum128, act_fused.sum128, "fused quantize sum128 mismatch");
+
+        // Regression test for W8G64 (`need_tile == false` on AVX-512) in `matmat_experts_down_with_shared_par`.
+        let rb = w8_row_bytes(cols);
+        let mut w8_exp_bytes = vec![0u8; 2 * rows * rb];
+        let mut w8_sh_bytes = vec![0u8; rows * rb];
+        for buf in [&mut w8_exp_bytes, &mut w8_sh_bytes] {
+            for r in 0..(buf.len() / rb) {
+                for g in 0..(cols / W8_GROUP) {
+                    let off = r * rb + g * W8_BLOCK_BYTES;
+                    let s_bits = f32_to_bf16((lcg_next(&mut seed).abs() * 0.01 + 0.002).max(1e-4));
+                    buf[off..off + 2].copy_from_slice(&s_bits.to_le_bytes());
+                    for i in 0..W8_GROUP {
+                        let q = ((lcg_next(&mut seed) * 127.0).round() as i32).clamp(-127, 127) as i8;
+                        buf[off + 2 + i] = q as u8;
+                    }
+                }
+            }
+        }
+        let exp_w8g64 = ExpertWeight::W8G64 {
+            data: RawBytesTensor::from_bytes_for_test(w8_exp_bytes, vec![2, rows, rb]),
+            num_experts: 2,
+            rows,
+            cols,
+        };
+        let sh_w8g64 = LinearWeight::W8G64 {
+            data: RawBytesTensor::from_bytes_for_test(w8_sh_bytes, vec![rows, rb]),
+            rows,
+            cols,
+        };
+        let t_w8 = 4usize;
+        let specs_w8 = [(0usize, 0usize, 2usize), (1usize, 2usize, 2usize)];
+        let exp_in_w8: Vec<f32> = (0..4 * cols).map(|_| lcg_next(&mut seed)).collect();
+        let sh_in_w8: Vec<f32> = (0..t_w8 * cols).map(|_| lcg_next(&mut seed)).collect();
+        let mut exp_out_sep = vec![0.0_f32; 4 * rows];
+        let mut sh_out_sep = vec![0.0_f32; t_w8 * rows];
+        matmat_experts_par(&exp_w8g64, &specs_w8, &exp_in_w8, &mut exp_out_sep);
+        sh_w8g64.matmat(&sh_in_w8, t_w8, &mut sh_out_sep);
+        let mut exp_out_fused = vec![0.0_f32; 4 * rows];
+        let mut sh_out_fused = vec![0.0_f32; t_w8 * rows];
+        matmat_experts_down_with_shared_par(
+            &exp_w8g64,
+            &specs_w8,
+            &exp_in_w8,
+            &mut exp_out_fused,
+            &sh_w8g64,
+            &sh_in_w8,
+            t_w8,
+            &mut sh_out_fused,
+        );
+        assert_eq!(exp_out_sep, exp_out_fused, "W8G64 fused experts_down mismatch");
+        assert_eq!(sh_out_sep, sh_out_fused, "W8G64 fused shared_down mismatch");
     }
 }
