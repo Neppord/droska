@@ -6,6 +6,7 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 
 use crate::api;
+use crate::sidebar::ResizableSidebar;
 
 const WEB_BASH_TIMEOUT_MS: u64 = 30_000;
 
@@ -195,7 +196,7 @@ pub fn ToolsView(
 
     view! {
         <main class="workspace">
-            <aside class="sidebar">
+            <ResizableSidebar class="sidebar">
                 <div class="ticket-list-meta">"Tool Catalog"</div>
                 <div class="entry-list tools-catalog">
                     {move || match catalog_state.get() {
@@ -287,7 +288,7 @@ pub fn ToolsView(
                             .into_any(),
                     }}
                 </div>
-            </aside>
+            </ResizableSidebar>
 
             <section class="reader-pane">
                 <div class="reader-header">

@@ -11,6 +11,7 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 
 use crate::api;
+use crate::sidebar::ResizableSidebar;
 use crate::tool_form::{
     FieldValue, build_args_json, initial_values, parse_tool_params, render_param_field,
 };
@@ -541,7 +542,7 @@ pub fn TicketView(
         </div>
 
         <main class="workspace">
-            <aside class="sidebar">
+            <ResizableSidebar class="sidebar">
                 <div class="ticket-filters">
                     <input
                         type="text"
@@ -724,7 +725,7 @@ pub fn TicketView(
                         }
                     }}
                 </div>
-            </aside>
+            </ResizableSidebar>
 
             <section class="reader-pane">
                 {move || match pane_mode.get() {

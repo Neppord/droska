@@ -10,6 +10,7 @@ use leptos::task::spawn_local;
 use leptos::web_sys::HtmlPreElement;
 
 use crate::api;
+use crate::sidebar::ResizableSidebar;
 use crate::mikado_graph::MikadoGraphSvg;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -428,7 +429,7 @@ pub fn EvalView(on_open_raw_file: Callback<String>) -> impl IntoView {
 
     view! {
         <div class="eval-layout">
-            <aside class="eval-sidebar">
+            <ResizableSidebar class="eval-sidebar">
                 <div class="eval-sidebar-header">
                     <span class="eval-sidebar-title">"Eval Runs"</span>
                     <div class="eval-sidebar-actions">
@@ -552,7 +553,7 @@ pub fn EvalView(on_open_raw_file: Callback<String>) -> impl IntoView {
                         .into_any(),
                     }}
                 </div>
-            </aside>
+            </ResizableSidebar>
 
             <main class="eval-main">
                 {move || match detail_status.get() {

@@ -12,6 +12,7 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 
 use crate::api;
+use crate::sidebar::ResizableSidebar;
 use crate::tool_form::{
     FieldValue, build_args_json, initial_values, parse_tool_params, render_param_field,
 };
@@ -841,7 +842,7 @@ pub fn MikadoView(
             </div>
 
             <main class="workspace">
-                <aside class="sidebar ticket-sidebar">
+                <ResizableSidebar class="sidebar ticket-sidebar">
                     <div class="mikado-sidebar-section">
                         <div class="ticket-list-meta">"Mikado Goals"</div>
                         <div class="mikado-goals-list">
@@ -971,7 +972,7 @@ pub fn MikadoView(
                             ().into_any()
                         }
                     }}
-                </aside>
+                </ResizableSidebar>
 
                 <section class="viewer">
                     {move || match pane_mode.get() {

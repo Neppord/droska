@@ -10,6 +10,7 @@ use crate::chat_view::ChatView;
 use crate::eval_view::EvalView;
 use crate::format::{LINE_PAGE_SIZE, format_bytes, is_within_root, scoped_breadcrumbs};
 use crate::mikado_view::MikadoView;
+use crate::sidebar::{ResizableSidebar, SidebarState};
 use crate::ticket_view::TicketView;
 use crate::tools_view::ToolsView;
 
@@ -102,6 +103,8 @@ pub fn App() -> impl IntoView {
 #[component]
 fn AppWithInitialTab(initial_tab: ActiveTab) -> impl IntoView {
     let active_tab = RwSignal::new(initial_tab);
+    let sidebar_state = SidebarState::new();
+    provide_context(sidebar_state);
     Effect::new(move || {
         sync_tab_to_url(active_tab.get());
     });
@@ -345,6 +348,30 @@ fn AppWithInitialTab(initial_tab: ActiveTab) -> impl IntoView {
                     </button>
                 </div>
 
+                <Show when=move || active_tab.get() != ActiveTab::Chat>
+                    <button
+                        type="button"
+                        class="nav-btn sidebar-hide-btn"
+                        title=move || {
+                            if sidebar_state.open.get() {
+                                "Hide sidebar"
+                            } else {
+                                "Show sidebar"
+                            }
+                        }
+                        aria-label=move || {
+                            if sidebar_state.open.get() {
+                                "Hide sidebar"
+                            } else {
+                                "Show sidebar"
+                            }
+                        }
+                        on:click=move |_| sidebar_state.toggle()
+                    >
+                        {move || if sidebar_state.open.get() { "«" } else { "»" }}
+                    </button>
+                </Show>
+
                 <Show when=move || active_tab.get() == ActiveTab::Files>
                     <div class="nav-actions">
                         <button
@@ -435,7 +462,7 @@ fn AppWithInitialTab(initial_tab: ActiveTab) -> impl IntoView {
             </nav>
 
             <main class="workspace">
-                <aside class="sidebar">
+                <ResizableSidebar class="sidebar">
                     <div class="filter-bar">
                         <input
                             type="text"
@@ -601,7 +628,7 @@ fn AppWithInitialTab(initial_tab: ActiveTab) -> impl IntoView {
                             }
                         }}
                     </div>
-                </aside>
+                </ResizableSidebar>
 
                 <section class="reader-pane">
                     {move || match file_state.get() {
