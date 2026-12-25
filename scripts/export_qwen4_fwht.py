@@ -352,6 +352,26 @@ def run_self_test() -> None:
         except AssertionError:
             pass
 
+        # Verify parse_drop_attn and _should_skip_hf_key with dropped_set
+        assert parse_drop_attn("", 40) == set()
+        assert parse_drop_attn("   ", 40) == set()
+        assert parse_drop_attn("28-39", 40) == set(range(28, 40))
+        assert parse_drop_attn("26, 27, 30-39", 40) == {26, 27, *range(30, 40)}
+        assert parse_drop_attn("3, 3, 2-4", 5) == {2, 3, 4}
+        for bad_spec in ("5", "-1", "3-1", "1,,2", "1-2-3", "abc"):
+            try:
+                parse_drop_attn(bad_spec, 5)
+                raise AssertionError(f"expected ValueError for --drop-attn={bad_spec!r}")
+            except ValueError:
+                pass
+        dropped_test = {1}
+        assert _should_skip_hf_key("model.language_model.layers.1.self_attn.q_proj.weight", dropped_test)
+        assert _should_skip_hf_key("model.language_model.layers.1.linear_attn.in_proj_qkv.weight", dropped_test)
+        assert _should_skip_hf_key("model.language_model.layers.1.attn_hyper_connection.hc_norm.weight", dropped_test)
+        assert not _should_skip_hf_key("model.language_model.layers.1.mlp.experts.gate_up_proj", dropped_test)
+        assert not _should_skip_hf_key("model.language_model.layers.1.mlp.shared_expert.gate_proj.weight", dropped_test)
+        assert not _should_skip_hf_key("model.language_model.layers.0.linear_attn.in_proj_qkv.weight", dropped_test)
+
         # Verify shard-streaming --from-hf export on a synthetic 2-shard Qwen4 snapshot
         hf_dir = td / "hf_snap"
         out_dir = td / "hf_out_w8"
@@ -418,6 +438,18 @@ def run_self_test() -> None:
                     preset="w8",
                     codebooks=str(DEFAULT_CODEBOOKS),
                     threads=4,
+                    drop_attn="",
+                )
+            )
+            out_dir_drop = td / "hf_out_drop"
+            export_from_hf(
+                argparse.Namespace(
+                    from_hf=str(hf_dir),
+                    out_dir=str(out_dir_drop),
+                    preset="w8",
+                    codebooks=str(DEFAULT_CODEBOOKS),
+                    threads=4,
+                    drop_attn="1",
                 )
             )
         finally:
@@ -472,6 +504,14 @@ def run_self_test() -> None:
         assert "dropped_attn_layers" not in out_cfg
         for fname in ("generation_config.json", "tiktoken.model", "tokenizer_config.json"):
             assert (out_dir / fname).is_file()
+
+        drop_idx = json.loads((out_dir_drop / "model.safetensors.index.json").read_text(encoding="utf-8"))
+        drop_wmap = drop_idx["weight_map"]
+        assert "model.language_model.layers.1.self_attn.q_proj.weight.w8_g64" not in drop_wmap
+        assert "model.language_model.layers.1.mlp.experts.gate_up_proj.w8_g64" in drop_wmap
+        assert "model.language_model.layers.0.linear_attn.in_proj_qkv.weight.w8_g64" in drop_wmap
+        drop_cfg = json.loads((out_dir_drop / "config.json").read_text(encoding="utf-8"))["text_config"]
+        assert drop_cfg["dropped_attn_layers"] == [1]
 
     print(f"[self-test] PASS reg_d4_max_diff={diff_reg:.2e} w4_max_diff={diff_w4:.2e} from_hf_shards={len(set(out_wmap.values()))}")
 
@@ -557,6 +597,36 @@ def _load_codebooks(
         torch.empty((0, 4), dtype=torch.float32),
         torch.empty((0,), dtype=torch.float32),
     )
+
+
+def parse_drop_attn(spec: str, num_layers: int) -> set[int]:
+    """Parse comma-separated layer indices and inclusive ranges (e.g. '26,27,30-39')."""
+    stripped = spec.strip()
+    if not stripped:
+        return set()
+    dropped: set[int] = set()
+    for raw_part in stripped.split(","):
+        part = raw_part.strip()
+        if not part:
+            raise ValueError(f"Empty item in --drop-attn spec: {spec!r}")
+        if "-" in part:
+            bounds = part.split("-")
+            if len(bounds) != 2:
+                raise ValueError(f"Invalid range {part!r} in --drop-attn spec: {spec!r}")
+            lo = int(bounds[0].strip())
+            hi = int(bounds[1].strip())
+            if lo > hi:
+                raise ValueError(f"Descending range {part!r} in --drop-attn spec: {spec!r}")
+            indices = range(lo, hi + 1)
+        else:
+            indices = (int(part),)
+        for idx in indices:
+            if idx < 0 or idx >= num_layers:
+                raise ValueError(
+                    f"Layer index {idx} in --drop-attn spec {spec!r} out of range 0..{num_layers - 1}"
+                )
+            dropped.add(idx)
+    return dropped
 
 
 def _should_skip_hf_key(hf_key: str, dropped_set: Set[int]) -> bool:
@@ -795,7 +865,7 @@ def export_from_hf(args: argparse.Namespace) -> None:
         with safe_open(str(single_path), framework="pt", device="cpu") as f:
             input_shards = [("model.safetensors", sorted(f.keys()))]
 
-    dropped_set: Set[int] = set()
+    dropped_set = parse_drop_attn(args.drop_attn, expected_layers)
     dense_suffix_set = set(DENSE_QUANT_SUFFIXES)
     layer_num_experts: Dict[int, int] = {}
     bytes_by_group = _new_bytes_by_group()
@@ -904,7 +974,10 @@ def export_from_hf(args: argparse.Namespace) -> None:
         encoding="utf-8",
     )
 
-    text_cfg.pop("dropped_attn_layers", None)
+    if dropped_set:
+        text_cfg["dropped_attn_layers"] = sorted(dropped_set)
+    else:
+        text_cfg.pop("dropped_attn_layers", None)
     text_cfg["layer_num_experts"] = [layer_num_experts[i] for i in range(expected_layers)]
     text_cfg["lm_head_vocab_size"] = full_vocab
     text_cfg["ple_base_snapshot"] = str(hf_dir)
@@ -931,6 +1004,11 @@ def main() -> None:
         "--from-hf",
         default="",
         help="Stream and pack directly from a HuggingFace Qwen4 safetensors snapshot directory instead of --ckpt",
+    )
+    parser.add_argument(
+        "--drop-attn",
+        default="",
+        help="Comma-separated layer indices or inclusive ranges to drop attention from (e.g. '26,27,30-39')",
     )
     parser.add_argument("--out-dir", default="")
     parser.add_argument("--threads", type=int, default=16)
