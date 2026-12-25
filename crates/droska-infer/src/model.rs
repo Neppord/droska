@@ -38,88 +38,88 @@ struct SendMutPtr(*mut f32);
 unsafe impl Send for SendMutPtr {}
 unsafe impl Sync for SendMutPtr {}
 
-struct HyperConnectionWeights {
-    hc_norm: Vec<f32>,
-    down: LinearWeight,
-    up: LinearWeight,
-    inject: Option<Bf16Tensor>,
+pub(crate) struct HyperConnectionWeights {
+    pub(crate) hc_norm: Vec<f32>,
+    pub(crate) down: LinearWeight,
+    pub(crate) up: LinearWeight,
+    pub(crate) inject: Option<Bf16Tensor>,
 }
 
-struct PleWeights {
-    key_proj: Bf16Tensor,
-    value_proj: Bf16Tensor,
-    norm_key: Vec<f32>,
-    norm_query: Vec<f32>,
-    norm_conv: Vec<f32>,
-    conv1d: Vec<f32>,
-    layer_multipliers: Vec<i64>,
-    ngram_heads_offsets: Vec<i64>,
-    ngram_heads_vocab_sizes: Vec<i64>,
-    ngram_shards: Vec<Bf16Tensor>,
-    rows_per_shard: usize,
-    head_dim: usize,
+pub(crate) struct PleWeights {
+    pub(crate) key_proj: Bf16Tensor,
+    pub(crate) value_proj: Bf16Tensor,
+    pub(crate) norm_key: Vec<f32>,
+    pub(crate) norm_query: Vec<f32>,
+    pub(crate) norm_conv: Vec<f32>,
+    pub(crate) conv1d: Vec<f32>,
+    pub(crate) layer_multipliers: Vec<i64>,
+    pub(crate) ngram_heads_offsets: Vec<i64>,
+    pub(crate) ngram_heads_vocab_sizes: Vec<i64>,
+    pub(crate) ngram_shards: Vec<Bf16Tensor>,
+    pub(crate) rows_per_shard: usize,
+    pub(crate) head_dim: usize,
 }
 
-struct GatedDeltaNetWeights {
-    in_proj_qkv: LinearWeight,
-    in_proj_z: LinearWeight,
-    in_proj_b: LinearWeight,
-    in_proj_a: LinearWeight,
-    conv1d: Vec<f32>,
-    a_log: Vec<f32>,
-    dt_bias: Vec<f32>,
-    norm: Vec<f32>,
-    out_proj: LinearWeight,
+pub(crate) struct GatedDeltaNetWeights {
+    pub(crate) in_proj_qkv: LinearWeight,
+    pub(crate) in_proj_z: LinearWeight,
+    pub(crate) in_proj_b: LinearWeight,
+    pub(crate) in_proj_a: LinearWeight,
+    pub(crate) conv1d: Vec<f32>,
+    pub(crate) a_log: Vec<f32>,
+    pub(crate) dt_bias: Vec<f32>,
+    pub(crate) norm: Vec<f32>,
+    pub(crate) out_proj: LinearWeight,
 }
 
-struct QsaWeights {
-    q_proj: LinearWeight,
-    k_proj: LinearWeight,
-    v_proj: LinearWeight,
-    o_proj: LinearWeight,
-    q_norm: Vec<f32>,
-    k_norm: Vec<f32>,
-    index_qk_proj: LinearWeight,
-    index_q_norm: Vec<f32>,
-    index_k_norm: Vec<f32>,
+pub(crate) struct QsaWeights {
+    pub(crate) q_proj: LinearWeight,
+    pub(crate) k_proj: LinearWeight,
+    pub(crate) v_proj: LinearWeight,
+    pub(crate) o_proj: LinearWeight,
+    pub(crate) q_norm: Vec<f32>,
+    pub(crate) k_norm: Vec<f32>,
+    pub(crate) index_qk_proj: LinearWeight,
+    pub(crate) index_q_norm: Vec<f32>,
+    pub(crate) index_k_norm: Vec<f32>,
 }
 
-struct MoeWeights {
-    num_experts: usize,
-    gate: LinearWeight,
-    experts_gate_up: ExpertWeight,
-    experts_down: ExpertWeight,
-    shared_gate: LinearWeight,
-    shared_up: LinearWeight,
-    shared_down: LinearWeight,
-    shared_expert_gate: Bf16Tensor,
+pub(crate) struct MoeWeights {
+    pub(crate) num_experts: usize,
+    pub(crate) gate: LinearWeight,
+    pub(crate) experts_gate_up: ExpertWeight,
+    pub(crate) experts_down: ExpertWeight,
+    pub(crate) shared_gate: LinearWeight,
+    pub(crate) shared_up: LinearWeight,
+    pub(crate) shared_down: LinearWeight,
+    pub(crate) shared_expert_gate: Bf16Tensor,
 }
 
-enum LayerAttn {
+pub(crate) enum LayerAttn {
     Linear(GatedDeltaNetWeights),
     Full(QsaWeights),
     None,
 }
 
-struct DecoderLayerWeights {
-    ple: Option<PleWeights>,
-    attn_hc: Option<HyperConnectionWeights>,
-    attn: LayerAttn,
-    mlp_hc: HyperConnectionWeights,
-    mlp: MoeWeights,
+pub(crate) struct DecoderLayerWeights {
+    pub(crate) ple: Option<PleWeights>,
+    pub(crate) attn_hc: Option<HyperConnectionWeights>,
+    pub(crate) attn: LayerAttn,
+    pub(crate) mlp_hc: HyperConnectionWeights,
+    pub(crate) mlp: MoeWeights,
 }
 
 /// CPU inference model for Qwen4-MoE with zero-copy mmap weights.
 pub struct Qwen4Model {
     pub config: Qwen4Config,
     pub gen_config: GenerationConfig,
-    embed_tokens: Bf16Tensor,
-    layers: Vec<DecoderLayerWeights>,
-    final_hc: HyperConnectionWeights,
-    lm_head: LinearWeight,
+    pub(crate) embed_tokens: Bf16Tensor,
+    pub(crate) layers: Vec<DecoderLayerWeights>,
+    pub(crate) final_hc: HyperConnectionWeights,
+    pub(crate) lm_head: LinearWeight,
     kept_ids: Option<Vec<u32>>,
     global_to_local: Option<Vec<u32>>,
-    rope_inv_freq: Vec<f32>,
+    pub(crate) rope_inv_freq: Vec<f32>,
 }
 
 const PLE_CACHE_SLOTS: usize = 4096;
