@@ -12,5 +12,6 @@ droska-openai = { workspace = true }
 droska-protocol = { workspace = true }
 droska-store = { workspace = true }
 droska-tools = { workspace = true }
+droska-ui-proto = { workspace = true }
 jiff = { workspace = true }
 serde_json = { workspace = true }

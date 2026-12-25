@@ -7,7 +7,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::extract::{Path as AxumPath, Query, Request, State};
 use axum::http::{Method, StatusCode, header};
@@ -25,15 +25,24 @@ use droska_protocol::{
 };
 use droska_tools::ToolRegistry;
 use droska_ui_proto::{
-    AppContext, ChatJobState, ChatJobStatus, ChatRequest, MikadoExecutionStatus, MikadoRequest,
-    MikadoResponse, MikadoResult, TicketExecutionStatus, TicketRequest, TicketResponse,
-    TicketResult,
+    AppContext, ChatJobState, ChatJobStatus, ChatRequest, CursorActionsJobState,
+    CursorActionsJobStatus, CursorActionsRequest, CursorInterviewJobState,
+    CursorInterviewJobStatus, CursorInterviewRequest, CursorToolSuggestion, MikadoExecutionStatus,
+    MikadoRequest, MikadoResponse, MikadoResult, TicketExecutionStatus, TicketRequest,
+    TicketResponse, TicketResult,
 };
 use serde::Deserialize;
 use tower_http::services::{ServeDir, ServeFile};
 
 const MAX_CHAT_SESSIONS: usize = 16;
+const MAX_INTERVIEW_SESSIONS: usize = 16;
+const MAX_CPU_BUSY_PCT_FOR_CURSOR_ACTIONS: f32 = 55.0;
+const CPU_SAMPLE_INTERVAL: Duration = Duration::from_millis(150);
+const MAX_CURSOR_FILE_READ_BYTES: usize = 512 * 1024;
 static NEXT_CHAT_JOB_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_CURSOR_ACTIONS_JOB_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_CURSOR_INTERVIEW_JOB_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_CURSOR_INTERVIEW_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
 struct ChatJob {
     started_at: Instant,
@@ -328,6 +337,138 @@ impl ChatPreviewAccumulator {
     }
 }
 
+struct CursorActionsJob {
+    started_at: Instant,
+    cancelled: AtomicBool,
+    status: Mutex<CursorActionsJobStatus>,
+}
+
+impl CursorActionsJob {
+    fn snapshot(&self) -> CursorActionsJobStatus {
+        let mut status = self
+            .status
+            .lock()
+            .expect("cursor actions job lock poisoned")
+            .clone();
+        status.elapsed_ms = self.started_at.elapsed().as_millis() as u64;
+        status
+    }
+}
+
+type CursorActionsJobStore = Arc<Mutex<HashMap<String, Arc<CursorActionsJob>>>>;
+
+struct CursorInterviewJob {
+    started_at: Instant,
+    cancelled: AtomicBool,
+    status: Mutex<CursorInterviewJobStatus>,
+}
+
+impl CursorInterviewJob {
+    fn snapshot(&self) -> CursorInterviewJobStatus {
+        let mut status = self
+            .status
+            .lock()
+            .expect("cursor interview job lock poisoned")
+            .clone();
+        status.elapsed_ms = self.started_at.elapsed().as_millis() as u64;
+        status
+    }
+}
+
+type CursorInterviewJobStore = Arc<Mutex<HashMap<String, Arc<CursorInterviewJob>>>>;
+
+#[derive(Clone)]
+struct CursorInterviewSession {
+    suggestion: CursorToolSuggestion,
+    target_tool: String,
+    is_write: bool,
+    file_path: String,
+    line: usize,
+    col: usize,
+    code_context: String,
+    history: Vec<ChatMessage>,
+}
+
+#[derive(Default)]
+struct CursorInterviewSessionStore {
+    sessions: HashMap<String, CursorInterviewSession>,
+    lru_order: VecDeque<String>,
+}
+
+impl CursorInterviewSessionStore {
+    fn get_cloned(&mut self, session_id: &str) -> Option<CursorInterviewSession> {
+        let sess = self.sessions.get(session_id)?.clone();
+        self.touch(session_id);
+        Some(sess)
+    }
+
+    fn insert(&mut self, session_id: String, session: CursorInterviewSession) {
+        self.sessions.insert(session_id.clone(), session);
+        self.touch(&session_id);
+        while self.sessions.len() > MAX_INTERVIEW_SESSIONS {
+            let Some(oldest) = self.lru_order.pop_front() else {
+                break;
+            };
+            self.sessions.remove(&oldest);
+        }
+    }
+
+    fn append_history(&mut self, session_id: &str, delta: Vec<ChatMessage>) {
+        if let Some(sess) = self.sessions.get_mut(session_id) {
+            sess.history.extend(delta);
+            self.touch(session_id);
+        }
+    }
+
+    fn remove(&mut self, session_id: &str) -> bool {
+        if let Some(pos) = self.lru_order.iter().position(|id| id == session_id) {
+            self.lru_order.remove(pos);
+        }
+        self.sessions.remove(session_id).is_some()
+    }
+
+    fn touch(&mut self, session_id: &str) {
+        if let Some(pos) = self.lru_order.iter().position(|id| id == session_id) {
+            self.lru_order.remove(pos);
+        }
+        self.lru_order.push_back(session_id.to_owned());
+    }
+}
+
+fn parse_proc_stat_cpu_totals(raw: &str) -> Option<(u64, u64)> {
+    let first = raw.lines().find(|l| l.starts_with("cpu "))?;
+    let nums: Vec<u64> = first
+        .split_whitespace()
+        .skip(1)
+        .filter_map(|s| s.parse::<u64>().ok())
+        .collect();
+    if nums.len() < 4 {
+        return None;
+    }
+    let idle = nums[3].saturating_add(*nums.get(4).unwrap_or(&0));
+    let total: u64 = nums.iter().copied().sum();
+    Some((idle, total))
+}
+
+fn cpu_busy_pct_from_samples(a: (u64, u64), b: (u64, u64)) -> Option<f32> {
+    let total_delta = b.1.checked_sub(a.1)?;
+    if total_delta == 0 {
+        return None;
+    }
+    let idle_delta = b.0.saturating_sub(a.0).min(total_delta);
+    let busy = (total_delta - idle_delta) as f32;
+    Some((busy / total_delta as f32) * 100.0)
+}
+
+fn sample_host_cpu_busy_pct(interval: Duration) -> Option<f32> {
+    let first_raw = std::fs::read_to_string("/proc/stat").ok()?;
+    let first = parse_proc_stat_cpu_totals(&first_raw)?;
+    std::thread::sleep(interval);
+    let second_raw = std::fs::read_to_string("/proc/stat").ok()?;
+    let second = parse_proc_stat_cpu_totals(&second_raw)?;
+    cpu_busy_pct_from_samples(first, second)
+}
+
 #[derive(Clone)]
 struct AppState {
     initial_dir: PathBuf,
@@ -337,6 +478,60 @@ struct AppState {
     chat_provider: Option<BackendProvider>,
     chat_jobs: ChatJobStore,
     chat_sessions: Arc<Mutex<ChatSessionStore>>,
+    cursor_actions_jobs: CursorActionsJobStore,
+    cursor_interview_jobs: CursorInterviewJobStore,
+    cursor_interview_sessions: Arc<Mutex<CursorInterviewSessionStore>>,
+}
+
+fn is_droska_busy(state: &AppState) -> bool {
+    if state.event_loop.is_busy() {
+        return true;
+    }
+    let chat_running = state
+        .chat_jobs
+        .lock()
+        .expect("chat jobs lock poisoned")
+        .values()
+        .any(|job| {
+            job.status
+                .lock()
+                .expect("chat job lock poisoned")
+                .state
+                == ChatJobState::Running
+        });
+    if chat_running {
+        return true;
+    }
+    state
+        .cursor_interview_jobs
+        .lock()
+        .expect("cursor interview jobs lock poisoned")
+        .values()
+        .any(|job| {
+            job.status
+                .lock()
+                .expect("cursor interview job lock poisoned")
+                .state
+                == CursorInterviewJobState::Running
+        })
+}
+
+fn cancel_running_cursor_actions_jobs(state: &AppState) {
+    let jobs = state
+        .cursor_actions_jobs
+        .lock()
+        .expect("cursor actions jobs lock poisoned");
+    for job in jobs.values() {
+        let mut status = job
+            .status
+            .lock()
+            .expect("cursor actions job lock poisoned");
+        if status.state == CursorActionsJobState::Running {
+            job.cancelled.store(true, Ordering::Release);
+            status.state = CursorActionsJobState::Cancelled;
+            status.phase = "Cancelled".to_owned();
+        }
+    }
 }
 
 /// Bind `127.0.0.1` starting at `start_port`, advancing past ports already in use.
@@ -392,6 +587,9 @@ pub fn router_with_registry(
         chat_provider: None,
         chat_jobs: Arc::new(Mutex::new(HashMap::new())),
         chat_sessions: Arc::new(Mutex::new(ChatSessionStore::default())),
+        cursor_actions_jobs: Arc::new(Mutex::new(HashMap::new())),
+        cursor_interview_jobs: Arc::new(Mutex::new(HashMap::new())),
+        cursor_interview_sessions: Arc::new(Mutex::new(CursorInterviewSessionStore::default())),
     };
     build_router(dist_dir, state)
 }
@@ -441,6 +639,9 @@ pub fn router_with_event_loop_and_chat(
         chat_provider,
         chat_jobs: Arc::new(Mutex::new(HashMap::new())),
         chat_sessions: Arc::new(Mutex::new(ChatSessionStore::default())),
+        cursor_actions_jobs: Arc::new(Mutex::new(HashMap::new())),
+        cursor_interview_jobs: Arc::new(Mutex::new(HashMap::new())),
+        cursor_interview_sessions: Arc::new(Mutex::new(CursorInterviewSessionStore::default())),
     };
     (build_router(dist_dir, state), handle)
 }
@@ -560,6 +761,23 @@ fn build_router(dist_dir: PathBuf, state: AppState) -> Router {
         .route("/api/chat", post(handle_chat))
         .route("/api/chat/session/{id}", delete(delete_chat_session))
         .route("/api/chat/{id}", get(get_chat_status).delete(cancel_chat))
+        .route("/api/cursor-actions", post(handle_cursor_actions))
+        .route(
+            "/api/cursor-actions/interview",
+            post(handle_cursor_interview),
+        )
+        .route(
+            "/api/cursor-actions/interview/session/{id}",
+            delete(delete_cursor_interview_session),
+        )
+        .route(
+            "/api/cursor-actions/interview/{id}",
+            get(get_cursor_interview_status).delete(cancel_cursor_interview),
+        )
+        .route(
+            "/api/cursor-actions/{id}",
+            get(get_cursor_actions_status).delete(cancel_cursor_actions),
+        )
         .route("/api/tools", get(list_tools))
         .route("/api/tools/invoke", post(invoke_tool))
         .route("/api/ticket", post(handle_ticket))
@@ -770,6 +988,527 @@ async fn cancel_chat(
         }
     }
     Ok(Json(job.snapshot()))
+}
+
+fn load_cursor_file_content(
+    root: &std::path::Path,
+    file_path: &str,
+    supplied: Option<String>,
+) -> String {
+    if let Some(content) = supplied {
+        return content;
+    }
+    let resolved = {
+        let p = std::path::Path::new(file_path);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            root.join(p)
+        }
+    };
+    let Ok(bytes) = std::fs::read(&resolved) else {
+        return String::new();
+    };
+    let slice = if bytes.len() > MAX_CURSOR_FILE_READ_BYTES {
+        let mut end = MAX_CURSOR_FILE_READ_BYTES;
+        while end > 0 && (bytes[end] & 0xC0) == 0x80 {
+            end -= 1;
+        }
+        &bytes[..end]
+    } else {
+        &bytes[..]
+    };
+    String::from_utf8_lossy(slice).into_owned()
+}
+
+async fn handle_cursor_actions(
+    State(state): State<AppState>,
+    Json(req): Json<CursorActionsRequest>,
+) -> Json<CursorActionsJobStatus> {
+    let Some(provider) = state.chat_provider.clone() else {
+        let (lang, _) = droska_agent::cursor_actions::candidate_tools_for_file(
+            &state.registry,
+            &req.file_path,
+        );
+        return Json(CursorActionsJobStatus {
+            id: String::new(),
+            state: CursorActionsJobState::Done,
+            phase: "Done".to_owned(),
+            elapsed_ms: 0,
+            language: lang.map(str::to_owned),
+            symbol: None,
+            cpu_busy_pct: None,
+            note: Some("LLM backend unavailable in dashboard-only mode".to_owned()),
+            suggestions: Vec::new(),
+            error: None,
+        });
+    };
+
+    let (language, candidates) =
+        droska_agent::cursor_actions::candidate_tools_for_file(&state.registry, &req.file_path);
+    if candidates.is_empty() {
+        return Json(CursorActionsJobStatus {
+            id: String::new(),
+            state: CursorActionsJobState::Done,
+            phase: "Done".to_owned(),
+            elapsed_ms: 0,
+            language: language.map(str::to_owned),
+            symbol: None,
+            cpu_busy_pct: None,
+            note: None,
+            suggestions: Vec::new(),
+            error: None,
+        });
+    }
+
+    if is_droska_busy(&state) {
+        return Json(CursorActionsJobStatus {
+            id: String::new(),
+            state: CursorActionsJobState::DeferredBusy,
+            phase: "Deferred".to_owned(),
+            elapsed_ms: 0,
+            language: language.map(str::to_owned),
+            symbol: None,
+            cpu_busy_pct: None,
+            note: Some("Agent busy — waiting for CPU to be free…".to_owned()),
+            suggestions: Vec::new(),
+            error: None,
+        });
+    }
+
+    cancel_running_cursor_actions_jobs(&state);
+
+    let job_id = format!(
+        "ca-{}",
+        NEXT_CURSOR_ACTIONS_JOB_ID.fetch_add(1, Ordering::Relaxed)
+    );
+    let initial_status = CursorActionsJobStatus {
+        id: job_id.clone(),
+        state: CursorActionsJobState::Running,
+        phase: "Checking CPU…".to_owned(),
+        elapsed_ms: 0,
+        language: language.map(str::to_owned),
+        symbol: None,
+        cpu_busy_pct: None,
+        note: None,
+        suggestions: Vec::new(),
+        error: None,
+    };
+    let job = Arc::new(CursorActionsJob {
+        started_at: Instant::now(),
+        cancelled: AtomicBool::new(false),
+        status: Mutex::new(initial_status.clone()),
+    });
+    state
+        .cursor_actions_jobs
+        .lock()
+        .expect("cursor actions jobs lock poisoned")
+        .insert(job_id.clone(), Arc::clone(&job));
+
+    let state_for_task = state.clone();
+    let job_for_task = Arc::clone(&job);
+    tokio::task::spawn_blocking(move || {
+        let cpu_pct = sample_host_cpu_busy_pct(CPU_SAMPLE_INTERVAL);
+        if job_for_task.cancelled.load(Ordering::Acquire) {
+            let mut status = job_for_task
+                .status
+                .lock()
+                .expect("cursor actions job lock poisoned");
+            status.state = CursorActionsJobState::Cancelled;
+            status.phase = "Cancelled".to_owned();
+            return;
+        }
+        if let Some(pct) = cpu_pct
+            && pct > MAX_CPU_BUSY_PCT_FOR_CURSOR_ACTIONS
+        {
+            let rounded = pct.round().clamp(0.0, 100.0) as u8;
+            let mut status = job_for_task
+                .status
+                .lock()
+                .expect("cursor actions job lock poisoned");
+            status.state = CursorActionsJobState::DeferredBusy;
+            status.phase = "Deferred".to_owned();
+            status.cpu_busy_pct = Some(rounded);
+            status.note = Some(format!(
+                "CPU busy ({rounded}%) — waiting before analyzing cursor…"
+            ));
+            return;
+        }
+        if is_droska_busy(&state_for_task) {
+            let mut status = job_for_task
+                .status
+                .lock()
+                .expect("cursor actions job lock poisoned");
+            status.state = CursorActionsJobState::DeferredBusy;
+            status.phase = "Deferred".to_owned();
+            status.cpu_busy_pct = cpu_pct.map(|p| p.round().clamp(0.0, 100.0) as u8);
+            status.note = Some("Agent busy — waiting for CPU to be free…".to_owned());
+            return;
+        }
+
+        {
+            let mut status = job_for_task
+                .status
+                .lock()
+                .expect("cursor actions job lock poisoned");
+            status.cpu_busy_pct = cpu_pct.map(|p| p.round().clamp(0.0, 100.0) as u8);
+            status.phase = "Analyzing cursor…".to_owned();
+        }
+
+        let root = state_for_task.initial_dir.clone();
+        let content = load_cursor_file_content(&root, &req.file_path, req.content);
+        let sel_end = match (req.selection_end_line, req.selection_end_col) {
+            (Some(l), Some(c)) => Some((l, c)),
+            _ => None,
+        };
+        let res = droska_agent::cursor_actions::suggest_cursor_actions(
+            &provider,
+            &state_for_task.registry,
+            &root,
+            &req.file_path,
+            req.line,
+            req.col,
+            sel_end,
+            &content,
+        );
+
+        let mut status = job_for_task
+            .status
+            .lock()
+            .expect("cursor actions job lock poisoned");
+        if job_for_task.cancelled.load(Ordering::Acquire) {
+            status.state = CursorActionsJobState::Cancelled;
+            status.phase = "Cancelled".to_owned();
+            return;
+        }
+        match res {
+            Ok(outcome) => {
+                status.state = CursorActionsJobState::Done;
+                status.phase = "Done".to_owned();
+                status.language = outcome.language;
+                status.symbol = outcome.symbol;
+                status.suggestions = outcome.suggestions;
+            }
+            Err(err) => {
+                status.state = CursorActionsJobState::Error;
+                status.phase = "Error".to_owned();
+                status.error = Some(err.to_string());
+            }
+        }
+    });
+
+    Json(initial_status)
+}
+
+async fn get_cursor_actions_status(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<CursorActionsJobStatus>, StatusCode> {
+    let job = state
+        .cursor_actions_jobs
+        .lock()
+        .expect("cursor actions jobs lock poisoned")
+        .get(&id)
+        .cloned()
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let snapshot = job.snapshot();
+    if snapshot.state != CursorActionsJobState::Running {
+        state
+            .cursor_actions_jobs
+            .lock()
+            .expect("cursor actions jobs lock poisoned")
+            .remove(&id);
+    }
+    Ok(Json(snapshot))
+}
+
+async fn cancel_cursor_actions(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<CursorActionsJobStatus>, StatusCode> {
+    let job = state
+        .cursor_actions_jobs
+        .lock()
+        .expect("cursor actions jobs lock poisoned")
+        .remove(&id)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    job.cancelled.store(true, Ordering::Release);
+    {
+        let mut status = job
+            .status
+            .lock()
+            .expect("cursor actions job lock poisoned");
+        if status.state == CursorActionsJobState::Running {
+            status.state = CursorActionsJobState::Cancelled;
+            status.phase = "Cancelled".to_owned();
+        }
+    }
+    Ok(Json(job.snapshot()))
+}
+
+async fn handle_cursor_interview(
+    State(state): State<AppState>,
+    Json(req): Json<CursorInterviewRequest>,
+) -> Result<Json<CursorInterviewJobStatus>, (StatusCode, String)> {
+    let Some(provider) = state.chat_provider.clone() else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "chat backend is not available in dashboard-only mode".to_owned(),
+        ));
+    };
+
+    cancel_running_cursor_actions_jobs(&state);
+
+    let (session_id, session, user_reply) = if let Some(sid) =
+        req.session_id.filter(|s| !s.trim().is_empty())
+    {
+        let reply = req
+            .user_reply
+            .filter(|r| !r.trim().is_empty())
+            .ok_or_else(|| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "user_reply is required when continuing an interview session".to_owned(),
+                )
+            })?;
+        let sess = state
+            .cursor_interview_sessions
+            .lock()
+            .expect("cursor interview sessions lock poisoned")
+            .get_cloned(&sid)
+            .ok_or_else(|| {
+                (
+                    StatusCode::NOT_FOUND,
+                    format!("unknown interview session: {sid}"),
+                )
+            })?;
+        (sid, sess, Some(reply))
+    } else {
+        let suggestion = req.suggestion.ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "suggestion is required to start an interview session".to_owned(),
+            )
+        })?;
+        let file_path = req.file_path.ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "file_path is required to start an interview session".to_owned(),
+            )
+        })?;
+        let line = req.line.unwrap_or(1);
+        let col = req.col.unwrap_or(1);
+        let content = load_cursor_file_content(&state.initial_dir, &file_path, req.content);
+        let code_context =
+            droska_agent::cursor_actions::build_cursor_code_window(&content, line, col, None);
+        let sid = format!(
+            "ci-sess-{}",
+            NEXT_CURSOR_INTERVIEW_SESSION_ID.fetch_add(1, Ordering::Relaxed)
+        );
+        let sess = CursorInterviewSession {
+            target_tool: suggestion.tool.clone(),
+            is_write: suggestion.is_write,
+            suggestion,
+            file_path,
+            line,
+            col,
+            code_context,
+            history: Vec::new(),
+        };
+        state
+            .cursor_interview_sessions
+            .lock()
+            .expect("cursor interview sessions lock poisoned")
+            .insert(sid.clone(), sess.clone());
+        (sid, sess, None)
+    };
+
+    let target_desc = state
+        .registry
+        .descriptor(&session.target_tool)
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                format!("unknown tool: {}", session.target_tool),
+            )
+        })?;
+
+    let job_id = format!(
+        "ci-{}",
+        NEXT_CURSOR_INTERVIEW_JOB_ID.fetch_add(1, Ordering::Relaxed)
+    );
+    let initial_status = CursorInterviewJobStatus {
+        id: job_id.clone(),
+        session_id: session_id.clone(),
+        state: CursorInterviewJobState::Running,
+        phase: "Starting…".to_owned(),
+        elapsed_ms: 0,
+        tool: session.target_tool.clone(),
+        is_write: session.is_write,
+        thinking_preview: String::new(),
+        stream_preview: String::new(),
+        assistant_message: None,
+        prepared_args: None,
+        invocation_preview: None,
+        remaining_missing_params: session.suggestion.missing_params.clone(),
+        error: None,
+    };
+    let job = Arc::new(CursorInterviewJob {
+        started_at: Instant::now(),
+        cancelled: AtomicBool::new(false),
+        status: Mutex::new(initial_status.clone()),
+    });
+    state
+        .cursor_interview_jobs
+        .lock()
+        .expect("cursor interview jobs lock poisoned")
+        .insert(job_id.clone(), Arc::clone(&job));
+
+    let registry = Arc::clone(&state.registry);
+    let root = state.initial_dir.clone();
+    let sessions = Arc::clone(&state.cursor_interview_sessions);
+    let job_for_task = Arc::clone(&job);
+
+    tokio::task::spawn_blocking(move || {
+        use droska_agent::chat::ChatProgressEvent;
+
+        let is_cancelled = || job_for_task.cancelled.load(Ordering::Acquire);
+        let mut preview = ChatPreviewAccumulator::default();
+        let mut on_event = |event: ChatProgressEvent| {
+            let mut status = job_for_task
+                .status
+                .lock()
+                .expect("cursor interview job lock poisoned");
+            if status.state != CursorInterviewJobState::Running {
+                return;
+            }
+            match event {
+                ChatProgressEvent::Phase(phase) => status.phase = phase,
+                ChatProgressEvent::TurnStart { starts_in_thinking } => {
+                    preview.reset(starts_in_thinking);
+                    status.thinking_preview.clear();
+                    status.stream_preview.clear();
+                }
+                ChatProgressEvent::Chunk(chunk) => {
+                    let status = &mut *status;
+                    preview.push_chunk(
+                        &chunk,
+                        &mut status.thinking_preview,
+                        &mut status.stream_preview,
+                    );
+                }
+                ChatProgressEvent::ToolCall(_) => {}
+            }
+        };
+
+        let result = droska_agent::cursor_actions::run_interview_turn(
+            &provider,
+            &registry,
+            &root,
+            &target_desc,
+            &session.suggestion,
+            &session.file_path,
+            session.line,
+            session.col,
+            &session.code_context,
+            &session.history,
+            user_reply.as_deref(),
+            &is_cancelled,
+            &mut on_event,
+        );
+
+        let mut status = job_for_task
+            .status
+            .lock()
+            .expect("cursor interview job lock poisoned");
+        if job_for_task.cancelled.load(Ordering::Acquire) {
+            status.state = CursorInterviewJobState::Cancelled;
+            status.phase = "Cancelled".to_owned();
+            return;
+        }
+        match result {
+            Ok(turn) => {
+                sessions
+                    .lock()
+                    .expect("cursor interview sessions lock poisoned")
+                    .append_history(&session_id, turn.history_delta);
+                status.state = turn.state;
+                status.phase = match turn.state {
+                    CursorInterviewJobState::Ready => "Ready".to_owned(),
+                    _ => "Waiting for reply".to_owned(),
+                };
+                status.assistant_message = Some(turn.assistant_message);
+                status.prepared_args = turn.prepared_args;
+                status.invocation_preview = turn.invocation_preview;
+                status.remaining_missing_params = turn.remaining_missing_params;
+            }
+            Err(err) => {
+                status.state = CursorInterviewJobState::Error;
+                status.phase = "Error".to_owned();
+                status.error = Some(err.to_string());
+            }
+        }
+    });
+
+    Ok(Json(initial_status))
+}
+
+async fn get_cursor_interview_status(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<CursorInterviewJobStatus>, StatusCode> {
+    let job = state
+        .cursor_interview_jobs
+        .lock()
+        .expect("cursor interview jobs lock poisoned")
+        .get(&id)
+        .cloned()
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let snapshot = job.snapshot();
+    if snapshot.state != CursorInterviewJobState::Running {
+        state
+            .cursor_interview_jobs
+            .lock()
+            .expect("cursor interview jobs lock poisoned")
+            .remove(&id);
+    }
+    Ok(Json(snapshot))
+}
+
+async fn cancel_cursor_interview(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<CursorInterviewJobStatus>, StatusCode> {
+    let job = state
+        .cursor_interview_jobs
+        .lock()
+        .expect("cursor interview jobs lock poisoned")
+        .remove(&id)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    job.cancelled.store(true, Ordering::Release);
+    {
+        let mut status = job
+            .status
+            .lock()
+            .expect("cursor interview job lock poisoned");
+        if status.state == CursorInterviewJobState::Running {
+            status.state = CursorInterviewJobState::Cancelled;
+            status.phase = "Cancelled".to_owned();
+        }
+    }
+    Ok(Json(job.snapshot()))
+}
+
+async fn delete_cursor_interview_session(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> StatusCode {
+    state
+        .cursor_interview_sessions
+        .lock()
+        .expect("cursor interview sessions lock poisoned")
+        .remove(&id);
+    StatusCode::NO_CONTENT
 }
 
 async fn list_tools(
@@ -5082,5 +5821,163 @@ mod tests {
 
         loop_handle.abort();
         mock_handle.abort();
+    }
+
+    #[test]
+    fn proc_stat_parser_computes_idle_and_busy_cpu_percentages() {
+        let s1 = "cpu  100 0 100 800 0 0 0 0 0 0\ncpu0 50 0 50 400 0 0 0 0 0 0\n";
+        let s2 = "cpu  120 0 105 875 0 0 0 0 0 0\n";
+        let p1 = parse_proc_stat_cpu_totals(s1).unwrap();
+        let p2 = parse_proc_stat_cpu_totals(s2).unwrap();
+        let busy = cpu_busy_pct_from_samples(p1, p2).unwrap();
+        assert!((busy - 25.0).abs() < 0.01, "expected ~25% busy, got {busy}");
+
+        let s3 = "cpu  200 0 125 875 0 0 0 0 0 0\n";
+        let p3 = parse_proc_stat_cpu_totals(s3).unwrap();
+        let busy2 = cpu_busy_pct_from_samples(p2, p3).unwrap();
+        assert!((busy2 - 100.0).abs() < 0.01, "expected 100% busy, got {busy2}");
+    }
+
+    #[tokio::test]
+    async fn cursor_actions_short_circuits_unsupported_dashboard_and_busy_chat() {
+        let dir = TempDir::new("cursor-actions");
+        let dist_dir = dir.path.join("dist");
+        std::fs::create_dir_all(&dist_dir).unwrap();
+        std::fs::write(dist_dir.join("index.html"), "<!doctype html>").unwrap();
+
+        // Dashboard-only mode (no chat_provider) returns Done with empty suggestions.
+        let dash_app = router(dist_dir.clone(), dir.path.clone(), None);
+        let dash_body = serde_json::to_vec(&CursorActionsRequest {
+            file_path: "src/lib.rs".to_owned(),
+            line: 1,
+            col: 1,
+            selection_end_line: None,
+            selection_end_col: None,
+            content: Some("fn a() {}\n".to_owned()),
+        })
+        .unwrap();
+        let dash_resp = dash_app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/cursor-actions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(dash_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dash_resp.status(), StatusCode::OK);
+        let dash_status: CursorActionsJobStatus =
+            serde_json::from_slice(&dash_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(dash_status.state, CursorActionsJobState::Done);
+        assert!(dash_status.suggestions.is_empty());
+
+        // With provider configured: `.txt` returns immediate empty Done, and active chat job yields DeferredBusy.
+        let client = Arc::new(droska_openai::OpenAiClient::new(
+            droska_openai::OpenAiConfig {
+                api_base: "http://127.0.0.1:9/v1".to_owned(),
+                model: "mock".to_owned(),
+                api_key: None,
+            },
+        ));
+        let provider = BackendProvider::OpenAi {
+            client,
+            max_tokens: Some(128),
+            temperature: Some(0.0),
+        };
+        let registry = Arc::new(ToolRegistry::with_builtin_tools(None));
+        let event_loop = Arc::new(DroskaEventLoop::new(
+            dir.path.clone(),
+            Arc::clone(&registry),
+            None,
+            None,
+        ));
+        let chat_jobs: ChatJobStore = Arc::new(Mutex::new(HashMap::new()));
+        let state = AppState {
+            initial_dir: dir.path.clone(),
+            home_dir: None,
+            registry,
+            event_loop,
+            chat_provider: Some(provider),
+            chat_jobs: Arc::clone(&chat_jobs),
+            chat_sessions: Arc::new(Mutex::new(ChatSessionStore::default())),
+            cursor_actions_jobs: Arc::new(Mutex::new(HashMap::new())),
+            cursor_interview_jobs: Arc::new(Mutex::new(HashMap::new())),
+            cursor_interview_sessions: Arc::new(Mutex::new(CursorInterviewSessionStore::default())),
+        };
+        let app = build_router(dist_dir, state);
+
+        let txt_body = serde_json::to_vec(&CursorActionsRequest {
+            file_path: "notes.txt".to_owned(),
+            line: 1,
+            col: 1,
+            selection_end_line: None,
+            selection_end_col: None,
+            content: Some("hello\n".to_owned()),
+        })
+        .unwrap();
+        let txt_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/cursor-actions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(txt_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let txt_status: CursorActionsJobStatus =
+            serde_json::from_slice(&txt_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(txt_status.state, CursorActionsJobState::Done);
+        assert!(txt_status.suggestions.is_empty());
+
+        // Insert a Running chat job -> Rust cursor request should be DeferredBusy.
+        chat_jobs.lock().unwrap().insert(
+            "chat-busy".to_owned(),
+            Arc::new(ChatJob {
+                started_at: Instant::now(),
+                cancelled: AtomicBool::new(false),
+                status: Mutex::new(ChatJobStatus {
+                    id: "chat-busy".to_owned(),
+                    state: ChatJobState::Running,
+                    phase: "Thinking…".to_owned(),
+                    elapsed_ms: 0,
+                    thinking_preview: String::new(),
+                    stream_preview: String::new(),
+                    tool_calls: Vec::new(),
+                    reply: None,
+                    error: None,
+                }),
+            }),
+        );
+        let rs_body = serde_json::to_vec(&CursorActionsRequest {
+            file_path: "src/lib.rs".to_owned(),
+            line: 1,
+            col: 4,
+            selection_end_line: None,
+            selection_end_col: None,
+            content: Some("fn foo() {}\n".to_owned()),
+        })
+        .unwrap();
+        let busy_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/cursor-actions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(rs_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let busy_status: CursorActionsJobStatus =
+            serde_json::from_slice(&busy_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(busy_status.state, CursorActionsJobState::DeferredBusy);
     }
 }

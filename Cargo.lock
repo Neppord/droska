@@ -518,6 +518,7 @@ dependencies = [
  "droska-protocol",
  "droska-store",
  "droska-tools",
+ "droska-ui-proto",
  "jiff",
  "serde_json",
 ]

@@ -332,6 +332,131 @@ pub struct ChatJobStatus {
     pub error: Option<String>,
 }
 
+/// One required or user-supplied parameter placeholder in a cursor tool suggestion.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CursorActionMissingParam {
+    pub name: String,
+    pub placeholder: String,
+    pub description: String,
+    pub prompt: String,
+}
+
+/// Pre-prepared language-tool invocation suggested for the current cursor position.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CursorToolSuggestion {
+    pub id: String,
+    pub tool: String,
+    pub label: String,
+    pub rationale: String,
+    pub invocation_preview: String,
+    pub is_write: bool,
+    pub args: serde_json::Value,
+    #[serde(default)]
+    pub missing_params: Vec<CursorActionMissingParam>,
+}
+
+/// Request payload for `POST /api/cursor-actions`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CursorActionsRequest {
+    pub file_path: String,
+    pub line: usize,
+    pub col: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection_end_line: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection_end_col: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+}
+
+/// Lifecycle state of an asynchronous cursor-actions analysis job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CursorActionsJobState {
+    Running,
+    Done,
+    DeferredBusy,
+    Error,
+    Cancelled,
+}
+
+/// Live snapshot returned by `POST /api/cursor-actions` and `GET /api/cursor-actions/{id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CursorActionsJobStatus {
+    pub id: String,
+    pub state: CursorActionsJobState,
+    pub phase: String,
+    pub elapsed_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_busy_pct: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub suggestions: Vec<CursorToolSuggestion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Request payload for `POST /api/cursor-actions/interview`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CursorInterviewRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub col: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggestion: Option<CursorToolSuggestion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_reply: Option<String>,
+}
+
+/// Lifecycle state of a missing-parameter interview job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CursorInterviewJobState {
+    Running,
+    Asking,
+    Ready,
+    Error,
+    Cancelled,
+}
+
+/// Live snapshot returned by `POST /api/cursor-actions/interview` and `GET /api/cursor-actions/interview/{id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CursorInterviewJobStatus {
+    pub id: String,
+    pub session_id: String,
+    pub state: CursorInterviewJobState,
+    pub phase: String,
+    pub elapsed_ms: u64,
+    pub tool: String,
+    pub is_write: bool,
+    #[serde(default)]
+    pub thinking_preview: String,
+    #[serde(default)]
+    pub stream_preview: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepared_args: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invocation_preview: Option<String>,
+    #[serde(default)]
+    pub remaining_missing_params: Vec<CursorActionMissingParam>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -840,5 +965,107 @@ mod tests {
         assert_eq!(legacy_status.thinking_preview, "");
         assert_eq!(legacy_status.stream_preview, "");
         assert_eq!(legacy_status.reply.as_deref(), Some("Done."));
+    }
+
+    #[test]
+    fn cursor_actions_and_interview_types_roundtrip() {
+        let suggestion = CursorToolSuggestion {
+            id: "s1".to_owned(),
+            tool: "rust__rename_symbol".to_owned(),
+            label: "Rename `foo`".to_owned(),
+            rationale: "Cursor is on identifier `foo`.".to_owned(),
+            invocation_preview: "rust__rename_symbol(root=\"/repo\", file=\"src/lib.rs\", line=10, col=5, new_name=<new_name>)".to_owned(),
+            is_write: true,
+            args: serde_json::json!({
+                "root": "/repo",
+                "file": "src/lib.rs",
+                "line": 10,
+                "col": 5,
+                "new_name": "<new_name>"
+            }),
+            missing_params: vec![CursorActionMissingParam {
+                name: "new_name".to_owned(),
+                placeholder: "<new_name>".to_owned(),
+                description: "New identifier name".to_owned(),
+                prompt: "What should `foo` be renamed to?".to_owned(),
+            }],
+        };
+
+        let req = CursorActionsRequest {
+            file_path: "/repo/src/lib.rs".to_owned(),
+            line: 10,
+            col: 5,
+            selection_end_line: None,
+            selection_end_col: None,
+            content: Some("fn foo() {}\n".to_owned()),
+        };
+        let req_val = serde_json::to_value(&req).unwrap();
+        assert_eq!(
+            serde_json::from_value::<CursorActionsRequest>(req_val).unwrap(),
+            req
+        );
+
+        let status = CursorActionsJobStatus {
+            id: "ca-1".to_owned(),
+            state: CursorActionsJobState::DeferredBusy,
+            phase: "Deferred".to_owned(),
+            elapsed_ms: 150,
+            language: Some("rust".to_owned()),
+            symbol: Some("foo".to_owned()),
+            cpu_busy_pct: Some(78),
+            note: Some("CPU busy".to_owned()),
+            suggestions: vec![suggestion.clone()],
+            error: None,
+        };
+        let status_val = serde_json::to_value(&status).unwrap();
+        assert_eq!(status_val["state"], "deferred_busy");
+        assert_eq!(
+            serde_json::from_value::<CursorActionsJobStatus>(status_val).unwrap(),
+            status
+        );
+
+        let interview_req = CursorInterviewRequest {
+            session_id: None,
+            file_path: Some("/repo/src/lib.rs".to_owned()),
+            line: Some(10),
+            col: Some(5),
+            content: Some("fn foo() {}\n".to_owned()),
+            suggestion: Some(suggestion),
+            user_reply: None,
+        };
+        let int_val = serde_json::to_value(&interview_req).unwrap();
+        assert_eq!(
+            serde_json::from_value::<CursorInterviewRequest>(int_val).unwrap(),
+            interview_req
+        );
+
+        let int_status = CursorInterviewJobStatus {
+            id: "ci-1".to_owned(),
+            session_id: "sess-1".to_owned(),
+            state: CursorInterviewJobState::Ready,
+            phase: "Ready".to_owned(),
+            elapsed_ms: 500,
+            tool: "rust__rename_symbol".to_owned(),
+            is_write: true,
+            thinking_preview: String::new(),
+            stream_preview: String::new(),
+            assistant_message: Some("Renaming `foo` to `bar`.".to_owned()),
+            prepared_args: Some(serde_json::json!({
+                "root": "/repo",
+                "file": "src/lib.rs",
+                "line": 10,
+                "col": 5,
+                "new_name": "bar"
+            })),
+            invocation_preview: Some("rust__rename_symbol(new_name=\"bar\")".to_owned()),
+            remaining_missing_params: Vec::new(),
+            error: None,
+        };
+        let int_status_val = serde_json::to_value(&int_status).unwrap();
+        assert_eq!(int_status_val["state"], "ready");
+        assert_eq!(
+            serde_json::from_value::<CursorInterviewJobStatus>(int_status_val).unwrap(),
+            int_status
+        );
     }
 }

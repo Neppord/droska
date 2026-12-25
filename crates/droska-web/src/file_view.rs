@@ -1,4 +1,10 @@
 use droska_protocol::{ReadFileArgs, ReadFileOutput, ToolCall, ToolOutput, WriteFileArgs};
+#[cfg(target_arch = "wasm32")]
+use droska_ui_proto::CursorActionsRequest;
+use droska_ui_proto::{
+    CursorActionsJobState, CursorActionsJobStatus, CursorInterviewJobState,
+    CursorInterviewRequest, CursorToolSuggestion,
+};
 use leptos::html::{Div, Textarea};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -10,6 +16,704 @@ use crate::highlight::{Language, Token, detect_language, highlight_lines};
 const MAX_EDITABLE_BYTES: u64 = 2 * 1024 * 1024;
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 const EDITOR_LINE_HEIGHT_PX: i32 = 20;
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+const CURSOR_DEBOUNCE_MS: u64 = 650;
+const CURSOR_POLL_MS: u64 = 300;
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+const CURSOR_BUSY_RETRY_MS: u64 = 2500;
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+const MAX_BUSY_RETRIES: u8 = 6;
+const MAX_TOOL_RESULT_PREVIEW_BYTES: usize = 12 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CursorPosition {
+    pub line: usize,
+    pub col: usize,
+    pub sel_end_line: usize,
+    pub sel_end_col: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolJumpLocation {
+    pub file: String,
+    pub line: usize,
+    pub col: Option<usize>,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ActionExecState {
+    Running(String),
+    Succeeded {
+        tool: String,
+        is_write: bool,
+        summary: String,
+        raw_json: String,
+        jumps: Vec<ToolJumpLocation>,
+    },
+    Failed {
+        tool: String,
+        error: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InterviewMessage {
+    pub is_user: bool,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InterviewSessionView {
+    pub session_id: Option<String>,
+    pub job_id: Option<String>,
+    pub tool: String,
+    pub is_write: bool,
+    pub invocation_preview: String,
+    pub file_path: String,
+    pub line: usize,
+    pub col: usize,
+    pub messages: Vec<InterviewMessage>,
+    pub running: bool,
+    pub phase: String,
+    pub thinking_preview: String,
+    pub stream_preview: String,
+    pub prepared_args: Option<serde_json::Value>,
+    pub error: Option<String>,
+}
+
+/// Convert a UTF-16 offset inside `text` to 1-based `(line, utf16_col)`.
+pub fn utf16_offset_to_line_col(text: &str, utf16_offset: usize) -> (usize, usize) {
+    let mut line = 1usize;
+    let mut col = 1usize;
+    let mut consumed = 0usize;
+    for ch in text.chars() {
+        if consumed >= utf16_offset {
+            break;
+        }
+        if ch == '\n' {
+            line += 1;
+            col = 1;
+        } else {
+            col += ch.len_utf16();
+        }
+        consumed += ch.len_utf16();
+    }
+    (line, col)
+}
+
+/// Split an invocation preview into plain text and `<placeholder>` segments for highlighting.
+pub fn split_preview_placeholders(preview: &str) -> Vec<(String, bool)> {
+    let mut parts = Vec::new();
+    let mut cursor = 0usize;
+    let bytes = preview.as_bytes();
+    while cursor < bytes.len() {
+        let Some(rel_open) = preview[cursor..].find('<') else {
+            parts.push((preview[cursor..].to_owned(), false));
+            break;
+        };
+        let open_idx = cursor + rel_open;
+        let Some(rel_close) = preview[open_idx + 1..].find('>') else {
+            parts.push((preview[cursor..].to_owned(), false));
+            break;
+        };
+        let close_idx = open_idx + 1 + rel_close;
+        let inner = &preview[open_idx + 1..close_idx];
+        let valid_placeholder = !inner.is_empty()
+            && !inner.contains('<')
+            && !inner.chars().any(char::is_whitespace);
+        if valid_placeholder {
+            if open_idx > cursor {
+                parts.push((preview[cursor..open_idx].to_owned(), false));
+            }
+            parts.push((preview[open_idx..=close_idx].to_owned(), true));
+            cursor = close_idx + 1;
+        } else {
+            parts.push((preview[cursor..=open_idx].to_owned(), false));
+            cursor = open_idx + 1;
+        }
+    }
+    parts
+}
+
+/// Extract clickable file/line jump locations from supported tool outputs.
+pub fn extract_jump_locations(tool: &str, output: &serde_json::Value) -> Vec<ToolJumpLocation> {
+    let mut jumps = Vec::new();
+    match tool {
+        "rust__find_references" => {
+            if let Some(refs) = output.get("references").and_then(serde_json::Value::as_array) {
+                for r in refs {
+                    let Some(file) = r.get("file").and_then(serde_json::Value::as_str) else {
+                        continue;
+                    };
+                    let Some(line) = r.get("line").and_then(serde_json::Value::as_u64) else {
+                        continue;
+                    };
+                    let col = r.get("col").and_then(serde_json::Value::as_u64).map(|c| c as usize);
+                    let snippet = r
+                        .get("line_text")
+                        .or_else(|| r.get("preview"))
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    let loc = match col {
+                        Some(c) => format!("{file}:{line}:{c}"),
+                        None => format!("{file}:{line}"),
+                    };
+                    let label = if snippet.is_empty() {
+                        loc
+                    } else {
+                        format!("{loc} — {snippet}")
+                    };
+                    jumps.push(ToolJumpLocation {
+                        file: file.to_owned(),
+                        line: line as usize,
+                        col,
+                        label,
+                    });
+                }
+            }
+        }
+        "rust__diagnostics" => {
+            if let Some(diags) = output.get("diagnostics").and_then(serde_json::Value::as_array) {
+                for d in diags {
+                    let Some(file) = d.get("file").and_then(serde_json::Value::as_str) else {
+                        continue;
+                    };
+                    let Some(line) = d.get("line").and_then(serde_json::Value::as_u64) else {
+                        continue;
+                    };
+                    let col = d.get("col").and_then(serde_json::Value::as_u64).map(|c| c as usize);
+                    let level = d
+                        .get("level")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("diag");
+                    let msg = d
+                        .get("message")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    jumps.push(ToolJumpLocation {
+                        file: file.to_owned(),
+                        line: line as usize,
+                        col,
+                        label: format!("[{level}] {file}:{line} — {msg}"),
+                    });
+                }
+            }
+        }
+        _ => {}
+    }
+    jumps
+}
+
+fn summarize_tool_output(tool: &str, output: &serde_json::Value) -> String {
+    if let Some(summary) = output
+        .get("summary")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        return summary.trim().to_owned();
+    }
+    match tool {
+        "rust__find_references" => {
+            let count = output
+                .get("references")
+                .and_then(serde_json::Value::as_array)
+                .map_or(0, Vec::len);
+            format!("{count} reference(s) found")
+        }
+        "rust__diagnostics" => {
+            let count = output
+                .get("total_diagnostics")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or_else(|| {
+                    output
+                        .get("diagnostics")
+                        .and_then(serde_json::Value::as_array)
+                        .map_or(0, Vec::len) as u64
+                });
+            format!("{count} diagnostic(s)")
+        }
+        "rust__rename_symbol" => {
+            let edits = output
+                .get("edits_applied")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let files = output
+                .get("files_modified")
+                .and_then(serde_json::Value::as_array)
+                .map_or(0, Vec::len);
+            format!("Renamed across {files} file(s) ({edits} edit(s))")
+        }
+        "python__run_doctests" => {
+            let ok = output
+                .get("success")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            if ok {
+                "Doctests passed".to_owned()
+            } else {
+                "Doctests failed".to_owned()
+            }
+        }
+        _ => "Completed".to_owned(),
+    }
+}
+
+fn truncate_json_preview(val: &serde_json::Value) -> String {
+    let raw = serde_json::to_string_pretty(val).unwrap_or_else(|_| val.to_string());
+    if raw.len() <= MAX_TOOL_RESULT_PREVIEW_BYTES {
+        return raw;
+    }
+    let mut end = MAX_TOOL_RESULT_PREVIEW_BYTES;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…\n[output truncated]", &raw[..end])
+}
+
+fn render_preview_with_placeholders(preview: &str) -> AnyView {
+    split_preview_placeholders(preview)
+        .into_iter()
+        .map(|(text, is_placeholder)| {
+            if is_placeholder {
+                view! { <span class="cursor-placeholder">{text}</span> }.into_any()
+            } else {
+                view! { <span>{text}</span> }.into_any()
+            }
+        })
+        .collect_view()
+        .into_any()
+}
+
+fn cancel_cursor_actions_job(
+    cursor_actions_seq: RwSignal<u64>,
+    cursor_actions_job_id: RwSignal<Option<String>>,
+) {
+    cursor_actions_seq.set(cursor_actions_seq.get_untracked().wrapping_add(1));
+    if let Some(job_id) = cursor_actions_job_id.with_untracked(Option::clone) {
+        cursor_actions_job_id.set(None);
+        spawn_local(async move {
+            let _ = api::cancel_cursor_actions(&job_id).await;
+        });
+    }
+}
+
+fn cancel_interview_session(
+    interview_req_seq: RwSignal<u64>,
+    interview_session: RwSignal<Option<InterviewSessionView>>,
+) {
+    interview_req_seq.set(interview_req_seq.get_untracked().wrapping_add(1));
+    if let Some(sess) = interview_session.with_untracked(Clone::clone) {
+        if let Some(job_id) = sess.job_id {
+            spawn_local(async move {
+                let _ = api::cancel_cursor_interview(&job_id).await;
+            });
+        }
+        if let Some(session_id) = sess.session_id {
+            spawn_local(async move {
+                let _ = api::clear_cursor_interview_session(&session_id).await;
+            });
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[derive(Clone)]
+struct CursorPollCtx {
+    seq: u64,
+    retries_left: u8,
+    req: CursorActionsRequest,
+}
+
+#[cfg(target_arch = "wasm32")]
+fn schedule_cursor_actions_poll(
+    job_id: String,
+    ctx: CursorPollCtx,
+    cursor_actions_seq: RwSignal<u64>,
+    cursor_actions_job_id: RwSignal<Option<String>>,
+    cursor_actions_status: RwSignal<Option<CursorActionsJobStatus>>,
+) {
+        fn tick(
+            job_id: String,
+            seq: u64,
+            retries_left: u8,
+            req: CursorActionsRequest,
+            cursor_actions_seq: RwSignal<u64>,
+            cursor_actions_job_id: RwSignal<Option<String>>,
+            cursor_actions_status: RwSignal<Option<CursorActionsJobStatus>>,
+        ) {
+            if cursor_actions_seq.get_untracked() != seq {
+                return;
+            }
+            spawn_local(async move {
+                match api::fetch_cursor_actions_status(&job_id).await {
+                    Ok(status) => {
+                        if cursor_actions_seq.get_untracked() != seq {
+                            return;
+                        }
+                        match status.state {
+                            CursorActionsJobState::Running => {
+                                cursor_actions_status.set(Some(status));
+                                set_timeout(
+                                    move || {
+                                        tick(
+                                            job_id,
+                                            seq,
+                                            retries_left,
+                                            req,
+                                            cursor_actions_seq,
+                                            cursor_actions_job_id,
+                                            cursor_actions_status,
+                                        );
+                                    },
+                                    std::time::Duration::from_millis(CURSOR_POLL_MS),
+                                );
+                            }
+                            CursorActionsJobState::DeferredBusy => {
+                                cursor_actions_job_id.set(None);
+                                cursor_actions_status.set(Some(status));
+                                if retries_left > 0 {
+                                    set_timeout(
+                                        move || {
+                                            fire_cursor_actions_request(
+                                                req,
+                                                seq,
+                                                retries_left - 1,
+                                                cursor_actions_seq,
+                                                cursor_actions_job_id,
+                                                cursor_actions_status,
+                                            );
+                                        },
+                                        std::time::Duration::from_millis(CURSOR_BUSY_RETRY_MS),
+                                    );
+                                }
+                            }
+                            CursorActionsJobState::Done
+                            | CursorActionsJobState::Error
+                            | CursorActionsJobState::Cancelled => {
+                                cursor_actions_job_id.set(None);
+                                cursor_actions_status.set(Some(status));
+                            }
+                        }
+                    }
+                    Err(msg) => {
+                        if cursor_actions_seq.get_untracked() != seq {
+                            return;
+                        }
+                        cursor_actions_job_id.set(None);
+                        cursor_actions_status.set(Some(CursorActionsJobStatus {
+                            id: String::new(),
+                            state: CursorActionsJobState::Error,
+                            phase: "Error".to_owned(),
+                            elapsed_ms: 0,
+                            language: None,
+                            symbol: None,
+                            cpu_busy_pct: None,
+                            note: None,
+                            suggestions: Vec::new(),
+                            error: Some(msg),
+                        }));
+                    }
+                }
+            });
+        }
+
+        let req_cloned = ctx.req;
+        set_timeout(
+            move || {
+                tick(
+                    job_id,
+                    ctx.seq,
+                    ctx.retries_left,
+                    req_cloned,
+                    cursor_actions_seq,
+                    cursor_actions_job_id,
+                    cursor_actions_status,
+                );
+            },
+            std::time::Duration::from_millis(CURSOR_POLL_MS),
+        );
+}
+
+#[cfg(target_arch = "wasm32")]
+fn fire_cursor_actions_request(
+    req: CursorActionsRequest,
+    seq: u64,
+    retries_left: u8,
+    cursor_actions_seq: RwSignal<u64>,
+    cursor_actions_job_id: RwSignal<Option<String>>,
+    cursor_actions_status: RwSignal<Option<CursorActionsJobStatus>>,
+) {
+    if cursor_actions_seq.get_untracked() != seq {
+        return;
+    }
+    spawn_local(async move {
+        let req_copy = req.clone();
+        match api::start_cursor_actions(&req).await {
+            Ok(status) => {
+                if cursor_actions_seq.get_untracked() != seq {
+                    if !status.id.is_empty() {
+                        let _ = api::cancel_cursor_actions(&status.id).await;
+                    }
+                    return;
+                }
+                match status.state {
+                    CursorActionsJobState::Running => {
+                        let id = status.id.clone();
+                        cursor_actions_job_id.set(Some(id.clone()));
+                        cursor_actions_status.set(Some(status));
+                        schedule_cursor_actions_poll(
+                            id,
+                            CursorPollCtx {
+                                seq,
+                                retries_left,
+                                req: req_copy,
+                            },
+                            cursor_actions_seq,
+                            cursor_actions_job_id,
+                            cursor_actions_status,
+                        );
+                    }
+                    CursorActionsJobState::DeferredBusy => {
+                        cursor_actions_job_id.set(None);
+                        cursor_actions_status.set(Some(status));
+                        if retries_left > 0 {
+                            set_timeout(
+                                move || {
+                                    fire_cursor_actions_request(
+                                        req_copy,
+                                        seq,
+                                        retries_left - 1,
+                                        cursor_actions_seq,
+                                        cursor_actions_job_id,
+                                        cursor_actions_status,
+                                    );
+                                },
+                                std::time::Duration::from_millis(CURSOR_BUSY_RETRY_MS),
+                            );
+                        }
+                    }
+                    CursorActionsJobState::Done
+                    | CursorActionsJobState::Error
+                    | CursorActionsJobState::Cancelled => {
+                        cursor_actions_job_id.set(None);
+                        cursor_actions_status.set(Some(status));
+                    }
+                }
+            }
+            Err(msg) => {
+                if cursor_actions_seq.get_untracked() != seq {
+                    return;
+                }
+                cursor_actions_job_id.set(None);
+                cursor_actions_status.set(Some(CursorActionsJobStatus {
+                    id: String::new(),
+                    state: CursorActionsJobState::Error,
+                    phase: "Error".to_owned(),
+                    elapsed_ms: 0,
+                    language: None,
+                    symbol: None,
+                    cpu_busy_pct: None,
+                    note: None,
+                    suggestions: Vec::new(),
+                    error: Some(msg),
+                }));
+            }
+        }
+    });
+}
+
+#[derive(Clone)]
+struct ToolExecCtx {
+    action_exec_state: RwSignal<Option<ActionExecState>>,
+    on_file_saved: Callback<String>,
+    file_path: String,
+    trigger_reload: Callback<()>,
+}
+
+fn spawn_tool_execution(tool: String, args: serde_json::Value, is_write: bool, ctx: ToolExecCtx) {
+    ctx.action_exec_state
+        .set(Some(ActionExecState::Running(tool.clone())));
+    spawn_local(async move {
+        match api::invoke_tool_raw(&tool, args).await {
+            Ok(val) => {
+                let summary = summarize_tool_output(&tool, &val);
+                let jumps = extract_jump_locations(&tool, &val);
+                let raw_json = truncate_json_preview(&val);
+                ctx.action_exec_state.set(Some(ActionExecState::Succeeded {
+                    tool,
+                    is_write,
+                    summary,
+                    raw_json,
+                    jumps,
+                }));
+                if is_write {
+                    ctx.on_file_saved.run(ctx.file_path);
+                    ctx.trigger_reload.run(());
+                }
+            }
+            Err(error) => {
+                ctx.action_exec_state
+                    .set(Some(ActionExecState::Failed { tool, error }));
+            }
+        }
+    });
+}
+
+fn start_interview_poll(
+    job_id: String,
+    seq: u64,
+    interview_req_seq: RwSignal<u64>,
+    interview_session: RwSignal<Option<InterviewSessionView>>,
+    on_ready_exec: Callback<(String, serde_json::Value, bool)>,
+) {
+    fn tick(
+        job_id: String,
+        seq: u64,
+        interview_req_seq: RwSignal<u64>,
+        interview_session: RwSignal<Option<InterviewSessionView>>,
+        on_ready_exec: Callback<(String, serde_json::Value, bool)>,
+    ) {
+        if interview_req_seq.get_untracked() != seq {
+            return;
+        }
+        spawn_local(async move {
+            match api::fetch_cursor_interview_status(&job_id).await {
+                Ok(status) => {
+                    if interview_req_seq.get_untracked() != seq {
+                        return;
+                    }
+                    match status.state {
+                        CursorInterviewJobState::Running => {
+                            interview_session.update(|opt| {
+                                if let Some(s) = opt {
+                                    s.session_id = Some(status.session_id.clone());
+                                    s.job_id = Some(status.id.clone());
+                                    s.running = true;
+                                    s.phase = status.phase.clone();
+                                    s.thinking_preview = status.thinking_preview.clone();
+                                    s.stream_preview = status.stream_preview.clone();
+                                }
+                            });
+                            set_timeout(
+                                move || {
+                                    tick(
+                                        job_id,
+                                        seq,
+                                        interview_req_seq,
+                                        interview_session,
+                                        on_ready_exec,
+                                    );
+                                },
+                                std::time::Duration::from_millis(CURSOR_POLL_MS),
+                            );
+                        }
+                        CursorInterviewJobState::Asking => {
+                            interview_session.update(|opt| {
+                                if let Some(s) = opt {
+                                    s.session_id = Some(status.session_id.clone());
+                                    s.job_id = None;
+                                    s.running = false;
+                                    s.phase = status.phase.clone();
+                                    s.thinking_preview.clear();
+                                    s.stream_preview.clear();
+                                    if let Some(msg) = status.assistant_message {
+                                        s.messages.push(InterviewMessage {
+                                            is_user: false,
+                                            text: msg,
+                                        });
+                                    }
+                                    s.error = None;
+                                }
+                            });
+                        }
+                        CursorInterviewJobState::Ready => {
+                            let exec_args = status.prepared_args.clone();
+                            let tool_name = status.tool.clone();
+                            let is_write = status.is_write;
+                            interview_session.update(|opt| {
+                                if let Some(s) = opt {
+                                    s.session_id = Some(status.session_id.clone());
+                                    s.job_id = None;
+                                    s.running = false;
+                                    s.phase = "Ready".to_owned();
+                                    s.thinking_preview.clear();
+                                    s.stream_preview.clear();
+                                    if let Some(preview) = status.invocation_preview {
+                                        s.invocation_preview = preview;
+                                    }
+                                    s.prepared_args = status.prepared_args.clone();
+                                    if let Some(msg) = status.assistant_message {
+                                        s.messages.push(InterviewMessage {
+                                            is_user: false,
+                                            text: msg,
+                                        });
+                                    }
+                                    s.error = None;
+                                }
+                            });
+                            if let Some(args) = exec_args {
+                                on_ready_exec.run((tool_name, args, is_write));
+                            }
+                        }
+                        CursorInterviewJobState::Error => {
+                            interview_session.update(|opt| {
+                                if let Some(s) = opt {
+                                    s.job_id = None;
+                                    s.running = false;
+                                    s.phase = "Error".to_owned();
+                                    s.thinking_preview.clear();
+                                    s.stream_preview.clear();
+                                    s.error = status
+                                        .error
+                                        .or_else(|| Some("interview request failed".to_owned()));
+                                }
+                            });
+                        }
+                        CursorInterviewJobState::Cancelled => {
+                            interview_session.update(|opt| {
+                                if let Some(s) = opt {
+                                    s.job_id = None;
+                                    s.running = false;
+                                    s.phase = "Cancelled".to_owned();
+                                    s.thinking_preview.clear();
+                                    s.stream_preview.clear();
+                                }
+                            });
+                        }
+                    }
+                }
+                Err(err) => {
+                    if interview_req_seq.get_untracked() != seq {
+                        return;
+                    }
+                    interview_session.update(|opt| {
+                        if let Some(s) = opt {
+                            s.job_id = None;
+                            s.running = false;
+                            s.phase = "Error".to_owned();
+                            s.error = Some(err);
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    set_timeout(
+        move || {
+            tick(
+                job_id,
+                seq,
+                interview_req_seq,
+                interview_session,
+                on_ready_exec,
+            );
+        },
+        std::time::Duration::from_millis(CURSOR_POLL_MS),
+    );
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpenFileRequest {
@@ -516,6 +1220,8 @@ pub fn FileView(
         initial_baseline: DiskBaseline::empty(),
         initial_draft: String::new(),
         initial_save_status: SaveStatus::Idle,
+        initial_cursor_status: None,
+        initial_interview: None,
     })
 }
 
@@ -528,6 +1234,8 @@ fn FileViewInner(
     initial_baseline: DiskBaseline,
     initial_draft: String,
     initial_save_status: SaveStatus,
+    initial_cursor_status: Option<CursorActionsJobStatus>,
+    initial_interview: Option<InterviewSessionView>,
 ) -> impl IntoView {
     // Hard invariant: all signals and NodeRefs are created once at the top level of this
     // permanently mounted component, never inside event handlers or dynamic `{move || ...}` arms.
@@ -543,6 +1251,15 @@ fn FileViewInner(
     let textarea_ref = NodeRef::<Textarea>::new();
     let viewport_ref = NodeRef::<Div>::new();
     let last_open_seq = RwSignal::new(0u64);
+    let cursor_pos = RwSignal::new(None::<CursorPosition>);
+    let cursor_actions_seq = RwSignal::new(0u64);
+    let cursor_actions_job_id = RwSignal::new(None::<String>);
+    let cursor_actions_status = RwSignal::new(initial_cursor_status);
+    let action_exec_state = RwSignal::new(None::<ActionExecState>);
+    let interview_session = RwSignal::new(initial_interview);
+    let interview_reply_draft = RwSignal::new(String::new());
+    let interview_req_seq = RwSignal::new(0u64);
+    let panel_dismissed = RwSignal::new(false);
 
     let is_dirty = move || {
         view_state.with(|s| matches!(s, FileViewState::Editable(_)))
@@ -562,6 +1279,14 @@ fn FileViewInner(
     };
 
     let start_load_request = move |req: OpenFileRequest| {
+        cancel_cursor_actions_job(cursor_actions_seq, cursor_actions_job_id);
+        cancel_interview_session(interview_req_seq, interview_session);
+        cursor_pos.set(None);
+        cursor_actions_status.set(None);
+        action_exec_state.set(None);
+        interview_session.set(None);
+        interview_reply_draft.set(String::new());
+        panel_dismissed.set(false);
         save_epoch.set(save_epoch.get_untracked() + 1);
         let req_id = open_req_id.get_untracked() + 1;
         open_req_id.set(req_id);
@@ -892,6 +1617,233 @@ fn FileViewInner(
         })
     };
 
+    let reload_if_clean = Callback::new(move |()| {
+        if !is_dirty_untracked() {
+            reload_from_disk();
+        }
+    });
+
+    let run_tool_now = Callback::new(move |(tool, args, is_write): (String, serde_json::Value, bool)| {
+        let Some(meta) = editable_meta_untracked() else {
+            return;
+        };
+        spawn_tool_execution(
+            tool,
+            args,
+            is_write,
+            ToolExecCtx {
+                action_exec_state,
+                on_file_saved,
+                file_path: meta.path,
+                trigger_reload: reload_if_clean,
+            },
+        );
+    });
+
+    let begin_interview = move |suggestion: CursorToolSuggestion| {
+        let Some(meta) = editable_meta_untracked() else {
+            return;
+        };
+        cancel_cursor_actions_job(cursor_actions_seq, cursor_actions_job_id);
+        cancel_interview_session(interview_req_seq, interview_session);
+        action_exec_state.set(None);
+        interview_reply_draft.set(String::new());
+        panel_dismissed.set(false);
+
+        let pos = cursor_pos.get_untracked().unwrap_or(CursorPosition {
+            line: 1,
+            col: 1,
+            sel_end_line: 1,
+            sel_end_col: 1,
+        });
+        let content = draft.get_untracked();
+        let req = CursorInterviewRequest {
+            session_id: None,
+            file_path: Some(meta.path.clone()),
+            line: Some(pos.line),
+            col: Some(pos.col),
+            content: Some(content),
+            suggestion: Some(suggestion.clone()),
+            user_reply: None,
+        };
+        interview_session.set(Some(InterviewSessionView {
+            session_id: None,
+            job_id: None,
+            tool: suggestion.tool.clone(),
+            is_write: suggestion.is_write,
+            invocation_preview: suggestion.invocation_preview.clone(),
+            file_path: meta.path,
+            line: pos.line,
+            col: pos.col,
+            messages: Vec::new(),
+            running: true,
+            phase: "Starting…".to_owned(),
+            thinking_preview: String::new(),
+            stream_preview: String::new(),
+            prepared_args: None,
+            error: None,
+        }));
+
+        let seq = interview_req_seq.get_untracked().wrapping_add(1);
+        interview_req_seq.set(seq);
+        spawn_local(async move {
+            match api::start_cursor_interview(&req).await {
+                Ok(status) => {
+                    if interview_req_seq.get_untracked() != seq {
+                        let _ = api::cancel_cursor_interview(&status.id).await;
+                        let _ = api::clear_cursor_interview_session(&status.session_id).await;
+                        return;
+                    }
+                    let jid = status.id.clone();
+                    interview_session.update(|opt| {
+                        if let Some(s) = opt {
+                            s.session_id = Some(status.session_id.clone());
+                            s.job_id = Some(status.id.clone());
+                            s.phase = status.phase.clone();
+                        }
+                    });
+                    start_interview_poll(jid, seq, interview_req_seq, interview_session, run_tool_now);
+                }
+                Err(err) => {
+                    if interview_req_seq.get_untracked() != seq {
+                        return;
+                    }
+                    interview_session.update(|opt| {
+                        if let Some(s) = opt {
+                            s.running = false;
+                            s.phase = "Error".to_owned();
+                            s.error = Some(err);
+                        }
+                    });
+                }
+            }
+        });
+    };
+
+    let submit_interview_reply = move || {
+        let reply = interview_reply_draft.get_untracked().trim().to_owned();
+        if reply.is_empty() {
+            return;
+        }
+        let Some(sess) = interview_session.get_untracked() else {
+            return;
+        };
+        if sess.running {
+            return;
+        }
+        let Some(sid) = sess.session_id.clone() else {
+            return;
+        };
+        interview_reply_draft.set(String::new());
+        interview_session.update(|opt| {
+            if let Some(s) = opt {
+                s.messages.push(InterviewMessage {
+                    is_user: true,
+                    text: reply.clone(),
+                });
+                s.running = true;
+                s.phase = "Thinking…".to_owned();
+                s.error = None;
+                s.thinking_preview.clear();
+                s.stream_preview.clear();
+            }
+        });
+
+        let seq = interview_req_seq.get_untracked().wrapping_add(1);
+        interview_req_seq.set(seq);
+        let req = CursorInterviewRequest {
+            session_id: Some(sid),
+            file_path: None,
+            line: None,
+            col: None,
+            content: None,
+            suggestion: None,
+            user_reply: Some(reply),
+        };
+        spawn_local(async move {
+            match api::start_cursor_interview(&req).await {
+                Ok(status) => {
+                    if interview_req_seq.get_untracked() != seq {
+                        let _ = api::cancel_cursor_interview(&status.id).await;
+                        return;
+                    }
+                    let jid = status.id.clone();
+                    interview_session.update(|opt| {
+                        if let Some(s) = opt {
+                            s.job_id = Some(status.id.clone());
+                            s.phase = status.phase.clone();
+                        }
+                    });
+                    start_interview_poll(jid, seq, interview_req_seq, interview_session, run_tool_now);
+                }
+                Err(err) => {
+                    if interview_req_seq.get_untracked() != seq {
+                        return;
+                    }
+                    interview_session.update(|opt| {
+                        if let Some(s) = opt {
+                            s.running = false;
+                            s.phase = "Error".to_owned();
+                            s.error = Some(err);
+                        }
+                    });
+                }
+            }
+        });
+    };
+
+    let sync_cursor_from_textarea = move || {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(meta) = editable_meta_untracked()
+            && let Some(ta) = textarea_ref.get_untracked()
+        {
+            let text = ta.value();
+            let start_u16 = ta.selection_start().ok().flatten().unwrap_or(0) as usize;
+            let end_u16 = ta.selection_end().ok().flatten().unwrap_or(start_u16 as u32) as usize;
+            let (line, col) = utf16_offset_to_line_col(&text, start_u16);
+            let (sel_end_line, sel_end_col) = utf16_offset_to_line_col(&text, end_u16);
+            let next_pos = CursorPosition {
+                line,
+                col,
+                sel_end_line,
+                sel_end_col,
+            };
+            if cursor_pos.get_untracked() == Some(next_pos) {
+                return;
+            }
+            cursor_pos.set(Some(next_pos));
+            if interview_session.with_untracked(Option::is_some) {
+                return;
+            }
+            panel_dismissed.set(false);
+            cancel_cursor_actions_job(cursor_actions_seq, cursor_actions_job_id);
+            let seq = cursor_actions_seq.get_untracked();
+            let req = CursorActionsRequest {
+                file_path: meta.path,
+                line,
+                col,
+                selection_end_line: (sel_end_line != line || sel_end_col != col)
+                    .then_some(sel_end_line),
+                selection_end_col: (sel_end_line != line || sel_end_col != col)
+                    .then_some(sel_end_col),
+                content: Some(text),
+            };
+            set_timeout(
+                move || {
+                    fire_cursor_actions_request(
+                        req,
+                        seq,
+                        MAX_BUSY_RETRIES,
+                        cursor_actions_seq,
+                        cursor_actions_job_id,
+                        cursor_actions_status,
+                    );
+                },
+                std::time::Duration::from_millis(CURSOR_DEBOUNCE_MS),
+            );
+        }
+    };
+
     let open_readonly_page = move |path: String, start: usize, end: usize| {
         let next_seq = last_open_seq.get_untracked() + 1;
         last_open_seq.set(next_seq);
@@ -1092,6 +2044,9 @@ fn FileViewInner(
                                 {(lang != Language::Plain).then(|| view! {
                                     <span class="badge badge-lang">{lang.label()}</span>
                                 })}
+                                {move || cursor_pos.get().map(|pos| view! {
+                                    <span class="badge">{format!("Ln {}, Col {}", pos.line, pos.col)}</span>
+                                })}
                                 <span class="badge">{move || format!("{} lines", line_count())}</span>
                                 <span class="badge">{byte_count}</span>
                                 {move || {
@@ -1213,17 +2168,350 @@ fn FileViewInner(
                                         on:focus=on_focus
                                         on:blur=on_blur
                                         on:keydown=on_keydown
+                                        on:click=move |_| sync_cursor_from_textarea()
+                                        on:mouseup=move |_| sync_cursor_from_textarea()
+                                        on:keyup=move |_| sync_cursor_from_textarea()
+                                        on:select=move |_| sync_cursor_from_textarea()
                                     >
                                         {initial_draft}
                                     </textarea>
                                 </div>
                             </div>
                         </div>
+
+                        {move || {
+                            if panel_dismissed.get() {
+                                return None;
+                            }
+                            let maybe_interview = interview_session.get();
+                            let maybe_exec = action_exec_state.get();
+                            let maybe_status = cursor_actions_status.get();
+                            let has_visible_status = maybe_status.as_ref().is_some_and(|st| {
+                                !st.suggestions.is_empty()
+                                    || matches!(
+                                        st.state,
+                                        CursorActionsJobState::Running
+                                            | CursorActionsJobState::DeferredBusy
+                                            | CursorActionsJobState::Error
+                                    )
+                            });
+                            if maybe_interview.is_none()
+                                && maybe_exec.is_none()
+                                && !has_visible_status
+                            {
+                                return None;
+                            }
+
+                            if let Some(sess) = maybe_interview {
+                                let preview_view =
+                                    render_preview_with_placeholders(&sess.invocation_preview);
+                                let tool_for_rerun = sess.tool.clone();
+                                let is_write_rerun = sess.is_write;
+                                let prepared_for_rerun = sess.prepared_args.clone();
+                                let is_running = sess.running;
+                                let phase_label = sess.phase.clone();
+                                let has_thinking = !sess.thinking_preview.trim().is_empty();
+                                let has_stream = !sess.stream_preview.trim().is_empty();
+
+                                return Some(
+                                    view! {
+                                        <div class="cursor-actions-panel cursor-interview-panel">
+                                            <div class="cursor-actions-header">
+                                                <div class="cursor-actions-title-group">
+                                                    <span class="cursor-action-badge ask">"Interview"</span>
+                                                    <span class="cursor-actions-title">{sess.tool}</span>
+                                                    {sess.is_write.then(|| view! {
+                                                        <span class="cursor-action-badge write">"write"</span>
+                                                    })}
+                                                </div>
+                                                <div class="cursor-actions-header-actions">
+                                                    <button
+                                                        type="button"
+                                                        class="nav-btn pager-btn"
+                                                        on:mousedown=|ev| ev.prevent_default()
+                                                        on:click=move |_| {
+                                                            cancel_interview_session(interview_req_seq, interview_session);
+                                                            interview_session.set(None);
+                                                            action_exec_state.set(None);
+                                                        }
+                                                    >
+                                                        "Back"
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        class="nav-btn pager-btn"
+                                                        on:mousedown=|ev| ev.prevent_default()
+                                                        on:click=move |_| {
+                                                            cancel_interview_session(interview_req_seq, interview_session);
+                                                            interview_session.set(None);
+                                                            panel_dismissed.set(true);
+                                                        }
+                                                    >
+                                                        "Close"
+                                                    </button>
+                                                </div>
+                                            </div>
+                                            <div class="cursor-action-call cursor-interview-preview">{preview_view}</div>
+                                            <div class="cursor-interview-messages">
+                                                {sess.messages.into_iter().map(|m| {
+                                                    let cls = if m.is_user {
+                                                        "cursor-interview-msg user"
+                                                    } else {
+                                                        "cursor-interview-msg agent"
+                                                    };
+                                                    let role = if m.is_user { "You" } else { "Agent" };
+                                                    view! {
+                                                        <div class=cls>
+                                                            <span class="cursor-interview-role">{role}</span>
+                                                            <span class="cursor-interview-text">{m.text}</span>
+                                                        </div>
+                                                    }
+                                                }).collect_view()}
+                                                {is_running.then(|| view! {
+                                                    <div class="cursor-interview-msg agent">
+                                                        <span class="cursor-interview-role">{phase_label}</span>
+                                                        {has_thinking.then(|| view! {
+                                                            <pre class="chat-thinking-body">{sess.thinking_preview}</pre>
+                                                        })}
+                                                        {has_stream.then(|| view! {
+                                                            <pre class="chat-stream-preview">{sess.stream_preview}</pre>
+                                                        })}
+                                                    </div>
+                                                })}
+                                                {sess.error.map(|err| view! {
+                                                    <div class="cursor-action-error" role="alert">{err}</div>
+                                                })}
+                                            </div>
+                                            {if let Some(args) = prepared_for_rerun {
+                                                view! {
+                                                    <div class="cursor-interview-ready-row">
+                                                        <button
+                                                            type="button"
+                                                            class="nav-btn go-btn pager-btn"
+                                                            on:mousedown=|ev| ev.prevent_default()
+                                                            on:click=move |_| {
+                                                                run_tool_now.run((
+                                                                    tool_for_rerun.clone(),
+                                                                    args.clone(),
+                                                                    is_write_rerun,
+                                                                ));
+                                                            }
+                                                        >
+                                                            "Re-run"
+                                                        </button>
+                                                    </div>
+                                                }
+                                                .into_any()
+                                            } else {
+                                                view! {
+                                                    <form
+                                                        class="cursor-interview-composer"
+                                                        on:submit=move |ev| {
+                                                            ev.prevent_default();
+                                                            submit_interview_reply();
+                                                        }
+                                                    >
+                                                        <input
+                                                            type="text"
+                                                            class="cursor-interview-input"
+                                                            placeholder="Answer the agent's question…"
+                                                            disabled=move || interview_session.with(|o| o.as_ref().is_some_and(|s| s.running))
+                                                            prop:value=move || interview_reply_draft.get()
+                                                            on:input=move |ev| interview_reply_draft.set(event_target_value(&ev))
+                                                        />
+                                                        <button
+                                                            type="submit"
+                                                            class="nav-btn go-btn pager-btn"
+                                                            disabled=move || {
+                                                                interview_reply_draft.with(|s| s.trim().is_empty())
+                                                                    || interview_session.with(|o| o.as_ref().is_some_and(|s| s.running))
+                                                            }
+                                                        >
+                                                            "Send"
+                                                        </button>
+                                                    </form>
+                                                }
+                                                .into_any()
+                                            }}
+                                            {maybe_exec.map(|exec| render_action_exec_result(exec, open_request, last_open_seq))}
+                                        </div>
+                                    }
+                                    .into_any(),
+                                );
+                            }
+
+                            let header_meta = maybe_status.as_ref().map(|st| {
+                                let mut label = "Actions".to_owned();
+                                if let Some(sym) = &st.symbol {
+                                    label = format!("Actions for `{sym}`");
+                                } else if let Some(lang_name) = &st.language {
+                                    label = format!("{lang_name} actions");
+                                }
+                                let sub = match st.state {
+                                    CursorActionsJobState::Running => st.phase.clone(),
+                                    CursorActionsJobState::DeferredBusy => st
+                                        .note
+                                        .clone()
+                                        .unwrap_or_else(|| "Busy — waiting…".to_owned()),
+                                    CursorActionsJobState::Error => st
+                                        .error
+                                        .clone()
+                                        .unwrap_or_else(|| "Failed to analyze cursor".to_owned()),
+                                    _ => st
+                                        .cpu_busy_pct
+                                        .map(|p| format!("CPU {p}%"))
+                                        .unwrap_or_default(),
+                                };
+                                (label, sub)
+                            }).unwrap_or_else(|| ("Actions".to_owned(), String::new()));
+
+                            let suggestions = maybe_status
+                                .map(|st| st.suggestions)
+                                .unwrap_or_default();
+
+                            Some(
+                                view! {
+                                    <div class="cursor-actions-panel">
+                                        <div class="cursor-actions-header">
+                                            <div class="cursor-actions-title-group">
+                                                <span class="cursor-actions-title">{header_meta.0}</span>
+                                                {(!header_meta.1.is_empty()).then(|| view! {
+                                                    <span class="cursor-actions-status">{header_meta.1}</span>
+                                                })}
+                                            </div>
+                                            <button
+                                                type="button"
+                                                class="nav-btn pager-btn"
+                                                on:mousedown=|ev| ev.prevent_default()
+                                                on:click=move |_| {
+                                                    cancel_cursor_actions_job(cursor_actions_seq, cursor_actions_job_id);
+                                                    panel_dismissed.set(true);
+                                                }
+                                            >
+                                                "Close"
+                                            </button>
+                                        </div>
+                                        {(!suggestions.is_empty()).then(|| view! {
+                                            <div class="cursor-actions-list">
+                                                {suggestions.into_iter().map(|s| {
+                                                    let has_missing = !s.missing_params.is_empty();
+                                                    let mode_cls = if has_missing {
+                                                        "cursor-action-badge ask"
+                                                    } else {
+                                                        "cursor-action-badge run"
+                                                    };
+                                                    let mode_text = if has_missing { "ask" } else { "run" };
+                                                    let preview = render_preview_with_placeholders(&s.invocation_preview);
+                                                    let s_for_click = s.clone();
+                                                    view! {
+                                                        <button
+                                                            type="button"
+                                                            class="cursor-action-row"
+                                                            on:mousedown=|ev| ev.prevent_default()
+                                                            on:click=move |_| {
+                                                                if !s_for_click.missing_params.is_empty() {
+                                                                    begin_interview(s_for_click.clone());
+                                                                } else {
+                                                                    run_tool_now.run((
+                                                                        s_for_click.tool.clone(),
+                                                                        s_for_click.args.clone(),
+                                                                        s_for_click.is_write,
+                                                                    ));
+                                                                }
+                                                            }
+                                                        >
+                                                            <div class="cursor-action-top">
+                                                                <span class=mode_cls>{mode_text}</span>
+                                                                {s.is_write.then(|| view! {
+                                                                    <span class="cursor-action-badge write">"write"</span>
+                                                                })}
+                                                                <span class="cursor-action-label">{s.label}</span>
+                                                                {(!s.rationale.is_empty()).then(|| view! {
+                                                                    <span class="cursor-action-rationale">{s.rationale}</span>
+                                                                })}
+                                                            </div>
+                                                            <div class="cursor-action-call">{preview}</div>
+                                                        </button>
+                                                    }
+                                                }).collect_view()}
+                                            </div>
+                                        })}
+                                        {maybe_exec.map(|exec| render_action_exec_result(exec, open_request, last_open_seq))}
+                                    </div>
+                                }
+                                .into_any(),
+                            )
+                        }}
                     }
                     .into_any()
                 }
             }}
         </section>
+    }
+}
+
+fn render_action_exec_result(
+    exec: ActionExecState,
+    open_request: RwSignal<Option<OpenFileRequest>>,
+    last_open_seq: RwSignal<u64>,
+) -> AnyView {
+    match exec {
+        ActionExecState::Running(tool) => view! {
+            <div class="cursor-action-result running">{format!("Running {tool}…")}</div>
+        }
+        .into_any(),
+        ActionExecState::Failed { tool, error } => view! {
+            <div class="cursor-action-result failed" role="alert">
+                <div class="cursor-action-result-summary">{format!("{tool} failed: {error}")}</div>
+            </div>
+        }
+        .into_any(),
+        ActionExecState::Succeeded {
+            tool,
+            is_write: _,
+            summary,
+            raw_json,
+            jumps,
+        } => view! {
+            <div class="cursor-action-result succeeded">
+                <div class="cursor-action-result-summary">{format!("{tool}: {summary}")}</div>
+                {if !jumps.is_empty() {
+                    view! {
+                        <div class="cursor-jump-list">
+                            {jumps.into_iter().map(|j| {
+                                let file = j.file;
+                                let line = j.line;
+                                view! {
+                                    <button
+                                        type="button"
+                                        class="cursor-jump-row"
+                                        on:mousedown=|ev| ev.prevent_default()
+                                        on:click=move |_| {
+                                            let next_seq = last_open_seq.get_untracked().wrapping_add(1);
+                                            open_request.set(Some(OpenFileRequest {
+                                                seq: next_seq,
+                                                path: file.clone(),
+                                                target_line: Some(line),
+                                                page: None,
+                                            }));
+                                        }
+                                    >
+                                        {j.label}
+                                    </button>
+                                }
+                            }).collect_view()}
+                        </div>
+                    }
+                    .into_any()
+                } else {
+                    view! {
+                        <pre class="cursor-action-raw">{raw_json}</pre>
+                    }
+                    .into_any()
+                }}
+            </div>
+        }
+        .into_any(),
     }
 }
 
@@ -1262,11 +2550,13 @@ mod tests {
         }
     }
 
-    fn render_file_view(
+    fn render_file_view_full(
         initial_state: FileViewState,
         initial_baseline: DiskBaseline,
         initial_draft: &str,
         initial_save_status: SaveStatus,
+        initial_cursor_status: Option<CursorActionsJobStatus>,
+        initial_interview: Option<InterviewSessionView>,
     ) -> String {
         let _ = Executor::init_custom_executor(NoopExecutor);
         let owner = Owner::new();
@@ -1281,11 +2571,29 @@ mod tests {
                         initial_baseline=initial_baseline
                         initial_draft=initial_draft.to_owned()
                         initial_save_status=initial_save_status
+                        initial_cursor_status=initial_cursor_status
+                        initial_interview=initial_interview
                     />
                 }
                 .to_html()
             })
         })
+    }
+
+    fn render_file_view(
+        initial_state: FileViewState,
+        initial_baseline: DiskBaseline,
+        initial_draft: &str,
+        initial_save_status: SaveStatus,
+    ) -> String {
+        render_file_view_full(
+            initial_state,
+            initial_baseline,
+            initial_draft,
+            initial_save_status,
+            None,
+            None,
+        )
     }
 
     #[test]
@@ -1462,5 +2770,152 @@ mod tests {
         assert!(!large_html.contains(">Edit<"));
         assert!(large_html.contains("Read-only (&gt; 2 MB)"));
         assert!(large_html.contains("tok-kw"));
+    }
+
+    #[test]
+    fn cursor_line_col_placeholders_and_jump_location_helpers() {
+        assert_eq!(utf16_offset_to_line_col("abc\ndef", 0), (1, 1));
+        assert_eq!(utf16_offset_to_line_col("abc\ndef", 3), (1, 4));
+        assert_eq!(utf16_offset_to_line_col("abc\ndef", 4), (2, 1));
+        assert_eq!(utf16_offset_to_line_col("a😀b\nc", 3), (1, 4));
+        assert_eq!(utf16_offset_to_line_col("a😀b\nc", 5), (2, 1));
+
+        assert_eq!(
+            split_preview_placeholders("rust__find_references(line=1)"),
+            vec![("rust__find_references(line=1)".to_owned(), false)]
+        );
+        assert_eq!(
+            split_preview_placeholders("rust__rename_symbol(new_name=<new_name>, x=<val>)"),
+            vec![
+                ("rust__rename_symbol(new_name=".to_owned(), false),
+                ("<new_name>".to_owned(), true),
+                (", x=".to_owned(), false),
+                ("<val>".to_owned(), true),
+                (")".to_owned(), false),
+            ]
+        );
+
+        let refs = extract_jump_locations(
+            "rust__find_references",
+            &serde_json::json!({
+                "references": [
+                    { "file": "src/lib.rs", "line": 12, "col": 5, "line_text": "foo();" }
+                ]
+            }),
+        );
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].file, "src/lib.rs");
+        assert_eq!(refs[0].line, 12);
+        assert!(refs[0].label.contains("foo();"));
+
+        let diags = extract_jump_locations(
+            "rust__diagnostics",
+            &serde_json::json!({
+                "diagnostics": [
+                    { "file": "src/main.rs", "line": 3, "col": 1, "level": "warning", "message": "unused" }
+                ]
+            }),
+        );
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].file, "src/main.rs");
+        assert!(diags[0].label.contains("[warning]"));
+    }
+
+    #[test]
+    fn cursor_actions_panel_and_interview_render_expected_controls() {
+        let content = "fn foo() {}";
+        let base = DiskBaseline::from_loaded(content.to_owned(), content.len() as u64 + 1, "\n");
+        let meta = EditableFileMeta {
+            path: "/repo/src/lib.rs".to_owned(),
+            lang: Language::Rust,
+            load_seq: 1,
+            target_line: None,
+        };
+
+        let status = CursorActionsJobStatus {
+            id: "ca-1".to_owned(),
+            state: CursorActionsJobState::Done,
+            phase: "Done".to_owned(),
+            elapsed_ms: 20,
+            language: Some("rust".to_owned()),
+            symbol: Some("foo".to_owned()),
+            cpu_busy_pct: Some(12),
+            note: None,
+            suggestions: vec![
+                CursorToolSuggestion {
+                    id: "s1".to_owned(),
+                    tool: "rust__find_references".to_owned(),
+                    label: "Find references".to_owned(),
+                    rationale: "Identifier under cursor".to_owned(),
+                    invocation_preview: "rust__find_references(line=1, col=4)".to_owned(),
+                    is_write: false,
+                    args: serde_json::json!({ "line": 1, "col": 4 }),
+                    missing_params: Vec::new(),
+                },
+                CursorToolSuggestion {
+                    id: "s2".to_owned(),
+                    tool: "rust__rename_symbol".to_owned(),
+                    label: "Rename `foo`".to_owned(),
+                    rationale: "Rename symbol".to_owned(),
+                    invocation_preview: "rust__rename_symbol(line=1, col=4, new_name=<new_name>)"
+                        .to_owned(),
+                    is_write: true,
+                    args: serde_json::json!({ "line": 1, "col": 4, "new_name": "<new_name>" }),
+                    missing_params: vec![droska_ui_proto::CursorActionMissingParam {
+                        name: "new_name".to_owned(),
+                        placeholder: "<new_name>".to_owned(),
+                        description: "New identifier name".to_owned(),
+                        prompt: "What new name?".to_owned(),
+                    }],
+                },
+            ],
+            error: None,
+        };
+        let list_html = render_file_view_full(
+            FileViewState::Editable(meta.clone()),
+            base.clone(),
+            content,
+            SaveStatus::Idle,
+            Some(status),
+            None,
+        );
+        assert!(list_html.contains("cursor-actions-panel"));
+        assert!(list_html.contains(">run<"));
+        assert!(list_html.contains(">ask<"));
+        assert!(list_html.contains("cursor-placeholder"));
+        assert!(list_html.contains("&lt;new_name&gt;"));
+
+        let interview = InterviewSessionView {
+            session_id: Some("ci-sess-1".to_owned()),
+            job_id: None,
+            tool: "rust__rename_symbol".to_owned(),
+            is_write: true,
+            invocation_preview: "rust__rename_symbol(new_name=<new_name>)".to_owned(),
+            file_path: "/repo/src/lib.rs".to_owned(),
+            line: 1,
+            col: 4,
+            messages: vec![InterviewMessage {
+                is_user: false,
+                text: "What should `foo` be renamed to?".to_owned(),
+            }],
+            running: false,
+            phase: "Waiting for reply".to_owned(),
+            thinking_preview: String::new(),
+            stream_preview: String::new(),
+            prepared_args: None,
+            error: None,
+        };
+        let int_html = render_file_view_full(
+            FileViewState::Editable(meta),
+            base,
+            content,
+            SaveStatus::Idle,
+            None,
+            Some(interview),
+        );
+        assert!(int_html.contains("cursor-interview-panel"));
+        assert!(int_html.contains("What should `foo` be renamed to?"));
+        assert!(int_html.contains("cursor-interview-composer"));
+        assert!(int_html.contains(">Send<"));
     }
 }

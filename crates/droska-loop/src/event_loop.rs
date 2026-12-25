@@ -123,6 +123,33 @@ impl DroskaEventLoop {
             .unwrap_or(MikadoExecutionStatus::Idle)
     }
 
+    /// Return true if the autonomous event loop is currently stepping or running a ticket/Mikado agent task.
+    pub fn is_busy(&self) -> bool {
+        if matches!(self.step_lock.try_lock(), Err(std::sync::TryLockError::WouldBlock)) {
+            return true;
+        }
+        let has_running_ticket = self
+            .executions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .any(|s| matches!(s, TicketExecutionStatus::Running { .. }));
+        if has_running_ticket {
+            return true;
+        }
+        self.mikado_executions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .any(|s| {
+                matches!(
+                    s,
+                    MikadoExecutionStatus::CreatingTicket { .. }
+                        | MikadoExecutionStatus::DiscoveringPrerequisites { .. }
+                )
+            })
+    }
+
     /// Update the watched repository root (if inside git), clear any retry gate for `mutated_ticket_id`, and wake the loop.
     pub fn notify_repo(&self, root: &Path, mutated_ticket_id: Option<&str>) {
         self.mutation_gen.fetch_add(1, Ordering::AcqRel);
