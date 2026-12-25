@@ -1635,10 +1635,13 @@ fn FileViewInner(
     });
 
     #[cfg(target_arch = "wasm32")]
-    let _window_blur = window_event_listener(leptos::ev::blur, move |_| {
-        textarea_focused.set(false);
-        save_current(false);
-    });
+    {
+        let window_blur = window_event_listener(leptos::ev::blur, move |_| {
+            textarea_focused.set(false);
+            save_current(false);
+        });
+        on_cleanup(move || window_blur.remove());
+    }
 
     let on_revert = move |_| {
         if matches!(save_status.get_untracked(), SaveStatus::Saving) {

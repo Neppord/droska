@@ -81,7 +81,7 @@ fn is_scrolled_near_bottom(el: &HtmlPreElement) -> bool {
 
 fn scroll_log_to_bottom(log_pre_ref: NodeRef<Pre>) {
     request_animation_frame(move || {
-        if let Some(el) = log_pre_ref.get_untracked() {
+        if let Some(el) = log_pre_ref.try_get_untracked().flatten() {
             el.set_scroll_top(el.scroll_height());
         }
     });
@@ -103,7 +103,8 @@ fn apply_log_update(ctx: PollCtx, log: EvalChallengeLog, force_scroll: bool) {
         || (tail_changed
             && ctx
                 .log_pre_ref
-                .get_untracked()
+                .try_get_untracked()
+                .flatten()
                 .is_some_and(|el| is_scrolled_near_bottom(&el)));
     if changed {
         let _ = ctx.log_data.try_set(Some(log));

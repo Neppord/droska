@@ -429,11 +429,15 @@ pub fn MikadoGraphSvg(
     let selected_id = RwSignal::new(None::<String>);
     let fullscreen = RwSignal::new(false);
     let layout_memo = Memo::new(move |_| graph.with(|g| g.as_ref().map(layout_activity_graph)));
-    let _esc = window_event_listener(leptos::ev::keydown, move |ev| {
-        if ev.key() == "Escape" && fullscreen.get_untracked() {
-            fullscreen.set(false);
-        }
-    });
+    #[cfg(target_arch = "wasm32")]
+    {
+        let esc_handle = window_event_listener(leptos::ev::keydown, move |ev| {
+            if ev.key() == "Escape" && fullscreen.get_untracked() {
+                fullscreen.set(false);
+            }
+        });
+        on_cleanup(move || esc_handle.remove());
+    }
 
     view! {
         <div class=move || {

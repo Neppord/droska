@@ -245,19 +245,22 @@ pub fn TicketView(
             return;
         }
 
-        let req_id = list_req_id.get_untracked() + 1;
-        list_req_id.set(req_id);
-        list_state.set(TicketListState::Loading);
-
-        let status = status_filter.get_untracked();
-        let subject = subject_filter
-            .get_untracked()
-            .filter(|s| !s.trim().is_empty());
-        let query = {
-            let q = query_input.get_untracked();
-            let q = q.trim().to_owned();
-            (!q.is_empty()).then_some(q)
+        let Some(prev_req) = list_req_id.try_get_untracked() else {
+            return;
         };
+        let req_id = prev_req + 1;
+        let _ = list_req_id.try_set(req_id);
+        let _ = list_state.try_set(TicketListState::Loading);
+
+        let status = status_filter.try_get_untracked().flatten();
+        let subject = subject_filter
+            .try_get_untracked()
+            .flatten()
+            .filter(|s| !s.trim().is_empty());
+        let query = query_input
+            .try_get_untracked()
+            .map(|q| q.trim().to_owned())
+            .filter(|q| !q.is_empty());
 
         spawn_local(async move {
             let result = api::invoke_ticket(TicketAction::List(TicketListArgs {

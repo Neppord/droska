@@ -766,6 +766,9 @@ pub fn MikadoView(
             }))
             .await;
 
+            if poll_gen.try_get_untracked().is_none() {
+                return;
+            }
             let _ = new_goal_submitting.try_set(false);
             match res {
                 Ok(MikadoOutput::CreateGoal(graph)) => {
@@ -1245,6 +1248,9 @@ pub fn MikadoView(
                                                             ),
                                                         )
                                                         .await;
+                                                        if poll_gen.try_get_untracked().is_none() {
+                                                            return;
+                                                        }
                                                         let _ = action_submitting.try_set(false);
                                                         match res {
                                                             Ok(MikadoOutput::AddPrerequisites(updated)) => {
@@ -1379,6 +1385,9 @@ pub fn MikadoView(
                                                                     },
                                                                 ))
                                                                 .await;
+                                                                if poll_gen.try_get_untracked().is_none() {
+                                                                    return;
+                                                                }
                                                                 let _ = action_submitting.try_set(false);
                                                                 match res {
                                                                     Ok(MikadoOutput::SelectNode(updated)) => {
@@ -1465,6 +1474,9 @@ pub fn MikadoView(
                                                     ),
                                                 )
                                                 .await;
+                                                if poll_gen.try_get_untracked().is_none() {
+                                                    return;
+                                                }
                                                 let _ = action_submitting.try_set(false);
                                                 match res {
                                                     Ok(MikadoOutput::StartExperiment(out)) => {

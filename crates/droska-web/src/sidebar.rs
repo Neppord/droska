@@ -149,7 +149,7 @@ pub fn ResizableSidebar(
 
     #[cfg(target_arch = "wasm32")]
     {
-        let _move_handle = window_event_listener(leptos::ev::mousemove, move |ev| {
+        let move_handle = window_event_listener(leptos::ev::mousemove, move |ev| {
             if dragging.get_untracked() {
                 let x = ev.client_x() as f64;
                 let width = match side {
@@ -166,10 +166,14 @@ pub fn ResizableSidebar(
                 state.set_width(side, width);
             }
         });
-        let _up_handle = window_event_listener(leptos::ev::mouseup, move |_| {
+        let up_handle = window_event_listener(leptos::ev::mouseup, move |_| {
             if dragging.get_untracked() {
                 dragging.set(false);
             }
+        });
+        on_cleanup(move || {
+            move_handle.remove();
+            up_handle.remove();
         });
     }
 

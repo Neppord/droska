@@ -56,13 +56,13 @@ fn rollback_pending_user_turn(
     draft: RwSignal<String>,
 ) {
     let mut popped = None;
-    messages.update(|list| {
+    let _ = messages.try_update(|list| {
         popped = pop_trailing_user_message(list);
     });
     if let Some(content) = popped
-        && draft.with_untracked(String::is_empty)
+        && draft.try_with_untracked(String::is_empty) == Some(true)
     {
-        draft.set(content);
+        let _ = draft.try_set(content);
     }
 }
 
@@ -104,18 +104,18 @@ pub fn ChatView(workspace_dir: RwSignal<String>) -> impl IntoView {
             draft: RwSignal<String>,
             error: RwSignal<Option<String>>,
         ) {
-            if req_seq.get_untracked() != seq {
+            if req_seq.try_get_untracked() != Some(seq) {
                 return;
             }
             spawn_local(async move {
                 match api::fetch_chat_status(&job_id).await {
                     Ok(status) => {
-                        if req_seq.get_untracked() != seq {
+                        if req_seq.try_get_untracked() != Some(seq) {
                             return;
                         }
                         match status.state {
                             ChatJobState::Running => {
-                                active_job.set(Some(status));
+                                let _ = active_job.try_set(Some(status));
                                 set_timeout(
                                     move || {
                                         tick(job_id, seq, req_seq, active_job, messages, draft, error)
@@ -124,8 +124,8 @@ pub fn ChatView(workspace_dir: RwSignal<String>) -> impl IntoView {
                                 );
                             }
                             ChatJobState::Done => {
-                                active_job.set(None);
-                                messages.update(|list| {
+                                let _ = active_job.try_set(None);
+                                let _ = messages.try_update(|list| {
                                     list.push(DisplayMessage {
                                         role: ChatMessageRole::Assistant,
                                         content: status.reply.unwrap_or_default(),
@@ -134,27 +134,27 @@ pub fn ChatView(workspace_dir: RwSignal<String>) -> impl IntoView {
                                 });
                             }
                             ChatJobState::Error => {
-                                active_job.set(None);
+                                let _ = active_job.try_set(None);
                                 rollback_pending_user_turn(messages, draft);
-                                error.set(Some(
+                                let _ = error.try_set(Some(
                                     status
                                         .error
                                         .unwrap_or_else(|| "chat request failed".to_owned()),
                                 ));
                             }
                             ChatJobState::Cancelled => {
-                                active_job.set(None);
+                                let _ = active_job.try_set(None);
                                 rollback_pending_user_turn(messages, draft);
                             }
                         }
                     }
                     Err(msg) => {
-                        if req_seq.get_untracked() != seq {
+                        if req_seq.try_get_untracked() != Some(seq) {
                             return;
                         }
-                        active_job.set(None);
+                        let _ = active_job.try_set(None);
                         rollback_pending_user_turn(messages, draft);
-                        error.set(Some(msg));
+                        let _ = error.try_set(Some(msg));
                     }
                 }
             });
@@ -211,21 +211,21 @@ pub fn ChatView(workspace_dir: RwSignal<String>) -> impl IntoView {
         spawn_local(async move {
             match api::start_chat(Some(current_session_id), payload).await {
                 Ok(status) => {
-                    if req_seq.get_untracked() != seq {
+                    if req_seq.try_get_untracked() != Some(seq) {
                         let _ = api::cancel_chat(&status.id).await;
                         return;
                     }
                     let id = status.id.clone();
-                    active_job.set(Some(status));
+                    let _ = active_job.try_set(Some(status));
                     poll_job(id, seq);
                 }
                 Err(msg) => {
-                    if req_seq.get_untracked() != seq {
+                    if req_seq.try_get_untracked() != Some(seq) {
                         return;
                     }
-                    active_job.set(None);
+                    let _ = active_job.try_set(None);
                     rollback_pending_user_turn(messages, draft);
-                    error.set(Some(msg));
+                    let _ = error.try_set(Some(msg));
                 }
             }
         });
