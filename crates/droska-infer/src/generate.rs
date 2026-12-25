@@ -794,12 +794,11 @@ pub fn sample_next_token(logits: &[f32], cfg: &SamplingConfig, rng_state: &mut u
     sample_next_token_with_buf(logits, cfg, rng_state, &mut cands)
 }
 
-fn drain_valid_utf8(pending: &mut Vec<u8>, out_text: &mut String, mut on_chunk: impl FnMut(&str)) {
+fn drain_valid_utf8(pending: &mut Vec<u8>, mut on_chunk: impl FnMut(&str)) {
     loop {
         match std::str::from_utf8(pending) {
             Ok(valid) => {
                 if !valid.is_empty() {
-                    out_text.push_str(valid);
                     on_chunk(valid);
                 }
                 pending.clear();
@@ -810,12 +809,10 @@ fn drain_valid_utf8(pending: &mut Vec<u8>, out_text: &mut String, mut on_chunk: 
                 if up_to > 0 {
                     // SAFETY: `from_utf8` guaranteed `pending[..up_to]` is valid UTF-8.
                     let valid = unsafe { std::str::from_utf8_unchecked(&pending[..up_to]) };
-                    out_text.push_str(valid);
                     on_chunk(valid);
                     pending.drain(..up_to);
                 }
                 if let Some(err_len) = err.error_len() {
-                    out_text.push('\u{FFFD}');
                     on_chunk("\u{FFFD}");
                     pending.drain(..err_len);
                 } else {
@@ -1129,13 +1126,10 @@ impl<'a> ChatSession<'a> {
                 mark_seen_local(&mut seen_local_ids, local_id);
             }
             generated_ids.push(next_id);
-            emit_token_utf8(
-                self.tokenizer,
-                next_id,
-                &mut pending_bytes,
-                &mut full_text,
-                &mut on_chunk,
-            )?;
+            emit_token_utf8(self.tokenizer, next_id, &mut pending_bytes, |chunk| {
+                full_text.push_str(chunk);
+                on_chunk(chunk);
+            })?;
 
             self.total_tokens += 1;
             if sampling.abort_on_loop
@@ -1261,13 +1255,10 @@ impl<'a> ChatSession<'a> {
                         mark_seen_local(&mut seen_local_ids, chosen_local);
                     }
                     generated_ids.push(chosen_global);
-                    emit_token_utf8(
-                        self.tokenizer,
-                        chosen_global,
-                        &mut pending_bytes,
-                        &mut full_text,
-                        &mut on_chunk,
-                    )?;
+                    emit_token_utf8(self.tokenizer, chosen_global, &mut pending_bytes, |chunk| {
+                        full_text.push_str(chunk);
+                        on_chunk(chunk);
+                    })?;
                     self.lookup.push(chosen_global);
                     self.total_tokens += 1;
                     if sampling.abort_on_loop
@@ -1321,13 +1312,10 @@ impl<'a> ChatSession<'a> {
                     mark_seen_local(&mut seen_local_ids, chosen_local);
                 }
                 generated_ids.push(chosen_global);
-                emit_token_utf8(
-                    self.tokenizer,
-                    chosen_global,
-                    &mut pending_bytes,
-                    &mut full_text,
-                    &mut on_chunk,
-                )?;
+                emit_token_utf8(self.tokenizer, chosen_global, &mut pending_bytes, |chunk| {
+                    full_text.push_str(chunk);
+                    on_chunk(chunk);
+                })?;
                 self.lookup.push(chosen_global);
                 self.total_tokens += 1;
 
@@ -1410,12 +1398,11 @@ pub(crate) fn emit_token_utf8(
     tokenizer: &Qwen4Tokenizer,
     tok_id: u32,
     pending_bytes: &mut Vec<u8>,
-    full_text: &mut String,
     mut on_chunk: impl FnMut(&str),
 ) -> Result<(), InferError> {
     let tok_bytes = tokenizer.decode_bytes(&[tok_id])?;
     pending_bytes.extend_from_slice(&tok_bytes);
-    drain_valid_utf8(pending_bytes, full_text, &mut on_chunk);
+    drain_valid_utf8(pending_bytes, &mut on_chunk);
     Ok(())
 }
 
@@ -1498,13 +1485,10 @@ pub fn generate(
             mark_seen_local(&mut seen_local_ids, local_id);
         }
         generated_ids.push(next_id);
-        emit_token_utf8(
-            tokenizer,
-            next_id,
-            &mut pending_bytes,
-            &mut full_text,
-            &mut on_chunk,
-        )?;
+        emit_token_utf8(tokenizer, next_id, &mut pending_bytes, |chunk| {
+            full_text.push_str(chunk);
+            on_chunk(chunk);
+        })?;
         if sampling.abort_on_loop
             && generated_ids.len() >= 128
             && generated_ids.len().is_multiple_of(64)
@@ -1565,13 +1549,10 @@ pub fn generate(
                     mark_seen_local(&mut seen_local_ids, chosen_local);
                 }
                 generated_ids.push(chosen_global);
-                emit_token_utf8(
-                    tokenizer,
-                    chosen_global,
-                    &mut pending_bytes,
-                    &mut full_text,
-                    &mut on_chunk,
-                )?;
+                emit_token_utf8(tokenizer, chosen_global, &mut pending_bytes, |chunk| {
+                    full_text.push_str(chunk);
+                    on_chunk(chunk);
+                })?;
                 lookup.push(chosen_global);
                 if sampling.abort_on_loop
                     && generated_ids.len() >= 128
@@ -1599,13 +1580,10 @@ pub fn generate(
                 mark_seen_local(&mut seen_local_ids, chosen_local);
             }
             generated_ids.push(chosen_global);
-            emit_token_utf8(
-                tokenizer,
-                chosen_global,
-                &mut pending_bytes,
-                &mut full_text,
-                &mut on_chunk,
-            )?;
+            emit_token_utf8(tokenizer, chosen_global, &mut pending_bytes, |chunk| {
+                full_text.push_str(chunk);
+                on_chunk(chunk);
+            })?;
             lookup.push(chosen_global);
 
             cache.restore_checkpoint_swap(&mut checkpoint);

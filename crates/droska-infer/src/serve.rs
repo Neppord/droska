@@ -20,6 +20,7 @@ use crate::tokenizer::{ChatMessage, Qwen4Tokenizer, ReasoningEffort};
 const DEFAULT_MAX_BATCH_TOKENS: usize = 256;
 const PREFILL_CHUNK: usize = 256;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(1000);
+const MAX_POOLED_CHECKPOINTS: usize = 8;
 
 pub use droska_infer_proto::serve::{ClientRequest, ServerEvent, TurnErrorKind, TurnStats};
 
@@ -56,25 +57,17 @@ impl SlotPool {
 enum SchedCmd {
     StartTurn {
         slot_id: usize,
-        system: String,
-        history: Vec<ChatMessage>,
-        user: String,
+        prompt_ids: Vec<u32>,
         tools: Vec<Value>,
-        effort: String,
+        effort: ReasoningEffort,
         max_tokens: usize,
         temperature: Option<f32>,
         enqueued_at: Instant,
         reply: Sender<ServerEvent>,
     },
-    ContinueToolResults {
+    ContinueTurn {
         slot_id: usize,
-        outputs: Vec<String>,
-        enqueued_at: Instant,
-        reply: Sender<ServerEvent>,
-    },
-    ContinueUser {
-        slot_id: usize,
-        message: String,
+        suffix: Vec<u32>,
         enqueued_at: Instant,
         reply: Sender<ServerEvent>,
     },
@@ -90,7 +83,6 @@ struct ActiveTurn {
     generated_ids: Vec<u32>,
     seen_local_ids: Vec<u32>,
     pending_bytes: Vec<u8>,
-    full_text: String,
     pp_tokens: usize,
     pp_ms: f64,
     tg_ms: f64,
@@ -106,6 +98,7 @@ enum SlotPhase {
     Prefill {
         tokens: Vec<u32>,
         offset: usize,
+        hidden_prefix_len: usize,
         turn: ActiveTurn,
     },
     ReadyToDecode {
@@ -114,12 +107,6 @@ enum SlotPhase {
     },
     ReplayCommit {
         tokens: Vec<u32>,
-        turn: ActiveTurn,
-    },
-    StopForward {
-        tokens: Vec<u32>,
-        stop_token: Option<u32>,
-        aborted_loop: bool,
         turn: ActiveTurn,
     },
 }
@@ -138,13 +125,70 @@ struct Slot {
     tools: Vec<Value>,
     max_tokens: usize,
     rng_state: u64,
-    checkpoint: DecodeCacheCheckpoint,
-    turn_checkpoint: DecodeCacheCheckpoint,
+    checkpoint: Option<DecodeCacheCheckpoint>,
+    turn_checkpoint: Option<DecodeCacheCheckpoint>,
     turn_lookup_len: usize,
-    pending_rollback_close: Vec<u32>,
+    pending_prefix_tokens: Vec<u32>,
+    pending_prefix_count_in_pp: usize,
     cands: Vec<(u32, f32)>,
     draft_buf: Vec<u32>,
     phase: SlotPhase,
+}
+
+#[derive(Default)]
+struct CachePools {
+    free_caches: Vec<DecodeCache>,
+    free_checkpoints: Vec<DecodeCacheCheckpoint>,
+}
+
+impl CachePools {
+    fn acquire_cache(&mut self, model: &Qwen4Model) -> DecodeCache {
+        if let Some(mut cache) = self.free_caches.pop() {
+            cache.reset(model.config.eos_token_id);
+            cache
+        } else {
+            model.new_cache()
+        }
+    }
+
+    fn acquire_checkpoint(&mut self) -> DecodeCacheCheckpoint {
+        self.free_checkpoints.pop().unwrap_or_default()
+    }
+
+    fn release_checkpoint(&mut self, ckpt: DecodeCacheCheckpoint) {
+        if self.free_checkpoints.len() < MAX_POOLED_CHECKPOINTS {
+            self.free_checkpoints.push(ckpt);
+        }
+    }
+
+    fn release_slot_checkpoints(&mut self, slot: &mut Slot) {
+        if let Some(ckpt) = slot.turn_checkpoint.take() {
+            self.release_checkpoint(ckpt);
+        }
+        if let Some(ckpt) = slot.checkpoint.take() {
+            self.release_checkpoint(ckpt);
+        }
+    }
+
+    fn recycle_slot(&mut self, mut slot: Slot, occupied_slots: usize) {
+        self.free_caches.push(slot.cache);
+        if occupied_slots == 0 {
+            self.free_checkpoints.clear();
+        } else {
+            let cap = MAX_POOLED_CHECKPOINTS.min(occupied_slots);
+            if let Some(ckpt) = slot.turn_checkpoint.take()
+                && self.free_checkpoints.len() < cap
+            {
+                self.free_checkpoints.push(ckpt);
+            }
+            if let Some(ckpt) = slot.checkpoint.take()
+                && self.free_checkpoints.len() < cap
+            {
+                self.free_checkpoints.push(ckpt);
+            }
+            self.free_checkpoints.truncate(cap);
+        }
+    }
 }
 
 enum PreparedStep {
@@ -153,6 +197,7 @@ enum PreparedStep {
         logits_start: usize,
         is_final: bool,
         offset: usize,
+        hidden_prefix_len: usize,
         full_tokens: Vec<u32>,
         turn: ActiveTurn,
     },
@@ -169,12 +214,6 @@ enum PreparedStep {
         tokens: Vec<u32>,
         turn: ActiveTurn,
     },
-    StopForward {
-        tokens: Vec<u32>,
-        stop_token: Option<u32>,
-        aborted_loop: bool,
-        turn: ActiveTurn,
-    },
 }
 
 impl PreparedStep {
@@ -182,8 +221,7 @@ impl PreparedStep {
         match self {
             Self::Prefill { tokens, .. }
             | Self::DecodeDraft { tokens, .. }
-            | Self::ReplayCommit { tokens, .. }
-            | Self::StopForward { tokens, .. } => tokens,
+            | Self::ReplayCommit { tokens, .. } => tokens,
             Self::DecodeSingle { token, .. } => std::slice::from_ref(token),
         }
     }
@@ -193,7 +231,6 @@ impl PreparedStep {
             Self::Prefill { logits_start, .. } => *logits_start,
             Self::DecodeSingle { .. } | Self::DecodeDraft { .. } => 0,
             Self::ReplayCommit { tokens, .. } => tokens.len() - 1,
-            Self::StopForward { tokens, .. } => tokens.len(),
         }
     }
 
@@ -235,19 +272,38 @@ fn rollback_close_tokens(
     }
 }
 
-fn rollback_slot_turn(slot: &mut Slot, tokenizer: &Qwen4Tokenizer, im_end: u32) {
-    slot.cache.restore_checkpoint(&slot.turn_checkpoint);
+fn rollback_slot_turn(
+    slot: &mut Slot,
+    tokenizer: &Qwen4Tokenizer,
+    im_end: u32,
+    caches: &mut CachePools,
+) {
+    if let Some(mut ckpt) = slot.turn_checkpoint.take() {
+        slot.cache.restore_checkpoint_swap(&mut ckpt);
+        caches.release_checkpoint(ckpt);
+    }
+    if let Some(ckpt) = slot.checkpoint.take() {
+        caches.release_checkpoint(ckpt);
+    }
     slot.lookup.truncate(slot.turn_lookup_len);
-    slot.pending_rollback_close = rollback_close_tokens(tokenizer, slot.effort, im_end);
+    slot.pending_prefix_tokens = rollback_close_tokens(tokenizer, slot.effort, im_end);
+    slot.pending_prefix_count_in_pp = slot.pending_prefix_tokens.len();
 }
 
-fn prepend_rollback_close(pending_rollback_close: &mut Vec<u32>, suffix: Vec<u32>) -> Vec<u32> {
-    if pending_rollback_close.is_empty() {
-        return suffix;
+fn prepend_pending_prefix(
+    pending_prefix_tokens: &mut Vec<u32>,
+    pending_prefix_count_in_pp: &mut usize,
+    suffix: Vec<u32>,
+) -> (Vec<u32>, usize) {
+    if pending_prefix_tokens.is_empty() {
+        *pending_prefix_count_in_pp = 0;
+        return (suffix, 0);
     }
-    let mut combined = std::mem::take(pending_rollback_close);
+    let count_in_pp = std::mem::take(pending_prefix_count_in_pp);
+    let hidden_prefix_len = pending_prefix_tokens.len() - count_in_pp;
+    let mut combined = std::mem::take(pending_prefix_tokens);
     combined.extend(suffix);
-    combined
+    (combined, hidden_prefix_len)
 }
 
 fn finish_turn(
@@ -316,17 +372,18 @@ fn emit_chunk(
     turn: &mut ActiveTurn,
 ) -> Result<(), InferError> {
     let mut err_msg = None;
-    emit_token_utf8(
-        tokenizer,
-        token_id,
-        &mut turn.pending_bytes,
-        &mut turn.full_text,
-        |chunk| {
-            if !chunk.is_empty() && turn.reply.send(ServerEvent::Chunk { text: chunk.to_owned() }).is_err() {
-                err_msg = Some("client disconnected".to_owned());
-            }
-        },
-    )?;
+    emit_token_utf8(tokenizer, token_id, &mut turn.pending_bytes, |chunk| {
+        if !chunk.is_empty()
+            && turn
+                .reply
+                .send(ServerEvent::Chunk {
+                    text: chunk.to_owned(),
+                })
+                .is_err()
+        {
+            err_msg = Some("client disconnected".to_owned());
+        }
+    })?;
     if let Some(msg) = err_msg {
         return Err(InferError::InvalidConfig(msg));
     }
@@ -365,27 +422,37 @@ fn enqueue_pp(pp_queue: &mut VecDeque<usize>, slot_id: usize) {
     }
 }
 
-fn handle_cmd(
-    cmd: SchedCmd,
-    model: &Qwen4Model,
-    tokenizer: &Qwen4Tokenizer,
+fn drop_slot(
+    slot_id: usize,
     slots: &mut [Option<Slot>],
     pp_queue: &mut VecDeque<usize>,
     pool: &SlotPool,
+    caches: &mut CachePools,
+) {
+    pp_queue.retain(|&id| id != slot_id);
+    if let Some(slot) = slots[slot_id].take() {
+        let occupied = slots.iter().filter(|s| s.is_some()).count();
+        caches.recycle_slot(slot, occupied);
+        pool.release(slot_id);
+    }
+}
+
+fn handle_cmd(
+    cmd: SchedCmd,
+    model: &Qwen4Model,
+    slots: &mut [Option<Slot>],
+    pp_queue: &mut VecDeque<usize>,
+    pool: &SlotPool,
+    caches: &mut CachePools,
 ) -> bool {
     match cmd {
         SchedCmd::Shutdown => return false,
         SchedCmd::DropSlot { slot_id } => {
-            pp_queue.retain(|&id| id != slot_id);
-            if slots[slot_id].take().is_some() {
-                pool.release(slot_id);
-            }
+            drop_slot(slot_id, slots, pp_queue, pool, caches);
         }
         SchedCmd::StartTurn {
             slot_id,
-            system,
-            history,
-            user,
+            prompt_ids,
             tools,
             effort,
             max_tokens,
@@ -393,58 +460,54 @@ fn handle_cmd(
             enqueued_at,
             reply,
         } => {
-            let init = (|| -> Result<Slot, InferError> {
-                let parsed_effort = ReasoningEffort::parse(&effort)?;
-                let sampling = SamplingConfig::qwen4_with_temperature(parsed_effort, temperature);
-                let msgs = build_start_turn_messages(system, history, user);
-                let prompt_ids = tokenizer.encode_chat(&msgs, &tools, true, parsed_effort, true)?;
-                if prompt_ids.is_empty() {
-                    return Err(InferError::InvalidConfig("empty encoded prompt".into()));
-                }
-                let rng_state = init_rng(sampling.seed)?;
-                let now = Instant::now();
-                let queue_ms = enqueued_at.elapsed().as_secs_f64() * 1000.0;
-                let pp_tokens = prompt_ids.len();
-                let lookup = PromptLookupIndex::from_tokens(&prompt_ids);
-                Ok(Slot {
-                    cache: model.new_cache(),
-                    lookup,
-                    effort: parsed_effort,
-                    sampling,
-                    tools,
-                    max_tokens,
-                    rng_state,
-                    checkpoint: DecodeCacheCheckpoint::default(),
-                    turn_checkpoint: DecodeCacheCheckpoint::default(),
-                    turn_lookup_len: 0,
-                    pending_rollback_close: Vec::new(),
-                    cands: Vec::new(),
-                    draft_buf: Vec::new(),
-                    phase: SlotPhase::Prefill {
-                        tokens: prompt_ids,
-                        offset: 0,
-                        turn: ActiveTurn {
-                            reply: reply.clone(),
-                            max_new_tokens: max_tokens,
-                            generated_ids: Vec::new(),
-                            seen_local_ids: Vec::new(),
-                            pending_bytes: Vec::new(),
-                            full_text: String::new(),
-                            pp_tokens,
-                            pp_ms: 0.0,
-                            tg_ms: 0.0,
-                            queue_ms,
-                            last_progress: now,
-                            draft_steps: 0,
-                            draft_proposed: 0,
-                            draft_accepted: 0,
+            if let Some(old_slot) = slots[slot_id].take() {
+                let occupied = slots.iter().filter(|s| s.is_some()).count() + 1;
+                caches.recycle_slot(old_slot, occupied);
+            }
+            let sampling = SamplingConfig::qwen4_with_temperature(effort, temperature);
+            match init_rng(sampling.seed) {
+                Ok(rng_state) => {
+                    let now = Instant::now();
+                    let queue_ms = enqueued_at.elapsed().as_secs_f64() * 1000.0;
+                    let pp_tokens = prompt_ids.len();
+                    let lookup = PromptLookupIndex::from_tokens(&prompt_ids);
+                    let cache = caches.acquire_cache(model);
+                    slots[slot_id] = Some(Slot {
+                        cache,
+                        lookup,
+                        effort,
+                        sampling,
+                        tools,
+                        max_tokens,
+                        rng_state,
+                        checkpoint: None,
+                        turn_checkpoint: None,
+                        turn_lookup_len: 0,
+                        pending_prefix_tokens: Vec::new(),
+                        pending_prefix_count_in_pp: 0,
+                        cands: Vec::new(),
+                        draft_buf: Vec::new(),
+                        phase: SlotPhase::Prefill {
+                            tokens: prompt_ids,
+                            offset: 0,
+                            hidden_prefix_len: 0,
+                            turn: ActiveTurn {
+                                reply,
+                                max_new_tokens: max_tokens,
+                                generated_ids: Vec::new(),
+                                seen_local_ids: Vec::new(),
+                                pending_bytes: Vec::new(),
+                                pp_tokens,
+                                pp_ms: 0.0,
+                                tg_ms: 0.0,
+                                queue_ms,
+                                last_progress: now,
+                                draft_steps: 0,
+                                draft_proposed: 0,
+                                draft_accepted: 0,
+                            },
                         },
-                    },
-                })
-            })();
-            match init {
-                Ok(slot) => {
-                    slots[slot_id] = Some(slot);
+                    });
                     enqueue_pp(pp_queue, slot_id);
                 }
                 Err(err) => {
@@ -454,9 +517,9 @@ fn handle_cmd(
                 }
             }
         }
-        SchedCmd::ContinueToolResults {
+        SchedCmd::ContinueTurn {
             slot_id,
-            outputs,
+            suffix,
             enqueued_at,
             reply,
         } => {
@@ -466,43 +529,8 @@ fn handle_cmd(
                 });
                 return true;
             };
-            let refs: Vec<&str> = outputs.iter().map(String::as_str).collect();
-            match tokenizer.encode_tool_turns_suffix(&refs, slot.effort) {
-                Ok(suffix) => {
-                    if start_continuation_turn(slot, suffix, enqueued_at, reply) {
-                        enqueue_pp(pp_queue, slot_id);
-                    }
-                }
-                Err(err) => {
-                    let _ = reply.send(ServerEvent::Error {
-                        message: err.to_string(),
-                    });
-                }
-            }
-        }
-        SchedCmd::ContinueUser {
-            slot_id,
-            message,
-            enqueued_at,
-            reply,
-        } => {
-            let Some(slot) = slots[slot_id].as_mut() else {
-                let _ = reply.send(ServerEvent::Error {
-                    message: "session slot not initialized".into(),
-                });
-                return true;
-            };
-            match tokenizer.encode_user_turn_suffix(&message, slot.effort) {
-                Ok(suffix) => {
-                    if start_continuation_turn(slot, suffix, enqueued_at, reply) {
-                        enqueue_pp(pp_queue, slot_id);
-                    }
-                }
-                Err(err) => {
-                    let _ = reply.send(ServerEvent::Error {
-                        message: err.to_string(),
-                    });
-                }
+            if start_continuation_turn(slot, suffix, enqueued_at, reply) {
+                enqueue_pp(pp_queue, slot_id);
             }
         }
     }
@@ -521,21 +549,25 @@ fn start_continuation_turn(
         });
         return false;
     }
-    let suffix = prepend_rollback_close(&mut slot.pending_rollback_close, suffix);
-    slot.lookup.push_slice(&suffix);
+    let (combined, hidden_prefix_len) = prepend_pending_prefix(
+        &mut slot.pending_prefix_tokens,
+        &mut slot.pending_prefix_count_in_pp,
+        suffix,
+    );
+    slot.lookup.push_slice(&combined);
     let now = Instant::now();
     let queue_ms = enqueued_at.elapsed().as_secs_f64() * 1000.0;
-    let pp_tokens = suffix.len();
+    let pp_tokens = combined.len() - hidden_prefix_len;
     slot.phase = SlotPhase::Prefill {
-        tokens: suffix,
+        tokens: combined,
         offset: 0,
+        hidden_prefix_len,
         turn: ActiveTurn {
             reply,
             max_new_tokens: slot.max_tokens,
             generated_ids: Vec::new(),
             seen_local_ids: Vec::new(),
             pending_bytes: Vec::new(),
-            full_text: String::new(),
             pp_tokens,
             pp_ms: 0.0,
             tg_ms: 0.0,
@@ -681,8 +713,7 @@ fn run_sample_job(job: &mut SampleJob, out_logits: &[f32], vocab: usize, model: 
         }
         PreparedStep::Prefill {
             is_final: false, ..
-        }
-        | PreparedStep::StopForward { .. } => {}
+        } => {}
     }
 }
 
@@ -692,21 +723,38 @@ fn apply_sampled_token(
     tokenizer: &Qwen4Tokenizer,
     sampled_local: Option<u32>,
     mut turn: ActiveTurn,
+    caches: &mut CachePools,
 ) -> bool {
+    let im_end = model.gen_config.eos_token_ids[0];
     let Some(local_id) = sampled_local else {
         let _ = finish_turn(tokenizer, &slot.tools, slot.effort, None, false, turn);
+        slot.pending_prefix_tokens.clear();
+        slot.pending_prefix_count_in_pp = 0;
+        caches.release_slot_checkpoints(slot);
         slot.phase = SlotPhase::Idle;
         return true;
     };
     let next_id = model.map_local_to_global(local_id);
     if let Some(feed_eos) = eos_cache_token(next_id, &model.gen_config.eos_token_ids) {
-        slot.lookup.push(feed_eos);
-        slot.phase = SlotPhase::StopForward {
-            tokens: vec![feed_eos],
-            stop_token: Some(next_id),
-            aborted_loop: false,
+        let error_kind = finish_turn(
+            tokenizer,
+            &slot.tools,
+            slot.effort,
+            Some(next_id),
+            false,
             turn,
-        };
+        );
+        if matches!(
+            error_kind,
+            Some(TurnErrorKind::AbortedLoop | TurnErrorKind::Malformed)
+        ) {
+            rollback_slot_turn(slot, tokenizer, im_end, caches);
+        } else {
+            slot.pending_prefix_tokens = vec![feed_eos];
+            slot.pending_prefix_count_in_pp = 0;
+            caches.release_slot_checkpoints(slot);
+        }
+        slot.phase = SlotPhase::Idle;
         return true;
     }
     let use_presence =
@@ -723,26 +771,23 @@ fn apply_sampled_token(
         && turn.generated_ids.len().is_multiple_of(64)
         && should_abort_loop(&turn.generated_ids)
     {
-        let im_end = model.gen_config.eos_token_ids[0];
-        slot.lookup.push(next_id);
-        slot.lookup.push(im_end);
-        slot.phase = SlotPhase::StopForward {
-            tokens: vec![next_id, im_end],
-            stop_token: None,
-            aborted_loop: true,
-            turn,
-        };
+        let _ = finish_turn(tokenizer, &slot.tools, slot.effort, None, true, turn);
+        rollback_slot_turn(slot, tokenizer, im_end, caches);
+        slot.phase = SlotPhase::Idle;
         return true;
     }
     if turn.generated_ids.len() >= turn.max_new_tokens {
-        slot.lookup.push(next_id);
-        slot.phase = SlotPhase::StopForward {
-            tokens: vec![next_id],
-            stop_token: None,
-            aborted_loop: false,
-            turn,
-        };
+        let _ = finish_turn(tokenizer, &slot.tools, slot.effort, None, false, turn);
+        slot.pending_prefix_tokens = vec![next_id];
+        slot.pending_prefix_count_in_pp = 0;
+        caches.release_slot_checkpoints(slot);
+        slot.phase = SlotPhase::Idle;
         return true;
+    }
+    if slot.turn_checkpoint.is_none() {
+        let mut ckpt = caches.acquire_checkpoint();
+        slot.cache.save_checkpoint(&mut ckpt);
+        slot.turn_checkpoint = Some(ckpt);
     }
     slot.phase = SlotPhase::ReadyToDecode {
         token: next_id,
@@ -762,6 +807,7 @@ fn scheduler_loop(
     crate::pool::pin_current_to_core0();
     let mut slots: Vec<Option<Slot>> = (0..max_slots).map(|_| None).collect();
     let mut pp_queue: VecDeque<usize> = VecDeque::new();
+    let mut caches = CachePools::default();
     let mut scratch: MultiSlotScratch = model.new_multi_slot_scratch(DEFAULT_MAX_BATCH_TOKENS);
     let mut out_logits: Vec<f32> = Vec::new();
 
@@ -773,7 +819,7 @@ fn scheduler_loop(
         if !any_runnable {
             match cmd_rx.recv() {
                 Ok(cmd) => {
-                    if !handle_cmd(cmd, &model, &tokenizer, &mut slots, &mut pp_queue, &pool) {
+                    if !handle_cmd(cmd, &model, &mut slots, &mut pp_queue, &pool, &mut caches) {
                         break;
                     }
                 }
@@ -783,7 +829,7 @@ fn scheduler_loop(
         loop {
             match cmd_rx.try_recv() {
                 Ok(cmd) => {
-                    if !handle_cmd(cmd, &model, &tokenizer, &mut slots, &mut pp_queue, &pool) {
+                    if !handle_cmd(cmd, &model, &mut slots, &mut pp_queue, &pool, &mut caches) {
                         return;
                     }
                 }
@@ -822,6 +868,7 @@ fn scheduler_loop(
             let SlotPhase::Prefill {
                 tokens,
                 offset,
+                hidden_prefix_len,
                 turn,
             } = phase
             else {
@@ -839,6 +886,7 @@ fn scheduler_loop(
                     logits_start,
                     is_final,
                     offset: offset + chunk_len,
+                    hidden_prefix_len,
                     full_tokens: tokens,
                     turn,
                 },
@@ -859,32 +907,6 @@ fn scheduler_loop(
                         }
                         used_tokens += tokens.len();
                         prepared.push((slot_id, PreparedStep::ReplayCommit { tokens, turn }));
-                    }
-                    SlotPhase::StopForward {
-                        tokens,
-                        stop_token,
-                        aborted_loop,
-                        turn,
-                    } => {
-                        if used_tokens + tokens.len() > DEFAULT_MAX_BATCH_TOKENS {
-                            slot.phase = SlotPhase::StopForward {
-                                tokens,
-                                stop_token,
-                                aborted_loop,
-                                turn,
-                            };
-                            continue;
-                        }
-                        used_tokens += tokens.len();
-                        prepared.push((
-                            slot_id,
-                            PreparedStep::StopForward {
-                                tokens,
-                                stop_token,
-                                aborted_loop,
-                                turn,
-                            },
-                        ));
                     }
                     SlotPhase::ReadyToDecode {
                         token: next_id,
@@ -912,7 +934,12 @@ fn scheduler_loop(
                             let need = 1 + draft_len;
                             turn.draft_steps += 1;
                             turn.draft_proposed += draft_len;
-                            slot.cache.save_checkpoint(&mut slot.checkpoint);
+                            let mut ckpt = slot
+                                .checkpoint
+                                .take()
+                                .unwrap_or_else(|| caches.acquire_checkpoint());
+                            slot.cache.save_checkpoint(&mut ckpt);
+                            slot.checkpoint = Some(ckpt);
                             let mut toks = Vec::with_capacity(need);
                             toks.push(next_id);
                             toks.extend_from_slice(&slot.draft_buf);
@@ -972,13 +999,16 @@ fn scheduler_loop(
         for slot in slots.iter_mut().flatten() {
             match &mut slot.phase {
                 SlotPhase::Idle => {}
-                SlotPhase::Prefill { offset, turn, .. } => {
+                SlotPhase::Prefill {
+                    offset,
+                    hidden_prefix_len,
+                    turn,
+                    ..
+                } => {
                     turn.queue_ms += step_ms;
-                    maybe_send_progress(turn, true, *offset);
+                    maybe_send_progress(turn, true, offset.saturating_sub(*hidden_prefix_len));
                 }
-                SlotPhase::ReadyToDecode { turn, .. }
-                | SlotPhase::ReplayCommit { turn, .. }
-                | SlotPhase::StopForward { turn, .. } => {
+                SlotPhase::ReadyToDecode { turn, .. } | SlotPhase::ReplayCommit { turn, .. } => {
                     turn.queue_ms += step_ms;
                     maybe_send_progress(turn, false, 0);
                 }
@@ -1018,6 +1048,7 @@ fn scheduler_loop(
         let sample_ms = sample_t0.elapsed().as_secs_f64() * 1000.0;
 
         // Stage 3B: commit sampled tokens, emit chunks, and advance slot state machines.
+        let im_end = model.gen_config.eos_token_ids[0];
         let mut post_drop_ids: Vec<usize> = Vec::new();
         for job in jobs {
             let slot_id = job.slot_id;
@@ -1028,32 +1059,41 @@ fn scheduler_loop(
                 PreparedStep::Prefill {
                     is_final,
                     offset,
+                    hidden_prefix_len,
                     full_tokens,
                     mut turn,
                     ..
                 } => {
                     turn.pp_ms += step_ms;
+                    let visible_done = offset.saturating_sub(hidden_prefix_len);
                     if is_final {
                         turn.tg_ms += sample_ms;
                         if pp_queue.front() == Some(&slot_id) {
                             pp_queue.pop_front();
                         }
-                        slot.cache.save_checkpoint(&mut slot.turn_checkpoint);
                         slot.turn_lookup_len = slot.lookup.len();
-                        send_progress(&mut turn, true, offset);
+                        send_progress(&mut turn, true, visible_done);
                         let sampled = match job.result {
                             SampleResult::Single(id) => Some(id),
                             SampleResult::MaxTokensReached => None,
                             _ => unreachable!("final prefill always yields Single or MaxTokensReached"),
                         };
-                        if !apply_sampled_token(slot, &model, &tokenizer, sampled, turn) {
+                        if !apply_sampled_token(
+                            slot,
+                            &model,
+                            &tokenizer,
+                            sampled,
+                            turn,
+                            &mut caches,
+                        ) {
                             post_drop_ids.push(slot_id);
                         }
                     } else {
-                        maybe_send_progress(&mut turn, true, offset);
+                        maybe_send_progress(&mut turn, true, visible_done);
                         slot.phase = SlotPhase::Prefill {
                             tokens: full_tokens,
                             offset,
+                            hidden_prefix_len,
                             turn,
                         };
                     }
@@ -1067,36 +1107,16 @@ fn scheduler_loop(
                         SampleResult::MaxTokensReached => None,
                         _ => unreachable!("decode step always yields Single or MaxTokensReached"),
                     };
-                    if !apply_sampled_token(slot, &model, &tokenizer, sampled, turn) {
+                    if !apply_sampled_token(
+                        slot,
+                        &model,
+                        &tokenizer,
+                        sampled,
+                        turn,
+                        &mut caches,
+                    ) {
                         post_drop_ids.push(slot_id);
                     }
-                }
-                PreparedStep::StopForward {
-                    stop_token,
-                    aborted_loop,
-                    mut turn,
-                    ..
-                } => {
-                    turn.tg_ms += step_ms;
-                    let error_kind = finish_turn(
-                        &tokenizer,
-                        &slot.tools,
-                        slot.effort,
-                        stop_token,
-                        aborted_loop,
-                        turn,
-                    );
-                    if matches!(
-                        error_kind,
-                        Some(TurnErrorKind::AbortedLoop | TurnErrorKind::Malformed)
-                    ) {
-                        rollback_slot_turn(
-                            slot,
-                            &tokenizer,
-                            model.gen_config.eos_token_ids[0],
-                        );
-                    }
-                    slot.phase = SlotPhase::Idle;
                 }
                 PreparedStep::DecodeDraft {
                     tokens, mut turn, ..
@@ -1109,8 +1129,8 @@ fn scheduler_loop(
                         unreachable!("DecodeDraft always yields Draft outcome");
                     };
                     let emit_accepted = |accepted_globals: &[u32],
-                                             turn: &mut ActiveTurn,
-                                             lookup: &mut PromptLookupIndex|
+                                         turn: &mut ActiveTurn,
+                                         lookup: &mut PromptLookupIndex|
                      -> bool {
                         for &g in accepted_globals {
                             if emit_chunk(&tokenizer, g, turn).is_err() {
@@ -1126,19 +1146,16 @@ fn scheduler_loop(
                                 post_drop_ids.push(slot_id);
                                 continue;
                             }
-                            let im_end = model.gen_config.eos_token_ids[0];
-                            slot.cache.restore_checkpoint_swap(&mut slot.checkpoint);
-                            let mut commit = Vec::with_capacity(accepted_globals.len() + 2);
-                            commit.push(next_id);
-                            commit.extend_from_slice(&accepted_globals);
-                            commit.push(im_end);
-                            slot.lookup.push(im_end);
-                            slot.phase = SlotPhase::StopForward {
-                                tokens: commit,
-                                stop_token: None,
-                                aborted_loop: true,
+                            let _ = finish_turn(
+                                &tokenizer,
+                                &slot.tools,
+                                slot.effort,
+                                None,
+                                true,
                                 turn,
-                            };
+                            );
+                            rollback_slot_turn(slot, &tokenizer, im_end, &mut caches);
+                            slot.phase = SlotPhase::Idle;
                         }
                         DraftOutcome::Rejected {
                             accepted_globals,
@@ -1149,21 +1166,39 @@ fn scheduler_loop(
                                 post_drop_ids.push(slot_id);
                                 continue;
                             }
-                            slot.cache.restore_checkpoint_swap(&mut slot.checkpoint);
                             let mut commit = Vec::with_capacity(accepted_globals.len() + 3);
                             commit.push(next_id);
                             commit.extend_from_slice(&accepted_globals);
                             if let Some(feed_eos) =
                                 eos_cache_token(rejected_global, &model.gen_config.eos_token_ids)
                             {
-                                commit.push(feed_eos);
-                                slot.lookup.push(feed_eos);
-                                slot.phase = SlotPhase::StopForward {
-                                    tokens: commit,
-                                    stop_token: Some(rejected_global),
-                                    aborted_loop: false,
+                                let error_kind = finish_turn(
+                                    &tokenizer,
+                                    &slot.tools,
+                                    slot.effort,
+                                    Some(rejected_global),
+                                    false,
                                     turn,
-                                };
+                                );
+                                if matches!(
+                                    error_kind,
+                                    Some(TurnErrorKind::AbortedLoop | TurnErrorKind::Malformed)
+                                ) {
+                                    rollback_slot_turn(slot, &tokenizer, im_end, &mut caches);
+                                } else {
+                                    let mut ckpt = slot
+                                        .checkpoint
+                                        .take()
+                                        .expect("DecodeDraft saved checkpoint");
+                                    slot.cache.restore_checkpoint_swap(&mut ckpt);
+                                    caches.release_checkpoint(ckpt);
+                                    slot.lookup.truncate(slot.cache.seq_len());
+                                    commit.push(feed_eos);
+                                    slot.pending_prefix_tokens = commit;
+                                    slot.pending_prefix_count_in_pp = 0;
+                                    caches.release_slot_checkpoints(slot);
+                                }
+                                slot.phase = SlotPhase::Idle;
                                 continue;
                             }
                             commit.push(rejected_global);
@@ -1175,29 +1210,49 @@ fn scheduler_loop(
                                 post_drop_ids.push(slot_id);
                                 continue;
                             }
-                            slot.lookup.push(rejected_global);
                             if slot.sampling.abort_on_loop
                                 && turn.generated_ids.len() >= 128
                                 && turn.generated_ids.len().is_multiple_of(64)
                                 && should_abort_loop(&turn.generated_ids)
                             {
-                                let im_end = model.gen_config.eos_token_ids[0];
-                                commit.push(im_end);
-                                slot.lookup.push(im_end);
-                                slot.phase = SlotPhase::StopForward {
-                                    tokens: commit,
-                                    stop_token: None,
-                                    aborted_loop: true,
+                                let _ = finish_turn(
+                                    &tokenizer,
+                                    &slot.tools,
+                                    slot.effort,
+                                    None,
+                                    true,
                                     turn,
-                                };
+                                );
+                                rollback_slot_turn(slot, &tokenizer, im_end, &mut caches);
+                                slot.phase = SlotPhase::Idle;
                             } else if turn.generated_ids.len() == turn.max_new_tokens {
-                                slot.phase = SlotPhase::StopForward {
-                                    tokens: commit,
-                                    stop_token: None,
-                                    aborted_loop: false,
+                                let _ = finish_turn(
+                                    &tokenizer,
+                                    &slot.tools,
+                                    slot.effort,
+                                    None,
+                                    false,
                                     turn,
-                                };
+                                );
+                                let mut ckpt = slot
+                                    .checkpoint
+                                    .take()
+                                    .expect("DecodeDraft saved checkpoint");
+                                slot.cache.restore_checkpoint_swap(&mut ckpt);
+                                caches.release_checkpoint(ckpt);
+                                slot.lookup.truncate(slot.cache.seq_len());
+                                slot.pending_prefix_tokens = commit;
+                                slot.pending_prefix_count_in_pp = 0;
+                                caches.release_slot_checkpoints(slot);
+                                slot.phase = SlotPhase::Idle;
                             } else {
+                                let mut ckpt = slot
+                                    .checkpoint
+                                    .take()
+                                    .expect("DecodeDraft saved checkpoint");
+                                slot.cache.restore_checkpoint_swap(&mut ckpt);
+                                caches.release_checkpoint(ckpt);
+                                slot.lookup.push(rejected_global);
                                 slot.phase = SlotPhase::ReplayCommit {
                                     tokens: commit,
                                     turn,
@@ -1212,8 +1267,18 @@ fn scheduler_loop(
                                 post_drop_ids.push(slot_id);
                                 continue;
                             }
+                            if let Some(ckpt) = slot.checkpoint.take() {
+                                caches.release_checkpoint(ckpt);
+                            }
                             maybe_send_progress(&mut turn, false, 0);
-                            if !apply_sampled_token(slot, &model, &tokenizer, bonus_local, turn) {
+                            if !apply_sampled_token(
+                                slot,
+                                &model,
+                                &tokenizer,
+                                bonus_local,
+                                turn,
+                                &mut caches,
+                            ) {
                                 post_drop_ids.push(slot_id);
                             }
                         }
@@ -1222,31 +1287,43 @@ fn scheduler_loop(
             }
         }
         for sid in post_drop_ids {
-            pp_queue.retain(|&id| id != sid);
-            if slots[sid].take().is_some() {
-                pool.release(sid);
-            }
+            drop_slot(sid, &mut slots, &mut pp_queue, &pool, &mut caches);
         }
     }
 }
 
-fn write_event(writer: &mut impl Write, event: &ServerEvent) -> Result<(), std::io::Error> {
-    let line = serde_json::to_string(event)
+fn is_terminal_event(ev: &ServerEvent) -> bool {
+    matches!(
+        ev,
+        ServerEvent::Done { .. } | ServerEvent::TurnError { .. } | ServerEvent::Error { .. }
+    )
+}
+
+fn write_event(
+    writer: &mut impl Write,
+    buf: &mut Vec<u8>,
+    event: &ServerEvent,
+) -> Result<(), std::io::Error> {
+    buf.clear();
+    serde_json::to_writer(&mut *buf, event)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    writer.write_all(line.as_bytes())?;
-    writer.write_all(b"\n")?;
+    buf.push(b'\n');
+    writer.write_all(buf)?;
     writer.flush()
 }
 
 fn handle_client<R: Read, W: Write>(
     mut reader: BufReader<R>,
     mut writer: W,
+    tokenizer: Arc<Qwen4Tokenizer>,
     max_slots: usize,
     pool: Arc<SlotPool>,
     cmd_tx: Sender<SchedCmd>,
 ) {
     let mut acquired_slot: Option<usize> = None;
+    let mut session_effort: Option<ReasoningEffort> = None;
     let mut line = String::new();
+    let mut write_buf: Vec<u8> = Vec::with_capacity(512);
 
     loop {
         line.clear();
@@ -1263,6 +1340,7 @@ fn handle_client<R: Read, W: Write>(
             Err(err) => {
                 let _ = write_event(
                     &mut writer,
+                    &mut write_buf,
                     &ServerEvent::Error {
                         message: format!("invalid request JSON: {err}"),
                     },
@@ -1272,7 +1350,13 @@ fn handle_client<R: Read, W: Write>(
         };
         match req {
             ClientRequest::Ping => {
-                if write_event(&mut writer, &ServerEvent::Pong { max_slots }).is_err() {
+                if write_event(
+                    &mut writer,
+                    &mut write_buf,
+                    &ServerEvent::Pong { max_slots },
+                )
+                .is_err()
+                {
                     break;
                 }
             }
@@ -1286,17 +1370,43 @@ fn handle_client<R: Read, W: Write>(
                 max_tokens,
                 temperature,
             } => {
+                let encoded = (|| -> Result<(ReasoningEffort, Vec<u32>), InferError> {
+                    let parsed_effort = ReasoningEffort::parse(&effort)?;
+                    let msgs = build_start_turn_messages(system, history, user);
+                    let prompt_ids =
+                        tokenizer.encode_chat(&msgs, &tools, true, parsed_effort, true)?;
+                    if prompt_ids.is_empty() {
+                        return Err(InferError::InvalidConfig("empty encoded prompt".into()));
+                    }
+                    Ok((parsed_effort, prompt_ids))
+                })();
+                let (parsed_effort, prompt_ids) = match encoded {
+                    Ok(v) => v,
+                    Err(err) => {
+                        if write_event(
+                            &mut writer,
+                            &mut write_buf,
+                            &ServerEvent::Error {
+                                message: err.to_string(),
+                            },
+                        )
+                        .is_err()
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+                };
+                session_effort = Some(parsed_effort);
                 let enqueued_at = Instant::now();
                 let slot_id = *acquired_slot.get_or_insert_with(|| pool.acquire());
                 let (ev_tx, ev_rx) = mpsc::channel();
                 if cmd_tx
                     .send(SchedCmd::StartTurn {
                         slot_id,
-                        system,
-                        history,
-                        user,
+                        prompt_ids,
                         tools,
-                        effort,
+                        effort: parsed_effort,
                         max_tokens,
                         temperature,
                         enqueued_at,
@@ -1306,26 +1416,45 @@ fn handle_client<R: Read, W: Write>(
                 {
                     break;
                 }
-                if !forward_turn_events(&mut writer, ev_rx) {
+                if !forward_turn_events(&mut writer, &mut write_buf, ev_rx) {
                     break;
                 }
             }
             ClientRequest::ContinueToolResults { outputs, .. } => {
-                let Some(slot_id) = acquired_slot else {
+                let (Some(slot_id), Some(effort)) = (acquired_slot, session_effort) else {
                     let _ = write_event(
                         &mut writer,
+                        &mut write_buf,
                         &ServerEvent::Error {
                             message: "continue_tool_results sent before start_turn".into(),
                         },
                     );
                     break;
                 };
+                let refs: Vec<&str> = outputs.iter().map(String::as_str).collect();
+                let suffix = match tokenizer.encode_tool_turns_suffix(&refs, effort) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        if write_event(
+                            &mut writer,
+                            &mut write_buf,
+                            &ServerEvent::Error {
+                                message: err.to_string(),
+                            },
+                        )
+                        .is_err()
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+                };
                 let (ev_tx, ev_rx) = mpsc::channel();
                 let enqueued_at = Instant::now();
                 if cmd_tx
-                    .send(SchedCmd::ContinueToolResults {
+                    .send(SchedCmd::ContinueTurn {
                         slot_id,
-                        outputs,
+                        suffix,
                         enqueued_at,
                         reply: ev_tx,
                     })
@@ -1333,26 +1462,44 @@ fn handle_client<R: Read, W: Write>(
                 {
                     break;
                 }
-                if !forward_turn_events(&mut writer, ev_rx) {
+                if !forward_turn_events(&mut writer, &mut write_buf, ev_rx) {
                     break;
                 }
             }
             ClientRequest::ContinueUser { message } => {
-                let Some(slot_id) = acquired_slot else {
+                let (Some(slot_id), Some(effort)) = (acquired_slot, session_effort) else {
                     let _ = write_event(
                         &mut writer,
+                        &mut write_buf,
                         &ServerEvent::Error {
                             message: "continue_user sent before start_turn".into(),
                         },
                     );
                     break;
                 };
+                let suffix = match tokenizer.encode_user_turn_suffix(&message, effort) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        if write_event(
+                            &mut writer,
+                            &mut write_buf,
+                            &ServerEvent::Error {
+                                message: err.to_string(),
+                            },
+                        )
+                        .is_err()
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+                };
                 let (ev_tx, ev_rx) = mpsc::channel();
                 let enqueued_at = Instant::now();
                 if cmd_tx
-                    .send(SchedCmd::ContinueUser {
+                    .send(SchedCmd::ContinueTurn {
                         slot_id,
-                        message,
+                        suffix,
                         enqueued_at,
                         reply: ev_tx,
                     })
@@ -1360,7 +1507,7 @@ fn handle_client<R: Read, W: Write>(
                 {
                     break;
                 }
-                if !forward_turn_events(&mut writer, ev_rx) {
+                if !forward_turn_events(&mut writer, &mut write_buf, ev_rx) {
                     break;
                 }
             }
@@ -1372,13 +1519,31 @@ fn handle_client<R: Read, W: Write>(
     }
 }
 
-fn forward_turn_events(writer: &mut impl Write, ev_rx: Receiver<ServerEvent>) -> bool {
-    for ev in ev_rx {
-        let terminal = matches!(
-            ev,
-            ServerEvent::Done { .. } | ServerEvent::TurnError { .. } | ServerEvent::Error { .. }
-        );
-        if write_event(writer, &ev).is_err() {
+fn forward_turn_events(
+    writer: &mut impl Write,
+    buf: &mut Vec<u8>,
+    ev_rx: Receiver<ServerEvent>,
+) -> bool {
+    while let Ok(ev) = ev_rx.recv() {
+        buf.clear();
+        let mut terminal = is_terminal_event(&ev);
+        if serde_json::to_writer(&mut *buf, &ev).is_err() {
+            return false;
+        }
+        buf.push(b'\n');
+        while !terminal {
+            match ev_rx.try_recv() {
+                Ok(next_ev) => {
+                    terminal = is_terminal_event(&next_ev);
+                    if serde_json::to_writer(&mut *buf, &next_ev).is_err() {
+                        return false;
+                    }
+                    buf.push(b'\n');
+                }
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+            }
+        }
+        if writer.write_all(buf).is_err() || writer.flush().is_err() {
             return false;
         }
         if terminal {
@@ -1407,8 +1572,9 @@ pub fn start_server_with_model(
     let (cmd_tx, cmd_rx) = mpsc::channel();
 
     let sched_pool = Arc::clone(&pool);
+    let sched_tok = Arc::clone(&tokenizer);
     let sched_handle = thread::spawn(move || {
-        scheduler_loop(model, tokenizer, max_slots, sched_pool, cmd_rx);
+        scheduler_loop(model, sched_tok, max_slots, sched_pool, cmd_rx);
     });
 
     let accept_handle = thread::spawn(move || {
@@ -1417,13 +1583,21 @@ pub fn start_server_with_model(
                 continue;
             };
             let pool_c = Arc::clone(&pool);
+            let tok_c = Arc::clone(&tokenizer);
             let tx_c = cmd_tx.clone();
             thread::spawn(move || {
                 let _ = stream.set_nodelay(true);
                 let Ok(read_stream) = stream.try_clone() else {
                     return;
                 };
-                handle_client(BufReader::new(read_stream), stream, max_slots, pool_c, tx_c);
+                handle_client(
+                    BufReader::new(read_stream),
+                    stream,
+                    tok_c,
+                    max_slots,
+                    pool_c,
+                    tx_c,
+                );
             });
         }
         let _ = cmd_tx.send(SchedCmd::Shutdown);
@@ -1461,8 +1635,9 @@ pub fn start_server_with_model_on_unix(
     let (cmd_tx, cmd_rx) = mpsc::channel();
 
     let sched_pool = Arc::clone(&pool);
+    let sched_tok = Arc::clone(&tokenizer);
     let sched_handle = thread::spawn(move || {
-        scheduler_loop(model, tokenizer, max_slots, sched_pool, cmd_rx);
+        scheduler_loop(model, sched_tok, max_slots, sched_pool, cmd_rx);
     });
 
     let accept_handle = thread::spawn(move || {
@@ -1471,12 +1646,20 @@ pub fn start_server_with_model_on_unix(
                 continue;
             };
             let pool_c = Arc::clone(&pool);
+            let tok_c = Arc::clone(&tokenizer);
             let tx_c = cmd_tx.clone();
             thread::spawn(move || {
                 let Ok(read_stream) = stream.try_clone() else {
                     return;
                 };
-                handle_client(BufReader::new(read_stream), stream, max_slots, pool_c, tx_c);
+                handle_client(
+                    BufReader::new(read_stream),
+                    stream,
+                    tok_c,
+                    max_slots,
+                    pool_c,
+                    tx_c,
+                );
             });
         }
         let _ = cmd_tx.send(SchedCmd::Shutdown);
@@ -1619,6 +1802,7 @@ mod tests {
             ReasoningEffort::XHigh,
         ] {
             let mut close = rollback_close_tokens(&tok, effort, im_end);
+            let mut close_count_in_pp = close.len();
             if effort == ReasoningEffort::Off {
                 assert_eq!(close, vec![im_end]);
             } else {
@@ -1633,8 +1817,11 @@ mod tests {
                 .encode_chat(&[sys.clone(), usr1.clone()], &[], true, effort, true)
                 .unwrap();
             let suffix = tok.encode_user_turn_suffix(retry_msg, effort).unwrap();
-            let combined_suffix = prepend_rollback_close(&mut close, suffix);
-            assert!(close.is_empty(), "pending_rollback_close must be drained");
+            let (combined_suffix, hidden_len) =
+                prepend_pending_prefix(&mut close, &mut close_count_in_pp, suffix);
+            assert!(close.is_empty(), "pending_prefix_tokens must be drained");
+            assert_eq!(close_count_in_pp, 0);
+            assert_eq!(hidden_len, 0);
 
             let mut incremental = prefix;
             incremental.extend_from_slice(&combined_suffix);
@@ -1652,9 +1839,22 @@ mod tests {
             assert_eq!(incremental, expected, "rollback sequence mismatch for {effort:?}");
         }
 
-        // Calling prepend_rollback_close when pending is empty leaves suffix untouched
+        // Deferred EOS token is prepended with hidden_prefix_len == 1 (excluded from pp_tokens).
+        let mut deferred_eos = vec![im_end];
+        let mut count_in_pp = 0usize;
+        let (with_eos, hidden) =
+            prepend_pending_prefix(&mut deferred_eos, &mut count_in_pp, vec![10, 20]);
+        assert_eq!(with_eos, vec![im_end, 10, 20]);
+        assert_eq!(hidden, 1);
+        assert!(deferred_eos.is_empty());
+
+        // Calling prepend_pending_prefix when pending is empty leaves suffix untouched.
         let mut empty = Vec::new();
-        assert_eq!(prepend_rollback_close(&mut empty, vec![10, 20]), vec![10, 20]);
+        let mut empty_cnt = 0usize;
+        assert_eq!(
+            prepend_pending_prefix(&mut empty, &mut empty_cnt, vec![10, 20]),
+            (vec![10, 20], 0)
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1685,7 +1885,6 @@ mod tests {
                     generated_ids: gen_ids,
                     seen_local_ids: Vec::new(),
                     pending_bytes: Vec::new(),
-                    full_text: String::new(),
                     pp_tokens: 8,
                     pp_ms: 1.0,
                     tg_ms: 2.0,
@@ -1761,5 +1960,69 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_event_and_forward_coalesce_into_single_writes() {
+        struct CountingWriter {
+            buf: Vec<u8>,
+            writes: usize,
+            flushes: usize,
+        }
+        impl Write for CountingWriter {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.writes += 1;
+                self.buf.extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.flushes += 1;
+                Ok(())
+            }
+        }
+
+        let mut w = CountingWriter {
+            buf: Vec::new(),
+            writes: 0,
+            flushes: 0,
+        };
+        let mut scratch = Vec::new();
+        write_event(&mut w, &mut scratch, &ServerEvent::Pong { max_slots: 8 }).unwrap();
+        assert_eq!(w.writes, 1);
+        assert_eq!(w.flushes, 1);
+        assert!(w.buf.ends_with(b"\n"));
+        let parsed: ServerEvent = serde_json::from_slice(&w.buf[..w.buf.len() - 1]).unwrap();
+        assert!(matches!(parsed, ServerEvent::Pong { max_slots: 8 }));
+
+        // Coalescing burst of queued events into one write call.
+        w.buf.clear();
+        w.writes = 0;
+        w.flushes = 0;
+        let (tx, rx) = mpsc::channel();
+        tx.send(ServerEvent::Chunk {
+            text: "hi".to_owned(),
+        })
+        .unwrap();
+        tx.send(ServerEvent::Error {
+            message: "stop".to_owned(),
+        })
+        .unwrap();
+        assert!(forward_turn_events(&mut w, &mut scratch, rx));
+        assert_eq!(w.writes, 1);
+        assert_eq!(w.flushes, 1);
+        let text = std::str::from_utf8(&w.buf).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2);
+    }
+
+    #[test]
+    fn cache_pools_cap_and_release_checkpoints() {
+        let mut pools = CachePools::default();
+        for _ in 0..(MAX_POOLED_CHECKPOINTS + 4) {
+            pools.release_checkpoint(DecodeCacheCheckpoint::default());
+        }
+        assert_eq!(pools.free_checkpoints.len(), MAX_POOLED_CHECKPOINTS);
+        let _ = pools.acquire_checkpoint();
+        assert_eq!(pools.free_checkpoints.len(), MAX_POOLED_CHECKPOINTS - 1);
     }
 }
