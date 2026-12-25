@@ -22,6 +22,33 @@ pub(crate) fn gdn_uses_tiled_state(k_head_dim: usize, v_head_dim: usize) -> bool
     k_head_dim == 128 && v_head_dim == 128
 }
 
+/// Dispatch `f(slot, value_head)` over all GDN heads. On asymmetric V-Cache hosts during pure decode
+/// (`decode_only`), pins heads statically to CCDs so each head's `64 KiB` state stays resident in one
+/// L3: `S = 1` (`60 MiB < 96 MiB`) puts every head on CCD0 (`vh % ccd0_threads`), `S = 2`
+/// (`120 MiB < 96 + 32 MiB`) splits each slot `3:1` CCD0:CCD1. Otherwise uses dynamic load balancing.
+fn gdn_for_each_head<F: Fn(usize, usize) + Sync>(
+    n_slots: usize,
+    nv: usize,
+    decode_only: bool,
+    f: F,
+) {
+    if decode_only && n_slots <= 2 && pool::vcache_ccd0() {
+        let h0 = if n_slots == 1 { nv } else { nv * 3 / 4 };
+        let h1 = nv - h0;
+        let n0 = n_slots * h0;
+        pool::parallel_for_ccd_affine(n_slots * nv, n0, |i| {
+            if i < n0 {
+                f(i / h0, i % h0);
+            } else {
+                let j = i - n0;
+                f(j / h1, h0 + j % h1);
+            }
+        });
+        return;
+    }
+    pool::parallel_for_dynamic(n_slots * nv, |i| f(i / nv, i % nv));
+}
+
 fn gdn_conv_aos_to_soa(aos: &[f32], conv_dim: usize, state_len: usize) -> Vec<f32> {
     let mut soa = vec![0.0_f32; conv_dim * state_len];
     for ch in 0..conv_dim {
@@ -3917,9 +3944,7 @@ fn step_gdn_multi(
     let a_ro = &*a_all;
     let heads_out_ptr = SendMutPtr(b.gdn_heads_out_all.as_mut_ptr());
 
-    pool::parallel_for_dynamic(n_slots_w * nv, |task_idx| {
-        let si = task_idx / nv;
-        let vh = task_idx % nv;
+    gdn_for_each_head(n_slots_w, nv, t_total == n_slots_w, |si, vh| {
         let (start, end, rec_ptr) = slot_meta[si];
         // SAFETY: Each `(si, vh)` owns a disjoint `k_head_dim * v_head_dim` head slice.
         let s_mat = unsafe {
@@ -5386,8 +5411,14 @@ fn step_gdn(
     let gate_act = cfg.output_gate_act;
 
     let heads_out_ptr = SendMutPtr(s.gdn_heads_out_buf.as_mut_ptr());
-    pool::par_chunks_mut(recurrent_state, k_head_dim * v_head_dim, |vh, s_mat| {
-        // SAFETY: Each `vh` owns disjoint `[vh * v_head_dim..(vh + 1) * v_head_dim)`.
+    let head_stride = k_head_dim * v_head_dim;
+    let rec_ptr = SendMutPtr(recurrent_state.as_mut_ptr());
+    gdn_for_each_head(1, nv, true, |_, vh| {
+        // SAFETY: Each `vh` owns disjoint `recurrent_state[vh * head_stride..]` and
+        // `[vh * v_head_dim..(vh + 1) * v_head_dim)` output.
+        let s_mat = unsafe {
+            std::slice::from_raw_parts_mut({ rec_ptr }.0.add(vh * head_stride), head_stride)
+        };
         let out_head = unsafe {
             std::slice::from_raw_parts_mut({ heads_out_ptr }.0.add(vh * v_head_dim), v_head_dim)
         };

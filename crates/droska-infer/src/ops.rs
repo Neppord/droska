@@ -315,6 +315,10 @@ unsafe fn axpy_f16_f32_f16c(out: &mut [f32], weight: f32, v_f16: &[u16]) {
     }
 }
 
+/// Software `PREFETCHNTA` distance (bytes ahead per row) for streaming BF16 weight rows.
+#[cfg(target_arch = "x86_64")]
+const BF16_PF_DIST: usize = 256;
+
 /// Decode a slice of little-endian BF16 bytes into `out`.
 #[inline]
 pub fn decode_bf16_slice(bytes: &[u8], out: &mut [f32]) {
@@ -526,6 +530,7 @@ unsafe fn dot_bf16_f32_avx512(row_bytes: &[u8], x: &[f32]) -> f32 {
     while i + 32 <= len {
         // SAFETY: `i + 32 <= len` ensures 64 bytes in `w_ptr` and 32 f32s in `x_ptr`.
         unsafe {
+            _mm_prefetch::<_MM_HINT_NTA>(w_ptr.wrapping_add(i * 2 + BF16_PF_DIST) as *const i8);
             let w_raw0 = _mm256_loadu_si256(w_ptr.add(i * 2) as *const __m256i);
             let w_u32_0 = _mm512_cvtepu16_epi32(w_raw0);
             let w_f32_0 = _mm512_castsi512_ps(_mm512_slli_epi32::<16>(w_u32_0));
@@ -593,6 +598,15 @@ unsafe fn dot_bf16_f32_4rows_avx512(
 
     while i + 16 <= len {
         unsafe {
+            if i & 31 == 0 {
+                // One `PREFETCHNTA` per 64 B line per row: single-use streaming BF16 weights
+                // (`lm_head`, MoE experts) must not evict V-Cache-resident GDN/KV state.
+                let off = i * 2 + BF16_PF_DIST;
+                _mm_prefetch::<_MM_HINT_NTA>(r0.wrapping_add(off) as *const i8);
+                _mm_prefetch::<_MM_HINT_NTA>(r1.wrapping_add(off) as *const i8);
+                _mm_prefetch::<_MM_HINT_NTA>(r2.wrapping_add(off) as *const i8);
+                _mm_prefetch::<_MM_HINT_NTA>(r3.wrapping_add(off) as *const i8);
+            }
             let xv = _mm512_loadu_ps(x_ptr.add(i));
 
             let w0 = _mm512_castsi512_ps(_mm512_slli_epi32::<16>(_mm512_cvtepu16_epi32(

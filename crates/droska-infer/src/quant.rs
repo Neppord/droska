@@ -2197,6 +2197,32 @@ unsafe fn store_32_rows_avx512(
     }
 }
 
+/// Software prefetch distance for single-use streaming W8R16 weights (`2` blocks = `4224 B` ahead per stream).
+#[cfg(target_arch = "x86_64")]
+const W8R16_PF_DIST: usize = 2 * W8R16_BLOCK_BYTES;
+
+/// Issue `PREFETCHNTA` for the two weight lines at `blk + w_off` two blocks ahead, so single-use
+/// streaming weights bypass/expire early from L3 instead of evicting V-Cache-resident GDN/KV state.
+/// Uses `wrapping_add` (prefetches never fault, and may harmlessly run past the end of the buffer).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse")]
+#[inline]
+unsafe fn w8r16_prefetch_nta_2lines(blk: *const u8, w_off: usize) {
+    use std::arch::x86_64::*;
+    let p = blk.wrapping_add(W8R16_PF_DIST + w_off) as *const i8;
+    _mm_prefetch::<_MM_HINT_NTA>(p);
+    _mm_prefetch::<_MM_HINT_NTA>(p.wrapping_add(64));
+}
+
+/// `PREFETCHNTA` for the BF16 scale line (`blk + 2048`) two blocks ahead.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse")]
+#[inline]
+unsafe fn w8r16_prefetch_nta_scales(blk: *const u8) {
+    use std::arch::x86_64::*;
+    _mm_prefetch::<_MM_HINT_NTA>(blk.wrapping_add(W8R16_PF_DIST + 2048) as *const i8);
+}
+
 /// Direct single-token kernel for 64 output rows (4x16 = two adjacent `32x64` blocks),
 /// sharing every activation load/broadcast across 4 `vpdpbusd` streams (~20 ZMMs, per-16 epilogue).
 #[cfg(target_arch = "x86_64")]
@@ -2238,6 +2264,10 @@ unsafe fn w8r16_4groups_1tok_avx512(
             let mut p3 = neg_s;
             for qq in 0..4 {
                 let w_off = (sub * 4 + qq) * 128;
+                unsafe {
+                    w8r16_prefetch_nta_2lines(blka, w_off);
+                    w8r16_prefetch_nta_2lines(blkb, w_off);
+                }
                 let x4 = _mm512_set1_epi32(unsafe {
                     std::ptr::read_unaligned(qp.add(qq * 4) as *const i32)
                 });
@@ -2290,6 +2320,10 @@ unsafe fn w8r16_4groups_1tok_avx512(
                 _mm256_loadu_si256(blkb.add(2080) as *const __m256i),
             )))
         };
+        unsafe {
+            w8r16_prefetch_nta_scales(blka);
+            w8r16_prefetch_nta_scales(blkb);
+        }
         acc0 = _mm512_fmadd_ps(t0, sv0, acc0);
         acc1 = _mm512_fmadd_ps(t1, sv1, acc1);
         acc2 = _mm512_fmadd_ps(t2, sv2, acc2);
@@ -2338,6 +2372,7 @@ unsafe fn w8r16_2groups_1tok_avx512(
             let mut p1 = neg_s;
             for qq in 0..4 {
                 let w_off = (sub * 4 + qq) * 128;
+                unsafe { w8r16_prefetch_nta_2lines(blk, w_off) };
                 let wv0 = unsafe { _mm512_loadu_si512(blk.add(w_off) as *const __m512i) };
                 let wv1 = unsafe { _mm512_loadu_si512(blk.add(w_off + 64) as *const __m512i) };
                 let x4 = _mm512_set1_epi32(unsafe {
@@ -2370,6 +2405,7 @@ unsafe fn w8r16_2groups_1tok_avx512(
                 _mm256_loadu_si256(blk.add(2080) as *const __m256i),
             )))
         };
+        unsafe { w8r16_prefetch_nta_scales(blk) };
         acc0 = _mm512_fmadd_ps(t0, sv0, acc0);
         acc1 = _mm512_fmadd_ps(t1, sv1, acc1);
         blk = unsafe { blk.add(W8R16_BLOCK_BYTES) };

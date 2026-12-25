@@ -62,8 +62,20 @@ struct PoolState {
 
 struct ThreadPool {
     num_threads: usize,
+    /// Number of pool threads (`tid = 0..ccd0_count`) pinned to the first (largest-L3) CCD.
+    ccd0_count: usize,
+    /// Whether CCD0's L3 is strictly larger than the next cluster's (e.g. 7950X3D 96 vs 32 MiB).
+    ccd0_vcache: bool,
     ordered_cpus: Vec<usize>,
     state: &'static PoolState,
+}
+
+/// Detected CPU topology: contiguous L3-cluster ordering of logical CPUs.
+struct CpuTopology {
+    phys_count: usize,
+    ccd0_count: usize,
+    ccd0_vcache: bool,
+    ordered: Vec<usize>,
 }
 
 thread_local! {
@@ -131,13 +143,12 @@ fn parse_cache_size_kb(raw: &str) -> usize {
     }
 }
 
-/// Group CPUs by physical core and L3 cache cluster, returning `(phys_count, ordered_cpus)`.
-/// Primary physical cores are ordered contiguously by L3 cluster with largest L3 cache first
-/// (breaking ties by ascending `cluster_id`), so on asymmetric X3D CPUs (e.g. 7950X3D) CCD0's
-/// 96 MiB 3D V-Cache cores come first (`0..7`), followed by CCD1 (`8..15`), then SMT siblings
-/// in the same cluster order.
+/// Group CPUs by physical core and L3 cache cluster. Primary physical cores are ordered
+/// contiguously by L3 cluster with largest L3 cache first (breaking ties by ascending `cluster_id`),
+/// so on asymmetric X3D CPUs (e.g. 7950X3D) CCD0's 96 MiB 3D V-Cache cores come first (`0..7`),
+/// followed by CCD1 (`8..15`), then SMT siblings in the same cluster order.
 #[cfg(any(target_os = "linux", test))]
-fn order_cpus_by_l3_clusters(entries: &[(usize, usize, usize, usize)]) -> (usize, Vec<usize>) {
+fn order_cpus_by_l3_clusters(entries: &[(usize, usize, usize, usize)]) -> CpuTopology {
     use std::cmp::Reverse;
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -160,11 +171,16 @@ fn order_cpus_by_l3_clusters(entries: &[(usize, usize, usize, usize)]) -> (usize
 
     let mut cluster_order: Vec<(usize, usize)> = cluster_l3_kb.into_iter().collect();
     cluster_order.sort_unstable_by_key(|&(cluster_id, l3_kb)| (Reverse(l3_kb), cluster_id));
+    let ccd0_vcache = cluster_order.len() >= 2 && cluster_order[0].1 > cluster_order[1].1;
 
     let mut primary = Vec::new();
     let mut siblings = Vec::new();
+    let mut ccd0_count = 0usize;
     for (cluster_id, _) in cluster_order {
         if let Some(cpus) = primary_clusters.remove(&cluster_id) {
+            if ccd0_count == 0 {
+                ccd0_count = cpus.len();
+            }
             primary.extend(cpus);
         }
         if let Some(cpus) = sibling_clusters.remove(&cluster_id) {
@@ -173,21 +189,30 @@ fn order_cpus_by_l3_clusters(entries: &[(usize, usize, usize, usize)]) -> (usize
     }
 
     if primary.is_empty() {
-        return (1, vec![0]);
+        return CpuTopology {
+            phys_count: 1,
+            ccd0_count: 1,
+            ccd0_vcache: false,
+            ordered: vec![0],
+        };
     }
     let phys_count = primary.len();
     let mut ordered = Vec::with_capacity(primary.len() + siblings.len());
     ordered.extend(primary);
     ordered.extend(siblings);
-    (phys_count, ordered)
+    CpuTopology {
+        phys_count,
+        ccd0_count,
+        ccd0_vcache,
+        ordered,
+    }
 }
 
-/// Detect all logical CPUs grouped by physical core and L3 cache cluster, returning
-/// `(phys_count, ordered_cpus)`. The first `phys_count` entries are contiguous L3-cluster
-/// primary physical cores (largest L3 first, e.g. CCD0 3D V-Cache `0..7` then CCD1 `8..15`);
-/// any remaining entries are SMT siblings in the same cluster order.
+/// Detect all logical CPUs grouped by physical core and L3 cache cluster. The first `phys_count`
+/// entries are contiguous L3-cluster primary physical cores (largest L3 first, e.g. CCD0 3D V-Cache
+/// `0..7` then CCD1 `8..15`); any remaining entries are SMT siblings in the same cluster order.
 #[cfg(target_os = "linux")]
-fn detect_ordered_cpus() -> (usize, Vec<usize>) {
+fn detect_ordered_cpus() -> CpuTopology {
     use std::fs;
 
     let mut present: Vec<usize> = fs::read_to_string("/sys/devices/system/cpu/present")
@@ -197,7 +222,12 @@ fn detect_ordered_cpus() -> (usize, Vec<usize>) {
         let n = thread::available_parallelism()
             .map(|x| x.get())
             .unwrap_or(1);
-        return (n, (0..n).collect());
+        return CpuTopology {
+            phys_count: n,
+            ccd0_count: n,
+            ccd0_vcache: false,
+            ordered: (0..n).collect(),
+        };
     }
     present.sort_unstable();
     present.dedup();
@@ -228,11 +258,16 @@ fn detect_ordered_cpus() -> (usize, Vec<usize>) {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn detect_ordered_cpus() -> (usize, Vec<usize>) {
+fn detect_ordered_cpus() -> CpuTopology {
     let n = thread::available_parallelism()
         .map(|x| x.get())
         .unwrap_or(1);
-    (n, (0..n).collect())
+    CpuTopology {
+        phys_count: n,
+        ccd0_count: n,
+        ccd0_vcache: false,
+        ordered: (0..n).collect(),
+    }
 }
 
 fn resolve_num_threads(phys_count: usize) -> usize {
@@ -332,7 +367,12 @@ fn worker_loop(tid: usize, state: &'static PoolState, cpu: Option<usize>) {
 }
 
 impl ThreadPool {
-    fn new(num_threads: usize, ordered_cpus: Vec<usize>) -> Self {
+    fn new(
+        num_threads: usize,
+        ordered_cpus: Vec<usize>,
+        ccd0_count: usize,
+        ccd0_vcache: bool,
+    ) -> Self {
         let num_workers = num_threads.saturating_sub(1);
         let worker_wakes: Box<[WorkerWake]> = (0..num_workers)
             .map(|_| WorkerWake::new())
@@ -362,6 +402,8 @@ impl ThreadPool {
         }
         Self {
             num_threads,
+            ccd0_count: ccd0_count.clamp(1, num_threads),
+            ccd0_vcache,
             ordered_cpus,
             state,
         }
@@ -370,9 +412,9 @@ impl ThreadPool {
 
 fn get_pool() -> &'static ThreadPool {
     GLOBAL_POOL.get_or_init(|| {
-        let (phys_count, ordered_cpus) = detect_ordered_cpus();
-        let num_threads = resolve_num_threads(phys_count);
-        ThreadPool::new(num_threads, ordered_cpus)
+        let topo = detect_ordered_cpus();
+        let num_threads = resolve_num_threads(topo.phys_count);
+        ThreadPool::new(num_threads, topo.ordered, topo.ccd0_count, topo.ccd0_vcache)
     })
 }
 
@@ -380,6 +422,14 @@ fn get_pool() -> &'static ThreadPool {
 #[inline]
 pub fn num_threads() -> usize {
     get_pool().num_threads
+}
+
+/// Whether the pool spans an asymmetric V-Cache CCD0 (larger L3) plus at least one other CCD,
+/// so static CCD0/CCD1 state affinity via [`parallel_for_ccd_affine`] is worthwhile.
+#[inline]
+pub fn vcache_ccd0() -> bool {
+    let pool = get_pool();
+    pool.ccd0_vcache && pool.ccd0_count < pool.num_threads
 }
 
 /// Pin the calling thread (scheduler / main thread) to logical core 0 of the pool topology.
@@ -451,6 +501,26 @@ fn parallel_for_static_on<F: Fn(usize, usize) + Sync>(pool: &ThreadPool, n_items
 }
 
 fn parallel_for_dynamic_on<F: Fn(usize) + Sync>(pool: &ThreadPool, total_tiles: usize, f: F) {
+    parallel_for_dynamic_ccd(pool, pool.ccd0_count, total_tiles, f);
+}
+
+/// Global tile index of the `k`-th tile in a per-CCD queue. Tiles `nt..total` are dealt in rounds of
+/// `nt`: the first `c0` of each round belong to CCD0 (`offset = 0, width = c0`), the remaining `c1`
+/// to CCD1 (`offset = c0, width = c1`), preserving descending (LPT) order within every CCD queue.
+#[inline]
+fn ccd_tile_index(k: usize, nt: usize, offset: usize, width: usize) -> usize {
+    nt + (k / width) * nt + offset + (k % width)
+}
+
+/// Dynamic load balancing with per-CCD cache-line-padded counters: threads `0..ccd0` drain the CCD0
+/// queue and threads `ccd0..nt` the CCD1 queue, stealing from the other CCD only once their own
+/// queue is exhausted (eliminating cross-CCD `LOCK XADD` line bouncing on the hot path).
+fn parallel_for_dynamic_ccd<F: Fn(usize) + Sync>(
+    pool: &ThreadPool,
+    ccd0: usize,
+    total_tiles: usize,
+    f: F,
+) {
     if total_tiles == 0 {
         return;
     }
@@ -466,18 +536,82 @@ fn parallel_for_dynamic_on<F: Fn(usize) + Sync>(pool: &ThreadPool, total_tiles: 
         dispatch_static(pool, total_tiles, &runner);
         return;
     }
-    let next = CacheAlignedUsize(AtomicUsize::new(nt));
+    let c0 = ccd0.clamp(1, nt);
+    let c1 = nt - c0;
+    let next0 = CacheAlignedUsize(AtomicUsize::new(0));
+    let next1 = CacheAlignedUsize(AtomicUsize::new(0));
+    let drain = |ctr: &CacheAlignedUsize, offset: usize, width: usize| loop {
+        let k = ctr.0.fetch_add(1, Ordering::Relaxed);
+        let idx = ccd_tile_index(k, nt, offset, width);
+        if idx >= total_tiles {
+            break;
+        }
+        f(idx);
+    };
     let runner = |tid: usize, _active: usize| {
         f(tid);
-        loop {
-            let idx = next.0.fetch_add(1, Ordering::Relaxed);
-            if idx >= total_tiles {
-                break;
+        if tid < c0 {
+            drain(&next0, 0, c0);
+            if c1 > 0 {
+                drain(&next1, c0, c1);
             }
-            f(idx);
+        } else {
+            drain(&next1, c0, c1);
+            drain(&next0, 0, c0);
         }
     };
     dispatch_static(pool, nt, &runner);
+}
+
+/// Static CCD affinity: items `0..n_ccd0_items` run round-robin on CCD0 threads
+/// (`tid = item % ccd0`), items `n_ccd0_items..n_items` round-robin on the remaining threads
+/// (`tid = ccd0 + (item - n_ccd0_items) % (nt - ccd0)`). Calls `f(tid, item)`. When every item
+/// is on CCD0 only `min(ccd0, n_items)` workers are woken.
+fn parallel_for_ccd_affine_on<F: Fn(usize, usize) + Sync>(
+    pool: &ThreadPool,
+    ccd0: usize,
+    n_items: usize,
+    n_ccd0_items: usize,
+    f: F,
+) {
+    assert!(
+        n_ccd0_items <= n_items,
+        "parallel_for_ccd_affine: n_ccd0_items ({n_ccd0_items}) > n_items ({n_items})"
+    );
+    let nt = pool.num_threads;
+    if n_items <= 1 || nt == 1 || IN_POOL.get() {
+        for i in 0..n_items {
+            f(0, i);
+        }
+        return;
+    }
+    let c0 = ccd0.clamp(1, nt);
+    let c1 = nt - c0;
+    let n0 = if c1 == 0 { n_items } else { n_ccd0_items };
+    let n1 = n_items - n0;
+    let active = if n1 == 0 { c0.min(n0) } else { nt };
+    if active <= 1 {
+        for i in 0..n_items {
+            f(0, i);
+        }
+        return;
+    }
+    let runner = |tid: usize, _active: usize| {
+        if tid < c0 {
+            let mut i = tid;
+            while i < n0 {
+                f(tid, i);
+                i += c0;
+            }
+        } else {
+            let mut i = n0 + (tid - c0);
+            while i < n_items {
+                f(tid, i);
+                i += c1;
+            }
+        }
+    };
+    dispatch_static(pool, active, &runner);
 }
 
 /// Run `f(tid, active)` across `active = n_items.min(num_threads())` pinned threads.
@@ -485,9 +619,17 @@ pub fn parallel_for_static<F: Fn(usize, usize) + Sync>(n_items: usize, f: F) {
     parallel_for_static_on(get_pool(), n_items, f);
 }
 
-/// Dynamically load-balance `0..total_tiles` across pinned threads using one atomic counter.
+/// Dynamically load-balance `0..total_tiles` across pinned threads using per-CCD work queues.
 pub fn parallel_for_dynamic<F: Fn(usize) + Sync>(total_tiles: usize, f: F) {
     parallel_for_dynamic_on(get_pool(), total_tiles, f);
+}
+
+/// Run `f(item)` for `0..n_items` with static CCD affinity (see [`vcache_ccd0`]): items
+/// `0..n_ccd0_items` stay on CCD0 threads and the rest on CCD1 threads, with a fixed
+/// item-to-thread mapping across calls so per-item state stays resident in one L3.
+pub fn parallel_for_ccd_affine<F: Fn(usize) + Sync>(n_items: usize, n_ccd0_items: usize, f: F) {
+    let pool = get_pool();
+    parallel_for_ccd_affine_on(pool, pool.ccd0_count, n_items, n_ccd0_items, |_, i| f(i));
 }
 
 /// Split `slice` into `chunk_len` mutable chunks and process them dynamically across pinned threads.
@@ -527,7 +669,7 @@ mod tests {
     static TEST_POOL_16_LOCK: Mutex<()> = Mutex::new(());
 
     fn get_test_pool_16() -> &'static ThreadPool {
-        TEST_POOL_16.get_or_init(|| ThreadPool::new(16, Vec::new()))
+        TEST_POOL_16.get_or_init(|| ThreadPool::new(16, Vec::new(), 8, true))
     }
 
     #[test]
@@ -739,8 +881,11 @@ mod tests {
             };
             x3d_entries.push((cpu, core_rep, cluster_id, l3_kb));
         }
-        let (phys, ordered) = order_cpus_by_l3_clusters(&x3d_entries);
-        assert_eq!(phys, 16);
+        let topo = order_cpus_by_l3_clusters(&x3d_entries);
+        assert_eq!(topo.phys_count, 16);
+        assert_eq!(topo.ccd0_count, 8);
+        assert!(topo.ccd0_vcache);
+        let ordered = topo.ordered;
         assert_eq!(&ordered[0..8], &[0, 1, 2, 3, 4, 5, 6, 7]);
         assert_eq!(&ordered[8..16], &[8, 9, 10, 11, 12, 13, 14, 15]);
         assert_eq!(&ordered[16..24], &[16, 17, 18, 19, 20, 21, 22, 23]);
@@ -754,20 +899,26 @@ mod tests {
                 (cpu, core_rep, cluster_id, l3_kb)
             })
             .collect();
-        let (phys_r, ordered_r) = order_cpus_by_l3_clusters(&reversed);
-        assert_eq!(phys_r, 16);
+        let topo_r = order_cpus_by_l3_clusters(&reversed);
+        assert_eq!(topo_r.phys_count, 16);
+        assert_eq!(topo_r.ccd0_count, 8);
+        assert!(topo_r.ccd0_vcache);
+        let ordered_r = topo_r.ordered;
         assert_eq!(&ordered_r[0..8], &[8, 9, 10, 11, 12, 13, 14, 15]);
         assert_eq!(&ordered_r[8..16], &[0, 1, 2, 3, 4, 5, 6, 7]);
         assert_eq!(&ordered_r[16..24], &[24, 25, 26, 27, 28, 29, 30, 31]);
         assert_eq!(&ordered_r[24..32], &[16, 17, 18, 19, 20, 21, 22, 23]);
 
-        // Symmetric topology (equal L3 size): contiguous by ascending cluster_id.
+        // Symmetric topology (equal L3 size): contiguous by ascending cluster_id, no V-Cache.
         let symmetric: Vec<_> = x3d_entries
             .iter()
             .map(|&(cpu, core_rep, cluster_id, _)| (cpu, core_rep, cluster_id, 32_768))
             .collect();
-        let (phys_s, ordered_s) = order_cpus_by_l3_clusters(&symmetric);
-        assert_eq!(phys_s, 16);
+        let topo_s = order_cpus_by_l3_clusters(&symmetric);
+        assert_eq!(topo_s.phys_count, 16);
+        assert_eq!(topo_s.ccd0_count, 8);
+        assert!(!topo_s.ccd0_vcache);
+        let ordered_s = topo_s.ordered;
         assert_eq!(&ordered_s[0..8], &[0, 1, 2, 3, 4, 5, 6, 7]);
         assert_eq!(&ordered_s[8..16], &[8, 9, 10, 11, 12, 13, 14, 15]);
     }
@@ -778,8 +929,10 @@ mod tests {
         use std::collections::BTreeSet;
         use std::fs;
 
-        let (phys_count, ordered) = detect_ordered_cpus();
+        let topo = detect_ordered_cpus();
+        let (phys_count, ordered) = (topo.phys_count, topo.ordered);
         assert!(phys_count >= 1);
+        assert!((1..=phys_count).contains(&topo.ccd0_count));
         assert!(ordered.len() >= phys_count);
         let uniq: BTreeSet<usize> = ordered.iter().copied().collect();
         assert_eq!(uniq.len(), ordered.len());
@@ -805,6 +958,118 @@ mod tests {
             }
             cur_cluster = Some(cid);
         }
+    }
+
+    #[test]
+    fn per_ccd_tile_index_partitions_tail_exactly() {
+        for nt in 1..=16usize {
+            for c0 in 1..=nt {
+                let c1 = nt - c0;
+                for total in (nt + 1)..=(nt + 97) {
+                    let mut hits = vec![0usize; total];
+                    let mut prev = None;
+                    for k in 0.. {
+                        let idx = ccd_tile_index(k, nt, 0, c0);
+                        if idx >= total {
+                            break;
+                        }
+                        assert!(prev.is_none_or(|p| idx > p), "CCD0 queue must be monotonic");
+                        prev = Some(idx);
+                        hits[idx] += 1;
+                    }
+                    if c1 > 0 {
+                        let mut prev = None;
+                        for k in 0.. {
+                            let idx = ccd_tile_index(k, nt, c0, c1);
+                            if idx >= total {
+                                break;
+                            }
+                            assert!(prev.is_none_or(|p| idx > p), "CCD1 queue must be monotonic");
+                            prev = Some(idx);
+                            hits[idx] += 1;
+                        }
+                    }
+                    assert!(hits[..nt].iter().all(|&h| h == 0));
+                    assert!(
+                        hits[nt..].iter().all(|&h| h == 1),
+                        "nt={nt} c0={c0} total={total}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn per_ccd_dynamic_queues_cover_every_tile_exactly_once() {
+        let _guard = TEST_POOL_16_LOCK.lock().unwrap();
+        let pool = get_test_pool_16();
+        for &ccd0 in &[1usize, 4, 8, 12, 15, 16] {
+            for tiles in 1..=1000usize {
+                let hits: Vec<AtomicUsize> = (0..tiles).map(|_| AtomicUsize::new(0)).collect();
+                parallel_for_dynamic_ccd(pool, ccd0, tiles, |i| {
+                    hits[i].fetch_add(1, Ordering::Relaxed);
+                });
+                assert!(
+                    hits.iter().all(|h| h.load(Ordering::Relaxed) == 1),
+                    "ccd0={ccd0} tiles={tiles}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ccd_affine_static_dispatch_pins_items_and_covers_once() {
+        let _guard = TEST_POOL_16_LOCK.lock().unwrap();
+        let pool = get_test_pool_16();
+        let cases: &[(usize, usize, usize)] = &[
+            (8, 32, 32),
+            (8, 64, 48),
+            (8, 5, 5),
+            (8, 64, 0),
+            (8, 1, 1),
+            (8, 2, 1),
+            (4, 40, 30),
+            (16, 64, 48),
+            (1, 17, 3),
+        ];
+        for &(ccd0, n_items, n_ccd0) in cases {
+            for _rep in 0..3 {
+                let hits: Vec<AtomicUsize> = (0..n_items).map(|_| AtomicUsize::new(0)).collect();
+                let owner: Vec<AtomicUsize> =
+                    (0..n_items).map(|_| AtomicUsize::new(usize::MAX)).collect();
+                parallel_for_ccd_affine_on(pool, ccd0, n_items, n_ccd0, |tid, i| {
+                    hits[i].fetch_add(1, Ordering::Relaxed);
+                    owner[i].store(tid, Ordering::Relaxed);
+                });
+                assert!(hits.iter().all(|h| h.load(Ordering::Relaxed) == 1));
+                if n_items <= 1 {
+                    continue;
+                }
+                let c0 = ccd0.clamp(1, 16);
+                let c1 = 16 - c0;
+                let n0 = if c1 == 0 { n_items } else { n_ccd0 };
+                if n0 == n_items && c0.min(n0) <= 1 {
+                    assert!(owner.iter().all(|o| o.load(Ordering::Relaxed) == 0));
+                    continue;
+                }
+                for (i, o) in owner.iter().enumerate() {
+                    let expected = if i < n0 { i % c0 } else { c0 + (i - n0) % c1 };
+                    assert_eq!(
+                        o.load(Ordering::Relaxed),
+                        expected,
+                        "ccd0={ccd0} n_items={n_items} n_ccd0={n_ccd0} item={i}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "n_ccd0_items (5) > n_items (4)")]
+    fn ccd_affine_rejects_n_ccd0_items_exceeding_n_items() {
+        // Asserts before dispatching on `pool`, so do not hold (and poison) `TEST_POOL_16_LOCK`.
+        let pool = get_test_pool_16();
+        parallel_for_ccd_affine_on(pool, 8, 4, 5, |_, _| {});
     }
 
     #[test]
