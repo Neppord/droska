@@ -1,12 +1,15 @@
 use std::env;
+use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process;
 use std::time::Instant;
 
+use droska_infer::autograd::{BackboneLoraConfig, BackboneLoraOptimizer, Qwen4BackboneLora};
 use droska_infer::error::InferError;
 use droska_infer::generate::{SamplingConfig, generate};
 use droska_infer::model::Qwen4Model;
+use droska_infer::opd::{OpdLossMode, OpdTarget, ScoredOpdRollout};
 use droska_infer::serve::run_server;
 use droska_infer::tokenizer::{ChatMessage, Qwen4Tokenizer, ReasoningEffort};
 use droska_infer::{DEFAULT_MODEL_REPO, resolve_hf_snapshot};
@@ -14,6 +17,13 @@ use droska_infer::{DEFAULT_MODEL_REPO, resolve_hf_snapshot};
 const DEFAULT_MAX_TOKENS: usize = 64;
 const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:8090";
 const DEFAULT_MAX_SLOTS: usize = 4;
+const DEFAULT_OPD_FKL_WEIGHT: f32 = 0.5;
+const DEFAULT_OPD_TEMPERATURE: f32 = 1.0;
+const DEFAULT_OPD_RANK: usize = 8;
+const DEFAULT_OPD_ALPHA: f32 = 16.0;
+const DEFAULT_OPD_LR: f32 = 1e-4;
+const DEFAULT_OPD_MAX_GRAD_NORM: f32 = 1.0;
+const DEFAULT_OPD_STEPS: usize = 1;
 
 enum Command {
     Generate(CliArgs),
@@ -22,6 +32,20 @@ enum Command {
         listen: String,
         max_slots: usize,
     },
+    TrainOpd(TrainOpdArgs),
+}
+
+struct TrainOpdArgs {
+    model_dir: PathBuf,
+    rollouts: PathBuf,
+    out_adapter: PathBuf,
+    in_adapter: Option<PathBuf>,
+    mode: OpdLossMode,
+    rank: usize,
+    alpha: f32,
+    lr: f32,
+    max_grad_norm: f32,
+    steps: usize,
 }
 
 struct CliArgs {
@@ -78,6 +102,11 @@ fn parse_args() -> Result<Command, InferError> {
             listen,
             max_slots,
         });
+    }
+
+    if args.peek().map(String::as_str) == Some("train-opd") {
+        let _ = args.next();
+        return parse_train_opd_args(args);
     }
 
     let mut model_dir = None;
@@ -146,7 +175,7 @@ fn parse_args() -> Result<Command, InferError> {
 
     let prompt = prompt.ok_or_else(|| {
         InferError::InvalidConfig(
-            "usage:\n  droska-infer serve [--model-dir PATH] [--listen HOST:PORT|unix:PATH] [--max-slots N]\n  droska-infer [--model-dir PATH] [--raw] [--reasoning-effort off|low|high|xhigh] [--max-tokens N] [--temperature F] <PROMPT>"
+            "usage:\n  droska-infer serve [--model-dir PATH] [--listen HOST:PORT|unix:PATH] [--max-slots N]\n  droska-infer train-opd --model-dir PATH --rollouts FILE --out-adapter FILE [--in-adapter FILE] --mode scalar-rkl|topk-hybrid [--fkl-weight F] [--temperature F] [--rank N] [--alpha F] [--lr F] [--max-grad-norm F] [--steps N]\n  droska-infer [--model-dir PATH] [--raw] [--reasoning-effort off|low|high|xhigh] [--max-tokens N] [--temperature F] <PROMPT>"
                 .into(),
         )
     })?;
@@ -159,6 +188,283 @@ fn parse_args() -> Result<Command, InferError> {
         temperature,
         prompt,
     }))
+}
+
+fn parse_train_opd_args(mut args: impl Iterator<Item = String>) -> Result<Command, InferError> {
+    let mut model_dir = None;
+    let mut rollouts = None;
+    let mut out_adapter = None;
+    let mut in_adapter = None;
+    let mut mode_str = None;
+    let mut fkl_weight = DEFAULT_OPD_FKL_WEIGHT;
+    let mut temperature = DEFAULT_OPD_TEMPERATURE;
+    let mut rank = DEFAULT_OPD_RANK;
+    let mut alpha = DEFAULT_OPD_ALPHA;
+    let mut lr = DEFAULT_OPD_LR;
+    let mut max_grad_norm = DEFAULT_OPD_MAX_GRAD_NORM;
+    let mut steps = DEFAULT_OPD_STEPS;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--model-dir" => {
+                model_dir = Some(PathBuf::from(args.next().ok_or_else(|| {
+                    InferError::InvalidConfig("--model-dir requires a path".into())
+                })?));
+            }
+            "--rollouts" => {
+                rollouts = Some(PathBuf::from(args.next().ok_or_else(|| {
+                    InferError::InvalidConfig("--rollouts requires a path".into())
+                })?));
+            }
+            "--out-adapter" => {
+                out_adapter = Some(PathBuf::from(args.next().ok_or_else(|| {
+                    InferError::InvalidConfig("--out-adapter requires a path".into())
+                })?));
+            }
+            "--in-adapter" => {
+                in_adapter = Some(PathBuf::from(args.next().ok_or_else(|| {
+                    InferError::InvalidConfig("--in-adapter requires a path".into())
+                })?));
+            }
+            "--mode" => {
+                mode_str = Some(args.next().ok_or_else(|| {
+                    InferError::InvalidConfig("--mode requires scalar-rkl|topk-hybrid".into())
+                })?);
+            }
+            "--fkl-weight" => {
+                let val = args.next().ok_or_else(|| {
+                    InferError::InvalidConfig("--fkl-weight requires a float".into())
+                })?;
+                fkl_weight = val.parse().map_err(|_| {
+                    InferError::InvalidConfig(format!("invalid --fkl-weight '{val}'"))
+                })?;
+                if !fkl_weight.is_finite() || !(0.0..=1.0).contains(&fkl_weight) {
+                    return Err(InferError::InvalidConfig(
+                        "--fkl-weight must be finite and in [0.0, 1.0]".into(),
+                    ));
+                }
+            }
+            "--temperature" => {
+                let val = args.next().ok_or_else(|| {
+                    InferError::InvalidConfig("--temperature requires a float".into())
+                })?;
+                temperature = val.parse().map_err(|_| {
+                    InferError::InvalidConfig(format!("invalid --temperature '{val}'"))
+                })?;
+                if !temperature.is_finite() || temperature <= 0.0 {
+                    return Err(InferError::InvalidConfig(
+                        "--temperature must be finite and > 0.0".into(),
+                    ));
+                }
+            }
+            "--rank" => {
+                let val = args.next().ok_or_else(|| {
+                    InferError::InvalidConfig("--rank requires an integer".into())
+                })?;
+                rank = val.parse().map_err(|_| {
+                    InferError::InvalidConfig(format!("invalid --rank '{val}'"))
+                })?;
+                if rank == 0 {
+                    return Err(InferError::InvalidConfig("--rank must be >= 1".into()));
+                }
+            }
+            "--alpha" => {
+                let val = args.next().ok_or_else(|| {
+                    InferError::InvalidConfig("--alpha requires a float".into())
+                })?;
+                alpha = val.parse().map_err(|_| {
+                    InferError::InvalidConfig(format!("invalid --alpha '{val}'"))
+                })?;
+                if !alpha.is_finite() || alpha <= 0.0 {
+                    return Err(InferError::InvalidConfig(
+                        "--alpha must be finite and > 0.0".into(),
+                    ));
+                }
+            }
+            "--lr" => {
+                let val = args.next().ok_or_else(|| {
+                    InferError::InvalidConfig("--lr requires a float".into())
+                })?;
+                lr = val
+                    .parse()
+                    .map_err(|_| InferError::InvalidConfig(format!("invalid --lr '{val}'")))?;
+                if !lr.is_finite() || lr <= 0.0 {
+                    return Err(InferError::InvalidConfig(
+                        "--lr must be finite and > 0.0".into(),
+                    ));
+                }
+            }
+            "--max-grad-norm" => {
+                let val = args.next().ok_or_else(|| {
+                    InferError::InvalidConfig("--max-grad-norm requires a float".into())
+                })?;
+                max_grad_norm = val.parse().map_err(|_| {
+                    InferError::InvalidConfig(format!("invalid --max-grad-norm '{val}'"))
+                })?;
+                if !max_grad_norm.is_finite() || max_grad_norm < 0.0 {
+                    return Err(InferError::InvalidConfig(
+                        "--max-grad-norm must be finite and >= 0.0".into(),
+                    ));
+                }
+            }
+            "--steps" => {
+                let val = args.next().ok_or_else(|| {
+                    InferError::InvalidConfig("--steps requires an integer".into())
+                })?;
+                steps = val.parse().map_err(|_| {
+                    InferError::InvalidConfig(format!("invalid --steps '{val}'"))
+                })?;
+                if steps == 0 {
+                    return Err(InferError::InvalidConfig("--steps must be >= 1".into()));
+                }
+            }
+            other => {
+                return Err(InferError::InvalidConfig(format!(
+                    "unexpected train-opd argument '{other}'"
+                )));
+            }
+        }
+    }
+
+    let model_dir = model_dir
+        .ok_or_else(|| InferError::InvalidConfig("train-opd requires --model-dir".into()))?;
+    let rollouts = rollouts
+        .ok_or_else(|| InferError::InvalidConfig("train-opd requires --rollouts".into()))?;
+    let out_adapter = out_adapter
+        .ok_or_else(|| InferError::InvalidConfig("train-opd requires --out-adapter".into()))?;
+    let mode = match mode_str.as_deref() {
+        Some("scalar-rkl") => OpdLossMode::ScalarReverseKl,
+        Some("topk-hybrid") => OpdLossMode::TopKHybridKl {
+            fkl_weight,
+            temperature,
+        },
+        Some(other) => {
+            return Err(InferError::InvalidConfig(format!(
+                "invalid --mode '{other}', expected scalar-rkl|topk-hybrid"
+            )));
+        }
+        None => {
+            return Err(InferError::InvalidConfig(
+                "train-opd requires --mode scalar-rkl|topk-hybrid".into(),
+            ));
+        }
+    };
+
+    Ok(Command::TrainOpd(TrainOpdArgs {
+        model_dir,
+        rollouts,
+        out_adapter,
+        in_adapter,
+        mode,
+        rank,
+        alpha,
+        lr,
+        max_grad_norm,
+        steps,
+    }))
+}
+
+fn run_train_opd(args: TrainOpdArgs) -> Result<(), InferError> {
+    let model = Qwen4Model::load(&args.model_dir)?;
+    let raw = fs::read_to_string(&args.rollouts)?;
+
+    let mut dataset: Vec<(Vec<u32>, Vec<OpdTarget>)> = Vec::new();
+    for (line_idx, line) in raw.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let rollout: ScoredOpdRollout = serde_json::from_str(trimmed).map_err(|err| {
+            InferError::InvalidConfig(format!(
+                "invalid rollout JSON on line {}: {err}",
+                line_idx + 1
+            ))
+        })?;
+        rollout.validate()?;
+
+        let mut targets = Vec::with_capacity(rollout.teacher_scores.len());
+        for ts in &rollout.teacher_scores {
+            let target_token = model.map_global_to_local(ts.target_token).ok_or_else(|| {
+                InferError::InvalidConfig(format!(
+                    "rollout {}: target_token {} absent from lm_head vocab",
+                    rollout.task_id, ts.target_token
+                ))
+            })? as usize;
+
+            let mut top_k_ids = Vec::with_capacity(ts.top_k_ids.len());
+            let mut top_k_logits = Vec::with_capacity(ts.top_k_logits.len());
+            for (&gid, &logit) in ts.top_k_ids.iter().zip(&ts.top_k_logits) {
+                if let Some(lid) = model.map_global_to_local(gid) {
+                    top_k_ids.push(lid as usize);
+                    top_k_logits.push(logit);
+                }
+            }
+            if matches!(args.mode, OpdLossMode::TopKHybridKl { .. }) && top_k_ids.is_empty() {
+                return Err(InferError::InvalidConfig(format!(
+                    "rollout {}: topk-hybrid requires non-empty top_k_ids at pos {}",
+                    rollout.task_id, ts.position
+                )));
+            }
+            targets.push(OpdTarget {
+                position: ts.position,
+                target_token,
+                target_logprob: ts.target_logprob,
+                log_z: ts.log_z,
+                top_k_ids,
+                top_k_logits,
+            });
+        }
+        if !targets.is_empty() {
+            dataset.push((rollout.token_ids, targets));
+        }
+    }
+
+    if dataset.is_empty() {
+        return Err(InferError::InvalidConfig(
+            "train-opd found no scored tokens in rollouts file".into(),
+        ));
+    }
+
+    let mut adapter = match &args.in_adapter {
+        Some(path) => Qwen4BackboneLora::load_from_file(path, &model)?,
+        None => Qwen4BackboneLora::new(
+            &model,
+            BackboneLoraConfig {
+                rank: args.rank,
+                alpha: args.alpha,
+                seed: 42,
+                include_routed_experts: false,
+            },
+        ),
+    };
+    let mut opt = BackboneLoraOptimizer::new(&adapter);
+
+    for step in 0..args.steps {
+        opt.zero_grad(&mut adapter);
+        let mut loss_sum = 0.0_f64;
+        let mut total_toks = 0usize;
+        for (token_ids, targets) in &dataset {
+            let seq_loss = opt.accumulate_opd_sequence(
+                &model,
+                &mut adapter,
+                token_ids,
+                targets,
+                args.mode,
+            );
+            loss_sum += (seq_loss as f64) * (targets.len() as f64);
+            total_toks += targets.len();
+        }
+        let mean_loss = (loss_sum / (total_toks as f64)) as f32;
+        let grad_norm = opt.step(&mut adapter, args.lr, args.max_grad_norm);
+        eprintln!(
+            "step={}/{} loss={mean_loss:.6} grad_norm={grad_norm:.6}",
+            step + 1,
+            args.steps
+        );
+    }
+
+    adapter.save_to_file(&args.out_adapter)?;
+    Ok(())
 }
 
 fn run() -> Result<(), InferError> {
@@ -175,6 +481,7 @@ fn run() -> Result<(), InferError> {
             };
             return run_server(&model_dir, &listen, max_slots);
         }
+        Command::TrainOpd(args) => return run_train_opd(args),
         Command::Generate(cli) => cli,
     };
     let model_dir = match cli.model_dir {

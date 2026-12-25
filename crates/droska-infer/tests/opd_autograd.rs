@@ -1,0 +1,1120 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use droska_infer::autograd::{
+    BackboneLoraConfig, BackboneLoraOptimizer, LayerAttnLora, Qwen4BackboneLora,
+    expert_transpose_add, forward_logits_batch_with_backbone_lora, linear_transpose_add,
+    opd_accumulate_backbone_lora,
+};
+use droska_infer::model::Qwen4Model;
+use droska_infer::opd::{
+    OpdLossMode, OpdTarget, ScoredOpdRollout, TokenTeacherScore, extract_topk_teacher_targets,
+};
+use droska_infer::ops::f32_to_bf16;
+use droska_infer::quant::{
+    ExpertWeight, FWHT_REG_D4_BLOCK_BYTES, FWHT_REG_D4_SUPER_BLOCK, FWHT_W4_BLOCK_BYTES,
+    FWHT_W4_GROUP, FwhtRegD4Codebook, LinearWeight, W8_GROUP, fwht_f32,
+    fwht_reg_d4_row_bytes, fwht_w4_row_bytes, matvec_w8_g64, matvec_w8_g64_seq, w8_row_bytes,
+};
+use droska_infer::safetensors::SafetensorsStore;
+use droska_infer::train::LoraLinear;
+
+fn make_temp_dir(label: &str) -> PathBuf {
+    let mut rnd = [0u8; 4];
+    getrandom::fill(&mut rnd).unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "droska_opd_autograd_{label}_{}",
+        u32::from_le_bytes(rnd)
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Self(seed ^ 0x9E37_79B9_7F4A_7C15)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn next_f32(&mut self, scale: f32) -> f32 {
+        (((self.next_u64() & 0xFFFF) as f32) / 65535.0 - 0.5) * 2.0 * scale
+    }
+}
+
+struct TensorBuilder {
+    tensors: BTreeMap<String, (&'static str, Vec<usize>, Vec<u8>)>,
+}
+
+impl TensorBuilder {
+    fn new() -> Self {
+        Self {
+            tensors: BTreeMap::new(),
+        }
+    }
+
+    fn add_bf16(&mut self, name: impl Into<String>, shape: Vec<usize>, seed: u64, scale: f32) {
+        let numel: usize = shape.iter().product();
+        let mut rng = Rng::new(seed);
+        let mut bytes = Vec::with_capacity(numel * 2);
+        for _ in 0..numel {
+            bytes.extend_from_slice(&f32_to_bf16(rng.next_f32(scale)).to_le_bytes());
+        }
+        self.tensors.insert(name.into(), ("BF16", shape, bytes));
+    }
+
+    fn add_w8_g64(&mut self, name: impl Into<String>, shape: Vec<usize>, seed: u64, scale: f32) {
+        let cols = *shape.last().unwrap();
+        assert!(cols.is_multiple_of(W8_GROUP));
+        let outer: usize = shape[..shape.len() - 1].iter().product();
+        let n_groups = cols / W8_GROUP;
+        let rb = w8_row_bytes(cols);
+        let mut rng = Rng::new(seed);
+        let mut bytes = Vec::with_capacity(outer * rb);
+        for _ in 0..outer {
+            for _ in 0..n_groups {
+                let grp_scale = f32_to_bf16(scale / 127.0);
+                bytes.extend_from_slice(&grp_scale.to_le_bytes());
+                for _ in 0..W8_GROUP {
+                    let q = ((rng.next_u64() % 201) as i32 - 100) as i8;
+                    bytes.push(q as u8);
+                }
+            }
+        }
+        let mut stored_shape = shape;
+        *stored_shape.last_mut().unwrap() = rb;
+        self.tensors.insert(name.into(), ("U8", stored_shape, bytes));
+    }
+
+    fn add_i64(&mut self, name: impl Into<String>, data: &[i64]) {
+        let mut bytes = Vec::with_capacity(data.len() * 8);
+        for &v in data {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        self.tensors
+            .insert(name.into(), ("I64", vec![data.len()], bytes));
+    }
+
+    fn add_i8(&mut self, name: impl Into<String>, shape: Vec<usize>, data: &[i8]) {
+        let bytes: Vec<u8> = data.iter().map(|&v| v as u8).collect();
+        self.tensors.insert(name.into(), ("I8", shape, bytes));
+    }
+
+    fn add_u8(&mut self, name: impl Into<String>, shape: Vec<usize>, bytes: Vec<u8>) {
+        self.tensors.insert(name.into(), ("U8", shape, bytes));
+    }
+
+    fn write(self, path: &Path) {
+        let mut header = serde_json::Map::new();
+        let mut offset = 0usize;
+        let mut blobs = Vec::new();
+        for (name, (dtype, shape, data)) in self.tensors {
+            let end = offset + data.len();
+            header.insert(
+                name,
+                serde_json::json!({
+                    "dtype": dtype,
+                    "shape": shape,
+                    "data_offsets": [offset, end],
+                }),
+            );
+            offset = end;
+            blobs.extend_from_slice(&data);
+        }
+        let mut hdr_bytes = serde_json::to_vec(&header).unwrap();
+        while !hdr_bytes.len().is_multiple_of(8) {
+            hdr_bytes.push(b' ');
+        }
+        let mut file_bytes = Vec::with_capacity(8 + hdr_bytes.len() + blobs.len());
+        file_bytes.extend_from_slice(&(hdr_bytes.len() as u64).to_le_bytes());
+        file_bytes.extend_from_slice(&hdr_bytes);
+        file_bytes.extend_from_slice(&blobs);
+        fs::write(path, file_bytes).unwrap();
+    }
+}
+
+fn build_synth_qwen4(dir: &Path, use_w8: bool, dropped_attn_layers: &[usize]) {
+    let vocab = 32usize;
+    let hidden = if use_w8 { 64 } else { 8 };
+    let hc_count = 2usize;
+    let hc_hidden = hc_count * hidden;
+    let hc_lowrank = if use_w8 { 64 } else { 4 };
+    let n_layers = 4usize;
+
+    let l_conv_k = 4usize;
+    let l_nk = 2usize;
+    let l_nv = 4usize;
+    let l_dk = if use_w8 { 16 } else { 4 };
+    let l_dv = if use_w8 { 16 } else { 4 };
+    let conv_dim = l_nk * l_dk * 2 + l_nv * l_dv;
+    let val_dim = l_nv * l_dv;
+
+    let n_q = 4usize;
+    let n_kv = 2usize;
+    let hd = if use_w8 { 16 } else { 8 };
+    let o_in = n_q * hd;
+    let q_out = o_in * 2;
+    let kv_out = n_kv * hd;
+    let i_nq = 2usize;
+    let i_kv = 1usize;
+    let i_hd = if use_w8 { 8 } else { 4 };
+    let i_qk_out = (i_nq + i_kv) * i_hd;
+
+    let n_exp = 4usize;
+    let k_exp = 2usize;
+    let i_moe = if use_w8 { 64 } else { 6 };
+    let i_sh = if use_w8 { 64 } else { 6 };
+    let ple_dim = 8usize;
+
+    let cfg = serde_json::json!({
+        "architectures": ["Qwen4MoeForConditionalGeneration"],
+        "text_config": {
+            "vocab_size": vocab,
+            "hidden_size": hidden,
+            "num_hidden_layers": n_layers,
+            "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+            "dropped_attn_layers": dropped_attn_layers,
+            "rms_norm_eps": 1e-5,
+            "hc_count": hc_count,
+            "hc_lowrank": hc_lowrank,
+            "ple_layer_ids": [2],
+            "ple_embed_dim": ple_dim,
+            "ple_conv_kernel_size": 4,
+            "ngram_size": 3,
+            "heads_per_ngram": 2,
+            "split_ngram_parts": 2,
+            "eos_token_id": vocab - 1,
+            "linear_conv_kernel_dim": l_conv_k,
+            "linear_key_head_dim": l_dk,
+            "linear_value_head_dim": l_dv,
+            "linear_num_key_heads": l_nk,
+            "linear_num_value_heads": l_nv,
+            "output_gate_type": "sigmoid",
+            "num_attention_heads": n_q,
+            "num_key_value_heads": n_kv,
+            "head_dim": hd,
+            "partial_rotary_factor": 0.5,
+            "rope_parameters": { "rope_theta": 10000.0, "partial_rotary_factor": 0.5 },
+            "indexer_n_heads": i_nq,
+            "indexer_kv_heads": i_kv,
+            "indexer_head_dim": i_hd,
+            "indexer_budget": 4,
+            "indexer_compress_ratio": 2,
+            "num_experts": n_exp,
+            "num_experts_per_tok": k_exp,
+            "moe_intermediate_size": i_moe,
+            "shared_expert_intermediate_size": i_sh,
+        }
+    });
+    fs::write(dir.join("config.json"), cfg.to_string()).unwrap();
+
+    let mut tb = TensorBuilder::new();
+    let mut seed = 100u64;
+    let mut next_seed = || {
+        seed += 1;
+        seed
+    };
+    let w_scale = if use_w8 { 0.08 } else { 0.25 };
+
+    let add_lin = |tb: &mut TensorBuilder, name: String, rows: usize, cols: usize, s: u64| {
+        if use_w8 {
+            tb.add_w8_g64(format!("{name}.w8_g64"), vec![rows, cols], s, w_scale);
+        } else {
+            tb.add_bf16(name, vec![rows, cols], s, w_scale);
+        }
+    };
+    let add_exp =
+        |tb: &mut TensorBuilder, name: String, ne: usize, rows: usize, cols: usize, s: u64| {
+            if use_w8 {
+                tb.add_w8_g64(format!("{name}.w8_g64"), vec![ne, rows, cols], s, w_scale);
+            } else {
+                tb.add_bf16(name, vec![ne, rows, cols], s, w_scale);
+            }
+        };
+
+    tb.add_bf16("model.language_model.embed_tokens.weight", vec![vocab, hidden], next_seed(), 0.3);
+    add_lin(&mut tb, "lm_head.weight".into(), vocab, hidden, next_seed());
+
+    tb.add_bf16("model.language_model.hyper_connection_mixer.hc_norm.weight", vec![hc_hidden], next_seed(), 0.2);
+    add_lin(
+        &mut tb,
+        "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight".into(),
+        hc_lowrank,
+        hc_hidden,
+        next_seed(),
+    );
+    add_lin(
+        &mut tb,
+        "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight".into(),
+        hc_hidden,
+        hc_lowrank,
+        next_seed(),
+    );
+
+    for l in 0..n_layers {
+        let lp = format!("model.language_model.layers.{l}");
+        let is_dropped = dropped_attn_layers.contains(&l);
+
+        if l == 1 {
+            tb.add_bf16(format!("{lp}.ple.key_proj.weight"), vec![hc_hidden, ple_dim], next_seed(), 0.2);
+            tb.add_bf16(format!("{lp}.ple.value_proj.weight"), vec![hidden, ple_dim], next_seed(), 0.2);
+            tb.add_bf16(format!("{lp}.ple.norm_key.weight"), vec![hc_hidden], next_seed(), 0.2);
+            tb.add_bf16(format!("{lp}.ple.norm_query.weight"), vec![hc_hidden], next_seed(), 0.2);
+            tb.add_bf16(format!("{lp}.ple.norm_conv.weight"), vec![hc_hidden], next_seed(), 0.2);
+            tb.add_bf16(format!("{lp}.ple.conv1d.weight"), vec![hc_hidden, 1, 4], next_seed(), 0.2);
+            tb.add_i64(format!("{lp}.ple.ple_embedding.layer_multipliers"), &[101, 203, 307]);
+            tb.add_i64(format!("{lp}.ple.ple_embedding.ngram_heads_vocab_sizes"), &[7, 11, 13, 17]);
+            tb.add_i64(format!("{lp}.ple.ple_embedding.ngram_heads_offsets"), &[0, 7, 18, 31]);
+            tb.add_bf16(
+                format!("{lp}.ple.ple_embedding.ngram_embedding.shard_0.weight"),
+                vec![24, 2],
+                next_seed(),
+                0.3,
+            );
+            tb.add_bf16(
+                format!("{lp}.ple.ple_embedding.ngram_embedding.shard_1.weight"),
+                vec![24, 2],
+                next_seed(),
+                0.3,
+            );
+        }
+
+        if !is_dropped {
+            tb.add_bf16(format!("{lp}.attn_hyper_connection.hc_norm.weight"), vec![hc_hidden], next_seed(), 0.2);
+            add_lin(
+                &mut tb,
+                format!("{lp}.attn_hyper_connection.input_mix_weight_down.weight"),
+                hc_lowrank,
+                hc_hidden,
+                next_seed(),
+            );
+            add_lin(
+                &mut tb,
+                format!("{lp}.attn_hyper_connection.input_mix_weight_up.weight"),
+                hc_hidden,
+                hc_lowrank,
+                next_seed(),
+            );
+            tb.add_bf16(
+                format!("{lp}.attn_hyper_connection.block_inject_weight.weight"),
+                vec![hc_count, hc_hidden],
+                next_seed(),
+                0.2,
+            );
+
+            if l < 3 {
+                add_lin(&mut tb, format!("{lp}.linear_attn.in_proj_qkv.weight"), conv_dim, hidden, next_seed());
+                add_lin(&mut tb, format!("{lp}.linear_attn.in_proj_z.weight"), val_dim, hidden, next_seed());
+                tb.add_bf16(format!("{lp}.linear_attn.in_proj_b.weight"), vec![l_nv, hidden], next_seed(), 0.2);
+                tb.add_bf16(format!("{lp}.linear_attn.in_proj_a.weight"), vec![l_nv, hidden], next_seed(), 0.2);
+                tb.add_bf16(format!("{lp}.linear_attn.conv1d.weight"), vec![conv_dim, 1, l_conv_k], next_seed(), 0.2);
+                tb.add_bf16(format!("{lp}.linear_attn.A_log"), vec![l_nv], next_seed(), 0.2);
+                tb.add_bf16(format!("{lp}.linear_attn.dt_bias"), vec![l_nv], next_seed(), 0.2);
+                tb.add_bf16(format!("{lp}.linear_attn.norm.weight"), vec![l_dv], next_seed(), 0.2);
+                add_lin(&mut tb, format!("{lp}.linear_attn.out_proj.weight"), hidden, val_dim, next_seed());
+            } else {
+                add_lin(&mut tb, format!("{lp}.self_attn.q_proj.weight"), q_out, hidden, next_seed());
+                add_lin(&mut tb, format!("{lp}.self_attn.k_proj.weight"), kv_out, hidden, next_seed());
+                add_lin(&mut tb, format!("{lp}.self_attn.v_proj.weight"), kv_out, hidden, next_seed());
+                add_lin(&mut tb, format!("{lp}.self_attn.o_proj.weight"), hidden, o_in, next_seed());
+                tb.add_bf16(format!("{lp}.self_attn.q_norm.weight"), vec![hd], next_seed(), 0.2);
+                tb.add_bf16(format!("{lp}.self_attn.k_norm.weight"), vec![hd], next_seed(), 0.2);
+                tb.add_bf16(format!("{lp}.self_attn.indexer.index_qk_proj.weight"), vec![i_qk_out, hidden], next_seed(), 0.2);
+                tb.add_bf16(format!("{lp}.self_attn.indexer.q_layernorm.weight"), vec![i_hd], next_seed(), 0.2);
+                tb.add_bf16(format!("{lp}.self_attn.indexer.k_layernorm.weight"), vec![i_hd], next_seed(), 0.2);
+            }
+        }
+
+        tb.add_bf16(format!("{lp}.mlp_hyper_connection.hc_norm.weight"), vec![hc_hidden], next_seed(), 0.2);
+        add_lin(
+            &mut tb,
+            format!("{lp}.mlp_hyper_connection.input_mix_weight_down.weight"),
+            hc_lowrank,
+            hc_hidden,
+            next_seed(),
+        );
+        add_lin(
+            &mut tb,
+            format!("{lp}.mlp_hyper_connection.input_mix_weight_up.weight"),
+            hc_hidden,
+            hc_lowrank,
+            next_seed(),
+        );
+        tb.add_bf16(
+            format!("{lp}.mlp_hyper_connection.block_inject_weight.weight"),
+            vec![hc_count, hc_hidden],
+            next_seed(),
+            0.2,
+        );
+
+        tb.add_bf16(format!("{lp}.mlp.gate.weight"), vec![n_exp, hidden], next_seed(), 0.3);
+        add_exp(&mut tb, format!("{lp}.mlp.experts.gate_up_proj"), n_exp, 2 * i_moe, hidden, next_seed());
+        add_exp(&mut tb, format!("{lp}.mlp.experts.down_proj"), n_exp, hidden, i_moe, next_seed());
+        add_lin(&mut tb, format!("{lp}.mlp.shared_expert.gate_proj.weight"), i_sh, hidden, next_seed());
+        add_lin(&mut tb, format!("{lp}.mlp.shared_expert.up_proj.weight"), i_sh, hidden, next_seed());
+        add_lin(&mut tb, format!("{lp}.mlp.shared_expert.down_proj.weight"), hidden, i_sh, next_seed());
+        tb.add_bf16(format!("{lp}.mlp.shared_expert_gate.weight"), vec![1, hidden], next_seed(), 0.2);
+    }
+
+    tb.write(&dir.join("model.safetensors"));
+}
+
+fn randomize_lora_b(adapter: &mut Qwen4BackboneLora, seed: u64, scale: f32) {
+    let mut rng = Rng::new(seed);
+    for m in adapter.collect_mut() {
+        for v in &mut m.b {
+            *v = rng.next_f32(scale);
+        }
+    }
+}
+
+fn build_teacher_targets_from_model(
+    model: &Qwen4Model,
+    token_ids: &[u32],
+    score_positions: &[usize],
+    k: usize,
+) -> Vec<OpdTarget> {
+    let vocab = model.config.lm_head_vocab_size;
+    let mut cache = model.new_cache();
+    let mut logits = vec![0.0_f32; token_ids.len() * vocab];
+    model.forward_logits_batch_into(&mut cache, token_ids, &mut logits);
+
+    score_positions
+        .iter()
+        .map(|&pos| {
+            let row = &logits[pos * vocab..(pos + 1) * vocab];
+            let target_tok = token_ids[pos + 1] as usize;
+            let (log_z, top_k_ids, top_k_logits) = extract_topk_teacher_targets(row, k);
+            let target_logprob = row[target_tok] - log_z;
+            OpdTarget {
+                position: pos,
+                target_token: target_tok,
+                target_logprob,
+                log_z,
+                top_k_ids: top_k_ids.into_iter().map(|id| id as usize).collect(),
+                top_k_logits,
+            }
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_lora_fd(
+    model: &Qwen4Model,
+    adapter: &mut Qwen4BackboneLora,
+    token_ids: &[u32],
+    targets: &[OpdTarget],
+    mode: OpdLossMode,
+    label: &str,
+    accessor: fn(&mut Qwen4BackboneLora) -> &mut LoraLinear,
+    a_idx: usize,
+    b_idx: usize,
+) {
+    let scale = (targets.len() as f32).recip();
+    adapter.zero_grad();
+    let _ = opd_accumulate_backbone_lora(model, adapter, token_ids, targets, mode, scale);
+    let m = accessor(adapter);
+    let g_a = m.grad_a[a_idx];
+    let g_b = m.grad_b[b_idx];
+
+    let eps = 2e-3_f32;
+    let orig_a = accessor(adapter).a[a_idx];
+    accessor(adapter).a[a_idx] = orig_a + eps;
+    let fp_a = opd_accumulate_backbone_lora(model, adapter, token_ids, targets, mode, 0.0) * scale;
+    accessor(adapter).a[a_idx] = orig_a - eps;
+    let fm_a = opd_accumulate_backbone_lora(model, adapter, token_ids, targets, mode, 0.0) * scale;
+    accessor(adapter).a[a_idx] = orig_a;
+    let num_a = (fp_a - fm_a) / (2.0 * eps);
+
+    let orig_b = accessor(adapter).b[b_idx];
+    accessor(adapter).b[b_idx] = orig_b + eps;
+    let fp_b = opd_accumulate_backbone_lora(model, adapter, token_ids, targets, mode, 0.0) * scale;
+    accessor(adapter).b[b_idx] = orig_b - eps;
+    let fm_b = opd_accumulate_backbone_lora(model, adapter, token_ids, targets, mode, 0.0) * scale;
+    accessor(adapter).b[b_idx] = orig_b;
+    let num_b = (fp_b - fm_b) / (2.0 * eps);
+
+    assert!(
+        (g_a - num_a).abs() < 1e-3,
+        "{label} A[{a_idx}]: analytic={g_a} numeric={num_a} diff={}",
+        (g_a - num_a).abs()
+    );
+    assert!(
+        (g_b - num_b).abs() < 1e-3,
+        "{label} B[{b_idx}]: analytic={g_b} numeric={num_b} diff={}",
+        (g_b - num_b).abs()
+    );
+}
+
+#[test]
+fn transpose_matmuls_satisfy_adjoint_identity_for_all_four_weight_formats() {
+    let dir = make_temp_dir("transpose_all_4");
+    let rows = 8usize;
+    let cols = FWHT_REG_D4_SUPER_BLOCK; // 256: valid for BF16, W8G64, FwhtW4G64, FwhtRegD4G32
+    let n_exp = 2usize;
+
+    let mut rng = Rng::new(777);
+    let mut tb = TensorBuilder::new();
+    tb.add_bf16("bf16", vec![rows, cols], 11, 0.25);
+    tb.add_w8_g64("w8", vec![rows, cols], 12, 0.25);
+    tb.add_bf16("exp_bf16", vec![n_exp, rows, cols], 13, 0.25);
+    tb.add_w8_g64("exp_w8", vec![n_exp, rows, cols], 14, 0.25);
+
+    let w4_rb = fwht_w4_row_bytes(cols);
+    let mut w4_bytes = vec![0u8; rows * w4_rb];
+    for r in 0..rows {
+        for g in 0..(cols / FWHT_W4_GROUP) {
+            let off = r * w4_rb + g * FWHT_W4_BLOCK_BYTES;
+            let sc = f32_to_bf16(0.05).to_le_bytes();
+            w4_bytes[off] = sc[0];
+            w4_bytes[off + 1] = sc[1];
+            for j in 0..32 {
+                w4_bytes[off + 2 + j] = (rng.next_u64() & 0xFF) as u8;
+            }
+        }
+    }
+    tb.add_u8("w4", vec![rows, w4_rb], w4_bytes.clone());
+    let mut exp_w4 = w4_bytes.clone();
+    exp_w4.extend_from_slice(&w4_bytes);
+    tb.add_u8("exp_w4", vec![n_exp, rows, w4_rb], exp_w4);
+
+    let mut c_i8 = vec![0i8; 128 * 4];
+    for v in &mut c_i8 {
+        *v = ((rng.next_u64() % 17) as i32 - 8) as i8;
+    }
+    tb.add_i8("cb", vec![128, 4], &c_i8);
+    let reg_rb = fwht_reg_d4_row_bytes(cols);
+    let mut reg_bytes = vec![0u8; rows * reg_rb];
+    for r in 0..rows {
+        for sb in 0..(cols / FWHT_REG_D4_SUPER_BLOCK) {
+            let off = r * reg_rb + sb * FWHT_REG_D4_BLOCK_BYTES;
+            let sc = f32_to_bf16(0.25).to_le_bytes();
+            reg_bytes[off] = sc[0];
+            reg_bytes[off + 1] = sc[1];
+            let sub_bits: u64 = 0x15_2A_0F_31_18_25;
+            reg_bytes[off + 2..off + 8].copy_from_slice(&sub_bits.to_le_bytes()[..6]);
+            for j in 0..64 {
+                reg_bytes[off + 8 + j] = (rng.next_u64() & 0xFF) as u8;
+            }
+        }
+    }
+    tb.add_u8("reg", vec![rows, reg_rb], reg_bytes.clone());
+    let mut exp_reg = reg_bytes.clone();
+    exp_reg.extend_from_slice(&reg_bytes);
+    tb.add_u8("exp_reg", vec![n_exp, rows, reg_rb], exp_reg);
+    tb.write(&dir.join("model.safetensors"));
+
+    let store = SafetensorsStore::open(&dir, |_| true).unwrap();
+    let cb = std::sync::Arc::new(FwhtRegD4Codebook::from_i8(&c_i8, 0.5).unwrap());
+
+    let x: Vec<f32> = (0..cols).map(|_| rng.next_f32(1.0)).collect();
+    let mut x_rot = vec![0.0_f32; cols];
+    fwht_f32(&x, &mut x_rot);
+    let y: Vec<f32> = (0..rows).map(|_| rng.next_f32(1.0)).collect();
+
+    let w8_raw = store.u8_tensor("w8", &[rows, w8_row_bytes(cols)]).unwrap();
+    let w8_no_r16 = LinearWeight::W8G64 {
+        data: w8_raw.clone(),
+        r16: None,
+        rows,
+        cols,
+    };
+    let w8_with_r16 = LinearWeight::from_w8_g64(w8_raw, rows, cols);
+    let lin_cases: Vec<(&str, LinearWeight)> = vec![
+        ("bf16", LinearWeight::Bf16(store.bf16_tensor("bf16", &[rows, cols]).unwrap())),
+        ("w8_no_r16", w8_no_r16),
+        ("w8_with_r16", w8_with_r16),
+        (
+            "fwht_w4",
+            LinearWeight::FwhtW4G64 {
+                data: store.u8_tensor("w4", &[rows, w4_rb]).unwrap(),
+                rows,
+                cols,
+            },
+        ),
+        (
+            "fwht_reg_d4",
+            LinearWeight::FwhtRegD4G32 {
+                data: store.u8_tensor("reg", &[rows, reg_rb]).unwrap(),
+                rows,
+                cols,
+                codebook: cb.clone(),
+            },
+        ),
+    ];
+
+    for (name, lw) in lin_cases {
+        let mut out = vec![0.0_f32; rows];
+        match &lw {
+            LinearWeight::W8G64 { data, rows, cols, .. } => {
+                matvec_w8_g64(data.bytes(), *rows, *cols, &x, &mut out);
+            }
+            _ if lw.is_fwht() => lw.matvec(&x_rot, &mut out),
+            _ => lw.matvec(&x, &mut out),
+        }
+        let mut d_x = vec![0.0_f32; cols];
+        linear_transpose_add(&lw, &y, &mut d_x);
+        let lhs: f32 = y.iter().zip(&out).map(|(&a, &b)| a * b).sum();
+        let rhs: f32 = d_x.iter().zip(&x).map(|(&a, &b)| a * b).sum();
+        assert!((lhs - rhs).abs() < 1e-4, "linear {name}: lhs={lhs} rhs={rhs}");
+    }
+
+    let ew8_raw = store
+        .u8_tensor("exp_w8", &[n_exp, rows, w8_row_bytes(cols)])
+        .unwrap();
+    let exp_cases: Vec<(&str, ExpertWeight)> = vec![
+        ("bf16", ExpertWeight::Bf16(store.bf16_tensor("exp_bf16", &[n_exp, rows, cols]).unwrap())),
+        (
+            "w8_no_r16",
+            ExpertWeight::W8G64 {
+                data: ew8_raw.clone(),
+                r16: None,
+                num_experts: n_exp,
+                rows,
+                cols,
+            },
+        ),
+        ("w8_with_r16", ExpertWeight::from_w8_g64(ew8_raw, n_exp, rows, cols)),
+        (
+            "fwht_w4",
+            ExpertWeight::FwhtW4G64 {
+                data: store.u8_tensor("exp_w4", &[n_exp, rows, w4_rb]).unwrap(),
+                num_experts: n_exp,
+                rows,
+                cols,
+            },
+        ),
+        (
+            "fwht_reg_d4",
+            ExpertWeight::FwhtRegD4G32 {
+                data: store.u8_tensor("exp_reg", &[n_exp, rows, reg_rb]).unwrap(),
+                num_experts: n_exp,
+                rows,
+                cols,
+                codebook: cb,
+            },
+        ),
+    ];
+
+    for (name, ew) in exp_cases {
+        let mut out = vec![0.0_f32; rows];
+        match &ew {
+            ExpertWeight::W8G64 { data, rows, cols, .. } => {
+                let rb = w8_row_bytes(*cols);
+                matvec_w8_g64_seq(data.slice_bytes(rows * rb, rows * rb), *rows, *cols, &x, &mut out);
+            }
+            _ if ew.is_fwht() => ew.matvec_expert_seq(1, &x_rot, &mut out),
+            _ => ew.matvec_expert_seq(1, &x, &mut out),
+        }
+        let mut d_x = vec![0.0_f32; cols];
+        expert_transpose_add(&ew, 1, &y, &mut d_x);
+        let lhs: f32 = y.iter().zip(&out).map(|(&a, &b)| a * b).sum();
+        let rhs: f32 = d_x.iter().zip(&x).map(|(&a, &b)| a * b).sum();
+        assert!((lhs - rhs).abs() < 1e-4, "expert {name}: lhs={lhs} rhs={rhs}");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn zero_lora_forward_matches_model_forward_logits_batch_into() {
+    let cases: &[(&str, bool, &[usize])] = &[
+        ("bf16_full", false, &[]),
+        ("bf16_dropped", false, &[0, 3]),
+        ("w8_full", true, &[]),
+    ];
+    let tokens = [3u32, 7, 1, 12, 5, 9];
+    for &(label, use_w8, dropped) in cases {
+        let dir = make_temp_dir(&format!("parity_{label}"));
+        build_synth_qwen4(&dir, use_w8, dropped);
+        let model = Qwen4Model::load(&dir).unwrap();
+        let adapter = Qwen4BackboneLora::new(
+            &model,
+            BackboneLoraConfig {
+                rank: 4,
+                alpha: 8.0,
+                seed: 9,
+                include_routed_experts: true,
+            },
+        );
+        let vocab = model.config.lm_head_vocab_size;
+        let mut cache = model.new_cache();
+        let mut ref_logits = vec![0.0_f32; tokens.len() * vocab];
+        model.forward_logits_batch_into(&mut cache, &tokens, &mut ref_logits);
+
+        let mut got_logits = vec![0.0_f32; tokens.len() * vocab];
+        forward_logits_batch_with_backbone_lora(&model, &adapter, &tokens, &mut got_logits);
+
+        let max_diff = ref_logits
+            .iter()
+            .zip(&got_logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(max_diff < 1e-4, "{label}: max_diff={max_diff}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn finite_difference_gradients_match_every_lora_target_on_bf16_and_w8_and_dropped() {
+    let tokens = [2u32, 5, 11, 4, 8, 13, 6];
+    let score_positions = [1usize, 3, 5];
+    let mode = OpdLossMode::TopKHybridKl {
+        fkl_weight: 0.5,
+        temperature: 1.1,
+    };
+
+    for &(label, use_w8, dropped) in &[
+        ("bf16_full", false, &[][..]),
+        ("bf16_dropped", false, &[0usize, 3][..]),
+        ("w8_full", true, &[][..]),
+    ] {
+        let dir = make_temp_dir(&format!("fd_{label}"));
+        build_synth_qwen4(&dir, use_w8, dropped);
+        let model = Qwen4Model::load(&dir).unwrap();
+        let mut adapter = Qwen4BackboneLora::new(
+            &model,
+            BackboneLoraConfig {
+                rank: 2,
+                alpha: 4.0,
+                seed: 21,
+                include_routed_experts: true,
+            },
+        );
+        randomize_lora_b(&mut adapter, 33, 0.08);
+        let targets = build_teacher_targets_from_model(&model, &tokens, &score_positions, 4);
+
+        // Pick one routed expert that is definitely selected on at least one token (compute once).
+        let mut active_exp = 0usize;
+        for e in 0..model.config.num_experts {
+            adapter.zero_grad();
+            let _ = opd_accumulate_backbone_lora(&model, &mut adapter, &tokens, &targets, mode, 1.0);
+            if adapter.layers[0].moe.experts_gate_up.as_ref().unwrap()[e]
+                .grad_b
+                .iter()
+                .any(|&g| g.abs() > 1e-6)
+            {
+                active_exp = e;
+                break;
+            }
+        }
+
+        // Check every LoRA target block!
+        check_lora_fd(&model, &mut adapter, &tokens, &targets, mode, &format!("{label}/lm_head"), |a| &mut a.lm_head, 1, 3);
+        check_lora_fd(&model, &mut adapter, &tokens, &targets, mode, &format!("{label}/final_hc.down"), |a| &mut a.final_hc.down, 2, 1);
+        check_lora_fd(&model, &mut adapter, &tokens, &targets, mode, &format!("{label}/final_hc.up"), |a| &mut a.final_hc.up, 1, 2);
+        check_lora_fd(&model, &mut adapter, &tokens, &targets, mode, &format!("{label}/l0.mlp_hc.down"), |a| &mut a.layers[0].mlp_hc.down, 1, 0);
+        check_lora_fd(&model, &mut adapter, &tokens, &targets, mode, &format!("{label}/l0.mlp_hc.up"), |a| &mut a.layers[0].mlp_hc.up, 0, 3);
+        check_lora_fd(&model, &mut adapter, &tokens, &targets, mode, &format!("{label}/l0.moe.gate"), |a| &mut a.layers[0].moe.gate, 1, 2);
+        check_lora_fd(&model, &mut adapter, &tokens, &targets, mode, &format!("{label}/l0.moe.shared_gate"), |a| &mut a.layers[0].moe.shared_gate, 2, 1);
+        check_lora_fd(&model, &mut adapter, &tokens, &targets, mode, &format!("{label}/l0.moe.shared_up"), |a| &mut a.layers[0].moe.shared_up, 0, 2);
+        check_lora_fd(&model, &mut adapter, &tokens, &targets, mode, &format!("{label}/l0.moe.shared_down"), |a| &mut a.layers[0].moe.shared_down, 1, 1);
+
+        // Routed expert check for active_exp
+        let scale = (targets.len() as f32).recip();
+        adapter.zero_grad();
+        let _ = opd_accumulate_backbone_lora(&model, &mut adapter, &tokens, &targets, mode, scale);
+        for (which, idx_a, idx_b) in [("gu", 1usize, 2usize), ("dn", 0usize, 1usize)] {
+            let (ga, gb) = if which == "gu" {
+                let m = &adapter.layers[0].moe.experts_gate_up.as_ref().unwrap()[active_exp];
+                (m.grad_a[idx_a], m.grad_b[idx_b])
+            } else {
+                let m = &adapter.layers[0].moe.experts_down.as_ref().unwrap()[active_exp];
+                (m.grad_a[idx_a], m.grad_b[idx_b])
+            };
+            let eps = 2e-3_f32;
+            let eval_pert = |adapter: &mut Qwen4BackboneLora, is_a: bool, delta: f32| -> f32 {
+                let m = if which == "gu" {
+                    &mut adapter.layers[0].moe.experts_gate_up.as_mut().unwrap()[active_exp]
+                } else {
+                    &mut adapter.layers[0].moe.experts_down.as_mut().unwrap()[active_exp]
+                };
+                if is_a {
+                    m.a[idx_a] += delta;
+                } else {
+                    m.b[idx_b] += delta;
+                }
+                let val = opd_accumulate_backbone_lora(&model, adapter, &tokens, &targets, mode, 0.0) * scale;
+                let m = if which == "gu" {
+                    &mut adapter.layers[0].moe.experts_gate_up.as_mut().unwrap()[active_exp]
+                } else {
+                    &mut adapter.layers[0].moe.experts_down.as_mut().unwrap()[active_exp]
+                };
+                if is_a {
+                    m.a[idx_a] -= delta;
+                } else {
+                    m.b[idx_b] -= delta;
+                }
+                val
+            };
+            let num_a = (eval_pert(&mut adapter, true, eps) - eval_pert(&mut adapter, true, -eps)) / (2.0 * eps);
+            let num_b = (eval_pert(&mut adapter, false, eps) - eval_pert(&mut adapter, false, -eps)) / (2.0 * eps);
+            assert!((ga - num_a).abs() < 1e-3, "{label}/routed_{which} A: {ga} vs {num_a}");
+            assert!((gb - num_b).abs() < 1e-3, "{label}/routed_{which} B: {gb} vs {num_b}");
+        }
+
+        // PLE (layer 1 is always present even when [0, 3] are dropped)
+        check_lora_fd(&model, &mut adapter, &tokens, &targets, mode, &format!("{label}/l1.ple.key"), |a| &mut a.layers[1].ple.as_mut().unwrap().key_proj, 1, 2);
+        check_lora_fd(&model, &mut adapter, &tokens, &targets, mode, &format!("{label}/l1.ple.value"), |a| &mut a.layers[1].ple.as_mut().unwrap().value_proj, 0, 1);
+
+        // GDN (layer 1 is always LinearAttention)
+        check_lora_fd(&model, &mut adapter, &tokens, &targets, mode, &format!("{label}/l1.attn_hc.down"), |a| &mut a.layers[1].attn_hc.as_mut().unwrap().down, 1, 1);
+        check_lora_fd(&model, &mut adapter, &tokens, &targets, mode, &format!("{label}/l1.attn_hc.up"), |a| &mut a.layers[1].attn_hc.as_mut().unwrap().up, 0, 2);
+        check_lora_fd(
+            &model,
+            &mut adapter,
+            &tokens,
+            &targets,
+            mode,
+            &format!("{label}/l1.gdn.in_proj_qkv"),
+            |a| match &mut a.layers[1].attn {
+                LayerAttnLora::Linear(g) => &mut g.in_proj_qkv,
+                _ => unreachable!(),
+            },
+            1,
+            2,
+        );
+        check_lora_fd(
+            &model,
+            &mut adapter,
+            &tokens,
+            &targets,
+            mode,
+            &format!("{label}/l1.gdn.in_proj_z"),
+            |a| match &mut a.layers[1].attn {
+                LayerAttnLora::Linear(g) => &mut g.in_proj_z,
+                _ => unreachable!(),
+            },
+            2,
+            1,
+        );
+        check_lora_fd(
+            &model,
+            &mut adapter,
+            &tokens,
+            &targets,
+            mode,
+            &format!("{label}/l1.gdn.out_proj"),
+            |a| match &mut a.layers[1].attn {
+                LayerAttnLora::Linear(g) => &mut g.out_proj,
+                _ => unreachable!(),
+            },
+            0,
+            2,
+        );
+
+        // QSA (layer 3 when not dropped)
+        if !dropped.contains(&3) {
+            check_lora_fd(&model, &mut adapter, &tokens, &targets, mode, &format!("{label}/l3.attn_hc.down"), |a| &mut a.layers[3].attn_hc.as_mut().unwrap().down, 1, 0);
+            check_lora_fd(&model, &mut adapter, &tokens, &targets, mode, &format!("{label}/l3.attn_hc.up"), |a| &mut a.layers[3].attn_hc.as_mut().unwrap().up, 1, 2);
+            check_lora_fd(
+                &model,
+                &mut adapter,
+                &tokens,
+                &targets,
+                mode,
+                &format!("{label}/l3.qsa.q_proj"),
+                |a| match &mut a.layers[3].attn {
+                    LayerAttnLora::Full(q) => &mut q.q_proj,
+                    _ => unreachable!(),
+                },
+                1,
+                2,
+            );
+            check_lora_fd(
+                &model,
+                &mut adapter,
+                &tokens,
+                &targets,
+                mode,
+                &format!("{label}/l3.qsa.k_proj"),
+                |a| match &mut a.layers[3].attn {
+                    LayerAttnLora::Full(q) => &mut q.k_proj,
+                    _ => unreachable!(),
+                },
+                0,
+                3,
+            );
+            check_lora_fd(
+                &model,
+                &mut adapter,
+                &tokens,
+                &targets,
+                mode,
+                &format!("{label}/l3.qsa.v_proj"),
+                |a| match &mut a.layers[3].attn {
+                    LayerAttnLora::Full(q) => &mut q.v_proj,
+                    _ => unreachable!(),
+                },
+                2,
+                1,
+            );
+            check_lora_fd(
+                &model,
+                &mut adapter,
+                &tokens,
+                &targets,
+                mode,
+                &format!("{label}/l3.qsa.o_proj"),
+                |a| match &mut a.layers[3].attn {
+                    LayerAttnLora::Full(q) => &mut q.o_proj,
+                    _ => unreachable!(),
+                },
+                1,
+                1,
+            );
+        } else {
+            assert!(adapter.layers[0].attn_hc.is_none());
+            assert!(matches!(adapter.layers[0].attn, LayerAttnLora::None));
+            assert!(adapter.layers[3].attn_hc.is_none());
+            assert!(matches!(adapter.layers[3].attn, LayerAttnLora::None));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn opd_distillation_converges_for_both_scalar_rkl_and_topk_hybrid() {
+    let teacher_dir = make_temp_dir("conv_teacher");
+    let student_dir = make_temp_dir("conv_student");
+    build_synth_qwen4(&teacher_dir, false, &[]);
+    build_synth_qwen4(&student_dir, false, &[0, 3]);
+
+    let teacher = Qwen4Model::load(&teacher_dir).unwrap();
+    let student = Qwen4Model::load(&student_dir).unwrap();
+    let seq1 = [1u32, 4, 7, 10, 13, 16];
+    let seq2 = [2u32, 8, 5, 14, 9];
+    let t1 = build_teacher_targets_from_model(&teacher, &seq1, &[2, 3, 4], 6);
+    let t2 = build_teacher_targets_from_model(&teacher, &seq2, &[1, 2, 3], 6);
+
+    for &(label, mode) in &[
+        ("scalar_rkl", OpdLossMode::ScalarReverseKl),
+        (
+            "topk_hybrid",
+            OpdLossMode::TopKHybridKl {
+                fkl_weight: 0.5,
+                temperature: 1.0,
+            },
+        ),
+    ] {
+        let mut adapter = Qwen4BackboneLora::new(
+            &student,
+            BackboneLoraConfig {
+                rank: 4,
+                alpha: 8.0,
+                seed: 55,
+                include_routed_experts: false,
+            },
+        );
+        let mut opt = BackboneLoraOptimizer::new(&adapter);
+
+        let mut first_loss = 0.0_f32;
+        let mut last_loss = 0.0_f32;
+        for step in 0..20 {
+            opt.zero_grad(&mut adapter);
+            let l1 = opt.accumulate_opd_sequence(&student, &mut adapter, &seq1, &t1, mode);
+            let l2 = opt.accumulate_opd_sequence(&student, &mut adapter, &seq2, &t2, mode);
+            let mean = 0.5 * (l1 + l2);
+            if step == 0 {
+                first_loss = mean;
+            }
+            last_loss = mean;
+            let _ = opt.step(&mut adapter, 0.02, 1.0);
+        }
+        assert!(
+            last_loss < first_loss * 0.5,
+            "{label}: expected strong convergence, first={first_loss} last={last_loss}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&teacher_dir);
+    let _ = fs::remove_dir_all(&student_dir);
+}
+
+#[test]
+fn drsklr02_save_load_roundtrip_is_bit_exact_and_validates_compatibility() {
+    let dir = make_temp_dir("drsklr02");
+    let other_dir = make_temp_dir("drsklr02_other");
+    build_synth_qwen4(&dir, false, &[0]);
+    build_synth_qwen4(&other_dir, false, &[3]);
+    let model = Qwen4Model::load(&dir).unwrap();
+    let other = Qwen4Model::load(&other_dir).unwrap();
+
+    for &include_routed in &[false, true] {
+        let mut adapter = Qwen4BackboneLora::new(
+            &model,
+            BackboneLoraConfig {
+                rank: 3,
+                alpha: 6.0,
+                seed: 99,
+                include_routed_experts: include_routed,
+            },
+        );
+        randomize_lora_b(&mut adapter, 101, 0.05);
+        let path = dir.join(format!("adapter_{include_routed}.drsklr02"));
+        adapter.save_to_file(&path).unwrap();
+
+        let loaded = Qwen4BackboneLora::load_from_file(&path, &model).unwrap();
+        let tokens = [3u32, 6, 9, 12];
+        let vocab = model.config.lm_head_vocab_size;
+        let mut out_orig = vec![0.0_f32; tokens.len() * vocab];
+        let mut out_load = vec![0.0_f32; tokens.len() * vocab];
+        forward_logits_batch_with_backbone_lora(&model, &adapter, &tokens, &mut out_orig);
+        forward_logits_batch_with_backbone_lora(&model, &loaded, &tokens, &mut out_load);
+
+        for (i, (&a, &b)) in out_orig.iter().zip(&out_load).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "bit mismatch at idx {i}: {a} vs {b}");
+        }
+
+        assert!(Qwen4BackboneLora::load_from_file(&path, &other).is_err());
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&other_dir);
+}
+
+#[test]
+fn train_opd_cli_smoke_test_scalar_rkl_and_topk_hybrid() {
+    let teacher_dir = make_temp_dir("cli_teacher");
+    let student_dir = make_temp_dir("cli_student");
+    build_synth_qwen4(&teacher_dir, false, &[]);
+    build_synth_qwen4(&student_dir, false, &[0, 3]);
+
+    let teacher = Qwen4Model::load(&teacher_dir).unwrap();
+    let student = Qwen4Model::load(&student_dir).unwrap();
+    let tokens = vec![1u32, 4, 7, 10, 13];
+    let assistant_mask = vec![false, false, true, true, true];
+    let score_positions = vec![1usize, 2, 3];
+    let t_targets = build_teacher_targets_from_model(&teacher, &tokens, &score_positions, 4);
+
+    let student_lp = {
+        let mut cache = student.new_cache();
+        let vocab = student.config.lm_head_vocab_size;
+        let mut logits = vec![0.0_f32; tokens.len() * vocab];
+        student.forward_logits_batch_into(&mut cache, &tokens, &mut logits);
+        score_positions
+            .iter()
+            .map(|&pos| {
+                let row = &logits[pos * vocab..(pos + 1) * vocab];
+                let (lz, _, _) = extract_topk_teacher_targets(row, 0);
+                row[tokens[pos + 1] as usize] - lz
+            })
+            .collect::<Vec<f32>>()
+    };
+
+    let rollout_scalar = ScoredOpdRollout {
+        task_id: "smoke_scalar".into(),
+        passed: true,
+        token_ids: tokens.clone(),
+        assistant_mask: assistant_mask.clone(),
+        student_logprobs: student_lp.clone(),
+        teacher_scores: t_targets
+            .iter()
+            .map(|t| TokenTeacherScore {
+                position: t.position,
+                target_token: t.target_token as u32,
+                target_logprob: t.target_logprob,
+                log_z: t.log_z,
+                top_k_ids: Vec::new(),
+                top_k_logits: Vec::new(),
+            })
+            .collect(),
+    };
+    let rollout_topk = ScoredOpdRollout {
+        task_id: "smoke_topk".into(),
+        passed: true,
+        token_ids: tokens,
+        assistant_mask,
+        student_logprobs: student_lp,
+        teacher_scores: t_targets
+            .iter()
+            .map(|t| TokenTeacherScore {
+                position: t.position,
+                target_token: t.target_token as u32,
+                target_logprob: t.target_logprob,
+                log_z: t.log_z,
+                top_k_ids: t.top_k_ids.iter().map(|&id| id as u32).collect(),
+                top_k_logits: t.top_k_logits.clone(),
+            })
+            .collect(),
+    };
+
+    let jsonl_scalar = student_dir.join("scalar.jsonl");
+    let jsonl_topk = student_dir.join("topk.jsonl");
+    fs::write(&jsonl_scalar, format!("{}\n", serde_json::to_string(&rollout_scalar).unwrap())).unwrap();
+    fs::write(&jsonl_topk, format!("{}\n", serde_json::to_string(&rollout_topk).unwrap())).unwrap();
+
+    let out_scalar = student_dir.join("out_scalar.drsklr02");
+    let out_topk = student_dir.join("out_topk.drsklr02");
+    let bin = env!("CARGO_BIN_EXE_droska-infer");
+
+    let status1 = Command::new(bin)
+        .args([
+            "train-opd",
+            "--model-dir",
+            student_dir.to_str().unwrap(),
+            "--rollouts",
+            jsonl_scalar.to_str().unwrap(),
+            "--out-adapter",
+            out_scalar.to_str().unwrap(),
+            "--mode",
+            "scalar-rkl",
+            "--rank",
+            "2",
+            "--alpha",
+            "4.0",
+            "--lr",
+            "1e-3",
+            "--max-grad-norm",
+            "1.0",
+            "--steps",
+            "2",
+        ])
+        .status()
+        .unwrap();
+    assert!(status1.success());
+    let loaded1 = Qwen4BackboneLora::load_from_file(&out_scalar, &student).unwrap();
+    assert!(loaded1.lm_head.b.iter().any(|&v| v != 0.0));
+
+    let status2 = Command::new(bin)
+        .args([
+            "train-opd",
+            "--model-dir",
+            student_dir.to_str().unwrap(),
+            "--rollouts",
+            jsonl_topk.to_str().unwrap(),
+            "--in-adapter",
+            out_scalar.to_str().unwrap(),
+            "--out-adapter",
+            out_topk.to_str().unwrap(),
+            "--mode",
+            "topk-hybrid",
+            "--fkl-weight",
+            "0.5",
+            "--temperature",
+            "1.0",
+            "--lr",
+            "1e-3",
+            "--max-grad-norm",
+            "1.0",
+            "--steps",
+            "2",
+        ])
+        .status()
+        .unwrap();
+    assert!(status2.success());
+    let _loaded2 = Qwen4BackboneLora::load_from_file(&out_topk, &student).unwrap();
+
+    let _ = fs::remove_dir_all(&teacher_dir);
+    let _ = fs::remove_dir_all(&student_dir);
+}
