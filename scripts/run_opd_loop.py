@@ -30,10 +30,10 @@ DEFAULT_GYM_TASK_TIMEOUT = 1200
 def atomic_write_text(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_name(f".{path.name}.tmp")
-    with tmp_path.open("w", encoding="utf-8") as fh:
-        fh.write(content)
-        fh.flush()
-        os.fsync(fh.fileno())
+    with tmp_path.open("w", encoding="utf-8") as file_handle:
+        file_handle.write(content)
+        file_handle.flush()
+        os.fsync(file_handle.fileno())
     os.replace(tmp_path, path)
 
 
@@ -161,6 +161,7 @@ class InferClient:
 
 
 def _handle_sigterm(_signum: int, _frame: object) -> None:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
     raise SystemExit(128 + signal.SIGTERM)
 
 
@@ -201,17 +202,25 @@ def _read_ready_line(proc: subprocess.Popen[str], timeout: float) -> str:
 
 
 def stop_process(proc: subprocess.Popen[str]) -> None:
-    if proc.poll() is None:
-        proc.terminate()
-        try:
-            proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
-    if proc.stdout is not None:
-        proc.stdout.close()
-    if proc.stderr is not None:
-        proc.stderr.close()
+    prev_sigterm = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            except KeyboardInterrupt:
+                proc.kill()
+                proc.wait()
+                raise
+    finally:
+        if proc.stdout is not None:
+            proc.stdout.close()
+        if proc.stderr is not None:
+            proc.stderr.close()
+        signal.signal(signal.SIGTERM, prev_sigterm)
 
 
 def _run_interruptible_subprocess(cmd: list[str], grace_timeout: float = 20.0) -> None:
@@ -219,13 +228,21 @@ def _run_interruptible_subprocess(cmd: list[str], grace_timeout: float = 20.0) -
     try:
         proc.wait()
     except BaseException:
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=grace_timeout)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
+        prev_sigterm = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=grace_timeout)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                except KeyboardInterrupt:
+                    proc.kill()
+                    proc.wait()
+                    raise
+        finally:
+            signal.signal(signal.SIGTERM, prev_sigterm)
         raise
     if proc.returncode != 0:
         raise subprocess.CalledProcessError(proc.returncode, cmd)
@@ -355,26 +372,26 @@ def score_rollouts(
     scorable, skipped = load_and_validate_rollouts(rollouts_path)
     sock_dir: Path | None = None
     teacher_proc: subprocess.Popen[str] | None = None
-    if teacher_addr is None:
-        assert teacher_model_dir is not None
-        sock_dir = Path(tempfile.mkdtemp(prefix="droska-opd-teacher-"))
-        os.chmod(sock_dir, 0o700)
-        sock_path = sock_dir / "teacher.sock"
-        stderr_log = scored_out_path.parent / "teacher_server.log"
-        _append_log_marker(stderr_log, f"teacher start ({rollouts_path.name})")
-        teacher_proc = start_teacher_server(
-            infer_bin,
-            teacher_model_dir,
-            sock_path,
-            stderr_log=stderr_log,
-            timeout=server_startup_timeout,
-        )
-        active_addr = f"unix:{sock_path}"
-    else:
-        active_addr = teacher_addr
-
     scored: list[dict] = []
     try:
+        if teacher_addr is None:
+            assert teacher_model_dir is not None
+            sock_dir = Path(tempfile.mkdtemp(prefix="droska-opd-teacher-"))
+            os.chmod(sock_dir, 0o700)
+            sock_path = sock_dir / "teacher.sock"
+            stderr_log = scored_out_path.parent / "teacher_server.log"
+            _append_log_marker(stderr_log, f"teacher start ({rollouts_path.name})")
+            teacher_proc = start_teacher_server(
+                infer_bin,
+                teacher_model_dir,
+                sock_path,
+                stderr_log=stderr_log,
+                timeout=server_startup_timeout,
+            )
+            active_addr = f"unix:{sock_path}"
+        else:
+            active_addr = teacher_addr
+
         with InferClient(active_addr, timeout=rpc_timeout) as client:
             pong = client.ping()
             print(
@@ -396,6 +413,10 @@ def score_rollouts(
                         "teacher_scores": resp["scores"],
                     }
                 )
+        if teacher_proc is not None and teacher_proc.poll() is not None:
+            raise RuntimeError(
+                f"Teacher server exited unexpectedly with code {teacher_proc.returncode} (see {stderr_log})"
+            )
     finally:
         if teacher_proc is not None:
             stop_process(teacher_proc)
@@ -956,97 +977,100 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> None:
-    signal.signal(signal.SIGTERM, _handle_sigterm)
-    args = parse_args()
-    if (args.rollouts is None) == (args.rounds is None):
-        raise SystemExit("error: specify exactly one of --rollouts or --rounds")
+    prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
+    try:
+        args = parse_args()
+        if (args.rollouts is None) == (args.rounds is None):
+            raise SystemExit("error: specify exactly one of --rollouts or --rounds")
 
-    top_k = args.top_k
-    if top_k is None:
-        top_k = 0 if args.mode == "scalar-rkl" else 64
-    if top_k < 0:
-        raise SystemExit("error: --top-k must be >= 0")
-    if args.mode == "topk-hybrid" and top_k < 1:
-        raise SystemExit("error: --mode topk-hybrid requires --top-k >= 1")
-    _validate_numeric_args(args)
-    _validate_merge_args(args)
+        top_k = args.top_k
+        if top_k is None:
+            top_k = 0 if args.mode == "scalar-rkl" else 64
+        if top_k < 0:
+            raise SystemExit("error: --top-k must be >= 0")
+        if args.mode == "topk-hybrid" and top_k < 1:
+            raise SystemExit("error: --mode topk-hybrid requires --top-k >= 1")
+        _validate_numeric_args(args)
+        _validate_merge_args(args)
 
-    infer_bin = Path(args.droska_infer_bin).resolve()
-    if args.rounds is not None:
-        run_multi_round(args=args, infer_bin=infer_bin, top_k=top_k)
-        return
+        infer_bin = Path(args.droska_infer_bin).resolve()
+        if args.rounds is not None:
+            run_multi_round(args=args, infer_bin=infer_bin, top_k=top_k)
+            return
 
-    if args.student_addr is None:
-        raise SystemExit("error: --rollouts mode requires --student-addr")
-    if args.trainer is None:
-        raise SystemExit("error: --rollouts mode requires --trainer")
-    if args.trainer == "droska-infer":
-        if args.student_model_dir is None or args.out_adapter is None:
-            raise SystemExit(
-                "error: --trainer droska-infer requires --student-model-dir and --out-adapter"
+        if args.student_addr is None:
+            raise SystemExit("error: --rollouts mode requires --student-addr")
+        if args.trainer is None:
+            raise SystemExit("error: --rollouts mode requires --trainer")
+        if args.trainer == "droska-infer":
+            if args.student_model_dir is None or args.out_adapter is None:
+                raise SystemExit(
+                    "error: --trainer droska-infer requires --student-model-dir and --out-adapter"
+                )
+        else:
+            if args.watch_dir is None:
+                raise SystemExit("error: --trainer watch-dir requires --watch-dir")
+        _validate_common_paths(args, infer_bin, args.trainer)
+
+        rollouts_path = Path(args.rollouts)
+        if not rollouts_path.is_file():
+            raise SystemExit(f"error: --rollouts file not found: {rollouts_path}")
+        scored_out_path = (
+            Path(args.scored_out)
+            if args.scored_out is not None
+            else rollouts_path.parent / "scored_opd_rollouts.jsonl"
+        )
+
+        scored = score_rollouts(
+            rollouts_path=rollouts_path,
+            scored_out_path=scored_out_path,
+            teacher_addr=args.teacher_addr,
+            teacher_model_dir=args.teacher_model_dir,
+            infer_bin=infer_bin,
+            top_k=top_k,
+            rpc_timeout=args.rpc_timeout,
+            server_startup_timeout=args.server_startup_timeout,
+        )
+
+        if args.trainer == "droska-infer":
+            adapter_path = run_train_opd(
+                infer_bin=infer_bin,
+                student_model_dir=args.student_model_dir,
+                scored_path=scored_out_path,
+                out_adapter=Path(args.out_adapter),
+                in_adapter=args.in_adapter,
+                mode=args.mode,
+                fkl_weight=args.fkl_weight,
+                temperature=args.temperature,
+                rank=args.rank,
+                alpha=args.alpha,
+                lr=args.lr,
+                max_grad_norm=args.max_grad_norm,
+                steps=args.steps,
             )
-    else:
-        if args.watch_dir is None:
-            raise SystemExit("error: --trainer watch-dir requires --watch-dir")
-    _validate_common_paths(args, infer_bin, args.trainer)
+        else:
+            adapter_path = publish_watch_dir_batch(
+                watch_dir=Path(args.watch_dir),
+                scored=scored,
+                adapter_timeout=args.adapter_timeout,
+                poll_interval=args.poll_interval,
+            )
 
-    rollouts_path = Path(args.rollouts)
-    if not rollouts_path.is_file():
-        raise SystemExit(f"error: --rollouts file not found: {rollouts_path}")
-    scored_out_path = (
-        Path(args.scored_out)
-        if args.scored_out is not None
-        else rollouts_path.parent / "scored_opd_rollouts.jsonl"
-    )
-
-    scored = score_rollouts(
-        rollouts_path=rollouts_path,
-        scored_out_path=scored_out_path,
-        teacher_addr=args.teacher_addr,
-        teacher_model_dir=args.teacher_model_dir,
-        infer_bin=infer_bin,
-        top_k=top_k,
-        rpc_timeout=args.rpc_timeout,
-        server_startup_timeout=args.server_startup_timeout,
-    )
-
-    if args.trainer == "droska-infer":
-        adapter_path = run_train_opd(
-            infer_bin=infer_bin,
-            student_model_dir=args.student_model_dir,
-            scored_path=scored_out_path,
-            out_adapter=Path(args.out_adapter),
-            in_adapter=args.in_adapter,
-            mode=args.mode,
-            fkl_weight=args.fkl_weight,
-            temperature=args.temperature,
-            rank=args.rank,
-            alpha=args.alpha,
-            lr=args.lr,
-            max_grad_norm=args.max_grad_norm,
-            steps=args.steps,
-        )
-    else:
-        adapter_path = publish_watch_dir_batch(
-            watch_dir=Path(args.watch_dir),
-            scored=scored,
-            adapter_timeout=args.adapter_timeout,
-            poll_interval=args.poll_interval,
-        )
-
-    reload_student_adapter(
-        student_addr=args.student_addr,
-        adapter_path=adapter_path,
-        rpc_timeout=args.rpc_timeout,
-    )
-    if args.merge_out_dir is not None:
-        run_merge_adapter(
-            infer_bin=infer_bin,
-            student_model_dir=args.student_model_dir,
+        reload_student_adapter(
+            student_addr=args.student_addr,
             adapter_path=adapter_path,
-            merge_out_dir=Path(args.merge_out_dir),
-            merge_format=args.merge_format,
+            rpc_timeout=args.rpc_timeout,
         )
+        if args.merge_out_dir is not None:
+            run_merge_adapter(
+                infer_bin=infer_bin,
+                student_model_dir=args.student_model_dir,
+                adapter_path=adapter_path,
+                merge_out_dir=Path(args.merge_out_dir),
+                merge_format=args.merge_format,
+            )
+    finally:
+        signal.signal(signal.SIGTERM, prev_sigterm)
 
 
 if __name__ == "__main__":

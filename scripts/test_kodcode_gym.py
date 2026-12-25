@@ -342,14 +342,18 @@ class TestKodCodeFixtureAndRepo(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             task_dir = Path(tmp) / "repo"
             gym.init_task_repo(task_dir, problem)
-            fake_proc = subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
-            with mock.patch.object(gym.subprocess, "run", return_value=fake_proc) as mock_run:
+            fake_proc = mock.Mock()
+            fake_proc.returncode = 0
+            fake_proc.poll.return_value = 0
+            fake_proc.communicate.return_value = ("", "")
+            with mock.patch.object(gym.subprocess, "Popen", return_value=fake_proc) as mock_popen:
                 passed, err = gym.grade_solution(task_dir, problem, "prefill_cmd")
             self.assertTrue(passed)
             self.assertIsNone(err)
-            cmd = mock_run.call_args.args[0]
+            cmd = mock_popen.call_args.args[0]
             img_idx = cmd.index(gym.DOCKER_IMAGE)
             self.assertEqual(cmd[img_idx + 1 : img_idx + 4], ["python3", "-m", "pytest"])
+            fake_proc.communicate.assert_called_once_with(timeout=gym.DEFAULT_GRADE_TIMEOUT_SEC)
 
     def test_default_droska_bin_points_to_release(self) -> None:
         self.assertEqual(gym.DEFAULT_DROSKA_BIN, gym.REPO_ROOT / "target" / "release" / "droska")
@@ -832,15 +836,23 @@ srv.close()
             fake_droska.chmod(fake_droska.stat().st_mode | stat.S_IXUSR)
             cmds: list[list[str]] = []
 
-            def fake_subproc(cmd, *args, **kwargs):
+            def fake_popen(cmd, *args, **kwargs):
                 cmds.append(cmd)
+                proc = mock.Mock()
+                proc.returncode = 0
+                proc.poll.return_value = 0
+                proc.wait.return_value = 0
+                return proc
+
+            def fake_status_run(cmd, *args, **kwargs):
                 return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
 
             with (
                 mock.patch.object(gym, "init_task_repo", side_effect=lambda d, _p: d.mkdir(parents=True, exist_ok=True)),
                 mock.patch.object(gym, "grade_solution", return_value=(True, None)),
                 mock.patch.object(gym, "extract_rollouts", return_value=[]),
-                mock.patch.object(gym.subprocess, "run", side_effect=fake_subproc),
+                mock.patch.object(gym.subprocess, "Popen", side_effect=fake_popen),
+                mock.patch.object(gym.subprocess, "run", side_effect=fake_status_run),
             ):
                 gym.run_task(problem, td / "run", fake_droska, td / "s.sock", 5, 30, True, 4096)
                 gym.run_task(problem, td / "run", fake_droska, td / "s.sock", 5, 30, True, None)
@@ -1029,37 +1041,153 @@ with mock.patch.object(gym, "ensure_docker_image"):
             fake_droska.chmod(fake_droska.stat().st_mode | stat.S_IXUSR)
 
             gym._shutdown_event.set()
-            with mock.patch.object(gym.subprocess, "run") as mock_run:
+            with mock.patch.object(gym.subprocess, "Popen") as mock_popen:
                 passed, err = gym.grade_solution(task_dir, problem, "shut_001")
             self.assertEqual((passed, err), (False, "shutdown requested"))
-            mock_run.assert_not_called()
+            mock_popen.assert_not_called()
 
+            run_dir = td / "run"
             with (
                 mock.patch.object(gym, "init_task_repo") as mock_init,
                 mock.patch.object(gym, "grade_solution") as mock_grade,
-                mock.patch.object(gym.subprocess, "run") as mock_run,
+                mock.patch.object(gym.subprocess, "Popen") as mock_popen,
             ):
                 with self.assertRaisesRegex(RuntimeError, "shutdown requested"):
-                    gym.run_task(problem, td / "run", fake_droska, td / "s.sock", 5, 30, True, None)
+                    gym.run_task(problem, run_dir, fake_droska, td / "s.sock", 5, 30, True, None)
             mock_init.assert_not_called()
-            mock_run.assert_not_called()
+            mock_popen.assert_not_called()
             mock_grade.assert_not_called()
+            self.assertFalse((run_dir / "active" / "Shut_001.json").exists())
+            self.assertFalse((run_dir / "active" / "Shut_001.stats.d").exists())
+
+            # Shutdown set during init_task_repo leaves no active/<slug>.json or stats.d.
+            gym._shutdown_event.clear()
+            run_dir_mid = td / "run_mid"
+
+            def fake_init_sets_shutdown(d: Path, _p: dict) -> None:
+                d.mkdir(parents=True, exist_ok=True)
+                gym._shutdown_event.set()
+
+            with (
+                mock.patch.object(gym, "init_task_repo", side_effect=fake_init_sets_shutdown),
+                mock.patch.object(gym.subprocess, "Popen") as mock_popen,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "shutdown requested"):
+                    gym.run_task(problem, run_dir_mid, fake_droska, td / "s.sock", 5, 30, True, None)
+            mock_popen.assert_not_called()
+            self.assertFalse((run_dir_mid / "active" / "Shut_001.json").exists())
+            self.assertFalse((run_dir_mid / "active" / "Shut_001.stats.d").exists())
+
+            # Shutdown triggered right before _start_docker_container cleans up active/<slug>.json and stats.d.
+            gym._shutdown_event.clear()
+            run_dir_pre_spawn = td / "run_pre_spawn"
+
+            def fake_start_raises_shutdown(*args, **kwargs):
+                gym._shutdown_event.set()
+                raise RuntimeError("shutdown requested")
+
+            with (
+                mock.patch.object(gym, "init_task_repo", side_effect=lambda d, _p: d.mkdir(parents=True, exist_ok=True)),
+                mock.patch.object(gym, "_start_docker_container", side_effect=fake_start_raises_shutdown),
+                mock.patch.object(gym, "_force_remove_container") as mock_force_rm,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "shutdown requested"):
+                    gym.run_task(problem, run_dir_pre_spawn, fake_droska, td / "s.sock", 5, 30, True, None)
+            mock_force_rm.assert_not_called()
+            self.assertFalse((run_dir_pre_spawn / "active" / "Shut_001.json").exists())
+            self.assertFalse((run_dir_pre_spawn / "active" / "Shut_001.stats.d").exists())
 
             # Simulate docker rm -f killing the run container (rc=137) after shutdown starts.
             gym._shutdown_event.clear()
 
             def fake_docker_killed(cmd, *args, **kwargs):
-                gym._shutdown_event.set()
-                return subprocess.CompletedProcess(args=cmd, returncode=137, stdout="", stderr="")
+                proc = mock.Mock()
+                proc.returncode = 137
+
+                def fake_wait(timeout=None):
+                    gym._shutdown_event.set()
+                    return 137
+
+                proc.wait.side_effect = fake_wait
+                proc.poll.return_value = 137
+                return proc
 
             with (
                 mock.patch.object(gym, "init_task_repo", side_effect=lambda d, _p: d.mkdir(parents=True, exist_ok=True)),
                 mock.patch.object(gym, "grade_solution") as mock_grade,
-                mock.patch.object(gym.subprocess, "run", side_effect=fake_docker_killed),
+                mock.patch.object(gym, "_force_remove_container") as mock_force_rm,
+                mock.patch.object(gym.subprocess, "Popen", side_effect=fake_docker_killed),
             ):
                 with self.assertRaisesRegex(RuntimeError, "shutdown requested"):
                     gym.run_task(problem, td / "run2", fake_droska, td / "s.sock", 5, 30, True, None)
             mock_grade.assert_not_called()
+            mock_force_rm.assert_called_once()
+            self.assertEqual(gym._ACTIVE_CONTAINERS, {})
+
+    def test_start_docker_container_and_cleanup_all_containers(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        self.addCleanup(gym._shutdown_event.clear)
+        self.addCleanup(lambda: gym._ACTIVE_CONTAINERS.clear())
+        gym._shutdown_event.set()
+        with mock.patch.object(gym.subprocess, "Popen") as mock_popen:
+            with self.assertRaisesRegex(RuntimeError, "shutdown requested"):
+                gym._start_docker_container(
+                    "blocked-c",
+                    ["docker", "run", "noop"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+        mock_popen.assert_not_called()
+        self.assertNotIn("blocked-c", gym._ACTIVE_CONTAINERS)
+
+        # Real child process blocked on sleep is terminated by _cleanup_all_containers so pool.shutdown returns promptly.
+        gym._shutdown_event.clear()
+        started = threading.Event()
+
+        def worker() -> int:
+            proc = gym._start_docker_container(
+                "live-c",
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            started.set()
+            try:
+                return proc.wait(timeout=30)
+            finally:
+                gym._unregister_container("live-c")
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            fut = pool.submit(worker)
+            self.assertTrue(started.wait(timeout=5.0))
+            self.assertIn("live-c", gym._ACTIVE_CONTAINERS)
+            t0 = time.monotonic()
+            with mock.patch.object(gym, "_force_remove_container") as mock_force_rm:
+                gym._cleanup_all_containers()
+            mock_force_rm.assert_called_once_with("live-c")
+            self.assertNotEqual(fut.result(timeout=5.0), 0)
+            pool.shutdown(wait=True)
+            self.assertLess(time.monotonic() - t0, 5.0)
+        self.assertNotIn("live-c", gym._ACTIVE_CONTAINERS)
+
+        # Stubborn handle surviving terminate() + 2s wait is escalated to kill(), without clearing dict upfront.
+        stubborn = mock.Mock()
+        stubborn.poll.return_value = None
+        stubborn.wait.side_effect = subprocess.TimeoutExpired(cmd="docker", timeout=2)
+        gym._ACTIVE_CONTAINERS["stubborn-c"] = stubborn
+        seen_during_rm: dict[str, object] = {}
+
+        def capture_rm(name: str) -> None:
+            seen_during_rm[name] = dict(gym._ACTIVE_CONTAINERS)
+
+        with mock.patch.object(gym, "_force_remove_container", side_effect=capture_rm):
+            gym._cleanup_all_containers()
+        self.assertIn("stubborn-c", seen_during_rm["stubborn-c"])
+        stubborn.terminate.assert_called_once()
+        stubborn.wait.assert_called_once_with(timeout=2)
+        stubborn.kill.assert_called_once()
+        self.assertIn("stubborn-c", gym._ACTIVE_CONTAINERS)
 
     def test_model_dir_and_adapter_validated_before_fresh_wipe(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1067,8 +1195,16 @@ with mock.patch.object(gym, "ensure_docker_image"):
             fake_droska = td / "droska"
             fake_droska.write_text("#!/usr/bin/env sh\nexit 0\n", encoding="utf-8")
             fake_droska.chmod(fake_droska.stat().st_mode | stat.S_IXUSR)
+            fake_infer = td / "droska-infer"
+            fake_infer.write_text("#!/usr/bin/env sh\nexit 0\n", encoding="utf-8")
+            fake_infer.chmod(fake_infer.stat().st_mode | stat.S_IXUSR)
             existing_model = td / "model"
             existing_model.mkdir()
+            no_infer_dir = td / "no_infer"
+            no_infer_dir.mkdir()
+            droska_without_infer = no_infer_dir / "droska"
+            droska_without_infer.write_text("#!/usr/bin/env sh\nexit 0\n", encoding="utf-8")
+            droska_without_infer.chmod(droska_without_infer.stat().st_mode | stat.S_IXUSR)
             runs_dir = td / "runs"
             run_dir = runs_dir / "keep_me"
             run_dir.mkdir(parents=True)
@@ -1076,13 +1212,29 @@ with mock.patch.object(gym, "ensure_docker_image"):
             keep_file.write_text("important", encoding="utf-8")
 
             cases = [
-                (["--model-dir", str(td / "missing_model")], "--model-dir not found"),
+                (fake_droska, ["--model-dir", str(td / "missing_model")], "--model-dir not found"),
                 (
+                    fake_droska,
                     ["--model-dir", str(existing_model), "--adapter", str(td / "missing.drsklr02")],
                     "--adapter not found",
                 ),
+                (
+                    fake_droska,
+                    ["--model-dir", str(existing_model), "--start", "-1"],
+                    "--start must be >= 0",
+                ),
+                (
+                    fake_droska,
+                    ["--model-dir", str(existing_model), "--limit", "-1"],
+                    "--limit must be >= 0",
+                ),
+                (
+                    droska_without_infer,
+                    ["--model-dir", str(existing_model)],
+                    "Expected droska-infer binary next to",
+                ),
             ]
-            for extra_args, expected in cases:
+            for droska_path, extra_args, expected in cases:
                 with self.subTest(expected=expected):
                     proc = subprocess.run(
                         [
@@ -1094,7 +1246,7 @@ with mock.patch.object(gym, "ensure_docker_image"):
                             "keep_me",
                             "--fresh",
                             "--droska-bin",
-                            str(fake_droska),
+                            str(droska_path),
                             *extra_args,
                         ],
                         capture_output=True,
@@ -1103,6 +1255,20 @@ with mock.patch.object(gym, "ensure_docker_image"):
                     self.assertNotEqual(proc.returncode, 0)
                     self.assertIn(expected, proc.stderr)
                     self.assertTrue(keep_file.is_file())
+
+    def test_stop_infer_server_keyboard_interrupt_kills_and_closes_pipes(self) -> None:
+        proc = mock.Mock()
+        proc.poll.return_value = None
+        proc.wait.side_effect = [KeyboardInterrupt(), -9]
+        proc.stdout = mock.Mock()
+        proc.stderr = mock.Mock()
+        with self.assertRaises(KeyboardInterrupt):
+            gym.stop_infer_server(proc)
+        proc.terminate.assert_called_once()
+        proc.kill.assert_called_once()
+        self.assertEqual(proc.wait.call_count, 2)
+        proc.stdout.close.assert_called_once()
+        proc.stderr.close.assert_called_once()
 
 
 class TestOpdOrchestrator(unittest.TestCase):
@@ -2413,10 +2579,14 @@ events = [json.loads(line) for line in pathlib.Path({str(events_log)!r}).read_te
 student_pid = next(e["pid"] for e in events if e["kind"] == "serve" and e["role"] == "student")
 os.kill(student_pid, signal.SIGKILL)
 deadline = time.monotonic() + 5.0
+stat_path = pathlib.Path(f"/proc/{{student_pid}}/stat")
 while time.monotonic() < deadline:
     try:
-        os.kill(student_pid, 0)
-    except ProcessLookupError:
+        stat_text = stat_path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        break
+    state = stat_text.rsplit(")", 1)[1].lstrip().split(" ", 1)[0]
+    if state == "Z":
         break
     time.sleep(0.02)
 args = sys.argv[1:]
@@ -2540,6 +2710,227 @@ time.sleep(30)
         self.assertTrue(stopped_flag.exists())
         proc.stdout.close()
         proc.stderr.close()
+
+    def test_pgid_sigterm_preserves_gym_finally_and_masks_second_sigterm(self) -> None:
+        # 1. PGID SIGTERM delivered to both run_opd_loop.py and child eval_kodcode_gym.py
+        #    does not abort eval_kodcode_gym.py's finally cleanup.
+        gym_started = self.tmp_dir / "pgid_gym_started"
+        gym_cleanup_done = self.tmp_dir / "pgid_gym_cleanup_done"
+        dataset_path = self.tmp_dir / "pgid_kc.jsonl"
+        dataset_path.write_text(
+            json.dumps(
+                {
+                    "question_id": "Pgid_001",
+                    "question": "Return 1.",
+                    "test": "def test_ok(): pass\n",
+                    "test_info": [],
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        fake_droska = self.tmp_dir / "droska_pgid"
+        fake_droska.write_text("#!/usr/bin/env sh\nexit 0\n", encoding="utf-8")
+        fake_droska.chmod(fake_droska.stat().st_mode | stat.S_IXUSR)
+        watch_dir = self.tmp_dir / "watch_pgid"
+        watch_dir.mkdir()
+        gym_driver = self.tmp_dir / "gym_pgid_driver.py"
+        gym_driver.write_text(
+            f"""#!/usr/bin/env python3
+import os, pathlib, signal, sys, time
+from unittest import mock
+sys.path.insert(0, {str(SCRIPTS_DIR)!r})
+import eval_kodcode_gym as gym
+
+def fake_run_task(*args, **kwargs):
+    pathlib.Path({str(gym_started)!r}).write_text("1", encoding="utf-8")
+    gym._shutdown_event.wait(10.0)
+    raise RuntimeError("shutdown requested")
+
+def fake_cleanup():
+    time.sleep(0.15)
+    os.kill(os.getpid(), signal.SIGTERM)
+    time.sleep(0.15)
+    pathlib.Path({str(gym_cleanup_done)!r}).write_text("done", encoding="utf-8")
+
+with (
+    mock.patch.object(gym, "ensure_docker_image"),
+    mock.patch.object(gym, "run_task", side_effect=fake_run_task),
+    mock.patch.object(gym, "_cleanup_all_containers", side_effect=fake_cleanup),
+):
+    sys.argv = ["eval_kodcode_gym.py", *sys.argv[1:]]
+    gym.main()
+""",
+            encoding="utf-8",
+        )
+        gym_driver.chmod(gym_driver.stat().st_mode | stat.S_IXUSR)
+        opd_driver = self.tmp_dir / "opd_pgid_driver.py"
+        opd_driver.write_text(
+            f"""import pathlib, sys
+sys.path.insert(0, {str(SCRIPTS_DIR)!r})
+import run_opd_loop as opd
+opd.EVAL_GYM_SCRIPT = pathlib.Path({str(gym_driver)!r})
+sys.argv = [
+    "run_opd_loop.py",
+    "--rounds", "1",
+    "--teacher-addr", {f"unix:{self.teacher_sock}"!r},
+    "--student-addr", {f"unix:{self.student_sock}"!r},
+    "--trainer", "watch-dir",
+    "--watch-dir", {str(watch_dir)!r},
+    "--droska-bin", {str(fake_droska)!r},
+    "--gym-dataset", {str(dataset_path)!r},
+    "--gym-run-name", "pgid_r",
+    "--gym-tasks-per-round", "1",
+    "--work-dir", {str(self.tmp_dir / "work_pgid")!r},
+]
+opd.main()
+""",
+            encoding="utf-8",
+        )
+        opd_proc = subprocess.Popen(
+            [sys.executable, str(opd_driver)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not gym_started.exists():
+            time.sleep(0.02)
+        self.assertTrue(gym_started.exists())
+        os.killpg(opd_proc.pid, signal.SIGTERM)
+        opd_proc.wait(timeout=5.0)
+        self.assertEqual(opd_proc.returncode, 128 + signal.SIGTERM)
+        self.assertTrue(gym_cleanup_done.exists())
+        opd_proc.stdout.close()
+        opd_proc.stderr.close()
+
+        # 2. A second SIGTERM during _run_interruptible_subprocess's grace wait does not orphan the child.
+        child_started = self.tmp_dir / "grace_child_started"
+        child_done = self.tmp_dir / "grace_child_done"
+        child_script = self.tmp_dir / "grace_child.py"
+        child_script.write_text(
+            f"""#!/usr/bin/env python3
+import os, pathlib, signal, time
+stopping = False
+def _on_term(_sig, _frame):
+    global stopping
+    stopping = True
+signal.signal(signal.SIGTERM, _on_term)
+pathlib.Path({str(child_started)!r}).write_text(str(os.getpid()), encoding="utf-8")
+while not stopping:
+    time.sleep(0.02)
+time.sleep(0.3)
+pathlib.Path({str(child_done)!r}).write_text("clean", encoding="utf-8")
+""",
+            encoding="utf-8",
+        )
+        grace_driver = self.tmp_dir / "grace_driver.py"
+        grace_driver.write_text(
+            f"""import signal, sys
+sys.path.insert(0, {str(SCRIPTS_DIR)!r})
+import run_opd_loop as opd
+signal.signal(signal.SIGTERM, opd._handle_sigterm)
+opd._run_interruptible_subprocess([sys.executable, {str(child_script)!r}], grace_timeout=5.0)
+""",
+            encoding="utf-8",
+        )
+        g_proc = subprocess.Popen(
+            [sys.executable, str(grace_driver)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not child_started.exists():
+            time.sleep(0.02)
+        self.assertTrue(child_started.exists())
+        child_pid = int(child_started.read_text(encoding="utf-8"))
+        g_proc.send_signal(signal.SIGTERM)
+        time.sleep(0.05)
+        g_proc.send_signal(signal.SIGTERM)
+        g_proc.wait(timeout=5.0)
+        self.assertEqual(g_proc.returncode, 128 + signal.SIGTERM)
+        self.assertEqual(child_done.read_text(encoding="utf-8"), "clean")
+        self.assertFalse(Path(f"/proc/{child_pid}").exists())
+        g_proc.stdout.close()
+        g_proc.stderr.close()
+
+        # 3. stop_process escalates to kill() on KeyboardInterrupt during wait() and closes pipes.
+        mock_proc = mock.Mock()
+        mock_proc.poll.return_value = None
+        mock_proc.wait.side_effect = [KeyboardInterrupt(), -9]
+        mock_proc.stdout = mock.Mock()
+        mock_proc.stderr = mock.Mock()
+        prev = signal.getsignal(signal.SIGTERM)
+        with self.assertRaises(KeyboardInterrupt):
+            opd.stop_process(mock_proc)
+        mock_proc.terminate.assert_called_once()
+        mock_proc.kill.assert_called_once()
+        self.assertEqual(mock_proc.wait.call_count, 2)
+        mock_proc.stdout.close.assert_called_once()
+        mock_proc.stderr.close.assert_called_once()
+        self.assertEqual(signal.getsignal(signal.SIGTERM), prev)
+
+    def test_single_round_score_rollouts_cleanup_and_early_exit(self) -> None:
+        teacher_dir = self.tmp_dir / "m1_teacher"
+        teacher_dir.mkdir()
+        temp_parent = self.tmp_dir / "m1_tmp"
+        temp_parent.mkdir()
+        orig_mkdtemp = tempfile.mkdtemp
+
+        def mkdtemp_in_tmp(prefix: str = "tmp"):
+            return orig_mkdtemp(prefix=prefix, dir=str(temp_parent))
+
+        # Startup failure and SIGTERM must clean up droska-opd-teacher-* temp dir.
+        for exc in (RuntimeError("boot failed"), SystemExit(128 + signal.SIGTERM)):
+            with self.subTest(exc=type(exc).__name__):
+                with (
+                    mock.patch.object(opd.tempfile, "mkdtemp", side_effect=mkdtemp_in_tmp),
+                    mock.patch.object(opd, "start_teacher_server", side_effect=exc),
+                ):
+                    with self.assertRaises(type(exc)):
+                        opd.score_rollouts(
+                            rollouts_path=self.rollouts_path,
+                            scored_out_path=self.tmp_dir / "never_written.jsonl",
+                            teacher_addr=None,
+                            teacher_model_dir=str(teacher_dir),
+                            infer_bin=Path("/nonexistent"),
+                            top_k=0,
+                            rpc_timeout=10.0,
+                            server_startup_timeout=5.0,
+                        )
+                self.assertEqual(list(temp_parent.glob("droska-opd-teacher-*")), [])
+
+        # Early local teacher_proc exit raises RuntimeError before writing scored_out_path.
+        scored_out = self.tmp_dir / "early_exit_scored.jsonl"
+        dead_teacher = mock.Mock()
+        dead_teacher.returncode = 137
+        dead_teacher.poll.return_value = 137
+        dead_teacher.stdout = None
+        dead_teacher.stderr = None
+
+        def fake_start_early_exit(_infer_bin, _model_dir, sock_path, stderr_log, timeout):
+            os.symlink(self.teacher_sock, sock_path)
+            return dead_teacher
+
+        with (
+            mock.patch.object(opd.tempfile, "mkdtemp", side_effect=mkdtemp_in_tmp),
+            mock.patch.object(opd, "start_teacher_server", side_effect=fake_start_early_exit),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "Teacher server exited unexpectedly with code 137"):
+                opd.score_rollouts(
+                    rollouts_path=self.rollouts_path,
+                    scored_out_path=scored_out,
+                    teacher_addr=None,
+                    teacher_model_dir=str(teacher_dir),
+                    infer_bin=Path("/nonexistent"),
+                    top_k=0,
+                    rpc_timeout=10.0,
+                    server_startup_timeout=5.0,
+                )
+        self.assertFalse(scored_out.exists())
+        self.assertEqual(list(temp_parent.glob("droska-opd-teacher-*")), [])
 
     def test_tcp_client_ping_and_unload_adapter(self) -> None:
         tcp_server = _MockInferTcpServer(("127.0.0.1", 0), max_slots=8)
