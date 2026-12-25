@@ -4,6 +4,7 @@ pub mod error;
 pub mod generate;
 pub mod hebbian;
 pub mod lora;
+pub mod merge;
 pub mod model;
 pub mod opd;
 pub mod ops;

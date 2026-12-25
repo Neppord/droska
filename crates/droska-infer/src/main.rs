@@ -8,9 +8,10 @@ use std::time::Instant;
 use droska_infer::autograd::{BackboneLoraConfig, BackboneLoraOptimizer, Qwen4BackboneLora};
 use droska_infer::error::InferError;
 use droska_infer::generate::{SamplingConfig, generate};
+use droska_infer::merge::{MergeOutputFormat, merge_adapter_into_checkpoint};
 use droska_infer::model::Qwen4Model;
 use droska_infer::opd::{OpdLossMode, OpdTarget, ScoredOpdRollout};
-use droska_infer::serve::run_server;
+use droska_infer::serve::run_server_with_adapter;
 use droska_infer::tokenizer::{ChatMessage, Qwen4Tokenizer, ReasoningEffort};
 use droska_infer::{DEFAULT_MODEL_REPO, resolve_hf_snapshot};
 
@@ -31,8 +32,15 @@ enum Command {
         model_dir: Option<PathBuf>,
         listen: String,
         max_slots: usize,
+        adapter: Option<PathBuf>,
     },
     TrainOpd(TrainOpdArgs),
+    MergeAdapter {
+        model_dir: PathBuf,
+        adapter: PathBuf,
+        out_dir: PathBuf,
+        format: MergeOutputFormat,
+    },
 }
 
 struct TrainOpdArgs {
@@ -64,6 +72,7 @@ fn parse_args() -> Result<Command, InferError> {
         let mut model_dir = None;
         let mut listen = DEFAULT_LISTEN_ADDR.to_owned();
         let mut max_slots = DEFAULT_MAX_SLOTS;
+        let mut adapter = None;
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--model-dir" => {
@@ -90,6 +99,12 @@ fn parse_args() -> Result<Command, InferError> {
                         ));
                     }
                 }
+                "--adapter" => {
+                    let val = args.next().ok_or_else(|| {
+                        InferError::InvalidConfig("--adapter requires a path".into())
+                    })?;
+                    adapter = Some(PathBuf::from(val));
+                }
                 other => {
                     return Err(InferError::InvalidConfig(format!(
                         "unexpected serve argument '{other}'"
@@ -101,12 +116,18 @@ fn parse_args() -> Result<Command, InferError> {
             model_dir,
             listen,
             max_slots,
+            adapter,
         });
     }
 
     if args.peek().map(String::as_str) == Some("train-opd") {
         let _ = args.next();
         return parse_train_opd_args(args);
+    }
+
+    if args.peek().map(String::as_str) == Some("merge-adapter") {
+        let _ = args.next();
+        return parse_merge_adapter_args(args);
     }
 
     let mut model_dir = None;
@@ -175,7 +196,7 @@ fn parse_args() -> Result<Command, InferError> {
 
     let prompt = prompt.ok_or_else(|| {
         InferError::InvalidConfig(
-            "usage:\n  droska-infer serve [--model-dir PATH] [--listen HOST:PORT|unix:PATH] [--max-slots N]\n  droska-infer train-opd --model-dir PATH --rollouts FILE --out-adapter FILE [--in-adapter FILE] --mode scalar-rkl|topk-hybrid [--fkl-weight F] [--temperature F] [--rank N] [--alpha F] [--lr F] [--max-grad-norm F] [--steps N]\n  droska-infer [--model-dir PATH] [--raw] [--reasoning-effort off|low|high|xhigh] [--max-tokens N] [--temperature F] <PROMPT>"
+            "usage:\n  droska-infer serve [--model-dir PATH] [--listen HOST:PORT|unix:PATH] [--max-slots N] [--adapter FILE]\n  droska-infer train-opd --model-dir PATH --rollouts FILE --out-adapter FILE [--in-adapter FILE] --mode scalar-rkl|topk-hybrid [--fkl-weight F] [--temperature F] [--rank N] [--alpha F] [--lr F] [--max-grad-norm F] [--steps N]\n  droska-infer merge-adapter --model-dir PATH --adapter FILE --out-dir PATH [--format preserve|bf16|w8]\n  droska-infer [--model-dir PATH] [--raw] [--reasoning-effort off|low|high|xhigh] [--max-tokens N] [--temperature F] <PROMPT>"
                 .into(),
         )
     })?;
@@ -364,6 +385,58 @@ fn parse_train_opd_args(mut args: impl Iterator<Item = String>) -> Result<Comman
     }))
 }
 
+fn parse_merge_adapter_args(mut args: impl Iterator<Item = String>) -> Result<Command, InferError> {
+    let mut model_dir = None;
+    let mut adapter = None;
+    let mut out_dir = None;
+    let mut format = MergeOutputFormat::Preserve;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--model-dir" => {
+                model_dir = Some(PathBuf::from(args.next().ok_or_else(|| {
+                    InferError::InvalidConfig("--model-dir requires a path".into())
+                })?));
+            }
+            "--adapter" => {
+                adapter = Some(PathBuf::from(args.next().ok_or_else(|| {
+                    InferError::InvalidConfig("--adapter requires a path".into())
+                })?));
+            }
+            "--out-dir" => {
+                out_dir = Some(PathBuf::from(args.next().ok_or_else(|| {
+                    InferError::InvalidConfig("--out-dir requires a path".into())
+                })?));
+            }
+            "--format" => {
+                let val = args.next().ok_or_else(|| {
+                    InferError::InvalidConfig("--format requires preserve|bf16|w8".into())
+                })?;
+                format = MergeOutputFormat::parse(&val)?;
+            }
+            other => {
+                return Err(InferError::InvalidConfig(format!(
+                    "unexpected merge-adapter argument '{other}'"
+                )));
+            }
+        }
+    }
+
+    let model_dir = model_dir
+        .ok_or_else(|| InferError::InvalidConfig("merge-adapter requires --model-dir".into()))?;
+    let adapter = adapter
+        .ok_or_else(|| InferError::InvalidConfig("merge-adapter requires --adapter".into()))?;
+    let out_dir = out_dir
+        .ok_or_else(|| InferError::InvalidConfig("merge-adapter requires --out-dir".into()))?;
+
+    Ok(Command::MergeAdapter {
+        model_dir,
+        adapter,
+        out_dir,
+        format,
+    })
+}
+
 fn run_train_opd(args: TrainOpdArgs) -> Result<(), InferError> {
     let model = Qwen4Model::load(&args.model_dir)?;
     let raw = fs::read_to_string(&args.rollouts)?;
@@ -474,14 +547,33 @@ fn run() -> Result<(), InferError> {
             model_dir,
             listen,
             max_slots,
+            adapter,
         } => {
             let model_dir = match model_dir {
                 Some(dir) => dir,
                 None => resolve_hf_snapshot(DEFAULT_MODEL_REPO)?,
             };
-            return run_server(&model_dir, &listen, max_slots);
+            return run_server_with_adapter(&model_dir, &listen, max_slots, adapter.as_deref());
         }
         Command::TrainOpd(args) => return run_train_opd(args),
+        Command::MergeAdapter {
+            model_dir,
+            adapter,
+            out_dir,
+            format,
+        } => {
+            let summary = merge_adapter_into_checkpoint(&model_dir, &adapter, &out_dir, format)?;
+            eprintln!(
+                "merged={} copied={} format={} shards={} bytes={} ple_base_snapshot={}",
+                summary.tensors_merged,
+                summary.tensors_copied,
+                summary.adapter_format,
+                summary.num_shards,
+                summary.output_bytes,
+                summary.ple_base_snapshot.as_deref().unwrap_or("none")
+            );
+            return Ok(());
+        }
         Command::Generate(cli) => cli,
     };
     let model_dir = match cli.model_dir {

@@ -7,10 +7,16 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use droska_infer::autograd::{
+    BackboneLoraConfig, Qwen4BackboneLora, forward_hidden_at_positions_with_backbone_lora_into,
+    forward_logits_batch_with_backbone_lora,
+};
 use droska_infer::lora::{LoraConfig, Qwen4LoraAdapter};
 use droska_infer::model::Qwen4Model;
 use droska_infer::ops::f32_to_bf16;
-use droska_infer::serve::{ClientRequest, ServerEvent, start_server_with_model};
+use droska_infer::serve::{
+    ClientRequest, ServerEvent, run_server_with_adapter, start_server_with_model,
+};
 use droska_infer::tokenizer::{Qwen4Tokenizer, ReasoningEffort};
 use droska_infer::train::log_softmax_at;
 
@@ -1027,5 +1033,275 @@ fn reload_adapter_swaps_applies_delta_and_restores_base() {
     assert_eq!(restored_scores, base_scores);
 
     send_close(&mut stream);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn reload_and_startup_load_drsklr02_matches_direct_backbone_lora_forward() {
+    let dir = make_temp_dir("reload_v2");
+    let kept_ids: [i64; 4] = [b'a' as i64, b'b' as i64, b'c' as i64, 257];
+    build_synth_model(&dir, 264, &[], Some(&kept_ids));
+    write_byte_tokenizer(&dir);
+
+    let model = Arc::new(Qwen4Model::load(&dir).unwrap());
+    let tok = Arc::new(Qwen4Tokenizer::load(&dir).unwrap());
+
+    // Build a non-zero DRSKLR02 adapter across every backbone matrix + lm_head.
+    let mut adapter = Qwen4BackboneLora::new(
+        &model,
+        BackboneLoraConfig {
+            rank: 4,
+            alpha: 8.0,
+            seed: 19,
+            include_routed_experts: true,
+        },
+    );
+    for (idx, m) in adapter.collect_mut().into_iter().enumerate() {
+        for (i, b) in m.b.iter_mut().enumerate() {
+            *b = (((idx * 31 + i) as f32) * 0.27).sin() * 0.15;
+        }
+    }
+    let v2_path = dir.join("test_v2.drsklr02");
+    adapter.save_to_file(&v2_path).unwrap();
+    let v2_path_str = v2_path.to_str().unwrap().to_owned();
+
+    let (addr, _accept, _sched) =
+        start_server_with_model(Arc::clone(&model), Arc::clone(&tok), "127.0.0.1:0", 1).unwrap();
+    let mut stream = TcpStream::connect(addr).unwrap();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+
+    let seq: Vec<u32> = vec![b'a' as u32, b'b' as u32, b'c' as u32, b'a' as u32, 257];
+    let positions = vec![0usize, 1, 2, 3];
+
+    let base_scores = match send_recv(
+        &mut stream,
+        &mut reader,
+        &ClientRequest::ScoreSequence {
+            token_ids: seq.clone(),
+            score_positions: positions.clone(),
+            top_k: 4,
+        },
+    ) {
+        ServerEvent::SequenceScores { scores, .. } => scores,
+        other => panic!("expected base SequenceScores, got {other:?}"),
+    };
+
+    match send_recv(
+        &mut stream,
+        &mut reader,
+        &ClientRequest::ReloadAdapter {
+            path: Some(v2_path_str.clone()),
+        },
+    ) {
+        ServerEvent::AdapterReloaded { path, format } => {
+            assert_eq!(path.as_deref(), Some(v2_path_str.as_str()));
+            assert_eq!(format.as_deref(), Some("DRSKLR02"));
+        }
+        other => panic!("expected AdapterReloaded DRSKLR02, got {other:?}"),
+    }
+
+    let v2_scores = match send_recv(
+        &mut stream,
+        &mut reader,
+        &ClientRequest::ScoreSequence {
+            token_ids: seq.clone(),
+            score_positions: positions.clone(),
+            top_k: 4,
+        },
+    ) {
+        ServerEvent::SequenceScores { scores, .. } => scores,
+        other => panic!("expected DRSKLR02 SequenceScores, got {other:?}"),
+    };
+
+    let vocab = model.config.lm_head_vocab_size;
+    let hidden = model.config.hidden_size;
+    let mut ref_logits = vec![0.0_f32; seq[..4].len() * vocab];
+    forward_logits_batch_with_backbone_lora(&model, &adapter, &seq[..4], &mut ref_logits);
+    let mut any_changed = false;
+    for (r, s) in v2_scores.iter().enumerate() {
+        let target_local = model.map_global_to_local(s.target_token).unwrap() as usize;
+        let (ref_lp, ref_log_z, ref_ids, ref_top_logits) = reference_scores(
+            &ref_logits[r * vocab..(r + 1) * vocab],
+            target_local,
+            4,
+            &model,
+        );
+        assert!((s.target_logprob - ref_lp).abs() < 1e-4);
+        assert!((s.log_z - ref_log_z).abs() < 1e-4);
+        assert_eq!(s.top_k_ids, ref_ids);
+        for (&g, &re) in s.top_k_logits.iter().zip(&ref_top_logits) {
+            assert!((g - re).abs() < 1e-4);
+        }
+        if (s.target_logprob - base_scores[r].target_logprob).abs() > 1e-3 {
+            any_changed = true;
+        }
+    }
+    assert!(any_changed, "expected non-zero DRSKLR02 adapter to shift logits");
+
+    // Multi-turn StartTurn + ContinueUser logprobs must match direct Qwen4BackboneLora forward.
+    let turn1 = (0..16)
+        .find_map(|attempt| {
+            match send_recv(
+                &mut stream,
+                &mut reader,
+                &ClientRequest::StartTurn {
+                    system: "sys".to_owned(),
+                    history: Vec::new(),
+                    user: format!("u{attempt}"),
+                    tools: Vec::new(),
+                    effort: "off".to_owned(),
+                    max_tokens: 128,
+                    temperature: Some(1.0),
+                    return_token_trace: true,
+                    include_logprobs: true,
+                },
+            ) {
+                ServerEvent::Done { token_trace, .. } => {
+                    let tr = token_trace.expect("turn1 trace");
+                    (!tr.generated_ids.is_empty()).then_some(tr)
+                }
+                other => panic!("expected turn1 Done, got {other:?}"),
+            }
+        })
+        .expect("expected non-empty turn1");
+
+    let turn2 = match send_recv(
+        &mut stream,
+        &mut reader,
+        &ClientRequest::ContinueUser {
+            message: "next".to_owned(),
+        },
+    ) {
+        ServerEvent::Done { token_trace, .. } => token_trace.expect("turn2 trace"),
+        other => panic!("expected turn2 Done, got {other:?}"),
+    };
+
+    let mut full_seq = turn1.prompt_ids.clone();
+    full_seq.extend_from_slice(&turn1.generated_ids);
+    let t1_pos: Vec<usize> = (0..turn1.generated_ids.len())
+        .map(|i| turn1.prompt_ids.len() - 1 + i)
+        .collect();
+    full_seq.extend_from_slice(&turn2.prompt_ids);
+    let t2_gen_start = full_seq.len();
+    full_seq.extend_from_slice(&turn2.generated_ids);
+    let t2_pos: Vec<usize> = (0..turn2.generated_ids.len())
+        .map(|i| t2_gen_start - 1 + i)
+        .collect();
+
+    let mut all_pos = t1_pos.clone();
+    all_pos.extend_from_slice(&t2_pos);
+    let p_end = all_pos[all_pos.len() - 1] + 1;
+    let mut g_cache = model.new_cache();
+    let mut g_hidden = vec![0.0_f32; all_pos.len() * hidden];
+    forward_hidden_at_positions_with_backbone_lora_into(
+        &model,
+        &adapter,
+        &mut g_cache,
+        &full_seq[..p_end],
+        &all_pos,
+        &mut g_hidden,
+    );
+    let mut row_idx = 0usize;
+    for (i, &target_tok) in turn1.generated_ids.iter().enumerate() {
+        let h_row = &g_hidden[row_idx * hidden..(row_idx + 1) * hidden];
+        let mut logits = vec![0.0_f32; vocab];
+        model.logits_into(h_row, &mut logits);
+        let _ = adapter.lm_head.forward_add(h_row, &mut logits);
+        let ref_lp = log_softmax_at(&logits, model.map_global_to_local(target_tok).unwrap() as usize);
+        assert!(
+            (turn1.generated_logprobs[i] - ref_lp).abs() < 1e-4,
+            "turn1 logprob mismatch at {i}: got={} ref={ref_lp}",
+            turn1.generated_logprobs[i]
+        );
+        row_idx += 1;
+    }
+    for (i, &target_tok) in turn2.generated_ids.iter().enumerate() {
+        let h_row = &g_hidden[row_idx * hidden..(row_idx + 1) * hidden];
+        let mut logits = vec![0.0_f32; vocab];
+        model.logits_into(h_row, &mut logits);
+        let _ = adapter.lm_head.forward_add(h_row, &mut logits);
+        let ref_lp = log_softmax_at(&logits, model.map_global_to_local(target_tok).unwrap() as usize);
+        assert!(
+            (turn2.generated_logprobs[i] - ref_lp).abs() < 1e-4,
+            "turn2 logprob mismatch at {i}: got={} ref={ref_lp}",
+            turn2.generated_logprobs[i]
+        );
+        row_idx += 1;
+    }
+
+    // Unload adapter -> exact restoration of base scores.
+    match send_recv(
+        &mut stream,
+        &mut reader,
+        &ClientRequest::ReloadAdapter { path: None },
+    ) {
+        ServerEvent::AdapterReloaded { path, format } => {
+            assert_eq!(path, None);
+            assert_eq!(format, None);
+        }
+        other => panic!("expected AdapterReloaded(None), got {other:?}"),
+    }
+    let restored_scores = match send_recv(
+        &mut stream,
+        &mut reader,
+        &ClientRequest::ScoreSequence {
+            token_ids: seq.clone(),
+            score_positions: positions.clone(),
+            top_k: 4,
+        },
+    ) {
+        ServerEvent::SequenceScores { scores, .. } => scores,
+        other => panic!("expected restored SequenceScores, got {other:?}"),
+    };
+    assert_eq!(restored_scores, base_scores);
+    send_close(&mut stream);
+
+    // run_server_with_adapter rejects missing adapter before binding/printing READY.
+    assert!(run_server_with_adapter(&dir, "127.0.0.1:0", 1, Some(&dir.join("missing.drsklr02"))).is_err());
+
+    // CLI `--adapter` startup preload test via `droska-infer serve`.
+    let bin = env!("CARGO_BIN_EXE_droska-infer");
+    let mut child = std::process::Command::new(bin)
+        .args([
+            "serve",
+            "--model-dir",
+            dir.to_str().unwrap(),
+            "--listen",
+            "127.0.0.1:0",
+            "--max-slots",
+            "1",
+            "--adapter",
+            v2_path.to_str().unwrap(),
+        ])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout_reader = BufReader::new(child.stdout.take().unwrap());
+    let mut ready_line = String::new();
+    stdout_reader.read_line(&mut ready_line).unwrap();
+    let listen_addr = ready_line
+        .trim()
+        .strip_prefix("READY listen=")
+        .and_then(|s| s.split_whitespace().next())
+        .unwrap_or_else(|| panic!("unexpected READY line: {ready_line:?}"));
+    let mut c_stream = TcpStream::connect(listen_addr).unwrap();
+    let mut c_reader = BufReader::new(c_stream.try_clone().unwrap());
+    let startup_scores = match send_recv(
+        &mut c_stream,
+        &mut c_reader,
+        &ClientRequest::ScoreSequence {
+            token_ids: seq,
+            score_positions: positions,
+            top_k: 4,
+        },
+    ) {
+        ServerEvent::SequenceScores { scores, .. } => scores,
+        other => panic!("expected startup DRSKLR02 SequenceScores, got {other:?}"),
+    };
+    assert_eq!(startup_scores, v2_scores);
+    send_close(&mut c_stream);
+    let _ = child.kill();
+    let _ = child.wait();
+
     let _ = fs::remove_dir_all(&dir);
 }

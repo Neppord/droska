@@ -124,7 +124,7 @@ pub struct Qwen4Model {
 
 const PLE_CACHE_SLOTS: usize = 4096;
 
-struct PleRowCache {
+pub(crate) struct PleRowCache {
     tags: Vec<usize>,
     data: Vec<f32>,
     head_dim: usize,
@@ -144,7 +144,7 @@ impl PleRowCache {
     }
 
     #[inline]
-    fn get_or_decode(&mut self, global_row: usize, row_bytes: &[u8], dst: &mut [f32]) {
+    pub(crate) fn get_or_decode(&mut self, global_row: usize, row_bytes: &[u8], dst: &mut [f32]) {
         let slot = global_row & (PLE_CACHE_SLOTS - 1);
         let base = slot * self.head_dim;
         if self.tags[slot] == global_row {
@@ -157,14 +157,14 @@ impl PleRowCache {
     }
 }
 
-struct PleState {
-    hist: Vec<u32>,
-    hist_len: usize,
-    conv_state: Vec<f32>,
-    row_cache: PleRowCache,
+pub(crate) struct PleState {
+    pub(crate) hist: Vec<u32>,
+    pub(crate) hist_len: usize,
+    pub(crate) conv_state: Vec<f32>,
+    pub(crate) row_cache: PleRowCache,
 }
 
-enum AttnState {
+pub(crate) enum AttnState {
     Linear {
         conv_state: Vec<f32>,
         recurrent_state: Vec<f32>,
@@ -267,10 +267,10 @@ pub struct DecodeCacheCheckpoint {
 
 /// Incremental decode cache and reusable per-step scratch buffers.
 pub struct DecodeCache {
-    pos: usize,
-    fed_tokens: Vec<u32>,
-    ple_states: Vec<Option<PleState>>,
-    attn_states: Vec<AttnState>,
+    pub(crate) pos: usize,
+    pub(crate) fed_tokens: Vec<u32>,
+    pub(crate) ple_states: Vec<Option<PleState>>,
+    pub(crate) attn_states: Vec<AttnState>,
     scratch: Scratch,
     spec_scratch: Option<BatchScratch>,
 }
