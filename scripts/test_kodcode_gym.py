@@ -108,6 +108,7 @@ class TestKodCodeFixtureAndRepo(unittest.TestCase):
                 "question_id": "Prefill_001",
                 "subset": "Prefill",
                 "gpt_difficulty": "easy",
+                "style": "instruct",
                 "question": "Add two integers.",
                 "test": "from solution import add\ndef test_add():\n    assert add(1, 2) == 3\n",
                 "test_info": [
@@ -123,6 +124,7 @@ class TestKodCodeFixtureAndRepo(unittest.TestCase):
                 "question_id": "Leetcode_002",
                 "subset": "Leetcode",
                 "gpt_difficulty": "medium",
+                "style": "complete",
                 "question": "Multiply two integers.",
                 "test": "from solution import mul\ndef test_mul():\n    assert mul(2, 3) == 6\n",
                 "test_info": [],
@@ -131,6 +133,7 @@ class TestKodCodeFixtureAndRepo(unittest.TestCase):
                 "question_id": "Prefill_003",
                 "subset": "Prefill",
                 "gpt_difficulty": "hard",
+                "style": "complete",
                 "question": "Sub two integers.",
                 "test": "from solution import sub\ndef test_sub():\n    assert sub(5, 3) == 2\n",
                 "test_info": [],
@@ -146,27 +149,86 @@ class TestKodCodeFixtureAndRepo(unittest.TestCase):
             self.assertEqual(len(loaded), 3)
 
             prefill = gym.select_tasks(
-                loaded, subset="prefill", difficulty=None, start=0, limit=None, seed=0, shuffle=False
+                loaded,
+                subset="prefill",
+                difficulty=None,
+                style=None,
+                start=0,
+                limit=None,
+                seed=0,
+                shuffle=False,
             )
             self.assertEqual([gym.task_id_of(r) for r in prefill], ["Prefill_001", "Prefill_003"])
 
             easy = gym.select_tasks(
-                loaded, subset="Prefill", difficulty="EASY", start=0, limit=1, seed=0, shuffle=False
+                loaded,
+                subset="Prefill",
+                difficulty="EASY",
+                style=None,
+                start=0,
+                limit=1,
+                seed=0,
+                shuffle=False,
             )
             self.assertEqual([gym.task_id_of(r) for r in easy], ["Prefill_001"])
 
+            complete = gym.select_tasks(
+                loaded,
+                subset=None,
+                difficulty=None,
+                style="COMPLETE",
+                start=0,
+                limit=None,
+                seed=0,
+                shuffle=False,
+            )
+            self.assertEqual([gym.task_id_of(r) for r in complete], ["Leetcode_002", "Prefill_003"])
+
+            prefill_instruct = gym.select_tasks(
+                loaded,
+                subset="Prefill",
+                difficulty=None,
+                style="instruct",
+                start=0,
+                limit=None,
+                seed=0,
+                shuffle=False,
+            )
+            self.assertEqual([gym.task_id_of(r) for r in prefill_instruct], ["Prefill_001"])
+
             shuffled_a = gym.select_tasks(
-                loaded, subset=None, difficulty=None, start=0, limit=3, seed=7, shuffle=True
+                loaded,
+                subset=None,
+                difficulty=None,
+                style=None,
+                start=0,
+                limit=3,
+                seed=7,
+                shuffle=True,
             )
             shuffled_b = gym.select_tasks(
-                loaded, subset=None, difficulty=None, start=0, limit=3, seed=7, shuffle=True
+                loaded,
+                subset=None,
+                difficulty=None,
+                style=None,
+                start=0,
+                limit=3,
+                seed=7,
+                shuffle=True,
             )
             self.assertEqual(
                 [gym.task_id_of(r) for r in shuffled_a],
                 [gym.task_id_of(r) for r in shuffled_b],
             )
             sliced = gym.select_tasks(
-                loaded, subset=None, difficulty=None, start=1, limit=1, seed=7, shuffle=True
+                loaded,
+                subset=None,
+                difficulty=None,
+                style=None,
+                start=1,
+                limit=1,
+                seed=7,
+                shuffle=True,
             )
             self.assertEqual([gym.task_id_of(r) for r in sliced], [gym.task_id_of(shuffled_a[1])])
 
@@ -185,6 +247,10 @@ class TestKodCodeFixtureAndRepo(unittest.TestCase):
                             "parameter_list": "s: str",
                             "docstring": 'Preserves """quotes""".',
                         },
+                        {
+                            "function_name": "foo",
+                            "parameter_list": "(nums)",
+                        },
                     ]
                 )
             }
@@ -193,6 +259,7 @@ class TestKodCodeFixtureAndRepo(unittest.TestCase):
         self.assertIn('    """\n    Return sum.\n    Handles negatives.\n    """\n    pass', stub)
         self.assertIn("def echo(s: str):\n", stub)
         self.assertIn("    '''Preserves \"\"\"quotes\"\"\".'''\n    pass", stub)
+        self.assertIn("def foo(nums):\n    pass", stub)
         compile(stub, "solution.py", "exec")
 
         empty_stub = gym.build_solution_stub({"test_info": []})
@@ -887,6 +954,7 @@ if subcmd == "serve":
     print(f"READY listen={{listen}}", flush=True)
     srv.serve_forever(poll_interval=0.05)
     srv.server_close()
+    log_event({{"kind": "serve_stop", "role": role, "pid": os.getpid()}})
 elif subcmd == "train-opd":
     log_event({{"kind": "train-opd", "args": args}})
     out_path = pathlib.Path(args[args.index("--out-adapter") + 1])
@@ -932,7 +1000,7 @@ rollout = {{
         mock_gym.chmod(mock_gym.stat().st_mode | stat.S_IXUSR)
         return fake_droska, mock_infer, mock_gym
 
-    def test_multi_round_persistent_servers_chaining_reload_and_merge(self) -> None:
+    def test_multi_round_sequential_servers_chaining_and_merge(self) -> None:
         events_log = self.tmp_dir / "events.jsonl"
         runs_dir = self.tmp_dir / "kc_runs"
         work_dir = self.tmp_dir / "work"
@@ -969,6 +1037,8 @@ rollout = {{
             "Prefill",
             "--gym-difficulty",
             "easy",
+            "--gym-style",
+            "instruct",
             "--gym-seed",
             "42",
             "--work-dir",
@@ -992,16 +1062,44 @@ rollout = {{
             for line in events_log.read_text(encoding="utf-8").splitlines()
             if line.strip()
         ]
-        serves = [e for e in events if e["kind"] == "serve"]
-        self.assertEqual([e["role"] for e in serves], ["student", "teacher"])
-        student_args = serves[0]["args"]
-        teacher_args = serves[1]["args"]
-        self.assertEqual(student_args[student_args.index("--max-slots") + 1], "3")
-        self.assertEqual(student_args[student_args.index("--adapter") + 1], str(init_adapter))
-        self.assertEqual(teacher_args[teacher_args.index("--max-slots") + 1], "1")
-        self.assertNotIn("--adapter", teacher_args)
+        lifecycle = [
+            (e["kind"], e.get("role"))
+            for e in events
+            if e["kind"] in ("serve", "serve_stop", "gym", "train-opd", "merge-adapter")
+        ]
+        self.assertEqual(
+            lifecycle,
+            [
+                ("serve", "student"),
+                ("gym", None),
+                ("serve_stop", "student"),
+                ("serve", "teacher"),
+                ("serve_stop", "teacher"),
+                ("train-opd", None),
+                ("serve", "student"),
+                ("gym", None),
+                ("serve_stop", "student"),
+                ("serve", "teacher"),
+                ("serve_stop", "teacher"),
+                ("train-opd", None),
+                ("merge-adapter", None),
+            ],
+        )
 
-        student_sock_addr = student_args[student_args.index("--listen") + 1]
+        r1_adapter = work_dir / "adapter_r1.drsklr02"
+        r2_adapter = work_dir / "adapter_r2.drsklr02"
+        serves = [e for e in events if e["kind"] == "serve"]
+        s1_args, t1_args, s2_args, t2_args = [e["args"] for e in serves]
+        self.assertEqual(s1_args[s1_args.index("--max-slots") + 1], "3")
+        self.assertEqual(s1_args[s1_args.index("--adapter") + 1], str(init_adapter))
+        self.assertEqual(t1_args[t1_args.index("--max-slots") + 1], "1")
+        self.assertNotIn("--adapter", t1_args)
+        self.assertEqual(s2_args[s2_args.index("--max-slots") + 1], "3")
+        self.assertEqual(s2_args[s2_args.index("--adapter") + 1], str(r1_adapter))
+        self.assertEqual(t2_args[t2_args.index("--max-slots") + 1], "1")
+        self.assertNotIn("--adapter", t2_args)
+
+        student_sock_addr = s1_args[s1_args.index("--listen") + 1]
         student_sock_path = Path(student_sock_addr[len("unix:") :])
         self.assertFalse(student_sock_path.exists())
 
@@ -1015,6 +1113,7 @@ rollout = {{
             self.assertEqual(g_args[g_args.index("--dataset-path") + 1], "/data/kodcode.jsonl")
             self.assertEqual(g_args[g_args.index("--subset") + 1], "Prefill")
             self.assertEqual(g_args[g_args.index("--difficulty") + 1], "easy")
+            self.assertEqual(g_args[g_args.index("--style") + 1], "instruct")
             self.assertEqual(g_args[g_args.index("--seed") + 1], "42")
             self.assertEqual(g_args[g_args.index("--jobs") + 1], "3")
             self.assertEqual(g_args[g_args.index("--max-ticks") + 1], "12")
@@ -1025,10 +1124,8 @@ rollout = {{
         ]
         self.assertEqual(len(score_rpcs), 2)
         self.assertEqual(score_rpcs[0]["pid"], serves[1]["pid"])
-        self.assertEqual(score_rpcs[1]["pid"], serves[1]["pid"])
+        self.assertEqual(score_rpcs[1]["pid"], serves[3]["pid"])
 
-        r1_adapter = work_dir / "adapter_r1.drsklr02"
-        r2_adapter = work_dir / "adapter_r2.drsklr02"
         trains = [e["args"] for e in events if e["kind"] == "train-opd"]
         self.assertEqual(len(trains), 2)
         self.assertEqual(trains[0][trains[0].index("--rollouts") + 1], str(work_dir / "scored_r1.jsonl"))
@@ -1041,11 +1138,7 @@ rollout = {{
         reloads = [
             e for e in events if e["kind"] == "rpc" and e["role"] == "student" and e["req"]["type"] == "reload_adapter"
         ]
-        self.assertEqual(
-            [r["req"]["path"] for r in reloads],
-            [str(r1_adapter.resolve()), str(r2_adapter.resolve())],
-        )
-        self.assertEqual({r["pid"] for r in reloads}, {serves[0]["pid"]})
+        self.assertEqual(reloads, [])
 
         merges = [e["args"] for e in events if e["kind"] == "merge-adapter"]
         self.assertEqual(
@@ -1065,6 +1158,86 @@ rollout = {{
             ],
         )
         self.assertTrue((merge_dir / "config.json").is_file())
+
+    def test_multi_round_external_student_watch_dir_reloads_each_round(self) -> None:
+        events_log = self.tmp_dir / "events_watch.jsonl"
+        runs_dir = self.tmp_dir / "kc_runs_watch"
+        work_dir = self.tmp_dir / "work_watch"
+        watch_dir = self.tmp_dir / "watch_multi"
+        watch_dir.mkdir()
+        fake_droska, mock_infer, mock_gym = self._write_mock_multiround_tools(events_log, runs_dir)
+
+        produced_adapters: list[Path] = []
+        stop_evt = threading.Event()
+
+        def fake_watcher() -> None:
+            seen: set[Path] = set()
+            while not stop_evt.is_set():
+                for batch in sorted(watch_dir.glob("scored_*.jsonl")):
+                    if batch in seen:
+                        continue
+                    seen.add(batch)
+                    round_num = len(seen)
+                    out = watch_dir / f"watch_r{round_num}.drsklr02"
+                    tmp_out = watch_dir / f".watch_r{round_num}.drsklr02.tmp"
+                    tmp_out.write_bytes(f"DRSKLR02-r{round_num}".encode("utf-8"))
+                    os.replace(tmp_out, out)
+                    produced_adapters.append(out.resolve())
+                time.sleep(0.02)
+
+        watcher = threading.Thread(target=fake_watcher, daemon=True)
+        watcher.start()
+        try:
+            argv = [
+                "run_opd_loop.py",
+                "--rounds",
+                "2",
+                "--teacher-addr",
+                f"unix:{self.teacher_sock}",
+                "--student-addr",
+                f"unix:{self.student_sock}",
+                "--trainer",
+                "watch-dir",
+                "--watch-dir",
+                str(watch_dir),
+                "--adapter-timeout",
+                "5.0",
+                "--poll-interval",
+                "0.05",
+                "--droska-infer-bin",
+                str(mock_infer),
+                "--droska-bin",
+                str(fake_droska),
+                "--gym-run-name",
+                "opd_watch",
+                "--gym-tasks-per-round",
+                "2",
+                "--work-dir",
+                str(work_dir),
+            ]
+            with (
+                mock.patch.object(opd, "EVAL_GYM_SCRIPT", mock_gym),
+                mock.patch.object(opd, "KODCODE_RUNS_DIR", runs_dir),
+                mock.patch.object(sys, "argv", argv),
+            ):
+                opd.main()
+        finally:
+            stop_evt.set()
+            watcher.join(timeout=2.0)
+
+        events = [
+            json.loads(line)
+            for line in events_log.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        self.assertEqual([e for e in events if e["kind"] == "serve"], [])
+        self.assertEqual([e for e in events if e["kind"] == "train-opd"], [])
+        self.assertEqual(len(produced_adapters), 2)
+        reloads = [r for r in self.student.requests if r["type"] == "reload_adapter"]
+        self.assertEqual(
+            reloads,
+            [{"type": "reload_adapter", "path": str(p)} for p in produced_adapters],
+        )
 
     def test_multi_round_external_teacher_no_init_adapter_no_merge(self) -> None:
         events_log = self.tmp_dir / "events_ext.jsonl"
@@ -1104,8 +1277,12 @@ rollout = {{
             if line.strip()
         ]
         serves = [e for e in events if e["kind"] == "serve"]
-        self.assertEqual([e["role"] for e in serves], ["student"])
+        self.assertEqual([e["role"] for e in serves], ["student", "student"])
         self.assertNotIn("--adapter", serves[0]["args"])
+        self.assertEqual(
+            serves[1]["args"][serves[1]["args"].index("--adapter") + 1],
+            str(work_dir / "adapter_r1.drsklr02"),
+        )
 
         trains = [e["args"] for e in events if e["kind"] == "train-opd"]
         self.assertNotIn("--in-adapter", trains[0])

@@ -163,6 +163,8 @@ def build_solution_stub(problem: dict) -> str:
             if not name:
                 continue
             params = (entry.get("parameter_list") or "").strip()
+            if params.startswith("(") and params.endswith(")"):
+                params = params[1:-1].strip()
             declaration = f"def {name}({params}):"
         elif not declaration.endswith(":"):
             declaration = f"{declaration}:"
@@ -217,6 +219,7 @@ def select_tasks(
     rows: list[dict],
     subset: str | None,
     difficulty: str | None,
+    style: str | None,
     start: int,
     limit: int | None,
     seed: int,
@@ -231,6 +234,9 @@ def select_tasks(
         filtered = [
             r for r in filtered if (difficulty_of(r) or "").lower() == target_diff
         ]
+    if style is not None:
+        target_style = style.lower()
+        filtered = [r for r in filtered if str(r.get("style", "")).lower() == target_style]
     if shuffle:
         filtered = list(filtered)
         random.Random(seed).shuffle(filtered)
@@ -650,6 +656,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--dataset-path", default=None)
     parser.add_argument("--subset", default=None)
     parser.add_argument("--difficulty", default=None)
+    parser.add_argument("--style", default=None)
     parser.add_argument("--start", type=int, default=0)
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--seed", type=int, default=0)
@@ -767,6 +774,7 @@ def main() -> None:
         rows,
         subset=args.subset,
         difficulty=args.difficulty,
+        style=args.style,
         start=args.start,
         limit=args.limit,
         seed=args.seed,
@@ -789,6 +797,7 @@ def main() -> None:
             "dataset_path": args.dataset_path,
             "subset": args.subset,
             "difficulty": args.difficulty,
+            "style": args.style,
             "seed": args.seed,
             "shuffle": args.shuffle,
             "sandbox": "docker:network=none",

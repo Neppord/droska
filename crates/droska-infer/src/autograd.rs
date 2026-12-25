@@ -2313,10 +2313,12 @@ fn ple_backward_seq(
     }
 }
 
+const GDN_CKPT_STRIDE: usize = 64;
+
 struct GdnVhSaved {
     betas: Vec<f32>,
     decays: Vec<f32>,
-    s_prev: Vec<f32>,
+    s_ckpts: Vec<f32>,
     kv_mem: Vec<f32>,
     delta: Vec<f32>,
     o_raw: Vec<f32>,
@@ -2417,12 +2419,13 @@ fn gdn_forward_seq(
         }
     }
 
+    let n_ckpts = t_len.div_ceil(GDN_CKPT_STRIDE);
     let mut heads_out = vec![0.0_f32; t_len * val_dim];
     let mut by_vh: Vec<GdnVhSaved> = (0..n_vh)
         .map(|_| GdnVhSaved {
             betas: vec![0.0_f32; t_len],
             decays: vec![0.0_f32; t_len],
-            s_prev: vec![0.0_f32; t_len * head_stride],
+            s_ckpts: vec![0.0_f32; n_ckpts * head_stride],
             kv_mem: vec![0.0_f32; t_len * v_hd],
             delta: vec![0.0_f32; t_len * v_hd],
             o_raw: vec![0.0_f32; t_len * v_hd],
@@ -2442,7 +2445,11 @@ fn gdn_forward_seq(
             let decay = (-gdn.a_log[vh].exp() * softplus(a_seq[t * n_vh + vh] + gdn.dt_bias[vh])).exp();
             vh_s.betas[t] = beta;
             vh_s.decays[t] = decay;
-            vh_s.s_prev[t * head_stride..(t + 1) * head_stride].copy_from_slice(&s_mat);
+            if t.is_multiple_of(GDN_CKPT_STRIDE) {
+                let ckpt_idx = t / GDN_CKPT_STRIDE;
+                vh_s.s_ckpts[ckpt_idx * head_stride..(ckpt_idx + 1) * head_stride]
+                    .copy_from_slice(&s_mat);
+            }
 
             let kv_s = &mut vh_s.kv_mem[t * v_hd..(t + 1) * v_hd];
             for k_i in 0..k_hd {
@@ -2672,81 +2679,110 @@ fn gdn_backward_seq(
         let mut d_delta = vec![0.0_f32; v_hd];
         let mut d_kv_mem = vec![0.0_f32; v_hd];
 
-        for t in (0..t_len).rev() {
-            d_o_raw.fill(0.0);
-            rmsnorm_gated_backward(
-                &vh_s.o_raw[t * v_hd..(t + 1) * v_hd],
-                &saved.z_seq[t * val_dim + vh * v_hd..t * val_dim + (vh + 1) * v_hd],
-                &gdn.norm,
-                cfg.rms_norm_eps,
-                cfg.output_gate_act,
-                &d_heads_all[t * val_dim + vh * v_hd..t * val_dim + (vh + 1) * v_hd],
-                &mut d_o_raw,
-                &mut vg.d_z[t * v_hd..(t + 1) * v_hd],
+        let n_ckpts = t_len.div_ceil(GDN_CKPT_STRIDE);
+        let mut s_mat = vec![0.0_f32; head_stride];
+        let mut chunk_s_prev = vec![0.0_f32; GDN_CKPT_STRIDE.min(t_len) * head_stride];
+        for chunk_idx in (0..n_ckpts).rev() {
+            let c0 = chunk_idx * GDN_CKPT_STRIDE;
+            let c1 = (c0 + GDN_CKPT_STRIDE).min(t_len);
+            s_mat.copy_from_slice(
+                &vh_s.s_ckpts[chunk_idx * head_stride..(chunk_idx + 1) * head_stride],
             );
-
-            let q_vec = &saved.q_seq[t * key_dim + kh * k_hd..t * key_dim + (kh + 1) * k_hd];
-            let k_vec = &saved.k_seq[t * key_dim + kh * k_hd..t * key_dim + (kh + 1) * k_hd];
-            let v_vec = &saved.v_seq[t * val_dim + vh * v_hd..t * val_dim + (vh + 1) * v_hd];
-            let kv_s = &vh_s.kv_mem[t * v_hd..(t + 1) * v_hd];
-            let d_s_vec = &vh_s.delta[t * v_hd..(t + 1) * v_hd];
-            let s_prev = &vh_s.s_prev[t * head_stride..(t + 1) * head_stride];
-            let beta = vh_s.betas[t];
-            let decay = vh_s.decays[t];
-
-            for k_i in 0..k_hd {
-                let row_prev = &s_prev[k_i * v_hd..(k_i + 1) * v_hd];
-                let d_row = &mut d_s[k_i * v_hd..(k_i + 1) * v_hd];
-                let q_val = q_vec[k_i];
-                let k_val = k_vec[k_i];
-                let mut dq_acc = 0.0_f32;
-                for v_j in 0..v_hd {
-                    let s_t = row_prev[v_j] * decay + k_val * d_s_vec[v_j];
-                    dq_acc += s_t * d_o_raw[v_j];
-                    d_row[v_j] += q_val * d_o_raw[v_j];
+            for t in c0..c1 {
+                let local_t = t - c0;
+                chunk_s_prev[local_t * head_stride..(local_t + 1) * head_stride]
+                    .copy_from_slice(&s_mat);
+                if t + 1 < c1 {
+                    let k_vec = &saved.k_seq[t * key_dim + kh * k_hd..t * key_dim + (kh + 1) * k_hd];
+                    let decay = vh_s.decays[t];
+                    let d_s_vec = &vh_s.delta[t * v_hd..(t + 1) * v_hd];
+                    for k_i in 0..k_hd {
+                        let row = &mut s_mat[k_i * v_hd..(k_i + 1) * v_hd];
+                        let k_val = k_vec[k_i];
+                        for v_j in 0..v_hd {
+                            let dec = row[v_j] * decay;
+                            row[v_j] = dec + k_val * d_s_vec[v_j];
+                        }
+                    }
                 }
-                vg.d_q[t * k_hd + k_i] += dq_acc;
             }
+            for t in (c0..c1).rev() {
+                let local_t = t - c0;
+                d_o_raw.fill(0.0);
+                rmsnorm_gated_backward(
+                    &vh_s.o_raw[t * v_hd..(t + 1) * v_hd],
+                    &saved.z_seq[t * val_dim + vh * v_hd..t * val_dim + (vh + 1) * v_hd],
+                    &gdn.norm,
+                    cfg.rms_norm_eps,
+                    cfg.output_gate_act,
+                    &d_heads_all[t * val_dim + vh * v_hd..t * val_dim + (vh + 1) * v_hd],
+                    &mut d_o_raw,
+                    &mut vg.d_z[t * v_hd..(t + 1) * v_hd],
+                );
 
-            d_delta.fill(0.0);
-            for k_i in 0..k_hd {
-                let d_row = &d_s[k_i * v_hd..(k_i + 1) * v_hd];
-                let k_val = k_vec[k_i];
-                let mut dk_acc = 0.0_f32;
-                for v_j in 0..v_hd {
-                    d_delta[v_j] += k_val * d_row[v_j];
-                    dk_acc += d_row[v_j] * d_s_vec[v_j];
+                let q_vec = &saved.q_seq[t * key_dim + kh * k_hd..t * key_dim + (kh + 1) * k_hd];
+                let k_vec = &saved.k_seq[t * key_dim + kh * k_hd..t * key_dim + (kh + 1) * k_hd];
+                let v_vec = &saved.v_seq[t * val_dim + vh * v_hd..t * val_dim + (vh + 1) * v_hd];
+                let kv_s = &vh_s.kv_mem[t * v_hd..(t + 1) * v_hd];
+                let d_s_vec = &vh_s.delta[t * v_hd..(t + 1) * v_hd];
+                let s_prev = &chunk_s_prev[local_t * head_stride..(local_t + 1) * head_stride];
+                let beta = vh_s.betas[t];
+                let decay = vh_s.decays[t];
+
+                for k_i in 0..k_hd {
+                    let row_prev = &s_prev[k_i * v_hd..(k_i + 1) * v_hd];
+                    let d_row = &mut d_s[k_i * v_hd..(k_i + 1) * v_hd];
+                    let q_val = q_vec[k_i];
+                    let k_val = k_vec[k_i];
+                    let mut dq_acc = 0.0_f32;
+                    for v_j in 0..v_hd {
+                        let s_t = row_prev[v_j] * decay + k_val * d_s_vec[v_j];
+                        dq_acc += s_t * d_o_raw[v_j];
+                        d_row[v_j] += q_val * d_o_raw[v_j];
+                    }
+                    vg.d_q[t * k_hd + k_i] += dq_acc;
                 }
-                vg.d_k[t * k_hd + k_i] += dk_acc;
-            }
 
-            let mut d_beta = 0.0_f32;
-            for v_j in 0..v_hd {
-                d_beta += d_delta[v_j] * (v_vec[v_j] - kv_s[v_j]);
-                vg.d_v[t * v_hd + v_j] += d_delta[v_j] * beta;
-                d_kv_mem[v_j] = -d_delta[v_j] * beta;
-            }
-
-            let mut d_decay = 0.0_f32;
-            for k_i in 0..k_hd {
-                let row_prev = &s_prev[k_i * v_hd..(k_i + 1) * v_hd];
-                let d_row = &mut d_s[k_i * v_hd..(k_i + 1) * v_hd];
-                let k_val = k_vec[k_i];
-                let mut dk_acc = 0.0_f32;
-                for v_j in 0..v_hd {
-                    let s_dec = row_prev[v_j] * decay;
-                    dk_acc += s_dec * d_kv_mem[v_j];
-                    let d_s_dec = d_row[v_j] + k_val * d_kv_mem[v_j];
-                    d_decay += d_s_dec * row_prev[v_j];
-                    d_row[v_j] = d_s_dec * decay;
+                d_delta.fill(0.0);
+                for k_i in 0..k_hd {
+                    let d_row = &d_s[k_i * v_hd..(k_i + 1) * v_hd];
+                    let k_val = k_vec[k_i];
+                    let mut dk_acc = 0.0_f32;
+                    for v_j in 0..v_hd {
+                        d_delta[v_j] += k_val * d_row[v_j];
+                        dk_acc += d_row[v_j] * d_s_vec[v_j];
+                    }
+                    vg.d_k[t * k_hd + k_i] += dk_acc;
                 }
-                vg.d_k[t * k_hd + k_i] += dk_acc;
-            }
 
-            vg.d_b[t] = d_beta * beta * (1.0 - beta);
-            let sp_in = saved.a_seq[t * n_vh + vh] + gdn.dt_bias[vh];
-            let sp_deriv = if sp_in > 20.0 { 1.0 } else { sigmoid(sp_in) };
-            vg.d_a[t] = d_decay * decay * (-gdn.a_log[vh].exp()) * sp_deriv;
+                let mut d_beta = 0.0_f32;
+                for v_j in 0..v_hd {
+                    d_beta += d_delta[v_j] * (v_vec[v_j] - kv_s[v_j]);
+                    vg.d_v[t * v_hd + v_j] += d_delta[v_j] * beta;
+                    d_kv_mem[v_j] = -d_delta[v_j] * beta;
+                }
+
+                let mut d_decay = 0.0_f32;
+                for k_i in 0..k_hd {
+                    let row_prev = &s_prev[k_i * v_hd..(k_i + 1) * v_hd];
+                    let d_row = &mut d_s[k_i * v_hd..(k_i + 1) * v_hd];
+                    let k_val = k_vec[k_i];
+                    let mut dk_acc = 0.0_f32;
+                    for v_j in 0..v_hd {
+                        let s_dec = row_prev[v_j] * decay;
+                        dk_acc += s_dec * d_kv_mem[v_j];
+                        let d_s_dec = d_row[v_j] + k_val * d_kv_mem[v_j];
+                        d_decay += d_s_dec * row_prev[v_j];
+                        d_row[v_j] = d_s_dec * decay;
+                    }
+                    vg.d_k[t * k_hd + k_i] += dk_acc;
+                }
+
+                vg.d_b[t] = d_beta * beta * (1.0 - beta);
+                let sp_in = saved.a_seq[t * n_vh + vh] + gdn.dt_bias[vh];
+                let sp_deriv = if sp_in > 20.0 { 1.0 } else { sigmoid(sp_in) };
+                vg.d_a[t] = d_decay * decay * (-gdn.a_log[vh].exp()) * sp_deriv;
+            }
         }
     });
 

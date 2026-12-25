@@ -18,8 +18,8 @@ use droska_infer::opd::{
 use droska_infer::ops::f32_to_bf16;
 use droska_infer::quant::{
     ExpertWeight, FWHT_REG_D4_BLOCK_BYTES, FWHT_REG_D4_SUPER_BLOCK, FWHT_W4_BLOCK_BYTES,
-    FWHT_W4_GROUP, FwhtRegD4Codebook, LinearWeight, W8_GROUP, fwht_f32,
-    fwht_reg_d4_row_bytes, fwht_w4_row_bytes, matvec_w8_g64, matvec_w8_g64_seq, w8_row_bytes,
+    FWHT_W4_GROUP, FwhtRegD4Codebook, LinearWeight, W8_GROUP, fwht_f32, fwht_reg_d4_row_bytes,
+    fwht_w4_row_bytes, has_avx512_vnni, matvec_w8_g64, matvec_w8_g64_seq, w8_row_bytes,
 };
 use droska_infer::safetensors::SafetensorsStore;
 use droska_infer::train::LoraLinear;
@@ -1537,4 +1537,125 @@ fn merge_adapter_matches_backbone_lora_and_v1_for_bf16_and_w8_and_cli() {
     ));
     let _ = fs::remove_dir_all(&fwht_dir);
     let _ = fs::remove_dir_all(&fwht_out);
+}
+
+#[test]
+fn load_for_training_skips_w8_r16_and_matches_load_gradients() {
+    let dir = make_temp_dir("train_no_r16");
+    build_synth_qwen4(&dir, true, &[]);
+    let infer_model = Qwen4Model::load(&dir).unwrap();
+    let train_model = Qwen4Model::load_for_training(&dir).unwrap();
+
+    assert!(!train_model.has_w8_r16());
+    if has_avx512_vnni() {
+        assert!(infer_model.has_w8_r16());
+    }
+
+    let tokens = [2u32, 5, 11, 4, 8, 13, 6];
+    let targets = build_teacher_targets_from_model(&infer_model, &tokens, &[1, 3, 5], 4);
+    let mode = OpdLossMode::TopKHybridKl {
+        fkl_weight: 0.5,
+        temperature: 1.1,
+    };
+
+    let mut a_infer = Qwen4BackboneLora::new(
+        &infer_model,
+        BackboneLoraConfig {
+            rank: 2,
+            alpha: 4.0,
+            seed: 21,
+            include_routed_experts: true,
+        },
+    );
+    randomize_lora_b(&mut a_infer, 33, 0.08);
+    let mut a_train = a_infer.clone();
+
+    let scale = (targets.len() as f32).recip();
+    let loss_infer = opd_accumulate_backbone_lora(&infer_model, &mut a_infer, &tokens, &targets, mode, scale);
+    let loss_train = opd_accumulate_backbone_lora(&train_model, &mut a_train, &tokens, &targets, mode, scale);
+    assert_eq!(loss_infer.to_bits(), loss_train.to_bits());
+
+    for (mi, mt) in a_infer.collect_mut().into_iter().zip(a_train.collect_mut()) {
+        assert_eq!(mi.grad_a.len(), mt.grad_a.len());
+        assert_eq!(mi.grad_b.len(), mt.grad_b.len());
+        for (i, (&gi, &gt)) in mi.grad_a.iter().zip(&mt.grad_a).enumerate() {
+            assert_eq!(gi.to_bits(), gt.to_bits(), "grad_a mismatch at {i}: {gi} vs {gt}");
+        }
+        for (i, (&gi, &gt)) in mi.grad_b.iter().zip(&mt.grad_b).enumerate() {
+            assert_eq!(gi.to_bits(), gt.to_bits(), "grad_b mismatch at {i}: {gi} vs {gt}");
+        }
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn gdn_backward_across_checkpoint_boundary_matches_finite_difference() {
+    let dir = make_temp_dir("gdn_ckpt_70");
+    build_synth_qwen4(&dir, false, &[]);
+    let model = Qwen4Model::load(&dir).unwrap();
+    let mut adapter = Qwen4BackboneLora::new(
+        &model,
+        BackboneLoraConfig {
+            rank: 2,
+            alpha: 4.0,
+            seed: 42,
+            include_routed_experts: false,
+        },
+    );
+    randomize_lora_b(&mut adapter, 77, 0.08);
+
+    let t_len = 70usize;
+    let tokens: Vec<u32> = (0..t_len).map(|i| ((i * 7 + 3) % model.config.vocab_size) as u32).collect();
+    let score_positions = [5usize, 63, 64, 68];
+    let targets = build_teacher_targets_from_model(&model, &tokens, &score_positions, 4);
+    let mode = OpdLossMode::TopKHybridKl {
+        fkl_weight: 0.5,
+        temperature: 1.1,
+    };
+
+    check_lora_fd(
+        &model,
+        &mut adapter,
+        &tokens,
+        &targets,
+        mode,
+        "gdn_ckpt_70/l1.gdn.in_proj_qkv",
+        |a| match &mut a.layers[1].attn {
+            LayerAttnLora::Linear(g) => &mut g.in_proj_qkv,
+            _ => unreachable!(),
+        },
+        1,
+        2,
+    );
+    check_lora_fd(
+        &model,
+        &mut adapter,
+        &tokens,
+        &targets,
+        mode,
+        "gdn_ckpt_70/l1.gdn.in_proj_z",
+        |a| match &mut a.layers[1].attn {
+            LayerAttnLora::Linear(g) => &mut g.in_proj_z,
+            _ => unreachable!(),
+        },
+        2,
+        1,
+    );
+    check_lora_fd(
+        &model,
+        &mut adapter,
+        &tokens,
+        &targets,
+        mode,
+        "gdn_ckpt_70/l1.gdn.out_proj",
+        |a| match &mut a.layers[1].attn {
+            LayerAttnLora::Linear(g) => &mut g.out_proj,
+            _ => unreachable!(),
+        },
+        0,
+        2,
+    );
+
+    let _ = fs::remove_dir_all(&dir);
 }
