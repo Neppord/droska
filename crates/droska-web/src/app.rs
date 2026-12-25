@@ -433,7 +433,11 @@ fn AppWithInitialTab(initial_tab: ActiveTab) -> impl IntoView {
                             .into_any(),
                             DirState::Loaded(output) => {
                                 let query = filter_query.get().trim().to_lowercase();
-                                let parent = output.parent.clone();
+                                let root = root_dir.get();
+                                let parent = output
+                                    .parent
+                                    .clone()
+                                    .filter(|p| root.is_empty() || is_within_root(p, &root));
                                 let visible_entries: Vec<DirEntryInfo> = output
                                     .entries
                                     .into_iter()
