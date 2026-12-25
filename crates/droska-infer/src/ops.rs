@@ -333,7 +333,7 @@ unsafe fn axpy_f16_f32_f16c(out: &mut [f32], weight: f32, v_f16: &[u16]) {
 #[cfg(target_arch = "x86_64")]
 const BF16_PF_DIST: usize = 256;
 
-/// Decode a slice of little-endian BF16 bytes into `out`.
+/// Decode a slice of little-endian BF16 bytes into `out` (bit-exact AVX-512F+BW accelerated).
 #[inline]
 pub fn decode_bf16_slice(bytes: &[u8], out: &mut [f32]) {
     assert_eq!(bytes.len(), out.len() * 2);
@@ -2701,6 +2701,132 @@ unsafe fn sigmoid_slice_in_place_avx512(x: &mut [f32]) {
     }
 }
 
+/// Fused PLE depthwise conv1d + SiLU + gated residual add across contiguous channels:
+/// `h_out[i] += gated[i] + silu(w_cur[i] * x_cur[i] + sum_j w_taps[j][i] * taps[j][i])`.
+#[inline]
+pub fn ple_conv1d_silu_add_f32(
+    x_cur: &[f32],
+    taps: &[&[f32]],
+    w_cur: &[f32],
+    w_taps: &[&[f32]],
+    gated: &[f32],
+    h_out: &mut [f32],
+) {
+    let len = x_cur.len();
+    assert_eq!(w_cur.len(), len);
+    assert_eq!(gated.len(), len);
+    assert_eq!(h_out.len(), len);
+    assert_eq!(taps.len(), w_taps.len());
+    for (tap, wt) in taps.iter().zip(w_taps.iter()) {
+        assert_eq!(tap.len(), len);
+        assert_eq!(wt.len(), len);
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if len >= 16 && std::arch::is_x86_feature_detected!("avx512f") {
+            // SAFETY: Runtime check above guarantees AVX-512F and all lengths were asserted equal.
+            unsafe { ple_conv1d_silu_add_f32_avx512(x_cur, taps, w_cur, w_taps, gated, h_out) };
+            return;
+        }
+    }
+    for i in 0..len {
+        let mut acc = w_cur[i] * x_cur[i];
+        for (tap, wt) in taps.iter().zip(w_taps.iter()) {
+            acc += wt[i] * tap[i];
+        }
+        h_out[i] += gated[i] + silu(acc);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn ple_conv1d_silu_add_f32_avx512(
+    x_cur: &[f32],
+    taps: &[&[f32]],
+    w_cur: &[f32],
+    w_taps: &[&[f32]],
+    gated: &[f32],
+    h_out: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+    let len = x_cur.len();
+    let xp = x_cur.as_ptr();
+    let wcp = w_cur.as_ptr();
+    let gp = gated.as_ptr();
+    let hp = h_out.as_mut_ptr();
+
+    // Non-FMA AVX-512 conv1d + exact libm `silu` + AVX-512 `h += gated + conv_out` preserves
+    // bit-exact Layer-1 PLE parity with scalar (preventing downstream W8/BF16 knife-edge flips).
+    let mut acc_buf = [0.0_f32; 16];
+    let mut i = 0usize;
+    if taps.len() == 3 {
+        let t0p = taps[0].as_ptr();
+        let t1p = taps[1].as_ptr();
+        let t2p = taps[2].as_ptr();
+        let w0p = w_taps[0].as_ptr();
+        let w1p = w_taps[1].as_ptr();
+        let w2p = w_taps[2].as_ptr();
+        while i + 16 <= len {
+            unsafe {
+                let mut a = _mm512_mul_ps(_mm512_loadu_ps(wcp.add(i)), _mm512_loadu_ps(xp.add(i)));
+                a = _mm512_add_ps(
+                    a,
+                    _mm512_mul_ps(_mm512_loadu_ps(w0p.add(i)), _mm512_loadu_ps(t0p.add(i))),
+                );
+                a = _mm512_add_ps(
+                    a,
+                    _mm512_mul_ps(_mm512_loadu_ps(w1p.add(i)), _mm512_loadu_ps(t1p.add(i))),
+                );
+                a = _mm512_add_ps(
+                    a,
+                    _mm512_mul_ps(_mm512_loadu_ps(w2p.add(i)), _mm512_loadu_ps(t2p.add(i))),
+                );
+                _mm512_storeu_ps(acc_buf.as_mut_ptr(), a);
+                for v in &mut acc_buf {
+                    *v = silu(*v);
+                }
+                let s = _mm512_loadu_ps(acc_buf.as_ptr());
+                let sum = _mm512_add_ps(_mm512_loadu_ps(gp.add(i)), s);
+                _mm512_storeu_ps(hp.add(i), _mm512_add_ps(_mm512_loadu_ps(hp.add(i)), sum));
+            }
+            i += 16;
+        }
+    } else {
+        while i + 16 <= len {
+            unsafe {
+                let mut a = _mm512_mul_ps(_mm512_loadu_ps(wcp.add(i)), _mm512_loadu_ps(xp.add(i)));
+                for (tap, wt) in taps.iter().zip(w_taps.iter()) {
+                    a = _mm512_add_ps(
+                        a,
+                        _mm512_mul_ps(
+                            _mm512_loadu_ps(wt.as_ptr().add(i)),
+                            _mm512_loadu_ps(tap.as_ptr().add(i)),
+                        ),
+                    );
+                }
+                _mm512_storeu_ps(acc_buf.as_mut_ptr(), a);
+                for v in &mut acc_buf {
+                    *v = silu(*v);
+                }
+                let s = _mm512_loadu_ps(acc_buf.as_ptr());
+                let sum = _mm512_add_ps(_mm512_loadu_ps(gp.add(i)), s);
+                _mm512_storeu_ps(hp.add(i), _mm512_add_ps(_mm512_loadu_ps(hp.add(i)), sum));
+            }
+            i += 16;
+        }
+    }
+    while i < len {
+        unsafe {
+            let mut acc = *wcp.add(i) * *xp.add(i);
+            for (tap, wt) in taps.iter().zip(w_taps.iter()) {
+                acc += *wt.get_unchecked(i) * *tap.get_unchecked(i);
+            }
+            *hp.add(i) += *gp.add(i) + silu(acc);
+        }
+        i += 1;
+    }
+}
+
 /// Apply `silu` element-wise in place (AVX-512F vectorized when available).
 #[inline]
 pub fn silu_slice_in_place(x: &mut [f32]) {
@@ -4043,6 +4169,65 @@ mod tests {
                     assert!(
                         (got_s - exp).abs() < 1e-5,
                         "hd={hd} m_q={m_q} m={m} g={g}: got={got_s} exp={exp}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn decode_bf16_and_ple_conv1d_silu_add_match_scalar() {
+        for &n in &[1usize, 7, 8, 15, 16, 17, 31, 32, 33, 67, 256, 259] {
+            let mut raw = Vec::with_capacity(n * 2);
+            let mut ref_dec = Vec::with_capacity(n);
+            for i in 0..n {
+                let v = ((i as f32) * 0.37 - 40.0) * if i % 3 == 0 { -1.0 } else { 1.0 };
+                let bits = f32_to_bf16(v);
+                raw.extend_from_slice(&bits.to_le_bytes());
+                ref_dec.push(bf16_to_f32(bits));
+            }
+            let mut got_dec = vec![0.0_f32; n];
+            decode_bf16_slice(&raw, &mut got_dec);
+            for i in 0..n {
+                assert_eq!(got_dec[i].to_bits(), ref_dec[i].to_bits(), "bf16 n={n} i={i}");
+            }
+
+            let a: Vec<f32> = (0..n).map(|i| ((i % 29) as f32 - 14.0) * 0.09).collect();
+            let b: Vec<f32> = (0..n).map(|i| ((i % 23) as f32 - 11.0) * 0.11).collect();
+            let gated: Vec<f32> = (0..n).map(|i| ((i % 37) as f32 - 18.0) * 0.07).collect();
+
+            for k_size in 1..=5 {
+                let n_taps = k_size - 1;
+                let taps_owned: Vec<Vec<f32>> = (0..n_taps)
+                    .map(|j| {
+                        (0..n)
+                            .map(|i| (((i * 7 + j * 13) % 31) as f32 - 15.0) * 0.08)
+                            .collect()
+                    })
+                    .collect();
+                let wtaps_owned: Vec<Vec<f32>> = (0..n_taps)
+                    .map(|j| {
+                        (0..n)
+                            .map(|i| (((i * 5 + j * 17) % 19) as f32 - 9.0) * 0.12)
+                            .collect()
+                    })
+                    .collect();
+                let taps_ref: Vec<&[f32]> = taps_owned.iter().map(Vec::as_slice).collect();
+                let wtaps_ref: Vec<&[f32]> = wtaps_owned.iter().map(Vec::as_slice).collect();
+                let h_init: Vec<f32> = (0..n).map(|i| ((i % 41) as f32 - 20.0) * 0.05).collect();
+                let mut h_got = h_init.clone();
+                ple_conv1d_silu_add_f32(&a, &taps_ref, &b, &wtaps_ref, &gated, &mut h_got);
+                for i in 0..n {
+                    let mut acc = b[i] * a[i];
+                    for j in 0..n_taps {
+                        acc += wtaps_owned[j][i] * taps_owned[j][i];
+                    }
+                    let exp = h_init[i] + (gated[i] + silu(acc));
+                    assert_eq!(
+                        h_got[i].to_bits(),
+                        exp.to_bits(),
+                        "ple_conv1d_silu_add n={n} k={k_size} i={i}: got={} exp={exp}",
+                        h_got[i]
                     );
                 }
             }

@@ -51,6 +51,31 @@ fn fadvise_dont_need(file: &File, offset: u64, len: u64) {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[inline]
+fn fadvise_willneed(file: &File, offset: u64, len: u64) {
+    use std::os::unix::io::AsRawFd;
+    const POSIX_FADV_WILLNEED: std::ffi::c_int = 3;
+    unsafe extern "C" {
+        fn posix_fadvise64(
+            fd: std::ffi::c_int,
+            offset: i64,
+            len: i64,
+            advice: std::ffi::c_int,
+        ) -> std::ffi::c_int;
+    }
+    // SAFETY: `file.as_raw_fd()` is a valid open read-only file descriptor;
+    // `POSIX_FADV_WILLNEED` is a non-blocking advisory readahead hint.
+    unsafe {
+        let _ = posix_fadvise64(
+            file.as_raw_fd(),
+            offset as i64,
+            len as i64,
+            POSIX_FADV_WILLNEED,
+        );
+    }
+}
+
 #[cfg(unix)]
 type SharedFile = Arc<File>;
 #[cfg(not(unix))]
@@ -205,6 +230,37 @@ impl FileBf16Tensor {
             self.byte_len
         );
         self.read_exact_at(self.byte_start + (byte_offset as u64), dst)
+    }
+
+    /// Issue a non-blocking OS page-cache prefetch hint for row `row` of width `cols` elements.
+    #[inline]
+    pub fn advise_row_willneed(&self, row: usize, cols: usize) {
+        let row_bytes = cols * 2;
+        let rel_start = row * row_bytes;
+        let rel_end = rel_start + row_bytes;
+        debug_assert!(rel_end <= self.byte_len);
+        #[cfg(target_os = "linux")]
+        fadvise_willneed(
+            &self.file,
+            self.byte_start + (rel_start as u64),
+            row_bytes as u64,
+        );
+        #[cfg(not(target_os = "linux"))]
+        let _ = (rel_start, rel_end);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_temp_file_for_test(file: File, byte_start: u64, byte_len: usize, shape: Vec<usize>) -> Self {
+        #[cfg(unix)]
+        let shared = Arc::new(file);
+        #[cfg(not(unix))]
+        let shared = Arc::new(std::sync::Mutex::new(file));
+        Self {
+            file: shared,
+            byte_start,
+            byte_len,
+            shape,
+        }
     }
 
     #[cfg(unix)]

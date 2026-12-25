@@ -2,17 +2,25 @@ use std::cell::RefCell;
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::{Arc, Mutex};
 
 use rayon::prelude::*;
 
 use crate::pool;
+
+#[derive(Default)]
+struct PlePostScratch {
+    key_norm: Vec<f32>,
+    query_norm: Vec<f32>,
+}
 
 thread_local! {
     static QSA_SCORES_TLS: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
     static QSA_IDX_SCORES_TLS: RefCell<Vec<(f32, usize)>> = const { RefCell::new(Vec::new()) };
     #[cfg(target_arch = "x86_64")]
     static GDN_QK_PACK_TLS: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+    static PLE_POST_TLS: RefCell<PlePostScratch> = RefCell::new(PlePostScratch::default());
 }
 
 const GDN_V_TILE: usize = 32;
@@ -118,9 +126,9 @@ use crate::ops::{
     axpy_f16_f32, axpy_f16_f32_8q, axpy_f32, compute_rope_cos_sin, compute_rope_inv_freq,
     decode_bf16_slice, dot_bf16_f32, dot_f16_f32, dot_f16_f32_8q, f32_slice_to_f16,
     indexer_score_4q, indexer_score_4q_batch, indexer_score_4q_batch_ptr, l2norm_in_place,
-    matvec_bf16, mul_sigmoid_in_place, qsa_dot_8q_block, qsa_dot_8q_block_masked,
-    qsa_merge_split_kv_head, qsa_v_accum_8q_block_ptr, rmsnorm_gated_in_place,
-    rmsnorm_one_centered, sigmoid, silu, silu_slice_in_place, softmax_in_place,
+    matvec_bf16, mul_sigmoid_in_place, ple_conv1d_silu_add_f32, qsa_dot_8q_block,
+    qsa_dot_8q_block_masked, qsa_merge_split_kv_head, qsa_v_accum_8q_block_ptr,
+    rmsnorm_gated_in_place, rmsnorm_one_centered, sigmoid, silu_slice_in_place, softmax_in_place,
     softmax_masked_in_place, softmax_unnorm_in_place, softmax_unnorm_masked_in_place, softplus,
     swiglu_in_place, swiglu_slice,
 };
@@ -171,12 +179,15 @@ pub(crate) struct PleWeights {
     pub(crate) norm_query: Vec<f32>,
     pub(crate) norm_conv: Vec<f32>,
     pub(crate) conv1d: Vec<f32>,
+    /// Transposed `[k_size, hc_hidden]` layout for contiguous SIMD depthwise conv1d.
+    pub(crate) conv1d_t: Vec<f32>,
     pub(crate) layer_multipliers: Vec<i64>,
     pub(crate) ngram_heads_offsets: Vec<i64>,
     pub(crate) ngram_heads_vocab_sizes: Vec<i64>,
     pub(crate) ngram_shards: Vec<FileBf16Tensor>,
     pub(crate) rows_per_shard: usize,
     pub(crate) head_dim: usize,
+    pub(crate) row_cache: SharedPleRowCache,
 }
 
 pub(crate) struct GatedDeltaNetWeights {
@@ -243,48 +254,202 @@ pub struct Qwen4Model {
     pub(crate) rope_inv_freq: Vec<f32>,
 }
 
-const PLE_CACHE_SLOTS: usize = 4096;
+const PLE_SHARED_CACHE_MAX_SLOTS: usize = 65_536;
+const PLE_CACHE_SHARDS: usize = 64;
 
-pub(crate) struct PleRowCache {
-    tags: Vec<usize>,
-    data: Vec<f32>,
-    raw_buf: Vec<u8>,
-    head_dim: usize,
+#[repr(C, align(64))]
+struct CacheAlignedMutex(Mutex<()>);
+
+struct PleCacheSlotMeta {
+    seq: AtomicU64,
+    tag: AtomicUsize,
 }
 
-impl PleRowCache {
-    fn new(head_dim: usize) -> Self {
+/// Model-wide shared BF16 row cache for PLE n-gram embeddings.
+///
+/// Uses a lock-free atomic seqlock on reads (zero atomic writes or cache-line bouncing on hits
+/// across worker threads) and sharded per-bucket write locks acquired only *after* `pread`
+/// completes on a miss.
+pub(crate) struct SharedPleRowCache {
+    meta: Box<[PleCacheSlotMeta]>,
+    data: Box<[AtomicU64]>,
+    write_locks: Box<[CacheAlignedMutex]>,
+    slot_mask: usize,
+    direct_map: bool,
+    head_dim: usize,
+    row_bytes: usize,
+    row_u64s: usize,
+}
+
+impl SharedPleRowCache {
+    pub(crate) fn new(head_dim: usize, total_rows: usize) -> Self {
+        let n_slots = total_rows
+            .max(1)
+            .next_power_of_two()
+            .clamp(PLE_CACHE_SHARDS, PLE_SHARED_CACHE_MAX_SLOTS);
+        Self::with_capacity(head_dim, n_slots, total_rows <= n_slots)
+    }
+
+    fn with_capacity(head_dim: usize, n_slots: usize, direct_map: bool) -> Self {
+        debug_assert!(n_slots.is_power_of_two());
+        let row_bytes = head_dim * 2;
+        let row_u64s = row_bytes.div_ceil(8).max(1);
+        let meta = (0..n_slots)
+            .map(|_| PleCacheSlotMeta {
+                seq: AtomicU64::new(0),
+                tag: AtomicUsize::new(usize::MAX),
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let data = (0..n_slots * row_u64s)
+            .map(|_| AtomicU64::new(0))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let write_locks = (0..PLE_CACHE_SHARDS)
+            .map(|_| CacheAlignedMutex(Mutex::new(())))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         Self {
-            tags: vec![usize::MAX; PLE_CACHE_SLOTS],
-            data: vec![0.0; PLE_CACHE_SLOTS * head_dim],
-            raw_buf: vec![0u8; head_dim * 2],
+            meta,
+            data,
+            write_locks,
+            slot_mask: n_slots - 1,
+            direct_map,
             head_dim,
+            row_bytes,
+            row_u64s,
         }
     }
 
-    fn reset(&mut self) {
-        self.tags.fill(usize::MAX);
+    #[inline]
+    fn slot_of(&self, global_row: usize) -> usize {
+        if self.direct_map {
+            global_row
+        } else {
+            (global_row ^ (global_row >> 17)) & self.slot_mask
+        }
     }
 
+    /// Lock-free advisory membership check used to skip OS prefetch hints for warm rows.
     #[inline]
-    pub(crate) fn get_or_load(
-        &mut self,
+    pub(crate) fn contains(&self, global_row: usize) -> bool {
+        let meta = &self.meta[self.slot_of(global_row)];
+        (meta.seq.load(Ordering::Relaxed) & 1) == 0 && meta.tag.load(Ordering::Relaxed) == global_row
+    }
+
+    /// Lock-free seqlock lookup decoding compact BF16 bytes into `dst` on hit.
+    #[inline]
+    pub(crate) fn try_get(&self, global_row: usize, dst: &mut [f32]) -> bool {
+        let slot = self.slot_of(global_row);
+        let meta = &self.meta[slot];
+        let data_base = slot * self.row_u64s;
+        if self.row_bytes <= 512 {
+            let mut raw = [0u8; 512];
+            for _ in 0..2 {
+                let s1 = meta.seq.load(Ordering::Acquire);
+                if (s1 & 1) != 0 {
+                    continue;
+                }
+                if meta.tag.load(Ordering::Relaxed) != global_row {
+                    return false;
+                }
+                for w in 0..self.row_u64s {
+                    let b = self.data[data_base + w].load(Ordering::Relaxed).to_ne_bytes();
+                    let start = w * 8;
+                    let end = (start + 8).min(self.row_bytes);
+                    raw[start..end].copy_from_slice(&b[..end - start]);
+                }
+                fence(Ordering::Acquire);
+                if meta.seq.load(Ordering::Relaxed) == s1 {
+                    decode_bf16_slice(&raw[..self.row_bytes], dst);
+                    return true;
+                }
+            }
+            return false;
+        }
+        let mut raw = vec![0u8; self.row_bytes];
+        for _ in 0..2 {
+            let s1 = meta.seq.load(Ordering::Acquire);
+            if (s1 & 1) != 0 {
+                continue;
+            }
+            if meta.tag.load(Ordering::Relaxed) != global_row {
+                return false;
+            }
+            for w in 0..self.row_u64s {
+                let b = self.data[data_base + w].load(Ordering::Relaxed).to_ne_bytes();
+                let start = w * 8;
+                let end = (start + 8).min(self.row_bytes);
+                raw[start..end].copy_from_slice(&b[..end - start]);
+            }
+            fence(Ordering::Acquire);
+            if meta.seq.load(Ordering::Relaxed) == s1 {
+                decode_bf16_slice(&raw, dst);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn publish_raw(&self, global_row: usize, raw: &[u8]) {
+        let slot = self.slot_of(global_row);
+        let data_base = slot * self.row_u64s;
+        let _guard = self.write_locks[slot & (PLE_CACHE_SHARDS - 1)]
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let meta = &self.meta[slot];
+        let s = meta.seq.load(Ordering::Relaxed);
+        meta.seq.store(s.wrapping_add(1), Ordering::Relaxed);
+        fence(Ordering::Release);
+        meta.tag.store(global_row, Ordering::Relaxed);
+        for w in 0..self.row_u64s {
+            let start = w * 8;
+            let end = (start + 8).min(self.row_bytes);
+            let mut b = [0u8; 8];
+            b[..end - start].copy_from_slice(&raw[start..end]);
+            self.data[data_base + w].store(u64::from_ne_bytes(b), Ordering::Relaxed);
+        }
+        meta.seq.store(s.wrapping_add(2), Ordering::Release);
+    }
+
+    /// Perform positional `pread` outside any lock, decode to `dst`, and publish BF16 bytes into cache.
+    #[inline]
+    pub(crate) fn load_and_cache(
+        &self,
         global_row: usize,
         shard: &FileBf16Tensor,
         local_row: usize,
         dst: &mut [f32],
     ) {
-        let slot = global_row & (PLE_CACHE_SLOTS - 1);
-        let base = slot * self.head_dim;
-        if self.tags[slot] == global_row {
-            dst.copy_from_slice(&self.data[base..base + self.head_dim]);
-        } else {
+        if self.row_bytes <= 512 {
+            let mut raw = [0u8; 512];
+            let raw_slice = &mut raw[..self.row_bytes];
             shard
-                .read_row_bytes(local_row, self.head_dim, &mut self.raw_buf)
+                .read_row_bytes(local_row, self.head_dim, raw_slice)
                 .expect("failed to pread PLE ngram shard row");
-            decode_bf16_slice(&self.raw_buf, dst);
-            self.data[base..base + self.head_dim].copy_from_slice(dst);
-            self.tags[slot] = global_row;
+            decode_bf16_slice(raw_slice, dst);
+            self.publish_raw(global_row, raw_slice);
+        } else {
+            let mut raw = vec![0u8; self.row_bytes];
+            shard
+                .read_row_bytes(local_row, self.head_dim, &mut raw)
+                .expect("failed to pread PLE ngram shard row");
+            decode_bf16_slice(&raw, dst);
+            self.publish_raw(global_row, &raw);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get_or_load(
+        &self,
+        global_row: usize,
+        shard: &FileBf16Tensor,
+        local_row: usize,
+        dst: &mut [f32],
+    ) {
+        if !self.try_get(global_row, dst) {
+            self.load_and_cache(global_row, shard, local_row, dst);
         }
     }
 }
@@ -292,8 +457,10 @@ impl PleRowCache {
 pub(crate) struct PleState {
     pub(crate) hist: Vec<u32>,
     pub(crate) hist_len: usize,
+    /// SoA ring buffer `[conv_state_len, hc_hidden]` with oldest slot at `conv_ring_head`.
     pub(crate) conv_state: Vec<f32>,
-    pub(crate) row_cache: PleRowCache,
+    pub(crate) conv_state_len: usize,
+    pub(crate) conv_ring_head: usize,
 }
 
 pub(crate) enum AttnState {
@@ -327,13 +494,14 @@ struct Scratch {
     cos_g_buf: Vec<f32>,
     sin_g_buf: Vec<f32>,
     ple_emb_buf: Vec<f32>,
+    ple_row_buf: Vec<usize>,
+    ple_prefetched_layer: Option<usize>,
     ple_key_raw_buf: Vec<f32>,
     ple_key_norm_buf: Vec<f32>,
     ple_query_norm_buf: Vec<f32>,
     ple_val_buf: Vec<f32>,
     ple_gated_buf: Vec<f32>,
     ple_conv_in_buf: Vec<f32>,
-    ple_conv_out_buf: Vec<f32>,
     gdn_qkv_buf: Vec<f32>,
     gdn_z_buf: Vec<f32>,
     gdn_b_buf: Vec<f32>,
@@ -372,6 +540,7 @@ struct PleCheckpoint {
     hist: Vec<u32>,
     hist_len: usize,
     conv_state: Vec<f32>,
+    conv_ring_head: usize,
 }
 
 enum AttnCheckpoint {
@@ -629,7 +798,23 @@ impl DecodeCache {
                     w.write_all(&[1u8])?;
                     write_u64(&mut w, ple.hist_len as u64)?;
                     write_u32_slice(&mut w, &ple.hist)?;
-                    write_f32_slice(&mut w, &ple.conv_state)?;
+                    // Serialize in canonical AoS `[hc_hidden, state_len]` order (oldest -> newest)
+                    // so `DRSKKV01` files stay bit-for-bit backward compatible.
+                    if ple.conv_state_len == 0 {
+                        write_f32_slice(&mut w, &[])?;
+                    } else {
+                        let sl = ple.conv_state_len;
+                        let hc_hidden = ple.conv_state.len() / sl;
+                        let mut aos = vec![0.0_f32; ple.conv_state.len()];
+                        for s in 0..sl {
+                            let ring_slot = (ple.conv_ring_head + s) % sl;
+                            let src = &ple.conv_state[ring_slot * hc_hidden..(ring_slot + 1) * hc_hidden];
+                            for ch in 0..hc_hidden {
+                                aos[ch * sl + s] = src[ch];
+                            }
+                        }
+                        write_f32_slice(&mut w, &aos)?;
+                    }
                 }
             }
         }
@@ -687,7 +872,7 @@ impl DecodeCache {
             ple.hist.fill(eos_token_id);
             ple.hist_len = 0;
             ple.conv_state.fill(0.0);
-            ple.row_cache.reset();
+            ple.conv_ring_head = 0;
         }
         for attn in &mut self.attn_states {
             match attn {
@@ -732,11 +917,13 @@ impl DecodeCache {
                         cp.hist.clone_from(&ple.hist);
                         cp.hist_len = ple.hist_len;
                         cp.conv_state.clone_from(&ple.conv_state);
+                        cp.conv_ring_head = ple.conv_ring_head;
                     } else {
                         *dst = Some(PleCheckpoint {
                             hist: ple.hist.clone(),
                             hist_len: ple.hist_len,
                             conv_state: ple.conv_state.clone(),
+                            conv_ring_head: ple.conv_ring_head,
                         });
                     }
                 }
@@ -817,6 +1004,7 @@ impl DecodeCache {
                 ple.hist.clone_from(&cp.hist);
                 ple.hist_len = cp.hist_len;
                 ple.conv_state.clone_from(&cp.conv_state);
+                ple.conv_ring_head = cp.conv_ring_head;
             }
         }
         assert_eq!(self.attn_states.len(), ckpt.attn_states.len());
@@ -879,6 +1067,7 @@ impl DecodeCache {
                 std::mem::swap(&mut ple.hist, &mut cp.hist);
                 ple.hist_len = cp.hist_len;
                 std::mem::swap(&mut ple.conv_state, &mut cp.conv_state);
+                ple.conv_ring_head = cp.conv_ring_head;
             }
         }
         assert_eq!(self.attn_states.len(), ckpt.attn_states.len());
@@ -943,11 +1132,13 @@ impl DecodeCache {
                         cp.hist.clone_from(&ple.hist);
                         cp.hist_len = ple.hist_len;
                         cp.conv_state.clone_from(&ple.conv_state);
+                        cp.conv_ring_head = ple.conv_ring_head;
                     } else {
                         *dst = Some(PleCheckpoint {
                             hist: ple.hist.clone(),
                             hist_len: ple.hist_len,
                             conv_state: ple.conv_state.clone(),
+                            conv_ring_head: ple.conv_ring_head,
                         });
                     }
                 }
@@ -1029,6 +1220,7 @@ impl DecodeCache {
                     ple.hist.clone_from(&cp.hist);
                     ple.hist_len = cp.hist_len;
                     ple.conv_state.clone_from(&cp.conv_state);
+                    ple.conv_ring_head = cp.conv_ring_head;
                 }
                 (None, None) => {}
                 _ => unreachable!("prefix snapshot PLE layer mismatch"),
@@ -1281,6 +1473,13 @@ fn load_ple_weights(
     let conv1d = store
         .bf16_tensor(&format!("{p}.conv1d.weight"), &[hc_hidden, 1, cfg.ple_conv_kernel_size])?
         .to_f32_vec();
+    let k_size = cfg.ple_conv_kernel_size;
+    let mut conv1d_t = vec![0.0_f32; k_size * hc_hidden];
+    for ch in 0..hc_hidden {
+        for j in 0..k_size {
+            conv1d_t[j * hc_hidden + ch] = conv1d[ch * k_size + j];
+        }
+    }
 
     let ep = format!("{p}.ple_embedding");
     let layer_multipliers = store.i64_vec(&format!("{ep}.layer_multipliers"), cfg.ngram_size)?;
@@ -1316,6 +1515,8 @@ fn load_ple_weights(
         }
     }
 
+    let row_cache = SharedPleRowCache::new(head_dim, total_rows);
+
     Ok(PleWeights {
         key_proj,
         value_proj,
@@ -1323,12 +1524,14 @@ fn load_ple_weights(
         norm_query,
         norm_conv,
         conv1d,
+        conv1d_t,
         layer_multipliers,
         ngram_heads_offsets,
         ngram_heads_vocab_sizes,
         ngram_shards,
         rows_per_shard,
         head_dim,
+        row_cache,
     })
 }
 
@@ -1754,15 +1957,17 @@ impl Qwen4Model {
         let rope_half = self.rope_inv_freq.len();
 
         let ple_conv_state_len = (cfg.ple_conv_kernel_size - 1) * cfg.ngram_size;
+        let ple_ngram_heads = (cfg.ngram_size - 1) * cfg.heads_per_ngram;
         let ple_states = self
             .layers
             .iter()
             .map(|layer| {
-                layer.ple.as_ref().map(|ple| PleState {
+                layer.ple.as_ref().map(|_| PleState {
                     hist: vec![cfg.eos_token_id; cfg.ngram_size - 1],
                     hist_len: 0,
                     conv_state: vec![0.0; hc_hidden * ple_conv_state_len],
-                    row_cache: PleRowCache::new(ple.head_dim),
+                    conv_state_len: ple_conv_state_len,
+                    conv_ring_head: 0,
                 })
             })
             .collect();
@@ -1814,13 +2019,14 @@ impl Qwen4Model {
                 cos_g_buf: vec![0.0; rope_half],
                 sin_g_buf: vec![0.0; rope_half],
                 ple_emb_buf: vec![0.0; cfg.ple_embed_dim],
+                ple_row_buf: vec![0; ple_ngram_heads],
+                ple_prefetched_layer: None,
                 ple_key_raw_buf: vec![0.0; hc_hidden],
                 ple_key_norm_buf: vec![0.0; hc_hidden],
                 ple_query_norm_buf: vec![0.0; hc_hidden],
                 ple_val_buf: vec![0.0; cfg.hidden_size],
                 ple_gated_buf: vec![0.0; hc_hidden],
                 ple_conv_in_buf: vec![0.0; hc_hidden],
-                ple_conv_out_buf: vec![0.0; hc_hidden],
                 gdn_qkv_buf: vec![0.0; gdn_conv_dim],
                 gdn_z_buf: vec![0.0; gdn_val_dim],
                 gdn_b_buf: vec![0.0; cfg.linear_num_value_heads],
@@ -1931,7 +2137,7 @@ impl Qwen4Model {
                         InferError::InvalidConfig("KV cache PLE hist_len exceeds usize".into())
                     })?;
                     ple.hist = read_u32_vec(&mut r)?;
-                    ple.conv_state = read_f32_vec(&mut r)?;
+                    let conv_aos = read_f32_vec(&mut r)?;
                     if ple.hist.len() != ple_hist_expected {
                         return Err(InferError::ShapeMismatch(format!(
                             "KV cache PLE hist len {} != expected {ple_hist_expected}",
@@ -1950,11 +2156,20 @@ impl Qwen4Model {
                             cfg.vocab_size
                         )));
                     }
-                    if ple.conv_state.len() != ple_conv_expected {
+                    if conv_aos.len() != ple_conv_expected {
                         return Err(InferError::ShapeMismatch(format!(
                             "KV cache PLE conv_state len {} != expected {ple_conv_expected}",
-                            ple.conv_state.len()
+                            conv_aos.len()
                         )));
+                    }
+                    let sl = ple.conv_state_len;
+                    ple.conv_ring_head = 0;
+                    if sl > 0 {
+                        for ch in 0..hc_hidden {
+                            for s in 0..sl {
+                                ple.conv_state[s * hc_hidden + ch] = conv_aos[ch * sl + s];
+                            }
+                        }
                     }
                 }
                 _ => {
@@ -2149,12 +2364,13 @@ impl Qwen4Model {
         }
 
         compute_rope_cos_sin(cache.pos, &self.rope_inv_freq, &mut s.cos_buf, &mut s.sin_buf);
+        prefetch_ple_before_layer0_single(cfg, &self.layers, &cache.ple_states, token_id, s);
 
         let mut norm_ready = false;
         for (l_idx, layer) in self.layers.iter().enumerate() {
             if let Some(ple) = &layer.ple {
                 let ple_state = cache.ple_states[l_idx].as_mut().unwrap();
-                step_ple(cfg, ple, ple_state, token_id, s);
+                step_ple(cfg, ple, l_idx, ple_state, token_id, s);
                 norm_ready = false;
             }
 
@@ -2525,6 +2741,7 @@ impl Qwen4Model {
             tokens: chunk,
             logits_start: t_len,
         }];
+        prefetch_ple_before_layer0_multi(cfg, &self.layers[..limit], &one_slot, &ranges, t_len, b);
         let mut norm_ready = false;
         for (l_idx, layer) in self.layers[..limit].iter().enumerate() {
             if let Some(ple) = &layer.ple {
@@ -2949,6 +3166,7 @@ impl Qwen4Model {
 
         let last_stateful = self.last_stateful_layer();
         let limit = last_stateful.map_or(self.layers.len(), |idx| idx + 1);
+        prefetch_ple_before_layer0_multi(cfg, &self.layers[..limit], slots, &ranges, t_total, b);
         let mut norm_ready = false;
         for (l_idx, layer) in self.layers[..limit].iter().enumerate() {
             if let Some(ple) = &layer.ple {
@@ -3068,6 +3286,219 @@ pub struct SlotForwardItem<'a> {
     pub logits_start: usize,
 }
 
+#[inline]
+fn ple_advance_hist(
+    hist: &mut [u32],
+    hist_len: &mut usize,
+    token_id: u32,
+    eos: u32,
+    ctx_len: usize,
+) {
+    if token_id == eos {
+        *hist_len = 0;
+    } else if *hist_len < ctx_len {
+        hist[*hist_len] = token_id;
+        *hist_len += 1;
+    } else {
+        hist.copy_within(1..ctx_len, 0);
+        hist[ctx_len - 1] = token_id;
+    }
+}
+
+#[inline]
+fn ple_compute_token_rows(
+    cfg: &Qwen4Config,
+    ple: &PleWeights,
+    hist: &mut [u32],
+    hist_len: &mut usize,
+    token_id: u32,
+    out_rows: &mut [usize],
+) {
+    let eos = cfg.eos_token_id;
+    let ctx_len = cfg.ngram_size - 1;
+    let mut shifted = [0_i64; 8];
+    assert!(cfg.ngram_size <= shifted.len());
+    shifted[0] = token_id as i64;
+    for (k, slot) in shifted.iter_mut().enumerate().take(cfg.ngram_size).skip(1) {
+        *slot = if k <= *hist_len {
+            hist[*hist_len - k] as i64
+        } else {
+            eos as i64
+        };
+    }
+    ple_advance_hist(hist, hist_len, token_id, eos, ctx_len);
+    for ngram in 2..=cfg.ngram_size {
+        let mut mixed = shifted[0].wrapping_mul(ple.layer_multipliers[0]);
+        for (pos, &sval) in shifted.iter().enumerate().take(ngram).skip(1) {
+            mixed ^= sval.wrapping_mul(ple.layer_multipliers[pos]);
+        }
+        let start_h = (ngram - 2) * cfg.heads_per_ngram;
+        let end_h = start_h + cfg.heads_per_ngram;
+        for h_idx in start_h..end_h {
+            let vocab = ple.ngram_heads_vocab_sizes[h_idx];
+            let offset = ple.ngram_heads_offsets[h_idx];
+            out_rows[h_idx] = (offset + mixed.rem_euclid(vocab)) as usize;
+        }
+    }
+}
+
+/// Precompute Layer-1+ PLE n-gram row indices BEFORE Layer 0 and issue non-blocking
+/// OS page-cache prefetch hints (`POSIX_FADV_WILLNEED`) for cache misses so NVMe reads
+/// overlap with Layer 0 compute (`M11`). Does NOT mutate `ple_states`.
+fn prefetch_ple_before_layer0_single(
+    cfg: &Qwen4Config,
+    layers: &[DecoderLayerWeights],
+    ple_states: &[Option<PleState>],
+    token_id: u32,
+    s: &mut Scratch,
+) {
+    s.ple_prefetched_layer = None;
+    let Some((l_idx, ple)) = layers
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find_map(|(idx, l)| l.ple.as_ref().map(|p| (idx, p)))
+    else {
+        return;
+    };
+    let state = ple_states[l_idx].as_ref().unwrap();
+    let ctx_len = cfg.ngram_size - 1;
+    let ngram_heads = (cfg.ngram_size - 1) * cfg.heads_per_ngram;
+    let mut tmp_hist = [0u32; 8];
+    tmp_hist[..ctx_len].copy_from_slice(&state.hist);
+    let mut tmp_len = state.hist_len;
+    ple_compute_token_rows(
+        cfg,
+        ple,
+        &mut tmp_hist[..ctx_len],
+        &mut tmp_len,
+        token_id,
+        &mut s.ple_row_buf[..ngram_heads],
+    );
+    for &row in &s.ple_row_buf[..ngram_heads] {
+        if !ple.row_cache.contains(row) {
+            let shard_idx = row / ple.rows_per_shard;
+            let local_row = row % ple.rows_per_shard;
+            ple.ngram_shards[shard_idx].advise_row_willneed(local_row, ple.head_dim);
+        }
+    }
+    s.ple_prefetched_layer = Some(l_idx);
+}
+
+/// Batch version of [`prefetch_ple_before_layer0_single`]: precomputes all Layer-1+ PLE
+/// row indices before Layer 0 without mutating slot states, and issues parallel `WILLNEED`
+/// prefetch hints for misses so cold NVMe reads overlap with Layer 0.
+fn prefetch_ple_before_layer0_multi(
+    cfg: &Qwen4Config,
+    layers: &[DecoderLayerWeights],
+    slots: &[SlotForwardItem<'_>],
+    ranges: &[(usize, usize)],
+    t_total: usize,
+    b: &mut BatchScratch,
+) {
+    b.ple_prefetched_layer = None;
+    let Some((l_idx, ple)) = layers
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find_map(|(idx, l)| l.ple.as_ref().map(|p| (idx, p)))
+    else {
+        return;
+    };
+    let ctx_len = cfg.ngram_size - 1;
+    let ngram_heads = (cfg.ngram_size - 1) * cfg.heads_per_ngram;
+    for (slot, &(start, _)) in slots.iter().zip(ranges.iter()) {
+        let state = slot.cache.ple_states[l_idx].as_ref().unwrap();
+        let mut tmp_hist = [0u32; 8];
+        tmp_hist[..ctx_len].copy_from_slice(&state.hist);
+        let mut tmp_len = state.hist_len;
+        for (local_t, &token_id) in slot.tokens.iter().enumerate() {
+            let t = start + local_t;
+            let row_slice = &mut b.ple_rows_all[t * ngram_heads..(t + 1) * ngram_heads];
+            ple_compute_token_rows(
+                cfg,
+                ple,
+                &mut tmp_hist[..ctx_len],
+                &mut tmp_len,
+                token_id,
+                row_slice,
+            );
+        }
+    }
+    let rows_all = &b.ple_rows_all[..t_total * ngram_heads];
+    b.ple_miss_buf.clear();
+    for &row in rows_all {
+        if !ple.row_cache.contains(row) {
+            b.ple_miss_buf.push(row);
+        }
+    }
+    if b.ple_miss_buf.len() >= 64 {
+        let misses = b.ple_miss_buf.as_slice();
+        let chunk = misses.len().div_ceil(pool::num_threads() * 2).max(16);
+        let n_chunks = misses.len().div_ceil(chunk);
+        pool::parallel_for_dynamic(n_chunks, |ci| {
+            let s0 = ci * chunk;
+            let s1 = (s0 + chunk).min(misses.len());
+            for &row in &misses[s0..s1] {
+                let shard_idx = row / ple.rows_per_shard;
+                let local_row = row % ple.rows_per_shard;
+                ple.ngram_shards[shard_idx].advise_row_willneed(local_row, ple.head_dim);
+            }
+        });
+    } else {
+        for &row in &b.ple_miss_buf {
+            let shard_idx = row / ple.rows_per_shard;
+            let local_row = row % ple.rows_per_shard;
+            ple.ngram_shards[shard_idx].advise_row_willneed(local_row, ple.head_dim);
+        }
+    }
+    b.ple_prefetched_layer = Some(l_idx);
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn ple_conv1d_step_slice(
+    x_cur: &[f32],
+    ring_base: &[f32],
+    ring_stride: usize,
+    ch_offset: usize,
+    head: usize,
+    state_len: usize,
+    k_size: usize,
+    dilation: usize,
+    conv1d_t: &[f32],
+    hc_hidden: usize,
+    gated: &[f32],
+    h_out: &mut [f32],
+) {
+    let n_ch = x_cur.len();
+    let w_cur = &conv1d_t[(k_size - 1) * hc_hidden + ch_offset..(k_size - 1) * hc_hidden + ch_offset + n_ch];
+    if state_len == 0 {
+        ple_conv1d_silu_add_f32(x_cur, &[], w_cur, &[], gated, h_out);
+        return;
+    }
+    let n_taps = k_size - 1;
+    if n_taps <= 8 {
+        let mut taps: [&[f32]; 8] = [&[]; 8];
+        let mut w_taps: [&[f32]; 8] = [&[]; 8];
+        for j in 0..n_taps {
+            let slot = (head + j * dilation) % state_len;
+            taps[j] = &ring_base[slot * ring_stride..slot * ring_stride + n_ch];
+            w_taps[j] = &conv1d_t[j * hc_hidden + ch_offset..j * hc_hidden + ch_offset + n_ch];
+        }
+        ple_conv1d_silu_add_f32(x_cur, &taps[..n_taps], w_cur, &w_taps[..n_taps], gated, h_out);
+    } else {
+        let mut taps = Vec::with_capacity(n_taps);
+        let mut w_taps = Vec::with_capacity(n_taps);
+        for j in 0..n_taps {
+            let slot = (head + j * dilation) % state_len;
+            taps.push(&ring_base[slot * ring_stride..slot * ring_stride + n_ch]);
+            w_taps.push(&conv1d_t[j * hc_hidden + ch_offset..j * hc_hidden + ch_offset + n_ch]);
+        }
+        ple_conv1d_silu_add_f32(x_cur, &taps, w_cur, &w_taps, gated, h_out);
+    }
+}
+
 fn step_ple_multi(
     cfg: &Qwen4Config,
     ple: &PleWeights,
@@ -3079,54 +3510,107 @@ fn step_ple_multi(
 ) {
     let eos = cfg.eos_token_id;
     let ctx_len = cfg.ngram_size - 1;
+    let ngram_heads = (cfg.ngram_size - 1) * cfg.heads_per_ngram;
     let ple_dim = cfg.ple_embed_dim;
     let hidden = cfg.hidden_size;
     let hc_count = cfg.hc_count;
     let hc_hidden = hc_count * hidden;
     let inv_sqrt_hidden = (hidden as f32).sqrt().recip();
 
-    for (slot, &(start, _)) in slots.iter_mut().zip(ranges.iter()) {
-        let state = slot.cache.ple_states[layer_idx].as_mut().unwrap();
-        for (local_t, &token_id) in slot.tokens.iter().enumerate() {
-            let t = start + local_t;
-            let mut shifted = [0_i64; 8];
-            shifted[0] = token_id as i64;
-            for k in 1..cfg.ngram_size {
-                shifted[k] = if k <= state.hist_len {
-                    state.hist[state.hist_len - k] as i64
-                } else {
-                    eos as i64
-                };
+    // `take()` clears the flag on every PLE layer so a stale prefetch for a
+    // later layer can never consume rows overwritten by this layer.
+    if b.ple_prefetched_layer.take() == Some(layer_idx) {
+        for slot in slots.iter_mut() {
+            let state = slot.cache.ple_states[layer_idx].as_mut().unwrap();
+            for &token_id in slot.tokens {
+                ple_advance_hist(&mut state.hist, &mut state.hist_len, token_id, eos, ctx_len);
             }
-            if token_id == eos {
-                state.hist_len = 0;
-            } else if state.hist_len < ctx_len {
-                state.hist[state.hist_len] = token_id;
-                state.hist_len += 1;
-            } else {
-                state.hist.copy_within(1..ctx_len, 0);
-                state.hist[ctx_len - 1] = token_id;
+        }
+    } else {
+        for (slot, &(start, _)) in slots.iter_mut().zip(ranges.iter()) {
+            let state = slot.cache.ple_states[layer_idx].as_mut().unwrap();
+            for (local_t, &token_id) in slot.tokens.iter().enumerate() {
+                let t = start + local_t;
+                let row_slice = &mut b.ple_rows_all[t * ngram_heads..(t + 1) * ngram_heads];
+                ple_compute_token_rows(
+                    cfg,
+                    ple,
+                    &mut state.hist,
+                    &mut state.hist_len,
+                    token_id,
+                    row_slice,
+                );
             }
+        }
+    }
+
+    let rows_all = &b.ple_rows_all[..t_total * ngram_heads];
+    let head_dim = ple.head_dim;
+    let rows_per_shard = ple.rows_per_shard;
+    if t_total >= 8 {
+        let chunk_t = t_total.div_ceil(pool::num_threads() * 2).max(1);
+        pool::par_chunks_mut(
+            &mut b.ple_emb_all[..t_total * ple_dim],
+            chunk_t * ple_dim,
+            |ci, emb_chunk| {
+                let t0 = ci * chunk_t;
+                let n_tok = emb_chunk.len() / ple_dim;
+                for lt in 0..n_tok {
+                    let t = t0 + lt;
+                    let emb_t = &mut emb_chunk[lt * ple_dim..(lt + 1) * ple_dim];
+                    let row_t = &rows_all[t * ngram_heads..(t + 1) * ngram_heads];
+                    for (h_idx, &row) in row_t.iter().enumerate() {
+                        let shard_idx = row / rows_per_shard;
+                        let local_row = row % rows_per_shard;
+                        let dst = &mut emb_t[h_idx * head_dim..(h_idx + 1) * head_dim];
+                        ple.row_cache
+                            .get_or_load(row, &ple.ngram_shards[shard_idx], local_row, dst);
+                    }
+                }
+            },
+        );
+    } else {
+        b.ple_miss_buf.clear();
+        for t in 0..t_total {
             let emb_t = &mut b.ple_emb_all[t * ple_dim..(t + 1) * ple_dim];
-            for ngram in 2..=cfg.ngram_size {
-                let mut mixed = shifted[0].wrapping_mul(ple.layer_multipliers[0]);
-                for pos in 1..ngram {
-                    mixed ^= shifted[pos].wrapping_mul(ple.layer_multipliers[pos]);
-                }
-                let start_h = (ngram - 2) * cfg.heads_per_ngram;
-                let end_h = start_h + cfg.heads_per_ngram;
-                for h_idx in start_h..end_h {
-                    let vocab = ple.ngram_heads_vocab_sizes[h_idx];
-                    let offset = ple.ngram_heads_offsets[h_idx];
-                    let row = (offset + mixed.rem_euclid(vocab)) as usize;
-                    let shard_idx = row / ple.rows_per_shard;
-                    let local_row = row % ple.rows_per_shard;
-                    let dst = &mut emb_t[h_idx * ple.head_dim..(h_idx + 1) * ple.head_dim];
-                    state
-                        .row_cache
-                        .get_or_load(row, &ple.ngram_shards[shard_idx], local_row, dst);
+            let row_t = &rows_all[t * ngram_heads..(t + 1) * ngram_heads];
+            for (h_idx, &row) in row_t.iter().enumerate() {
+                let dst = &mut emb_t[h_idx * head_dim..(h_idx + 1) * head_dim];
+                if !ple.row_cache.try_get(row, dst) {
+                    b.ple_miss_buf.push(t * ngram_heads + h_idx);
                 }
             }
+        }
+        if b.ple_miss_buf.len() == 1 {
+            let flat = b.ple_miss_buf[0];
+            let t = flat / ngram_heads;
+            let h_idx = flat % ngram_heads;
+            let row = rows_all[flat];
+            let shard_idx = row / rows_per_shard;
+            let local_row = row % rows_per_shard;
+            let dst = &mut b.ple_emb_all[t * ple_dim + h_idx * head_dim..t * ple_dim + (h_idx + 1) * head_dim];
+            ple.row_cache
+                .load_and_cache(row, &ple.ngram_shards[shard_idx], local_row, dst);
+        } else if b.ple_miss_buf.len() >= 2 {
+            let misses = b.ple_miss_buf.as_slice();
+            let emb_ptr = SendMutPtr(b.ple_emb_all.as_mut_ptr());
+            pool::parallel_for_dynamic(misses.len(), |mi| {
+                let flat = misses[mi];
+                let t = flat / ngram_heads;
+                let h_idx = flat % ngram_heads;
+                let row = rows_all[flat];
+                let shard_idx = row / rows_per_shard;
+                let local_row = row % rows_per_shard;
+                // SAFETY: Every `flat = t * ngram_heads + h_idx` is distinct, owning disjoint `head_dim` slices.
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        { emb_ptr }.0.add(t * ple_dim + h_idx * head_dim),
+                        head_dim,
+                    )
+                };
+                ple.row_cache
+                    .load_and_cache(row, &ple.ngram_shards[shard_idx], local_row, dst);
+            });
         }
     }
 
@@ -3136,36 +3620,52 @@ fn step_ple_multi(
     matmat_bf16(&ple.key_proj, emb_all, t_total, key_all);
     matmat_bf16(&ple.value_proj, emb_all, t_total, val_all);
 
-    let k_size = cfg.ple_conv_kernel_size;
-    let dilation = cfg.ngram_size;
-    let state_len = (k_size - 1) * dilation;
-    for (slot, &(start, end)) in slots.iter_mut().zip(ranges.iter()) {
-        let state = slot.cache.ple_states[layer_idx].as_mut().unwrap();
-        let s = &mut slot.cache.scratch;
-        for t in start..end {
-            let h_t = &mut b.h_buf[t * hc_hidden..(t + 1) * hc_hidden];
-            let key_t = &key_all[t * hc_hidden..(t + 1) * hc_hidden];
-            let val_t = &val_all[t * hidden..(t + 1) * hidden];
+    // Phase 3A: per-token RMSNorm + gate + gated residual add + conv_in RMSNorm (in-place into `key_all`).
+    let h_ptr = SendMutPtr(b.h_buf.as_mut_ptr());
+    let key_ptr = SendMutPtr(key_all.as_mut_ptr());
+    let gated_all = &mut b.ple_gated_all[..t_total * hc_hidden];
+    let gated_ptr = SendMutPtr(gated_all.as_mut_ptr());
+    let val_ro = &*val_all;
+    let prep_token = |t: usize| {
+        PLE_POST_TLS.with(|cell| {
+            let mut tls = cell.borrow_mut();
+            tls.key_norm.resize(hc_hidden, 0.0);
+            tls.query_norm.resize(hc_hidden, 0.0);
+            let PlePostScratch {
+                key_norm,
+                query_norm,
+            } = &mut *tls;
+            // SAFETY: Each `t` owns disjoint `[t * hc_hidden..(t + 1) * hc_hidden)` in `h_buf`, `key_all`, and `gated_all`.
+            let h_t = unsafe {
+                std::slice::from_raw_parts({ h_ptr }.0.add(t * hc_hidden), hc_hidden)
+            };
+            let key_t = unsafe {
+                std::slice::from_raw_parts_mut({ key_ptr }.0.add(t * hc_hidden), hc_hidden)
+            };
+            let gated_t = unsafe {
+                std::slice::from_raw_parts_mut({ gated_ptr }.0.add(t * hc_hidden), hc_hidden)
+            };
+            let val_t = &val_ro[t * hidden..(t + 1) * hidden];
             rmsnorm_one_centered(
                 key_t,
                 &ple.norm_key,
                 Some(hidden),
                 cfg.rms_norm_eps,
-                &mut s.ple_key_norm_buf,
+                &mut key_norm[..hc_hidden],
             );
             rmsnorm_one_centered(
                 h_t,
                 &ple.norm_query,
                 Some(hidden),
                 cfg.rms_norm_eps,
-                &mut s.ple_query_norm_buf,
+                &mut query_norm[..hc_hidden],
             );
             for c in 0..hc_count {
                 let off = c * hidden;
-                let k_c = &s.ple_key_norm_buf[off..off + hidden];
-                let q_c = &s.ple_query_norm_buf[off..off + hidden];
-                let raw_gate: f32 =
-                    k_c.iter().zip(q_c).map(|(&kv, &qv)| kv * qv).sum::<f32>() * inv_sqrt_hidden;
+                let k_c = &key_norm[off..off + hidden];
+                let q_c = &query_norm[off..off + hidden];
+                let raw_gate = k_c.iter().zip(q_c).map(|(&kv, &qv)| kv * qv).sum::<f32>()
+                    * inv_sqrt_hidden;
                 let sign = if raw_gate > 0.0 {
                     1.0_f32
                 } else if raw_gate < 0.0 {
@@ -3174,33 +3674,209 @@ fn step_ple_multi(
                     0.0_f32
                 };
                 let shaped_gate = sigmoid(raw_gate.abs().max(1e-6).sqrt() * sign);
+                let g_c = &mut gated_t[off..off + hidden];
                 for d in 0..hidden {
-                    s.ple_gated_buf[off + d] = shaped_gate * val_t[d];
+                    g_c[d] = shaped_gate * val_t[d];
                 }
             }
             rmsnorm_one_centered(
-                &s.ple_gated_buf,
+                gated_t,
                 &ple.norm_conv,
                 Some(hidden),
                 cfg.rms_norm_eps,
-                &mut s.ple_conv_in_buf,
+                key_t,
             );
-            for ch in 0..hc_hidden {
-                let w = &ple.conv1d[ch * k_size..(ch + 1) * k_size];
-                let st = &mut state.conv_state[ch * state_len..(ch + 1) * state_len];
-                let x_cur = s.ple_conv_in_buf[ch];
-                let mut acc = w[k_size - 1] * x_cur;
-                for j in 0..(k_size - 1) {
-                    acc += w[j] * st[j * dilation];
-                }
-                s.ple_conv_out_buf[ch] = silu(acc);
-                st.copy_within(1..state_len, 0);
-                st[state_len - 1] = x_cur;
-            }
-            for i in 0..hc_hidden {
-                h_t[i] += s.ple_gated_buf[i] + s.ple_conv_out_buf[i];
+        });
+    };
+    if t_total >= 4 {
+        pool::parallel_for_dynamic(t_total, prep_token);
+    } else {
+        for t in 0..t_total {
+            prep_token(t);
+        }
+    }
+
+    // Phase 3B: vectorized & channel-blocked parallel depthwise conv1d + SiLU + gated residual add.
+    let k_size = cfg.ple_conv_kernel_size;
+    let dilation = cfg.ngram_size;
+    let state_len = (k_size - 1) * dilation;
+    let conv_in_all = &*key_all;
+    let gated_ro = &*gated_all;
+    if state_len == 0 {
+        let run_k1 = |t: usize| {
+            // SAFETY: Each `t` owns disjoint `[t * hc_hidden..(t + 1) * hc_hidden)` in `h_buf`.
+            let h_t = unsafe {
+                std::slice::from_raw_parts_mut({ h_ptr }.0.add(t * hc_hidden), hc_hidden)
+            };
+            ple_conv1d_silu_add_f32(
+                &conv_in_all[t * hc_hidden..(t + 1) * hc_hidden],
+                &[],
+                &ple.conv1d_t[..hc_hidden],
+                &[],
+                &gated_ro[t * hc_hidden..(t + 1) * hc_hidden],
+                h_t,
+            );
+        };
+        if t_total >= 4 {
+            pool::parallel_for_dynamic(t_total, run_k1);
+        } else {
+            for t in 0..t_total {
+                run_k1(t);
             }
         }
+        return;
+    }
+
+    const CH_BLOCK: usize = 256;
+    let slot_meta: Vec<(usize, usize, SendMutPtr, usize)> = slots
+        .iter_mut()
+        .zip(ranges.iter())
+        .map(|(slot, &(start, end))| {
+            let st = slot.cache.ple_states[layer_idx].as_mut().unwrap();
+            (start, end, SendMutPtr(st.conv_state.as_mut_ptr()), st.conv_ring_head)
+        })
+        .collect();
+    let n_ch_blocks = hc_hidden.div_ceil(CH_BLOCK);
+    let total_units = slot_meta.len() * n_ch_blocks;
+    let slot_meta_ref = slot_meta.as_slice();
+
+    let run_unit = |unit: usize| {
+        let si = unit / n_ch_blocks;
+        let ci = unit % n_ch_blocks;
+        let ch0 = ci * CH_BLOCK;
+        let n_ch = (hc_hidden - ch0).min(CH_BLOCK);
+        let (start, end, st_ptr, mut head) = slot_meta_ref[si];
+        let len = end - start;
+        if len == 1 {
+            let x_cur = &conv_in_all[start * hc_hidden + ch0..start * hc_hidden + ch0 + n_ch];
+            let g_slice = &gated_ro[start * hc_hidden + ch0..start * hc_hidden + ch0 + n_ch];
+            // SAFETY: `(si, ci)` owns disjoint `[ch0..ch0 + n_ch)` in `h_buf[start]` and every row of `conv_state`.
+            let h_slice = unsafe {
+                std::slice::from_raw_parts_mut({ h_ptr }.0.add(start * hc_hidden + ch0), n_ch)
+            };
+            let n_taps = k_size - 1;
+            let w_cur = &ple.conv1d_t[(k_size - 1) * hc_hidden + ch0..(k_size - 1) * hc_hidden + ch0 + n_ch];
+            if n_taps <= 8 {
+                let mut taps: [&[f32]; 8] = [&[]; 8];
+                let mut w_taps: [&[f32]; 8] = [&[]; 8];
+                for j in 0..n_taps {
+                    let slot = (head + j * dilation) % state_len;
+                    taps[j] = unsafe {
+                        std::slice::from_raw_parts({ st_ptr }.0.add(slot * hc_hidden + ch0), n_ch)
+                    };
+                    w_taps[j] = &ple.conv1d_t[j * hc_hidden + ch0..j * hc_hidden + ch0 + n_ch];
+                }
+                ple_conv1d_silu_add_f32(x_cur, &taps[..n_taps], w_cur, &w_taps[..n_taps], g_slice, h_slice);
+            } else {
+                let mut taps = Vec::with_capacity(n_taps);
+                let mut w_taps = Vec::with_capacity(n_taps);
+                for j in 0..n_taps {
+                    let slot = (head + j * dilation) % state_len;
+                    taps.push(unsafe {
+                        std::slice::from_raw_parts({ st_ptr }.0.add(slot * hc_hidden + ch0), n_ch)
+                    });
+                    w_taps.push(&ple.conv1d_t[j * hc_hidden + ch0..j * hc_hidden + ch0 + n_ch]);
+                }
+                ple_conv1d_silu_add_f32(x_cur, &taps, w_cur, &w_taps, g_slice, h_slice);
+            }
+            unsafe {
+                std::slice::from_raw_parts_mut({ st_ptr }.0.add(head * hc_hidden + ch0), n_ch)
+                    .copy_from_slice(x_cur);
+            }
+            return;
+        }
+        // Keep `[state_len, n_ch]` hot in L1d across all `len` tokens and write back once.
+        if state_len <= 16 {
+            let mut local_ring = [0.0_f32; 16 * CH_BLOCK];
+            for s in 0..state_len {
+                // SAFETY: `(si, ci)` owns disjoint `[ch0..ch0 + n_ch)` in row `s` of `conv_state`.
+                let src = unsafe {
+                    std::slice::from_raw_parts({ st_ptr }.0.add(s * hc_hidden + ch0), n_ch)
+                };
+                local_ring[s * CH_BLOCK..s * CH_BLOCK + n_ch].copy_from_slice(src);
+            }
+            for lt in 0..len {
+                let t = start + lt;
+                let x_cur = &conv_in_all[t * hc_hidden + ch0..t * hc_hidden + ch0 + n_ch];
+                let g_slice = &gated_ro[t * hc_hidden + ch0..t * hc_hidden + ch0 + n_ch];
+                // SAFETY: `(si, ci)` owns disjoint `[ch0..ch0 + n_ch)` in `h_buf[t]`.
+                let h_slice = unsafe {
+                    std::slice::from_raw_parts_mut({ h_ptr }.0.add(t * hc_hidden + ch0), n_ch)
+                };
+                ple_conv1d_step_slice(
+                    x_cur,
+                    &local_ring,
+                    CH_BLOCK,
+                    ch0,
+                    head,
+                    state_len,
+                    k_size,
+                    dilation,
+                    &ple.conv1d_t,
+                    hc_hidden,
+                    g_slice,
+                    h_slice,
+                );
+                local_ring[head * CH_BLOCK..head * CH_BLOCK + n_ch].copy_from_slice(x_cur);
+                head = (head + 1) % state_len;
+            }
+            for s in 0..state_len {
+                // SAFETY: `(si, ci)` owns disjoint `[ch0..ch0 + n_ch)` in row `s` of `conv_state`.
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut({ st_ptr }.0.add(s * hc_hidden + ch0), n_ch)
+                };
+                dst.copy_from_slice(&local_ring[s * CH_BLOCK..s * CH_BLOCK + n_ch]);
+            }
+        } else {
+            let mut local_ring = vec![0.0_f32; state_len * n_ch];
+            for s in 0..state_len {
+                let src = unsafe {
+                    std::slice::from_raw_parts({ st_ptr }.0.add(s * hc_hidden + ch0), n_ch)
+                };
+                local_ring[s * n_ch..(s + 1) * n_ch].copy_from_slice(src);
+            }
+            for lt in 0..len {
+                let t = start + lt;
+                let x_cur = &conv_in_all[t * hc_hidden + ch0..t * hc_hidden + ch0 + n_ch];
+                let g_slice = &gated_ro[t * hc_hidden + ch0..t * hc_hidden + ch0 + n_ch];
+                let h_slice = unsafe {
+                    std::slice::from_raw_parts_mut({ h_ptr }.0.add(t * hc_hidden + ch0), n_ch)
+                };
+                ple_conv1d_step_slice(
+                    x_cur,
+                    &local_ring,
+                    n_ch,
+                    ch0,
+                    head,
+                    state_len,
+                    k_size,
+                    dilation,
+                    &ple.conv1d_t,
+                    hc_hidden,
+                    g_slice,
+                    h_slice,
+                );
+                local_ring[head * n_ch..(head + 1) * n_ch].copy_from_slice(x_cur);
+                head = (head + 1) % state_len;
+            }
+            for s in 0..state_len {
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut({ st_ptr }.0.add(s * hc_hidden + ch0), n_ch)
+                };
+                dst.copy_from_slice(&local_ring[s * n_ch..(s + 1) * n_ch]);
+            }
+        }
+    };
+    if t_total >= 2 || slots.len() >= 2 {
+        pool::parallel_for_dynamic(total_units, run_unit);
+    } else {
+        for unit in 0..total_units {
+            run_unit(unit);
+        }
+    }
+    for (slot, &(start, end)) in slots.iter_mut().zip(ranges.iter()) {
+        let state = slot.cache.ple_states[layer_idx].as_mut().unwrap();
+        state.conv_ring_head = (state.conv_ring_head + (end - start)) % state_len;
     }
 }
 
@@ -5680,7 +6356,11 @@ struct BatchScratch {
     cos_all: Vec<f32>,
     sin_all: Vec<f32>,
     ple_emb_all: Vec<f32>,
+    ple_rows_all: Vec<usize>,
+    ple_miss_buf: Vec<usize>,
+    ple_prefetched_layer: Option<usize>,
     ple_key_raw_all: Vec<f32>,
+    ple_gated_all: Vec<f32>,
     ple_val_all: Vec<f32>,
     gdn_qkv_all: Vec<f32>,
     gdn_z_all: Vec<f32>,
@@ -5735,6 +6415,7 @@ impl BatchScratch {
         let i_qk_out = (cfg.indexer_n_heads + cfg.indexer_kv_heads) * cfg.indexer_head_dim;
         let max_pairs = max_t * cfg.num_experts_per_tok;
         let max_exp = cfg.max_experts();
+        let ple_ngram_heads = (cfg.ngram_size - 1) * cfg.heads_per_ngram;
         Self {
             max_t,
             h_buf: vec![0.0; max_t * hc_hidden],
@@ -5749,7 +6430,11 @@ impl BatchScratch {
             cos_all: vec![0.0; max_t * rope_half],
             sin_all: vec![0.0; max_t * rope_half],
             ple_emb_all: vec![0.0; max_t * cfg.ple_embed_dim],
+            ple_rows_all: vec![0; max_t * ple_ngram_heads],
+            ple_miss_buf: Vec::with_capacity(max_t * ple_ngram_heads),
+            ple_prefetched_layer: None,
             ple_key_raw_all: vec![0.0; max_t * hc_hidden],
+            ple_gated_all: vec![0.0; max_t * hc_hidden],
             ple_val_all: vec![0.0; max_t * h],
             gdn_qkv_all: vec![0.0; max_t * gdn_conv_dim],
             gdn_z_all: vec![0.0; max_t * gdn_val_dim],
@@ -6310,51 +6995,75 @@ fn hc_inject_and_norm_in_place(
 fn step_ple(
     cfg: &Qwen4Config,
     ple: &PleWeights,
+    layer_idx: usize,
     state: &mut PleState,
     token_id: u32,
     s: &mut Scratch,
 ) {
     let eos = cfg.eos_token_id;
     let ctx_len = cfg.ngram_size - 1;
-    let mut shifted = [0_i64; 8];
-    assert!(cfg.ngram_size <= shifted.len());
-    shifted[0] = token_id as i64;
-    for k in 1..cfg.ngram_size {
-        shifted[k] = if k <= state.hist_len {
-            state.hist[state.hist_len - k] as i64
-        } else {
-            eos as i64
-        };
-    }
+    let ngram_heads = (cfg.ngram_size - 1) * cfg.heads_per_ngram;
 
-    if token_id == eos {
-        state.hist_len = 0;
-    } else if state.hist_len < ctx_len {
-        state.hist[state.hist_len] = token_id;
-        state.hist_len += 1;
+    // `take()` clears the flag on every PLE layer so a stale prefetch for a
+    // later layer can never consume rows overwritten by this layer.
+    if s.ple_prefetched_layer.take() == Some(layer_idx) {
+        ple_advance_hist(&mut state.hist, &mut state.hist_len, token_id, eos, ctx_len);
     } else {
-        state.hist.copy_within(1..ctx_len, 0);
-        state.hist[ctx_len - 1] = token_id;
+        ple_compute_token_rows(
+            cfg,
+            ple,
+            &mut state.hist,
+            &mut state.hist_len,
+            token_id,
+            &mut s.ple_row_buf[..ngram_heads],
+        );
     }
 
-    for ngram in 2..=cfg.ngram_size {
-        let mut mixed = shifted[0].wrapping_mul(ple.layer_multipliers[0]);
-        for pos in 1..ngram {
-            mixed ^= shifted[pos].wrapping_mul(ple.layer_multipliers[pos]);
+    let head_dim = ple.head_dim;
+    let rows_per_shard = ple.rows_per_shard;
+    let mut misses_stack = [0usize; 32];
+    let mut misses_heap: Vec<usize> = Vec::new();
+    let mut n_misses = 0usize;
+    for h_idx in 0..ngram_heads {
+        let row = s.ple_row_buf[h_idx];
+        let dst = &mut s.ple_emb_buf[h_idx * head_dim..(h_idx + 1) * head_dim];
+        if !ple.row_cache.try_get(row, dst) {
+            if ngram_heads <= misses_stack.len() {
+                misses_stack[n_misses] = h_idx;
+            } else {
+                misses_heap.push(h_idx);
+            }
+            n_misses += 1;
         }
-        let start_h = (ngram - 2) * cfg.heads_per_ngram;
-        let end_h = start_h + cfg.heads_per_ngram;
-        for h_idx in start_h..end_h {
-            let vocab = ple.ngram_heads_vocab_sizes[h_idx];
-            let offset = ple.ngram_heads_offsets[h_idx];
-            let row = (offset + mixed.rem_euclid(vocab)) as usize;
-            let shard_idx = row / ple.rows_per_shard;
-            let local_row = row % ple.rows_per_shard;
-            let dst = &mut s.ple_emb_buf[h_idx * ple.head_dim..(h_idx + 1) * ple.head_dim];
-            state
-                .row_cache
-                .get_or_load(row, &ple.ngram_shards[shard_idx], local_row, dst);
-        }
+    }
+    let misses: &[usize] = if ngram_heads <= misses_stack.len() {
+        &misses_stack[..n_misses]
+    } else {
+        &misses_heap
+    };
+    if misses.len() == 1 {
+        let h_idx = misses[0];
+        let row = s.ple_row_buf[h_idx];
+        let shard_idx = row / rows_per_shard;
+        let local_row = row % rows_per_shard;
+        let dst = &mut s.ple_emb_buf[h_idx * head_dim..(h_idx + 1) * head_dim];
+        ple.row_cache
+            .load_and_cache(row, &ple.ngram_shards[shard_idx], local_row, dst);
+    } else if misses.len() >= 2 {
+        let rows = &s.ple_row_buf[..ngram_heads];
+        let emb_ptr = SendMutPtr(s.ple_emb_buf.as_mut_ptr());
+        pool::parallel_for_dynamic(misses.len(), |mi| {
+            let h_idx = misses[mi];
+            let row = rows[h_idx];
+            let shard_idx = row / rows_per_shard;
+            let local_row = row % rows_per_shard;
+            // SAFETY: Each `h_idx` in `misses` is distinct, owning disjoint `head_dim` slices.
+            let dst = unsafe {
+                std::slice::from_raw_parts_mut({ emb_ptr }.0.add(h_idx * head_dim), head_dim)
+            };
+            ple.row_cache
+                .load_and_cache(row, &ple.ngram_shards[shard_idx], local_row, dst);
+        });
     }
 
     let hidden = cfg.hidden_size;
@@ -6383,7 +7092,8 @@ fn step_ple(
         let off = c * hidden;
         let k_c = &s.ple_key_norm_buf[off..off + hidden];
         let q_c = &s.ple_query_norm_buf[off..off + hidden];
-        let raw_gate: f32 = k_c.iter().zip(q_c).map(|(&kv, &qv)| kv * qv).sum::<f32>() * inv_sqrt_hidden;
+        let raw_gate: f32 = k_c.iter().zip(q_c).map(|(&kv, &qv)| kv * qv).sum::<f32>()
+            * inv_sqrt_hidden;
         let sign = if raw_gate > 0.0 {
             1.0_f32
         } else if raw_gate < 0.0 {
@@ -6407,22 +7117,26 @@ fn step_ple(
 
     let k_size = cfg.ple_conv_kernel_size;
     let dilation = cfg.ngram_size;
-    let state_len = (k_size - 1) * dilation;
-    for ch in 0..hc_hidden {
-        let w = &ple.conv1d[ch * k_size..(ch + 1) * k_size];
-        let st = &mut state.conv_state[ch * state_len..(ch + 1) * state_len];
-        let x_cur = s.ple_conv_in_buf[ch];
-        let mut acc = w[k_size - 1] * x_cur;
-        for j in 0..(k_size - 1) {
-            acc += w[j] * st[j * dilation];
-        }
-        s.ple_conv_out_buf[ch] = silu(acc);
-        st.copy_within(1..state_len, 0);
-        st[state_len - 1] = x_cur;
-    }
-
-    for i in 0..hc_hidden {
-        s.h_buf[i] += s.ple_gated_buf[i] + s.ple_conv_out_buf[i];
+    let state_len = state.conv_state_len;
+    ple_conv1d_step_slice(
+        &s.ple_conv_in_buf,
+        &state.conv_state,
+        hc_hidden,
+        0,
+        state.conv_ring_head,
+        state_len,
+        k_size,
+        dilation,
+        &ple.conv1d_t,
+        hc_hidden,
+        &s.ple_gated_buf,
+        &mut s.h_buf,
+    );
+    if state_len > 0 {
+        let head = state.conv_ring_head;
+        state.conv_state[head * hc_hidden..(head + 1) * hc_hidden]
+            .copy_from_slice(&s.ple_conv_in_buf);
+        state.conv_ring_head = (head + 1) % state_len;
     }
 }
 
@@ -6983,6 +7697,7 @@ fn step_moe(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ops::silu;
 
     fn gdn_scalar_step(
         s_mat: &mut [f32],
@@ -7381,13 +8096,14 @@ mod tests {
             cos_g_buf: vec![0.0; 16],
             sin_g_buf: vec![0.0; 16],
             ple_emb_buf: vec![0.0; cfg.ple_embed_dim],
+            ple_row_buf: vec![0; (cfg.ngram_size - 1) * cfg.heads_per_ngram],
+            ple_prefetched_layer: None,
             ple_key_raw_buf: vec![0.0; hc_hidden],
             ple_key_norm_buf: vec![0.0; hc_hidden],
             ple_query_norm_buf: vec![0.0; hc_hidden],
             ple_val_buf: vec![0.0; h],
             ple_gated_buf: vec![0.0; hc_hidden],
             ple_conv_in_buf: vec![0.0; hc_hidden],
-            ple_conv_out_buf: vec![0.0; hc_hidden],
             gdn_qkv_buf: vec![0.0; 16],
             gdn_z_buf: vec![0.0; 16],
             gdn_b_buf: vec![0.0; 4],
@@ -8147,13 +8863,14 @@ mod tests {
                     cos_g_buf: vec![0.0; rope_half],
                     sin_g_buf: vec![0.0; rope_half],
                     ple_emb_buf: vec![0.0; 16],
+                    ple_row_buf: vec![0; (cfg.ngram_size - 1) * cfg.heads_per_ngram],
+                    ple_prefetched_layer: None,
                     ple_key_raw_buf: vec![0.0; h],
                     ple_key_norm_buf: vec![0.0; h],
                     ple_query_norm_buf: vec![0.0; h],
                     ple_val_buf: vec![0.0; h],
                     ple_gated_buf: vec![0.0; h],
                     ple_conv_in_buf: vec![0.0; h],
-                    ple_conv_out_buf: vec![0.0; h],
                     gdn_qkv_buf: vec![0.0; 96],
                     gdn_z_buf: vec![0.0; 32],
                     gdn_b_buf: vec![0.0; 2],
@@ -8362,5 +9079,165 @@ mod tests {
             max_ms < 1e-5,
             "step_qsa_multi S={n_slots} past 2048 vs step_qsa: max_diff={max_ms}"
         );
+    }
+
+    #[test]
+    fn shared_bf16_ple_row_cache_matches_file_reads_concurrently() {
+        use crate::ops::{bf16_to_f32, f32_to_bf16};
+
+        const ROWS: usize = 256;
+        const HEAD_DIM: usize = 128;
+        let mut raw = Vec::with_capacity(ROWS * HEAD_DIM * 2);
+        let mut expected = vec![0.0_f32; ROWS * HEAD_DIM];
+        for r in 0..ROWS {
+            for d in 0..HEAD_DIM {
+                let v = (((r * 131 + d * 17) % 1009) as f32 - 504.0) * 0.01;
+                let bits = f32_to_bf16(v);
+                raw.extend_from_slice(&bits.to_le_bytes());
+                expected[r * HEAD_DIM + d] = bf16_to_f32(bits);
+            }
+        }
+        let path = std::env::temp_dir().join(format!(
+            "droska_ple_cache_test_{}_{}.bin",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::write(&path, &raw).unwrap();
+        let file = File::open(&path).unwrap();
+        let tensor = FileBf16Tensor::from_temp_file_for_test(
+            file,
+            0,
+            raw.len(),
+            vec![ROWS, HEAD_DIM],
+        );
+
+        // Force heavy hash collisions & concurrent evictions with a 64-slot hash-mapped cache.
+        let cache = SharedPleRowCache::with_capacity(HEAD_DIM, 64, false);
+        assert!(!cache.contains(0));
+
+        // Hammer the cache concurrently across pool workers with overlapping rows & evictions.
+        let n_tasks = 1024usize;
+        let mut results = vec![0.0_f32; n_tasks * HEAD_DIM];
+        pool::par_chunks_mut(&mut results, HEAD_DIM, |ti, dst| {
+            let row = (ti * 37 + 11) % ROWS;
+            cache.get_or_load(row, &tensor, row, dst);
+        });
+        for ti in 0..n_tasks {
+            let row = (ti * 37 + 11) % ROWS;
+            let got = &results[ti * HEAD_DIM..(ti + 1) * HEAD_DIM];
+            let exp = &expected[row * HEAD_DIM..(row + 1) * HEAD_DIM];
+            for d in 0..HEAD_DIM {
+                assert_eq!(
+                    got[d].to_bits(),
+                    exp[d].to_bits(),
+                    "concurrent cache mismatch task={ti} row={row} d={d}"
+                );
+            }
+        }
+
+        // Verify direct-mapped cache keeps all 256 rows hot and hits via lock-free `try_get`.
+        let direct = SharedPleRowCache::new(HEAD_DIM, ROWS);
+        let mut row_out = vec![0.0_f32; HEAD_DIM];
+        for r in 0..ROWS {
+            assert!(!direct.try_get(r, &mut row_out));
+            direct.get_or_load(r, &tensor, r, &mut row_out);
+            assert!(direct.contains(r));
+            let mut hit_out = vec![0.0_f32; HEAD_DIM];
+            assert!(direct.try_get(r, &mut hit_out));
+            for d in 0..HEAD_DIM {
+                assert_eq!(hit_out[d].to_bits(), expected[r * HEAD_DIM + d].to_bits());
+            }
+        }
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn ple_soa_ring_and_vectorized_conv1d_match_scalar_reference() {
+        const HC_HIDDEN: usize = 300;
+        const K_SIZE: usize = 4;
+        const DILATION: usize = 3;
+        const STATE_LEN: usize = (K_SIZE - 1) * DILATION;
+        const STEPS: usize = 37;
+
+        let conv1d_aos: Vec<f32> = (0..HC_HIDDEN * K_SIZE)
+            .map(|i| (((i * 29 + 7) % 53) as f32 - 26.0) * 0.04)
+            .collect();
+        let mut conv1d_t = vec![0.0_f32; K_SIZE * HC_HIDDEN];
+        for ch in 0..HC_HIDDEN {
+            for j in 0..K_SIZE {
+                conv1d_t[j * HC_HIDDEN + ch] = conv1d_aos[ch * K_SIZE + j];
+            }
+        }
+        let inputs: Vec<f32> = (0..STEPS * HC_HIDDEN)
+            .map(|i| (((i * 19 + 3) % 71) as f32 - 35.0) * 0.05)
+            .collect();
+        let gated: Vec<f32> = (0..STEPS * HC_HIDDEN)
+            .map(|i| (((i * 23 + 7) % 59) as f32 - 29.0) * 0.04)
+            .collect();
+        let h_init: Vec<f32> = (0..STEPS * HC_HIDDEN)
+            .map(|i| (((i * 13 + 5) % 47) as f32 - 23.0) * 0.03)
+            .collect();
+
+        // Scalar AoS reference
+        let mut st_ref = vec![0.0_f32; HC_HIDDEN * STATE_LEN];
+        let mut h_ref = h_init.clone();
+        for t in 0..STEPS {
+            for ch in 0..HC_HIDDEN {
+                let w = &conv1d_aos[ch * K_SIZE..(ch + 1) * K_SIZE];
+                let st = &mut st_ref[ch * STATE_LEN..(ch + 1) * STATE_LEN];
+                let x_cur = inputs[t * HC_HIDDEN + ch];
+                let mut acc = w[K_SIZE - 1] * x_cur;
+                for j in 0..(K_SIZE - 1) {
+                    acc += w[j] * st[j * DILATION];
+                }
+                h_ref[t * HC_HIDDEN + ch] += gated[t * HC_HIDDEN + ch] + silu(acc);
+                st.copy_within(1..STATE_LEN, 0);
+                st[STATE_LEN - 1] = x_cur;
+            }
+        }
+
+        // Vectorized SoA ring path
+        let mut st_soa = vec![0.0_f32; STATE_LEN * HC_HIDDEN];
+        let mut head = 0usize;
+        let mut h_got = h_init;
+        for t in 0..STEPS {
+            let x_cur = &inputs[t * HC_HIDDEN..(t + 1) * HC_HIDDEN];
+            let g_t = &gated[t * HC_HIDDEN..(t + 1) * HC_HIDDEN];
+            let h_t = &mut h_got[t * HC_HIDDEN..(t + 1) * HC_HIDDEN];
+            ple_conv1d_step_slice(
+                x_cur,
+                &st_soa,
+                HC_HIDDEN,
+                0,
+                head,
+                STATE_LEN,
+                K_SIZE,
+                DILATION,
+                &conv1d_t,
+                HC_HIDDEN,
+                g_t,
+                h_t,
+            );
+            st_soa[head * HC_HIDDEN..(head + 1) * HC_HIDDEN].copy_from_slice(x_cur);
+            head = (head + 1) % STATE_LEN;
+        }
+
+        for (idx, (a, b)) in h_ref.iter().zip(&h_got).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "PLE SoA vectorized conv1d mismatch at {idx}: {b} vs {a}");
+        }
+
+        // Verify final ring state converted back to AoS matches bit-exact.
+        for ch in 0..HC_HIDDEN {
+            for s in 0..STATE_LEN {
+                let ring_slot = (head + s) % STATE_LEN;
+                let got_v = st_soa[ring_slot * HC_HIDDEN + ch];
+                let ref_v = st_ref[ch * STATE_LEN + s];
+                assert_eq!(got_v.to_bits(), ref_v.to_bits(), "state mismatch ch={ch} s={s}");
+            }
+        }
     }
 }

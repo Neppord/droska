@@ -26,7 +26,7 @@ use crate::quant::{
     decode_row_w8_g64, fwht_f32_in_place, fwht_reg_d4_row_bytes, fwht_w4_row_bytes, matmat_f32,
     w8_row_bytes,
 };
-use crate::safetensors::{Bf16Tensor, FileBf16Tensor};
+use crate::safetensors::Bf16Tensor;
 use crate::train::{AdamWState, LoraLinear, MuonAllState, clip_grad_norm};
 
 const BACKBONE_LORA_MAGIC: &[u8; 8] = b"DRSKLR02";
@@ -39,7 +39,6 @@ const T_TILE: usize = 64;
 const LM_HEAD_CHUNK: usize = 64;
 const QSA_T_BLOCK: usize = 64;
 const PREFILL_CHUNK: usize = 256;
-const PLE_CACHE_SLOTS: usize = 4096;
 const TRANSPOSE_PARTIAL_BYTES_BUDGET: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
@@ -3007,46 +3006,6 @@ fn hc_inject_backward_batch(
     (d_sub, d_inj)
 }
 
-struct LocalPleRowCache {
-    tags: Vec<usize>,
-    data: Vec<f32>,
-    raw_buf: Vec<u8>,
-    head_dim: usize,
-}
-
-impl LocalPleRowCache {
-    fn new(head_dim: usize) -> Self {
-        Self {
-            tags: vec![usize::MAX; PLE_CACHE_SLOTS],
-            data: vec![0.0; PLE_CACHE_SLOTS * head_dim],
-            raw_buf: vec![0u8; head_dim * 2],
-            head_dim,
-        }
-    }
-
-    #[inline]
-    fn get_or_load(
-        &mut self,
-        global_row: usize,
-        shard: &FileBf16Tensor,
-        local_row: usize,
-        dst: &mut [f32],
-    ) {
-        let slot = global_row & (PLE_CACHE_SLOTS - 1);
-        let base = slot * self.head_dim;
-        if self.tags[slot] == global_row {
-            dst.copy_from_slice(&self.data[base..base + self.head_dim]);
-        } else {
-            shard
-                .read_row_bytes(local_row, self.head_dim, &mut self.raw_buf)
-                .expect("failed to pread PLE ngram shard row");
-            decode_bf16_slice(&self.raw_buf, dst);
-            self.data[base..base + self.head_dim].copy_from_slice(dst);
-            self.tags[slot] = global_row;
-        }
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn ple_lookup_emb_into(
     cfg: &Qwen4Config,
@@ -3054,8 +3013,6 @@ fn ple_lookup_emb_into(
     hist: &mut [u32],
     hist_len: &mut usize,
     token_id: u32,
-    mut row_cache: Option<&mut crate::model::PleRowCache>,
-    mut local_cache: Option<&mut LocalPleRowCache>,
     dst_emb: &mut [f32],
 ) {
     let eos = cfg.eos_token_id;
@@ -3079,11 +3036,6 @@ fn ple_lookup_emb_into(
         hist[ctx_len - 1] = token_id;
     }
 
-    let mut uncached_raw = if row_cache.is_none() && local_cache.is_none() {
-        vec![0u8; ple.head_dim * 2]
-    } else {
-        Vec::new()
-    };
     for ngram in 2..=cfg.ngram_size {
         let mut mixed = shifted[0].wrapping_mul(ple.layer_multipliers[0]);
         for (pos, &sval) in shifted.iter().enumerate().take(ngram).skip(1) {
@@ -3099,16 +3051,7 @@ fn ple_lookup_emb_into(
             let local_row = row % ple.rows_per_shard;
             let shard = &ple.ngram_shards[shard_idx];
             let dst = &mut dst_emb[h_idx * ple.head_dim..(h_idx + 1) * ple.head_dim];
-            if let Some(rc) = row_cache.as_deref_mut() {
-                rc.get_or_load(row, shard, local_row, dst);
-            } else if let Some(lc) = local_cache.as_deref_mut() {
-                lc.get_or_load(row, shard, local_row, dst);
-            } else {
-                shard
-                    .read_row_bytes(local_row, ple.head_dim, &mut uncached_raw)
-                    .expect("failed to pread PLE ngram shard row");
-                decode_bf16_slice(&uncached_raw, dst);
-            }
+            ple.row_cache.get_or_load(row, shard, local_row, dst);
         }
     }
 }
@@ -3238,7 +3181,6 @@ fn ple_forward_seq_no_save(
     ple: &PleWeights,
     lora: &PleLora,
     tokens: &[u32],
-    row_cache: &mut LocalPleRowCache,
     h_buf: &mut [f32],
 ) -> Vec<f32> {
     let t_len = tokens.len();
@@ -3261,8 +3203,6 @@ fn ple_forward_seq_no_save(
             &mut hist,
             &mut hist_len,
             tok,
-            None,
-            Some(row_cache),
             &mut emb[t * emb_dim..(t + 1) * emb_dim],
         );
     }
@@ -3352,8 +3292,6 @@ fn ple_forward_slot_incremental(
             &mut state.hist,
             &mut state.hist_len,
             tok,
-            Some(&mut state.row_cache),
-            None,
             &mut emb[t * emb_dim..(t + 1) * emb_dim],
         );
     }
@@ -3400,17 +3338,25 @@ fn ple_forward_slot_incremental(
             }
         }
         rmsnorm_one_centered(&gated, &ple.norm_conv, Some(hidden), cfg.rms_norm_eps, &mut conv_in);
-        for ch in 0..hc_hidden {
-            let w = &ple.conv1d[ch * k_size..(ch + 1) * k_size];
-            let st = &mut state.conv_state[ch * state_len..(ch + 1) * state_len];
-            let x_cur = conv_in[ch];
-            let mut acc = w[k_size - 1] * x_cur;
-            for (j, &wj) in w.iter().enumerate().take(k_size - 1) {
-                acc += wj * st[j * dilation];
+        if state_len == 0 {
+            for ch in 0..hc_hidden {
+                let acc = ple.conv1d[ch * k_size] * conv_in[ch];
+                h_t[ch] += gated[ch] + silu(acc);
             }
-            st.copy_within(1..state_len, 0);
-            st[state_len - 1] = x_cur;
-            h_t[ch] += gated[ch] + silu(acc);
+        } else {
+            let head = state.conv_ring_head;
+            for ch in 0..hc_hidden {
+                let w = &ple.conv1d[ch * k_size..(ch + 1) * k_size];
+                let x_cur = conv_in[ch];
+                let mut acc = w[k_size - 1] * x_cur;
+                for (j, &wj) in w.iter().enumerate().take(k_size - 1) {
+                    let ring_slot = (head + j * dilation) % state_len;
+                    acc += wj * state.conv_state[ring_slot * hc_hidden + ch];
+                }
+                h_t[ch] += gated[ch] + silu(acc);
+            }
+            state.conv_state[head * hc_hidden..(head + 1) * hc_hidden].copy_from_slice(&conv_in);
+            state.conv_ring_head = (head + 1) % state_len;
         }
     }
 }
@@ -5884,8 +5830,7 @@ fn forward_layer_no_ckpt(
     let t_len = tokens.len();
 
     let ple_emb = if let (Some(ple), Some(ple_lora)) = (&layer.ple, &layer_lora.ple) {
-        let mut rc = LocalPleRowCache::new(ple.head_dim);
-        Some(ple_forward_seq_no_save(cfg, ple, ple_lora, tokens, &mut rc, h_buf))
+        Some(ple_forward_seq_no_save(cfg, ple, ple_lora, tokens, h_buf))
     } else {
         None
     };
