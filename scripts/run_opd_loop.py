@@ -214,6 +214,23 @@ def stop_process(proc: subprocess.Popen[str]) -> None:
         proc.stderr.close()
 
 
+def _run_interruptible_subprocess(cmd: list[str], grace_timeout: float = 20.0) -> None:
+    proc = subprocess.Popen(cmd)
+    try:
+        proc.wait()
+    except BaseException:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=grace_timeout)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        raise
+    if proc.returncode != 0:
+        raise subprocess.CalledProcessError(proc.returncode, cmd)
+
+
 def start_infer_server(
     infer_bin: Path,
     model_dir: str,
@@ -240,14 +257,13 @@ def start_infer_server(
     if adapter is not None:
         cmd.extend(["--adapter", adapter])
     stderr_log.parent.mkdir(parents=True, exist_ok=True)
-    err_fh = stderr_log.open("a", encoding="utf-8")
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=err_fh,
-        text=True,
-    )
-    err_fh.close()
+    with stderr_log.open("a", encoding="utf-8") as err_fh:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=err_fh,
+            text=True,
+        )
     try:
         line = _read_ready_line(proc, timeout)
     except BaseException:
@@ -302,6 +318,12 @@ def load_and_validate_rollouts(rollouts_path: Path) -> tuple[list[tuple[dict, li
     scorable: list[tuple[dict, list[int]]] = []
     skipped = 0
     for idx, rollout in enumerate(rollouts):
+        task_id = rollout["task_id"]
+        passed = rollout["passed"]
+        if not isinstance(task_id, str):
+            raise ValueError(f"{rollouts_path}:{idx + 1}: task_id must be a string")
+        if not isinstance(passed, bool):
+            raise ValueError(f"{rollouts_path}:{idx + 1}: passed must be a boolean")
         token_ids = rollout["token_ids"]
         assistant_mask = rollout["assistant_mask"]
         student_logprobs = rollout["student_logprobs"]
@@ -388,21 +410,23 @@ def score_rollouts(
     return scored
 
 
-def snapshot_adapters(watch_dir: Path) -> dict[Path, tuple[int, int]]:
-    snap: dict[Path, tuple[int, int]] = {}
+def snapshot_adapters(watch_dir: Path) -> dict[Path, tuple[int, int, int]]:
+    snap: dict[Path, tuple[int, int, int]] = {}
     for path in watch_dir.glob(f"*{ADAPTER_SUFFIX}"):
+        if path.name.startswith("."):
+            continue
         try:
             st = path.stat()
         except FileNotFoundError:
             continue
         if stat.S_ISREG(st.st_mode):
-            snap[path] = (st.st_mtime_ns, st.st_size)
+            snap[path] = (st.st_ino, st.st_mtime_ns, st.st_size)
     return snap
 
 
 def wait_for_updated_adapter(
     watch_dir: Path,
-    before: dict[Path, tuple[int, int]],
+    before: dict[Path, tuple[int, int, int]],
     timeout: float,
     poll_interval: float,
 ) -> Path:
@@ -410,13 +434,15 @@ def wait_for_updated_adapter(
     while True:
         updated: list[tuple[int, str, Path]] = []
         for path in watch_dir.glob(f"*{ADAPTER_SUFFIX}"):
+            if path.name.startswith("."):
+                continue
             try:
                 st = path.stat()
             except FileNotFoundError:
                 continue
             if not stat.S_ISREG(st.st_mode):
                 continue
-            sig = (st.st_mtime_ns, st.st_size)
+            sig = (st.st_ino, st.st_mtime_ns, st.st_size)
             if before.get(path) != sig:
                 updated.append((st.st_mtime_ns, path.name, path))
         if updated:
@@ -480,7 +506,7 @@ def run_train_opd(
         ]
     )
     print(f"Running: {' '.join(cmd)}", flush=True)
-    subprocess.run(cmd, check=True)
+    _run_interruptible_subprocess(cmd)
     if not out_adapter.is_file():
         raise RuntimeError(f"train-opd completed without creating {out_adapter}")
     return out_adapter
@@ -545,7 +571,32 @@ def run_merge_adapter(
         merge_format,
     ]
     print(f"Running: {' '.join(cmd)}", flush=True)
-    subprocess.run(cmd, check=True)
+    _run_interruptible_subprocess(cmd)
+
+
+def _validate_numeric_args(args: argparse.Namespace) -> None:
+    if not (math.isfinite(args.fkl_weight) and 0.0 <= args.fkl_weight <= 1.0):
+        raise SystemExit("error: --fkl-weight must be finite and in [0.0, 1.0]")
+    for flag, val in (
+        ("--temperature", args.temperature),
+        ("--alpha", args.alpha),
+        ("--lr", args.lr),
+        ("--max-grad-norm", args.max_grad_norm),
+        ("--gym-task-timeout", args.gym_task_timeout),
+        ("--rpc-timeout", args.rpc_timeout),
+        ("--server-startup-timeout", args.server_startup_timeout),
+        ("--adapter-timeout", args.adapter_timeout),
+        ("--poll-interval", args.poll_interval),
+    ):
+        if not (math.isfinite(val) and val > 0.0):
+            raise SystemExit(f"error: {flag} must be finite and > 0")
+    for flag, val in (
+        ("--rank", args.rank),
+        ("--steps", args.steps),
+        ("--gym-max-ticks", args.gym_max_ticks),
+    ):
+        if val < 1:
+            raise SystemExit(f"error: {flag} must be >= 1")
 
 
 def _validate_merge_args(args: argparse.Namespace) -> None:
@@ -565,11 +616,17 @@ def _validate_common_paths(args: argparse.Namespace, infer_bin: Path, trainer: s
     if args.in_adapter is not None and not Path(args.in_adapter).is_file():
         raise SystemExit(f"error: --in-adapter not found: {args.in_adapter}")
     if args.teacher_addr is not None and args.teacher_addr.startswith("unix:"):
-        sock = Path(args.teacher_addr[len("unix:") :])
+        sock_str = args.teacher_addr[len("unix:") :]
+        if not sock_str:
+            raise SystemExit("error: --teacher-addr unix: path must be non-empty")
+        sock = Path(sock_str)
         if not sock.exists():
             raise SystemExit(f"error: teacher socket not found: {sock}")
     if args.student_addr is not None and args.student_addr.startswith("unix:"):
-        sock = Path(args.student_addr[len("unix:") :])
+        sock_str = args.student_addr[len("unix:") :]
+        if not sock_str:
+            raise SystemExit("error: --student-addr unix: path must be non-empty")
+        sock = Path(sock_str)
         if not sock.exists():
             raise SystemExit(f"error: student socket not found: {sock}")
     needs_infer_bin = (
@@ -722,7 +779,11 @@ def run_multi_round(
                     f"[round {round_idx}/{args.rounds}] Running: {' '.join(gym_cmd)}",
                     flush=True,
                 )
-                subprocess.run(gym_cmd, check=True)
+                _run_interruptible_subprocess(gym_cmd)
+                if student_proc is not None and student_proc.poll() is not None:
+                    raise RuntimeError(
+                        f"Student server exited unexpectedly mid-round with code {student_proc.returncode} (see {student_log})"
+                    )
             finally:
                 if student_proc is not None:
                     stop_process(student_proc)
@@ -766,6 +827,10 @@ def run_multi_round(
                     rpc_timeout=args.rpc_timeout,
                     server_startup_timeout=args.server_startup_timeout,
                 )
+                if teacher_proc is not None and teacher_proc.poll() is not None:
+                    raise RuntimeError(
+                        f"Teacher server exited unexpectedly mid-round with code {teacher_proc.returncode} (see {teacher_log})"
+                    )
             finally:
                 if teacher_proc is not None:
                     stop_process(teacher_proc)
@@ -903,6 +968,7 @@ def main() -> None:
         raise SystemExit("error: --top-k must be >= 0")
     if args.mode == "topk-hybrid" and top_k < 1:
         raise SystemExit("error: --mode topk-hybrid requires --top-k >= 1")
+    _validate_numeric_args(args)
     _validate_merge_args(args)
 
     infer_bin = Path(args.droska_infer_bin).resolve()
