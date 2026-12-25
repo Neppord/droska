@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::config::{GateActivation, LayerType, Qwen4Config};
 use crate::error::InferError;
@@ -31,11 +31,16 @@ use crate::train::{AdamWState, LoraLinear, MuonAllState, clip_grad_norm};
 
 const BACKBONE_LORA_MAGIC: &[u8; 8] = b"DRSKLR02";
 const BACKBONE_LORA_VERSION: u32 = 2;
-const BACKBONE_LORA_MIN_HEADER: u64 = 8 + 4 + 8 * 4;
+const BACKBONE_LORA_MIN_HEADER: u64 = 8 + 4 + 5 * 8;
 const SEED_STRIDE: u64 = 0x9E37_79B9_7F4A_7C15;
 const PAR_MATMUL_WORK_THRESHOLD: usize = 16_384;
 const ROW_TILE: usize = 16;
+const T_TILE: usize = 64;
+const LM_HEAD_CHUNK: usize = 64;
+const QSA_T_BLOCK: usize = 64;
 const PREFILL_CHUNK: usize = 256;
+const PLE_CACHE_SLOTS: usize = 4096;
+const TRANSPOSE_PARTIAL_BYTES_BUDGET: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
 struct SendMutPtr(*mut f32);
@@ -313,44 +318,70 @@ impl Qwen4BackboneLora {
         }
     }
 
-    /// Persist all named LoRA matrices and model compatibility header to a `DRSKLR02` file.
+    /// Persist all named LoRA matrices and model compatibility header atomically to a `DRSKLR02` file.
     pub fn save_to_file(&self, path: &Path) -> Result<(), InferError> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             fs::create_dir_all(parent)?;
         }
-        let mut entries: Vec<(String, &LoraLinear)> = Vec::new();
-        self.visit_named(|name, m| entries.push((name, m)));
+        let file_name = path.file_name().ok_or_else(|| {
+            InferError::InvalidConfig(format!("invalid DRSKLR02 output path {}", path.display()))
+        })?;
+        let mut rnd = [0u8; 4];
+        getrandom::fill(&mut rnd)
+            .map_err(|err| InferError::Io(std::io::Error::other(format!("getrandom: {err}"))))?;
+        let tmp_name = format!(
+            "{}.{}.tmp",
+            file_name.to_string_lossy(),
+            u32::from_le_bytes(rnd)
+        );
+        let tmp_path = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+            _ => PathBuf::from(tmp_name),
+        };
 
-        let mut w = BufWriter::new(File::create(path)?);
-        w.write_all(BACKBONE_LORA_MAGIC)?;
-        w.write_all(&BACKBONE_LORA_VERSION.to_le_bytes())?;
-        w.write_all(&(self.num_layers as u64).to_le_bytes())?;
-        w.write_all(&(self.hidden_size as u64).to_le_bytes())?;
-        w.write_all(&(self.lm_head_vocab_size as u64).to_le_bytes())?;
-        w.write_all(&(self.dropped_attn_layers.len() as u64).to_le_bytes())?;
-        for &idx in &self.dropped_attn_layers {
-            w.write_all(&(idx as u64).to_le_bytes())?;
-        }
-        w.write_all(&(entries.len() as u64).to_le_bytes())?;
-        for (name, m) in entries {
-            let name_bytes = name.as_bytes();
-            w.write_all(&(name_bytes.len() as u64).to_le_bytes())?;
-            w.write_all(name_bytes)?;
-            w.write_all(&(m.in_dim as u64).to_le_bytes())?;
-            w.write_all(&(m.out_dim as u64).to_le_bytes())?;
-            w.write_all(&(m.rank as u64).to_le_bytes())?;
-            w.write_all(&m.scale.to_le_bytes())?;
-            for &v in &m.a {
-                w.write_all(&v.to_le_bytes())?;
+        let write_res = (|| -> Result<(), InferError> {
+            let mut entries: Vec<(String, &LoraLinear)> = Vec::new();
+            self.visit_named(|name, m| entries.push((name, m)));
+
+            let mut w = BufWriter::new(File::create(&tmp_path)?);
+            w.write_all(BACKBONE_LORA_MAGIC)?;
+            w.write_all(&BACKBONE_LORA_VERSION.to_le_bytes())?;
+            w.write_all(&(self.num_layers as u64).to_le_bytes())?;
+            w.write_all(&(self.hidden_size as u64).to_le_bytes())?;
+            w.write_all(&(self.lm_head_vocab_size as u64).to_le_bytes())?;
+            w.write_all(&(self.dropped_attn_layers.len() as u64).to_le_bytes())?;
+            for &idx in &self.dropped_attn_layers {
+                w.write_all(&(idx as u64).to_le_bytes())?;
             }
-            for &v in &m.b {
-                w.write_all(&v.to_le_bytes())?;
+            w.write_all(&(entries.len() as u64).to_le_bytes())?;
+            for (name, m) in entries {
+                let name_bytes = name.as_bytes();
+                w.write_all(&(name_bytes.len() as u64).to_le_bytes())?;
+                w.write_all(name_bytes)?;
+                w.write_all(&(m.in_dim as u64).to_le_bytes())?;
+                w.write_all(&(m.out_dim as u64).to_le_bytes())?;
+                w.write_all(&(m.rank as u64).to_le_bytes())?;
+                w.write_all(&m.scale.to_le_bytes())?;
+                for &v in &m.a {
+                    w.write_all(&v.to_le_bytes())?;
+                }
+                for &v in &m.b {
+                    w.write_all(&v.to_le_bytes())?;
+                }
             }
+            w.flush()?;
+            let file = w.into_inner().map_err(|err| InferError::Io(err.into_error()))?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp_path, path)?;
+            Ok(())
+        })();
+        if write_res.is_err() {
+            let _ = fs::remove_file(&tmp_path);
         }
-        w.flush()?;
-        Ok(())
+        write_res
     }
 
     /// Load and strictly validate a `DRSKLR02` checkpoint against `model`.
@@ -390,31 +421,35 @@ impl Qwen4BackboneLora {
             )));
         }
         let num_layers = r.read_usize("num_layers")?;
-        let hidden_size = r.read_usize("hidden_size")?;
-        let lm_head_vocab_size = r.read_usize("lm_head_vocab_size")?;
-        let dropped_len = r.read_usize("dropped_attn_layers_len")?;
-        let mut dropped_attn_layers = Vec::with_capacity(dropped_len.min(num_layers));
-        for _ in 0..dropped_len {
-            dropped_attn_layers.push(r.read_usize("dropped_attn_layer")?);
-        }
-
         if num_layers != mc.num_hidden_layers {
             return Err(InferError::ShapeMismatch(format!(
                 "DRSKLR02 num_layers {num_layers} != model {}",
                 mc.num_hidden_layers
             )));
         }
+        let hidden_size = r.read_usize("hidden_size")?;
         if hidden_size != mc.hidden_size {
             return Err(InferError::ShapeMismatch(format!(
                 "DRSKLR02 hidden_size {hidden_size} != model {}",
                 mc.hidden_size
             )));
         }
+        let lm_head_vocab_size = r.read_usize("lm_head_vocab_size")?;
         if lm_head_vocab_size != mc.lm_head_vocab_size {
             return Err(InferError::ShapeMismatch(format!(
                 "DRSKLR02 lm_head_vocab_size {lm_head_vocab_size} != model {}",
                 mc.lm_head_vocab_size
             )));
+        }
+        let dropped_len = r.read_usize("dropped_attn_layers_len")?;
+        if dropped_len > num_layers {
+            return Err(InferError::InvalidConfig(format!(
+                "DRSKLR02 dropped_attn_layers_len {dropped_len} > num_layers {num_layers}"
+            )));
+        }
+        let mut dropped_attn_layers = Vec::with_capacity(dropped_len);
+        for _ in 0..dropped_len {
+            dropped_attn_layers.push(r.read_usize("dropped_attn_layer")?);
         }
         if dropped_attn_layers != mc.dropped_attn_layers {
             return Err(InferError::ShapeMismatch(format!(
@@ -452,7 +487,17 @@ impl Qwen4BackboneLora {
                 .checked_mul(rank)
                 .ok_or_else(|| InferError::ShapeMismatch(format!("{name} B size overflow")))?;
             let a = r.read_f32_vec(a_len, "LoRA A")?;
+            if let Some(bad) = a.iter().find(|v| !v.is_finite()) {
+                return Err(InferError::InvalidConfig(format!(
+                    "DRSKLR02 matrix {name} A contains non-finite value {bad}"
+                )));
+            }
             let b = r.read_f32_vec(b_len, "LoRA B")?;
+            if let Some(bad) = b.iter().find(|v| !v.is_finite()) {
+                return Err(InferError::InvalidConfig(format!(
+                    "DRSKLR02 matrix {name} B contains non-finite value {bad}"
+                )));
+            }
             if loaded
                 .insert(
                     name.clone(),
@@ -592,14 +637,23 @@ impl Qwen4BackboneLora {
             let n_exp = mc.layer_num_experts[l];
             let gu_prefix = format!("layers.{l}.moe.experts_gate_up.");
             let experts_gate_up = if loaded.keys().any(|k| k.starts_with(&gu_prefix)) {
-                let mut vec = Vec::with_capacity(n_exp);
+                let mut vec: Vec<LoraLinear> = Vec::with_capacity(n_exp);
                 for e in 0..n_exp {
-                    vec.push(take_lora(
+                    let m = take_lora(
                         &mut loaded,
                         &format!("{gu_prefix}{e}"),
                         hidden,
                         2 * i_moe,
-                    )?);
+                    )?;
+                    if let Some(first) = vec.first()
+                        && m.rank != first.rank
+                    {
+                        return Err(InferError::ShapeMismatch(format!(
+                            "DRSKLR02 {gu_prefix}{e} rank {} != {}",
+                            m.rank, first.rank
+                        )));
+                    }
+                    vec.push(m);
                 }
                 Some(vec)
             } else {
@@ -607,14 +661,23 @@ impl Qwen4BackboneLora {
             };
             let dn_prefix = format!("layers.{l}.moe.experts_down.");
             let experts_down = if loaded.keys().any(|k| k.starts_with(&dn_prefix)) {
-                let mut vec = Vec::with_capacity(n_exp);
+                let mut vec: Vec<LoraLinear> = Vec::with_capacity(n_exp);
                 for e in 0..n_exp {
-                    vec.push(take_lora(
+                    let m = take_lora(
                         &mut loaded,
                         &format!("{dn_prefix}{e}"),
                         i_moe,
                         hidden,
-                    )?);
+                    )?;
+                    if let Some(first) = vec.first()
+                        && m.rank != first.rank
+                    {
+                        return Err(InferError::ShapeMismatch(format!(
+                            "DRSKLR02 {dn_prefix}{e} rank {} != {}",
+                            m.rank, first.rank
+                        )));
+                    }
+                    vec.push(m);
                 }
                 Some(vec)
             } else {
@@ -816,28 +879,31 @@ impl BackboneLoraOptimizer {
 
     /// Average accumulated gradients, apply global L2 clipping, step `MuonAll` + `AdamW`,
     /// reset `accum_tokens`, and return the pre-clip global gradient norm.
+    ///
+    /// Returns `0.0` without stepping if `self.accum_tokens == 0`.
     pub fn step(
         &mut self,
         adapter: &mut Qwen4BackboneLora,
         lr: f32,
         max_grad_norm: f32,
     ) -> f32 {
+        if self.accum_tokens == 0 {
+            return 0.0;
+        }
         let mut mats = adapter.collect_mut();
         assert_eq!(mats.len(), self.opt_a.len());
         assert_eq!(mats.len(), self.opt_b.len());
 
-        if self.accum_tokens > 0 {
-            let inv = (self.accum_tokens as f32).recip();
-            for m in mats.iter_mut() {
-                for g in &mut m.grad_a {
-                    *g *= inv;
-                }
-                for g in &mut m.grad_b {
-                    *g *= inv;
-                }
+        let inv = (self.accum_tokens as f32).recip();
+        for m in mats.iter_mut() {
+            for g in &mut m.grad_a {
+                *g *= inv;
             }
-            self.accum_tokens = 0;
+            for g in &mut m.grad_b {
+                *g *= inv;
+            }
         }
+        self.accum_tokens = 0;
 
         let mut grad_refs: Vec<&mut [f32]> = Vec::with_capacity(mats.len() * 2);
         for m in mats.iter_mut() {
@@ -987,11 +1053,462 @@ fn row_partition(rows: usize, tid: usize, active: usize) -> (usize, usize) {
     (start, start + len)
 }
 
-/// Batched row-tiled forward `out_batch = x_batch @ W^T`, parallelized over output rows via
-/// `crate::pool` and decoding each weight row once across all `t_len` tokens.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn gemm_tile_f32_scalar(
+    w_tile: &[f32],
+    n_r: usize,
+    cols: usize,
+    x_panel: &[f32],
+    n_t: usize,
+    out_ptr: SendMutPtr,
+    r_base: usize,
+    t_base: usize,
+    total_rows: usize,
+) {
+    let mut tb = 0usize;
+    while tb + 4 <= n_t {
+        let x0 = &x_panel[tb * cols..(tb + 1) * cols];
+        let x1 = &x_panel[(tb + 1) * cols..(tb + 2) * cols];
+        let x2 = &x_panel[(tb + 2) * cols..(tb + 3) * cols];
+        let x3 = &x_panel[(tb + 3) * cols..(tb + 4) * cols];
+        for ri in 0..n_r {
+            let w = &w_tile[ri * cols..(ri + 1) * cols];
+            let mut c0 = 0.0_f32;
+            let mut c1 = 0.0_f32;
+            let mut c2 = 0.0_f32;
+            let mut c3 = 0.0_f32;
+            for k in 0..cols {
+                let wv = w[k];
+                c0 += wv * x0[k];
+                c1 += wv * x1[k];
+                c2 += wv * x2[k];
+                c3 += wv * x3[k];
+            }
+            let r = r_base + ri;
+            // SAFETY: Callers partition `(r_base..r_base + n_r)` strictly disjointly across threads.
+            unsafe {
+                *{ out_ptr }.0.add((t_base + tb) * total_rows + r) = c0;
+                *{ out_ptr }.0.add((t_base + tb + 1) * total_rows + r) = c1;
+                *{ out_ptr }.0.add((t_base + tb + 2) * total_rows + r) = c2;
+                *{ out_ptr }.0.add((t_base + tb + 3) * total_rows + r) = c3;
+            }
+        }
+        tb += 4;
+    }
+    while tb < n_t {
+        let x = &x_panel[tb * cols..(tb + 1) * cols];
+        for ri in 0..n_r {
+            let val = dot_f32(&w_tile[ri * cols..(ri + 1) * cols], x);
+            // SAFETY: Disjoint rows across threads.
+            unsafe {
+                *{ out_ptr }.0.add((t_base + tb) * total_rows + r_base + ri) = val;
+            }
+        }
+        tb += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn gemm_tile_f32_avx512(
+    w_tile: &[f32],
+    n_r: usize,
+    cols: usize,
+    x_panel: &[f32],
+    n_t: usize,
+    out_ptr: SendMutPtr,
+    r_base: usize,
+    t_base: usize,
+    total_rows: usize,
+) {
+    use std::arch::x86_64::*;
+    let w_ptr = w_tile.as_ptr();
+    let x_ptr = x_panel.as_ptr();
+    let out_raw = out_ptr.0;
+    let simd_cols = cols & !15;
+
+    let mut tb = 0usize;
+    while tb + 4 <= n_t {
+        let x0_p = unsafe { x_ptr.add(tb * cols) };
+        let x1_p = unsafe { x_ptr.add((tb + 1) * cols) };
+        let x2_p = unsafe { x_ptr.add((tb + 2) * cols) };
+        let x3_p = unsafe { x_ptr.add((tb + 3) * cols) };
+        let mut rb = 0usize;
+        while rb + 4 <= n_r {
+            let w0_p = unsafe { w_ptr.add(rb * cols) };
+            let w1_p = unsafe { w_ptr.add((rb + 1) * cols) };
+            let w2_p = unsafe { w_ptr.add((rb + 2) * cols) };
+            let w3_p = unsafe { w_ptr.add((rb + 3) * cols) };
+
+            let mut c00 = _mm512_setzero_ps();
+            let mut c01 = _mm512_setzero_ps();
+            let mut c02 = _mm512_setzero_ps();
+            let mut c03 = _mm512_setzero_ps();
+            let mut c10 = _mm512_setzero_ps();
+            let mut c11 = _mm512_setzero_ps();
+            let mut c12 = _mm512_setzero_ps();
+            let mut c13 = _mm512_setzero_ps();
+            let mut c20 = _mm512_setzero_ps();
+            let mut c21 = _mm512_setzero_ps();
+            let mut c22 = _mm512_setzero_ps();
+            let mut c23 = _mm512_setzero_ps();
+            let mut c30 = _mm512_setzero_ps();
+            let mut c31 = _mm512_setzero_ps();
+            let mut c32 = _mm512_setzero_ps();
+            let mut c33 = _mm512_setzero_ps();
+
+            let mut k = 0usize;
+            while k < simd_cols {
+                unsafe {
+                    let x0 = _mm512_loadu_ps(x0_p.add(k));
+                    let x1 = _mm512_loadu_ps(x1_p.add(k));
+                    let x2 = _mm512_loadu_ps(x2_p.add(k));
+                    let x3 = _mm512_loadu_ps(x3_p.add(k));
+
+                    let w0 = _mm512_loadu_ps(w0_p.add(k));
+                    c00 = _mm512_fmadd_ps(w0, x0, c00);
+                    c01 = _mm512_fmadd_ps(w0, x1, c01);
+                    c02 = _mm512_fmadd_ps(w0, x2, c02);
+                    c03 = _mm512_fmadd_ps(w0, x3, c03);
+
+                    let w1 = _mm512_loadu_ps(w1_p.add(k));
+                    c10 = _mm512_fmadd_ps(w1, x0, c10);
+                    c11 = _mm512_fmadd_ps(w1, x1, c11);
+                    c12 = _mm512_fmadd_ps(w1, x2, c12);
+                    c13 = _mm512_fmadd_ps(w1, x3, c13);
+
+                    let w2 = _mm512_loadu_ps(w2_p.add(k));
+                    c20 = _mm512_fmadd_ps(w2, x0, c20);
+                    c21 = _mm512_fmadd_ps(w2, x1, c21);
+                    c22 = _mm512_fmadd_ps(w2, x2, c22);
+                    c23 = _mm512_fmadd_ps(w2, x3, c23);
+
+                    let w3 = _mm512_loadu_ps(w3_p.add(k));
+                    c30 = _mm512_fmadd_ps(w3, x0, c30);
+                    c31 = _mm512_fmadd_ps(w3, x1, c31);
+                    c32 = _mm512_fmadd_ps(w3, x2, c32);
+                    c33 = _mm512_fmadd_ps(w3, x3, c33);
+                }
+                k += 16;
+            }
+            let mut s00 = _mm512_reduce_add_ps(c00);
+            let mut s01 = _mm512_reduce_add_ps(c01);
+            let mut s02 = _mm512_reduce_add_ps(c02);
+            let mut s03 = _mm512_reduce_add_ps(c03);
+            let mut s10 = _mm512_reduce_add_ps(c10);
+            let mut s11 = _mm512_reduce_add_ps(c11);
+            let mut s12 = _mm512_reduce_add_ps(c12);
+            let mut s13 = _mm512_reduce_add_ps(c13);
+            let mut s20 = _mm512_reduce_add_ps(c20);
+            let mut s21 = _mm512_reduce_add_ps(c21);
+            let mut s22 = _mm512_reduce_add_ps(c22);
+            let mut s23 = _mm512_reduce_add_ps(c23);
+            let mut s30 = _mm512_reduce_add_ps(c30);
+            let mut s31 = _mm512_reduce_add_ps(c31);
+            let mut s32 = _mm512_reduce_add_ps(c32);
+            let mut s33 = _mm512_reduce_add_ps(c33);
+
+            while k < cols {
+                unsafe {
+                    let x0 = *x0_p.add(k);
+                    let x1 = *x1_p.add(k);
+                    let x2 = *x2_p.add(k);
+                    let x3 = *x3_p.add(k);
+                    let w0 = *w0_p.add(k);
+                    s00 += w0 * x0;
+                    s01 += w0 * x1;
+                    s02 += w0 * x2;
+                    s03 += w0 * x3;
+                    let w1 = *w1_p.add(k);
+                    s10 += w1 * x0;
+                    s11 += w1 * x1;
+                    s12 += w1 * x2;
+                    s13 += w1 * x3;
+                    let w2 = *w2_p.add(k);
+                    s20 += w2 * x0;
+                    s21 += w2 * x1;
+                    s22 += w2 * x2;
+                    s23 += w2 * x3;
+                    let w3 = *w3_p.add(k);
+                    s30 += w3 * x0;
+                    s31 += w3 * x1;
+                    s32 += w3 * x2;
+                    s33 += w3 * x3;
+                }
+                k += 1;
+            }
+            let r0 = r_base + rb;
+            let o0 = (t_base + tb) * total_rows + r0;
+            let o1 = (t_base + tb + 1) * total_rows + r0;
+            let o2 = (t_base + tb + 2) * total_rows + r0;
+            let o3 = (t_base + tb + 3) * total_rows + r0;
+            unsafe {
+                *out_raw.add(o0) = s00;
+                *out_raw.add(o0 + 1) = s10;
+                *out_raw.add(o0 + 2) = s20;
+                *out_raw.add(o0 + 3) = s30;
+                *out_raw.add(o1) = s01;
+                *out_raw.add(o1 + 1) = s11;
+                *out_raw.add(o1 + 2) = s21;
+                *out_raw.add(o1 + 3) = s31;
+                *out_raw.add(o2) = s02;
+                *out_raw.add(o2 + 1) = s12;
+                *out_raw.add(o2 + 2) = s22;
+                *out_raw.add(o2 + 3) = s32;
+                *out_raw.add(o3) = s03;
+                *out_raw.add(o3 + 1) = s13;
+                *out_raw.add(o3 + 2) = s23;
+                *out_raw.add(o3 + 3) = s33;
+            }
+            rb += 4;
+        }
+        while rb < n_r {
+            let wr_p = unsafe { w_ptr.add(rb * cols) };
+            let mut c0 = _mm512_setzero_ps();
+            let mut c1 = _mm512_setzero_ps();
+            let mut c2 = _mm512_setzero_ps();
+            let mut c3 = _mm512_setzero_ps();
+            let mut k = 0usize;
+            while k < simd_cols {
+                unsafe {
+                    let wv = _mm512_loadu_ps(wr_p.add(k));
+                    c0 = _mm512_fmadd_ps(wv, _mm512_loadu_ps(x0_p.add(k)), c0);
+                    c1 = _mm512_fmadd_ps(wv, _mm512_loadu_ps(x1_p.add(k)), c1);
+                    c2 = _mm512_fmadd_ps(wv, _mm512_loadu_ps(x2_p.add(k)), c2);
+                    c3 = _mm512_fmadd_ps(wv, _mm512_loadu_ps(x3_p.add(k)), c3);
+                }
+                k += 16;
+            }
+            let mut s0 = _mm512_reduce_add_ps(c0);
+            let mut s1 = _mm512_reduce_add_ps(c1);
+            let mut s2 = _mm512_reduce_add_ps(c2);
+            let mut s3 = _mm512_reduce_add_ps(c3);
+            while k < cols {
+                unsafe {
+                    let wv = *wr_p.add(k);
+                    s0 += wv * *x0_p.add(k);
+                    s1 += wv * *x1_p.add(k);
+                    s2 += wv * *x2_p.add(k);
+                    s3 += wv * *x3_p.add(k);
+                }
+                k += 1;
+            }
+            let r = r_base + rb;
+            unsafe {
+                *out_raw.add((t_base + tb) * total_rows + r) = s0;
+                *out_raw.add((t_base + tb + 1) * total_rows + r) = s1;
+                *out_raw.add((t_base + tb + 2) * total_rows + r) = s2;
+                *out_raw.add((t_base + tb + 3) * total_rows + r) = s3;
+            }
+            rb += 1;
+        }
+        tb += 4;
+    }
+    while tb < n_t {
+        let xt_p = unsafe { x_ptr.add(tb * cols) };
+        for rb in 0..n_r {
+            let wr_p = unsafe { w_ptr.add(rb * cols) };
+            let mut c = _mm512_setzero_ps();
+            let mut k = 0usize;
+            while k < simd_cols {
+                unsafe {
+                    c = _mm512_fmadd_ps(_mm512_loadu_ps(wr_p.add(k)), _mm512_loadu_ps(xt_p.add(k)), c);
+                }
+                k += 16;
+            }
+            let mut s = _mm512_reduce_add_ps(c);
+            while k < cols {
+                unsafe {
+                    s += *wr_p.add(k) * *xt_p.add(k);
+                }
+                k += 1;
+            }
+            unsafe {
+                *out_raw.add((t_base + tb) * total_rows + r_base + rb) = s;
+            }
+        }
+        tb += 1;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn gemm_panel_f32(
+    w_tile: &[f32],
+    n_r: usize,
+    cols: usize,
+    x_batch: &[f32],
+    t_len: usize,
+    out_ptr: SendMutPtr,
+    r_base: usize,
+    total_rows: usize,
+) {
+    #[cfg(target_arch = "x86_64")]
+    let use_avx512 = cols >= 16 && std::arch::is_x86_feature_detected!("avx512f");
+    let mut t0 = 0usize;
+    while t0 < t_len {
+        let n_t = (t_len - t0).min(T_TILE);
+        let x_panel = &x_batch[t0 * cols..(t0 + n_t) * cols];
+        #[cfg(target_arch = "x86_64")]
+        if use_avx512 {
+            // SAFETY: Runtime check guarantees AVX-512F.
+            unsafe {
+                gemm_tile_f32_avx512(
+                    w_tile, n_r, cols, x_panel, n_t, out_ptr, r_base, t0, total_rows,
+                );
+            }
+            t0 += n_t;
+            continue;
+        }
+        gemm_tile_f32_scalar(
+            w_tile, n_r, cols, x_panel, n_t, out_ptr, r_base, t0, total_rows,
+        );
+        t0 += n_t;
+    }
+}
+
+#[inline]
+fn transpose_tile_add_scalar(
+    w_tile: &[f32],
+    n_active: usize,
+    cols: usize,
+    coeffs: &[f32],
+    n_t: usize,
+    dst_tile: &mut [f32],
+) {
+    for ri in 0..n_active {
+        let w_row = &w_tile[ri * cols..(ri + 1) * cols];
+        let c_row = &coeffs[ri * n_t..(ri + 1) * n_t];
+        for ti in 0..n_t {
+            let c = c_row[ti];
+            if c != 0.0 {
+                axpy_f32(&mut dst_tile[ti * cols..(ti + 1) * cols], c, w_row);
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn transpose_tile_add_avx512(
+    w_tile: &[f32],
+    n_active: usize,
+    cols: usize,
+    coeffs: &[f32],
+    n_t: usize,
+    dst_tile: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+    let w_ptr = w_tile.as_ptr();
+    let c_ptr = coeffs.as_ptr();
+    let d_ptr = dst_tile.as_mut_ptr();
+    let simd_cols = cols & !15;
+
+    let mut tb = 0usize;
+    while tb + 4 <= n_t {
+        let mut k = 0usize;
+        while k < simd_cols {
+            unsafe {
+                let mut a0 = _mm512_loadu_ps(d_ptr.add(tb * cols + k));
+                let mut a1 = _mm512_loadu_ps(d_ptr.add((tb + 1) * cols + k));
+                let mut a2 = _mm512_loadu_ps(d_ptr.add((tb + 2) * cols + k));
+                let mut a3 = _mm512_loadu_ps(d_ptr.add((tb + 3) * cols + k));
+                for ri in 0..n_active {
+                    let wv = _mm512_loadu_ps(w_ptr.add(ri * cols + k));
+                    let c_base = c_ptr.add(ri * n_t + tb);
+                    a0 = _mm512_fmadd_ps(_mm512_set1_ps(*c_base), wv, a0);
+                    a1 = _mm512_fmadd_ps(_mm512_set1_ps(*c_base.add(1)), wv, a1);
+                    a2 = _mm512_fmadd_ps(_mm512_set1_ps(*c_base.add(2)), wv, a2);
+                    a3 = _mm512_fmadd_ps(_mm512_set1_ps(*c_base.add(3)), wv, a3);
+                }
+                _mm512_storeu_ps(d_ptr.add(tb * cols + k), a0);
+                _mm512_storeu_ps(d_ptr.add((tb + 1) * cols + k), a1);
+                _mm512_storeu_ps(d_ptr.add((tb + 2) * cols + k), a2);
+                _mm512_storeu_ps(d_ptr.add((tb + 3) * cols + k), a3);
+            }
+            k += 16;
+        }
+        while k < cols {
+            unsafe {
+                let mut s0 = *d_ptr.add(tb * cols + k);
+                let mut s1 = *d_ptr.add((tb + 1) * cols + k);
+                let mut s2 = *d_ptr.add((tb + 2) * cols + k);
+                let mut s3 = *d_ptr.add((tb + 3) * cols + k);
+                for ri in 0..n_active {
+                    let wv = *w_ptr.add(ri * cols + k);
+                    let c_base = c_ptr.add(ri * n_t + tb);
+                    s0 += *c_base * wv;
+                    s1 += *c_base.add(1) * wv;
+                    s2 += *c_base.add(2) * wv;
+                    s3 += *c_base.add(3) * wv;
+                }
+                *d_ptr.add(tb * cols + k) = s0;
+                *d_ptr.add((tb + 1) * cols + k) = s1;
+                *d_ptr.add((tb + 2) * cols + k) = s2;
+                *d_ptr.add((tb + 3) * cols + k) = s3;
+            }
+            k += 1;
+        }
+        tb += 4;
+    }
+    while tb < n_t {
+        let mut k = 0usize;
+        while k < simd_cols {
+            unsafe {
+                let mut a = _mm512_loadu_ps(d_ptr.add(tb * cols + k));
+                for ri in 0..n_active {
+                    let c = *c_ptr.add(ri * n_t + tb);
+                    let wv = _mm512_loadu_ps(w_ptr.add(ri * cols + k));
+                    a = _mm512_fmadd_ps(_mm512_set1_ps(c), wv, a);
+                }
+                _mm512_storeu_ps(d_ptr.add(tb * cols + k), a);
+            }
+            k += 16;
+        }
+        while k < cols {
+            unsafe {
+                let mut s = *d_ptr.add(tb * cols + k);
+                for ri in 0..n_active {
+                    s += *c_ptr.add(ri * n_t + tb) * *w_ptr.add(ri * cols + k);
+                }
+                *d_ptr.add(tb * cols + k) = s;
+            }
+            k += 1;
+        }
+        tb += 1;
+    }
+}
+
+#[inline]
+fn transpose_tile_add(
+    w_tile: &[f32],
+    n_active: usize,
+    cols: usize,
+    coeffs: &[f32],
+    n_t: usize,
+    dst_tile: &mut [f32],
+) {
+    if n_active == 0 || n_t == 0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if cols >= 16 && std::arch::is_x86_feature_detected!("avx512f") {
+        // SAFETY: Runtime check guarantees AVX-512F.
+        unsafe {
+            transpose_tile_add_avx512(w_tile, n_active, cols, coeffs, n_t, dst_tile);
+        }
+        return;
+    }
+    transpose_tile_add_scalar(w_tile, n_active, cols, coeffs, n_t, dst_tile);
+}
+
+/// Batched 2D panel-tiled (`ROW_TILE=16`, `T_TILE=64`) forward `out_batch = x_batch @ W^T`,
+/// parallelized over output rows via `crate::pool` with 16-wide AVX-512F FMA microkernels.
 ///
-/// When `!smooth_w8` and `W` is `W8G64` with a repacked `W8R16Buf`, delegates to `W.matmat`
-/// so zero-LoRA inference matches `Qwen4Model` exactly.
+/// When `!smooth_w8` and `W` is `Bf16` or `W8G64` with `W8R16Buf`, delegates directly to
+/// `w.matmat` so zero-LoRA inference matches `Qwen4Model` exactly.
 fn linear_forward_batch_f32(
     w: &LinearWeight,
     x_batch: &[f32],
@@ -1006,7 +1523,7 @@ fn linear_forward_batch_f32(
     if t_len == 0 {
         return;
     }
-    if !smooth_w8 && matches!(w, LinearWeight::W8G64 { r16: Some(_), .. }) {
+    if !smooth_w8 && matches!(w, LinearWeight::Bf16(_) | LinearWeight::W8G64 { r16: Some(_), .. }) {
         w.matmat(x_batch, t_len, out_batch);
         return;
     }
@@ -1019,32 +1536,35 @@ fn linear_forward_batch_f32(
         x_batch
     };
 
+    let out_ptr = SendMutPtr(out_batch.as_mut_ptr());
     let work = t_len * rows * cols;
     let n_workers = rows.div_ceil(ROW_TILE).min(pool::num_threads());
     if work < PAR_MATMUL_WORK_THRESHOLD || n_workers <= 1 {
-        let mut row_buf = vec![0.0_f32; cols];
-        for r in 0..rows {
-            decode_linear_row(w, r, cols, &mut row_buf);
-            for t in 0..t_len {
-                out_batch[t * rows + r] = dot_f32(&row_buf, &x_work[t * cols..(t + 1) * cols]);
+        let mut w_tile = vec![0.0_f32; rows.min(ROW_TILE) * cols];
+        let mut r0 = 0usize;
+        while r0 < rows {
+            let n_r = (rows - r0).min(ROW_TILE);
+            for ri in 0..n_r {
+                decode_linear_row(w, r0 + ri, cols, &mut w_tile[ri * cols..(ri + 1) * cols]);
             }
+            gemm_panel_f32(&w_tile[..n_r * cols], n_r, cols, x_work, t_len, out_ptr, r0, rows);
+            r0 += n_r;
         }
         return;
     }
 
-    let out_ptr = SendMutPtr(out_batch.as_mut_ptr());
     pool::parallel_for_static(n_workers, |tid, active| {
         let (r_start, r_end) = row_partition(rows, tid, active);
-        let mut row_buf = vec![0.0_f32; cols];
-        for r in r_start..r_end {
-            decode_linear_row(w, r, cols, &mut row_buf);
-            for t in 0..t_len {
-                let val = dot_f32(&row_buf, &x_work[t * cols..(t + 1) * cols]);
-                // SAFETY: `r` ranges are strictly disjoint across threads.
-                unsafe {
-                    *{ out_ptr }.0.add(t * rows + r) = val;
-                }
+        let max_nr = (r_end - r_start).min(ROW_TILE);
+        let mut w_tile = vec![0.0_f32; max_nr * cols];
+        let mut r0 = r_start;
+        while r0 < r_end {
+            let n_r = (r_end - r0).min(ROW_TILE);
+            for ri in 0..n_r {
+                decode_linear_row(w, r0 + ri, cols, &mut w_tile[ri * cols..(ri + 1) * cols]);
             }
+            gemm_panel_f32(&w_tile[..n_r * cols], n_r, cols, x_work, t_len, out_ptr, r0, rows);
+            r0 += n_r;
         }
     });
 }
@@ -1057,39 +1577,139 @@ fn bf16_forward_batch_f32(w: &Bf16Tensor, x_batch: &[f32], t_len: usize, out_bat
     if t_len == 0 {
         return;
     }
+    let out_ptr = SendMutPtr(out_batch.as_mut_ptr());
     let work = t_len * rows * cols;
     let n_workers = rows.div_ceil(ROW_TILE).min(pool::num_threads());
     if work < PAR_MATMUL_WORK_THRESHOLD || n_workers <= 1 {
-        let mut row_buf = vec![0.0_f32; cols];
-        for r in 0..rows {
-            decode_bf16_slice(w.row_bytes(r, cols), &mut row_buf);
-            for t in 0..t_len {
-                out_batch[t * rows + r] = dot_f32(&row_buf, &x_batch[t * cols..(t + 1) * cols]);
+        let mut w_tile = vec![0.0_f32; rows.min(ROW_TILE) * cols];
+        let mut r0 = 0usize;
+        while r0 < rows {
+            let n_r = (rows - r0).min(ROW_TILE);
+            for ri in 0..n_r {
+                decode_bf16_slice(w.row_bytes(r0 + ri, cols), &mut w_tile[ri * cols..(ri + 1) * cols]);
             }
+            gemm_panel_f32(&w_tile[..n_r * cols], n_r, cols, x_batch, t_len, out_ptr, r0, rows);
+            r0 += n_r;
         }
         return;
     }
 
-    let out_ptr = SendMutPtr(out_batch.as_mut_ptr());
     pool::parallel_for_static(n_workers, |tid, active| {
         let (r_start, r_end) = row_partition(rows, tid, active);
-        let mut row_buf = vec![0.0_f32; cols];
-        for r in r_start..r_end {
-            decode_bf16_slice(w.row_bytes(r, cols), &mut row_buf);
-            for t in 0..t_len {
-                let val = dot_f32(&row_buf, &x_batch[t * cols..(t + 1) * cols]);
-                // SAFETY: `r` ranges are strictly disjoint across threads.
-                unsafe {
-                    *{ out_ptr }.0.add(t * rows + r) = val;
-                }
+        let max_nr = (r_end - r_start).min(ROW_TILE);
+        let mut w_tile = vec![0.0_f32; max_nr * cols];
+        let mut r0 = r_start;
+        while r0 < r_end {
+            let n_r = (r_end - r0).min(ROW_TILE);
+            for ri in 0..n_r {
+                decode_bf16_slice(w.row_bytes(r0 + ri, cols), &mut w_tile[ri * cols..(ri + 1) * cols]);
             }
+            gemm_panel_f32(&w_tile[..n_r * cols], n_r, cols, x_batch, t_len, out_ptr, r0, rows);
+            r0 += n_r;
         }
     });
 }
 
-/// Batched row-tiled transpose `d_x_batch += d_out_batch @ W` across all 4 `LinearWeight`
-/// encodings, parallelized via `crate::pool` and decoding each active weight row once across
-/// all `t_len` tokens.
+#[allow(clippy::too_many_arguments)]
+fn transpose_rows_range_into(
+    rows: usize,
+    cols: usize,
+    r_start: usize,
+    r_end: usize,
+    d_out_batch: &[f32],
+    t_len: usize,
+    dst: &mut [f32],
+    decode_row: impl Fn(usize, &mut [f32]),
+) {
+    let mut w_tile = vec![0.0_f32; (r_end - r_start).min(ROW_TILE) * cols];
+    let mut coeffs = vec![0.0_f32; (r_end - r_start).min(ROW_TILE) * t_len.min(T_TILE)];
+    let mut active_r = [0usize; ROW_TILE];
+    let mut r0 = r_start;
+    while r0 < r_end {
+        let n_r = (r_end - r0).min(ROW_TILE);
+        let mut n_active = 0usize;
+        for ri in 0..n_r {
+            let r = r0 + ri;
+            if (0..t_len).any(|t| d_out_batch[t * rows + r] != 0.0) {
+                decode_row(r, &mut w_tile[n_active * cols..(n_active + 1) * cols]);
+                active_r[n_active] = r;
+                n_active += 1;
+            }
+        }
+        if n_active > 0 {
+            let mut t0 = 0usize;
+            while t0 < t_len {
+                let n_t = (t_len - t0).min(T_TILE);
+                for (ai, &r) in active_r[..n_active].iter().enumerate() {
+                    let c_dst = &mut coeffs[ai * n_t..(ai + 1) * n_t];
+                    for ti in 0..n_t {
+                        c_dst[ti] = d_out_batch[(t0 + ti) * rows + r];
+                    }
+                }
+                transpose_tile_add(
+                    &w_tile[..n_active * cols],
+                    n_active,
+                    cols,
+                    &coeffs[..n_active * n_t],
+                    n_t,
+                    &mut dst[t0 * cols..(t0 + n_t) * cols],
+                );
+                t0 += n_t;
+            }
+        }
+        r0 += n_r;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn transpose_t_tile_into(
+    rows: usize,
+    cols: usize,
+    d_out_batch: &[f32],
+    t0: usize,
+    n_t: usize,
+    dst_tile: &mut [f32],
+    w_tile: &mut [f32],
+    coeffs: &mut [f32],
+    decode_row: impl Fn(usize, &mut [f32]),
+) {
+    let mut r0 = 0usize;
+    while r0 < rows {
+        let n_r = (rows - r0).min(ROW_TILE);
+        let mut n_active = 0usize;
+        for ri in 0..n_r {
+            let r = r0 + ri;
+            let mut any_nz = false;
+            for ti in 0..n_t {
+                let v = d_out_batch[(t0 + ti) * rows + r];
+                coeffs[n_active * n_t + ti] = v;
+                any_nz |= v != 0.0;
+            }
+            if any_nz {
+                decode_row(r, &mut w_tile[n_active * cols..(n_active + 1) * cols]);
+                n_active += 1;
+            }
+        }
+        if n_active > 0 {
+            transpose_tile_add(
+                &w_tile[..n_active * cols],
+                n_active,
+                cols,
+                &coeffs[..n_active * n_t],
+                n_t,
+                dst_tile,
+            );
+        }
+        r0 += n_r;
+    }
+}
+
+/// Batched 2D panel-tiled (`ROW_TILE=16`, `T_TILE=64`) transpose `d_x_batch += d_out_batch @ W`
+/// across all 4 `LinearWeight` encodings, parallelized via `crate::pool` with 16-wide AVX-512F FMA.
+///
+/// Uses row-partitioned reduction when `t_len <= T_TILE` (or partials fit within 32 MiB) so large
+/// matrices like `lm_head` are decoded once; switches to `T_TILE`-parallel execution for long
+/// sequences to eliminate multi-GB worker partial buffers.
 fn linear_transpose_batch_add(
     w: &LinearWeight,
     d_out_batch: &[f32],
@@ -1105,87 +1725,133 @@ fn linear_transpose_batch_add(
     }
     let is_fwht = w.is_fwht();
     let work = t_len * rows * cols;
-    let n_workers = rows.div_ceil(ROW_TILE).min(pool::num_threads());
+    let n_r_workers = rows.div_ceil(ROW_TILE).min(pool::num_threads());
+    let n_t_tiles = t_len.div_ceil(T_TILE);
 
-    if work < PAR_MATMUL_WORK_THRESHOLD || n_workers <= 1 {
-        let mut row_buf = vec![0.0_f32; cols];
+    if work < PAR_MATMUL_WORK_THRESHOLD || (n_r_workers <= 1 && n_t_tiles <= 1) {
         if is_fwht {
-            let mut acc = vec![0.0_f32; t_len * cols];
-            for r in 0..rows {
-                let mut decoded = false;
-                for t in 0..t_len {
-                    let coeff = d_out_batch[t * rows + r];
-                    if coeff != 0.0 {
-                        if !decoded {
-                            decode_linear_row(w, r, cols, &mut row_buf);
-                            decoded = true;
-                        }
-                        axpy_f32(&mut acc[t * cols..(t + 1) * cols], coeff, &row_buf);
-                    }
+            let mut acc_tile = vec![0.0_f32; t_len.min(T_TILE) * cols];
+            let mut w_tile = vec![0.0_f32; rows.min(ROW_TILE) * cols];
+            let mut coeffs = vec![0.0_f32; rows.min(ROW_TILE) * t_len.min(T_TILE)];
+            let mut t0 = 0usize;
+            while t0 < t_len {
+                let n_t = (t_len - t0).min(T_TILE);
+                acc_tile[..n_t * cols].fill(0.0);
+                transpose_t_tile_into(
+                    rows,
+                    cols,
+                    d_out_batch,
+                    t0,
+                    n_t,
+                    &mut acc_tile[..n_t * cols],
+                    &mut w_tile,
+                    &mut coeffs,
+                    |r, buf| decode_linear_row(w, r, cols, buf),
+                );
+                for ti in 0..n_t {
+                    fwht_f32_in_place(&mut acc_tile[ti * cols..(ti + 1) * cols]);
                 }
+                axpy_f32(
+                    &mut d_x_batch[t0 * cols..(t0 + n_t) * cols],
+                    1.0,
+                    &acc_tile[..n_t * cols],
+                );
+                t0 += n_t;
             }
-            for t in 0..t_len {
-                fwht_f32_in_place(&mut acc[t * cols..(t + 1) * cols]);
-            }
-            axpy_f32(d_x_batch, 1.0, &acc);
         } else {
-            for r in 0..rows {
-                let mut decoded = false;
+            transpose_rows_range_into(rows, cols, 0, rows, d_out_batch, t_len, d_x_batch, |r, buf| {
+                decode_linear_row(w, r, cols, buf)
+            });
+        }
+        return;
+    }
+
+    let partial_bytes = t_len
+        .saturating_mul(cols)
+        .saturating_mul(n_r_workers)
+        .saturating_mul(4);
+    let use_r_par = n_r_workers > 1 && (t_len <= T_TILE || partial_bytes <= TRANSPOSE_PARTIAL_BYTES_BUDGET);
+
+    if use_r_par {
+        let mut partials: Vec<Vec<f32>> =
+            (0..n_r_workers).map(|_| vec![0.0_f32; t_len * cols]).collect();
+        pool::par_chunks_mut(&mut partials, 1, |tid, slot| {
+            let (r_start, r_end) = row_partition(rows, tid, n_r_workers);
+            transpose_rows_range_into(
+                rows,
+                cols,
+                r_start,
+                r_end,
+                d_out_batch,
+                t_len,
+                &mut slot[0],
+                |r, buf| decode_linear_row(w, r, cols, buf),
+            );
+        });
+        if is_fwht {
+            let mut rot_sum = partials.pop().unwrap();
+            for p in &partials {
+                axpy_f32(&mut rot_sum, 1.0, p);
+            }
+            if t_len > 1 && t_len * cols >= PAR_MATMUL_WORK_THRESHOLD {
+                pool::par_chunks_mut(&mut rot_sum, cols, |_, row| {
+                    fwht_f32_in_place(row);
+                });
+            } else {
                 for t in 0..t_len {
-                    let coeff = d_out_batch[t * rows + r];
-                    if coeff != 0.0 {
-                        if !decoded {
-                            decode_linear_row(w, r, cols, &mut row_buf);
-                            decoded = true;
-                        }
-                        axpy_f32(&mut d_x_batch[t * cols..(t + 1) * cols], coeff, &row_buf);
-                    }
+                    fwht_f32_in_place(&mut rot_sum[t * cols..(t + 1) * cols]);
                 }
+            }
+            axpy_f32(d_x_batch, 1.0, &rot_sum);
+        } else {
+            for p in &partials {
+                axpy_f32(d_x_batch, 1.0, p);
             }
         }
         return;
     }
 
-    let mut partials: Vec<Vec<f32>> = (0..n_workers).map(|_| vec![0.0_f32; t_len * cols]).collect();
-    pool::par_chunks_mut(&mut partials, 1, |tid, slot| {
-        let (r_start, r_end) = row_partition(rows, tid, n_workers);
-        let acc = &mut slot[0];
-        let mut row_buf = vec![0.0_f32; cols];
-        for r in r_start..r_end {
-            let mut decoded = false;
-            for t in 0..t_len {
-                let coeff = d_out_batch[t * rows + r];
-                if coeff != 0.0 {
-                    if !decoded {
-                        decode_linear_row(w, r, cols, &mut row_buf);
-                        decoded = true;
-                    }
-                    axpy_f32(&mut acc[t * cols..(t + 1) * cols], coeff, &row_buf);
-                }
+    let dx_ptr = SendMutPtr(d_x_batch.as_mut_ptr());
+    pool::parallel_for_dynamic(n_t_tiles, |ti| {
+        let t0 = ti * T_TILE;
+        let n_t = (t_len - t0).min(T_TILE);
+        let mut w_tile = vec![0.0_f32; rows.min(ROW_TILE) * cols];
+        let mut coeffs = vec![0.0_f32; rows.min(ROW_TILE) * n_t];
+        // SAFETY: `ti` ranges `[t0..t0 + n_t)` are strictly disjoint across tasks.
+        let dst_tile = unsafe {
+            std::slice::from_raw_parts_mut({ dx_ptr }.0.add(t0 * cols), n_t * cols)
+        };
+        if is_fwht {
+            let mut acc_tile = vec![0.0_f32; n_t * cols];
+            transpose_t_tile_into(
+                rows,
+                cols,
+                d_out_batch,
+                t0,
+                n_t,
+                &mut acc_tile,
+                &mut w_tile,
+                &mut coeffs,
+                |r, buf| decode_linear_row(w, r, cols, buf),
+            );
+            for lt in 0..n_t {
+                fwht_f32_in_place(&mut acc_tile[lt * cols..(lt + 1) * cols]);
             }
+            axpy_f32(dst_tile, 1.0, &acc_tile);
+        } else {
+            transpose_t_tile_into(
+                rows,
+                cols,
+                d_out_batch,
+                t0,
+                n_t,
+                dst_tile,
+                &mut w_tile,
+                &mut coeffs,
+                |r, buf| decode_linear_row(w, r, cols, buf),
+            );
         }
     });
-
-    if is_fwht {
-        let mut rot_sum = partials.pop().unwrap();
-        for p in &partials {
-            axpy_f32(&mut rot_sum, 1.0, p);
-        }
-        if t_len > 1 && t_len * cols >= PAR_MATMUL_WORK_THRESHOLD {
-            pool::par_chunks_mut(&mut rot_sum, cols, |_, row| {
-                fwht_f32_in_place(row);
-            });
-        } else {
-            for t in 0..t_len {
-                fwht_f32_in_place(&mut rot_sum[t * cols..(t + 1) * cols]);
-            }
-        }
-        axpy_f32(d_x_batch, 1.0, &rot_sum);
-    } else {
-        for p in &partials {
-            axpy_f32(d_x_batch, 1.0, p);
-        }
-    }
 }
 
 fn bf16_transpose_batch_add(
@@ -1202,41 +1868,66 @@ fn bf16_transpose_batch_add(
         return;
     }
     let work = t_len * rows * cols;
-    let n_workers = rows.div_ceil(ROW_TILE).min(pool::num_threads());
-    if work < PAR_MATMUL_WORK_THRESHOLD || n_workers <= 1 {
-        for r in 0..rows {
-            let row_bytes = w.row_bytes(r, cols);
-            for t in 0..t_len {
-                let coeff = d_out_batch[t * rows + r];
-                if coeff != 0.0 {
-                    axpy_bf16_f32(&mut d_x_batch[t * cols..(t + 1) * cols], coeff, row_bytes);
-                }
-            }
+    let n_r_workers = rows.div_ceil(ROW_TILE).min(pool::num_threads());
+    let n_t_tiles = t_len.div_ceil(T_TILE);
+
+    if work < PAR_MATMUL_WORK_THRESHOLD || (n_r_workers <= 1 && n_t_tiles <= 1) {
+        transpose_rows_range_into(rows, cols, 0, rows, d_out_batch, t_len, d_x_batch, |r, buf| {
+            decode_bf16_slice(w.row_bytes(r, cols), buf)
+        });
+        return;
+    }
+
+    let partial_bytes = t_len
+        .saturating_mul(cols)
+        .saturating_mul(n_r_workers)
+        .saturating_mul(4);
+    let use_r_par = n_r_workers > 1 && (t_len <= T_TILE || partial_bytes <= TRANSPOSE_PARTIAL_BYTES_BUDGET);
+
+    if use_r_par {
+        let mut partials: Vec<Vec<f32>> =
+            (0..n_r_workers).map(|_| vec![0.0_f32; t_len * cols]).collect();
+        pool::par_chunks_mut(&mut partials, 1, |tid, slot| {
+            let (r_start, r_end) = row_partition(rows, tid, n_r_workers);
+            transpose_rows_range_into(
+                rows,
+                cols,
+                r_start,
+                r_end,
+                d_out_batch,
+                t_len,
+                &mut slot[0],
+                |r, buf| decode_bf16_slice(w.row_bytes(r, cols), buf),
+            );
+        });
+        for p in &partials {
+            axpy_f32(d_x_batch, 1.0, p);
         }
         return;
     }
-    let mut partials: Vec<Vec<f32>> = (0..n_workers).map(|_| vec![0.0_f32; t_len * cols]).collect();
-    pool::par_chunks_mut(&mut partials, 1, |tid, slot| {
-        let (r_start, r_end) = row_partition(rows, tid, n_workers);
-        let acc = &mut slot[0];
-        let mut row_buf = vec![0.0_f32; cols];
-        for r in r_start..r_end {
-            let mut decoded = false;
-            for t in 0..t_len {
-                let coeff = d_out_batch[t * rows + r];
-                if coeff != 0.0 {
-                    if !decoded {
-                        decode_bf16_slice(w.row_bytes(r, cols), &mut row_buf);
-                        decoded = true;
-                    }
-                    axpy_f32(&mut acc[t * cols..(t + 1) * cols], coeff, &row_buf);
-                }
-            }
-        }
+
+    let dx_ptr = SendMutPtr(d_x_batch.as_mut_ptr());
+    pool::parallel_for_dynamic(n_t_tiles, |ti| {
+        let t0 = ti * T_TILE;
+        let n_t = (t_len - t0).min(T_TILE);
+        let mut w_tile = vec![0.0_f32; rows.min(ROW_TILE) * cols];
+        let mut coeffs = vec![0.0_f32; rows.min(ROW_TILE) * n_t];
+        // SAFETY: Disjoint `[t0..t0 + n_t)` token slices across tasks.
+        let dst_tile = unsafe {
+            std::slice::from_raw_parts_mut({ dx_ptr }.0.add(t0 * cols), n_t * cols)
+        };
+        transpose_t_tile_into(
+            rows,
+            cols,
+            d_out_batch,
+            t0,
+            n_t,
+            dst_tile,
+            &mut w_tile,
+            &mut coeffs,
+            |r, buf| decode_bf16_slice(w.row_bytes(r, cols), buf),
+        );
     });
-    for p in &partials {
-        axpy_f32(d_x_batch, 1.0, p);
-    }
 }
 
 /// Grouped MoE expert forward: `groups` holds `(expert_id, Vec<(x_row_idx, out_row_idx)>)` with
@@ -1473,27 +2164,167 @@ pub fn expert_transpose_add(w: &ExpertWeight, expert: usize, d_out: &[f32], d_x:
 }
 
 #[inline]
+fn lora_forward_add_seq_into(lora: &LoraLinear, x: &[f32], out: &mut [f32], h_buf: &mut [f32]) {
+    let in_dim = lora.in_dim;
+    let out_dim = lora.out_dim;
+    let rank = lora.rank;
+    let scale = lora.scale;
+    debug_assert_eq!(x.len(), in_dim);
+    debug_assert_eq!(out.len(), out_dim);
+    debug_assert_eq!(h_buf.len(), rank);
+    for (r, h_dst) in h_buf.iter_mut().enumerate() {
+        *h_dst = dot_f32(&lora.a[r * in_dim..(r + 1) * in_dim], x);
+    }
+    for (o, dst) in out.iter_mut().enumerate() {
+        *dst += scale * dot_f32(&lora.b[o * rank..(o + 1) * rank], h_buf);
+    }
+}
+
+#[inline]
+fn lora_backward_seq_add_into(
+    lora: &mut LoraLinear,
+    x: &[f32],
+    h: &[f32],
+    d_out: &[f32],
+    d_x: Option<&mut [f32]>,
+    d_h_buf: &mut [f32],
+) {
+    let in_dim = lora.in_dim;
+    let out_dim = lora.out_dim;
+    let rank = lora.rank;
+    let scale = lora.scale;
+    debug_assert_eq!(x.len(), in_dim);
+    debug_assert_eq!(h.len(), rank);
+    debug_assert_eq!(d_out.len(), out_dim);
+    debug_assert_eq!(d_h_buf.len(), rank);
+    d_h_buf.fill(0.0);
+    for (o, &d_o) in d_out.iter().enumerate() {
+        let s_do = scale * d_o;
+        if s_do == 0.0 {
+            continue;
+        }
+        let b_row = &lora.b[o * rank..(o + 1) * rank];
+        let gb_row = &mut lora.grad_b[o * rank..(o + 1) * rank];
+        for r in 0..rank {
+            gb_row[r] += s_do * h[r];
+            d_h_buf[r] += s_do * b_row[r];
+        }
+    }
+    if let Some(dx) = d_x {
+        for (r, &dh) in d_h_buf.iter().enumerate() {
+            let a_row = &lora.a[r * in_dim..(r + 1) * in_dim];
+            let ga_row = &mut lora.grad_a[r * in_dim..(r + 1) * in_dim];
+            axpy_f32(ga_row, dh, x);
+            axpy_f32(dx, dh, a_row);
+        }
+    } else {
+        for (r, &dh) in d_h_buf.iter().enumerate() {
+            let ga_row = &mut lora.grad_a[r * in_dim..(r + 1) * in_dim];
+            axpy_f32(ga_row, dh, x);
+        }
+    }
+}
+
+fn lora_forward_add_batch_into(
+    lora: &LoraLinear,
+    x_batch: &[f32],
+    t_len: usize,
+    out_batch: &mut [f32],
+    h_all: &mut [f32],
+) {
+    let in_dim = lora.in_dim;
+    let out_dim = lora.out_dim;
+    let rank = lora.rank;
+    let scale = lora.scale;
+    if t_len == 0 {
+        return;
+    }
+
+    // H[t, r] = dot(A[r], x[t])
+    let work_a = t_len * rank * in_dim;
+    let n_a_workers = t_len.min(pool::num_threads());
+    if work_a >= PAR_MATMUL_WORK_THRESHOLD && n_a_workers > 1 {
+        let h_ptr = SendMutPtr(h_all.as_mut_ptr());
+        pool::parallel_for_static(n_a_workers, |tid, active| {
+            let (t_start, t_end) = row_partition(t_len, tid, active);
+            for t in t_start..t_end {
+                let x_t = &x_batch[t * in_dim..(t + 1) * in_dim];
+                for r in 0..rank {
+                    let v = dot_f32(&lora.a[r * in_dim..(r + 1) * in_dim], x_t);
+                    // SAFETY: Disjoint `t` ranges across threads.
+                    unsafe {
+                        *{ h_ptr }.0.add(t * rank + r) = v;
+                    }
+                }
+            }
+        });
+    } else {
+        for t in 0..t_len {
+            let x_t = &x_batch[t * in_dim..(t + 1) * in_dim];
+            let h_t = &mut h_all[t * rank..(t + 1) * rank];
+            for (r, h_dst) in h_t.iter_mut().enumerate() {
+                *h_dst = dot_f32(&lora.a[r * in_dim..(r + 1) * in_dim], x_t);
+            }
+        }
+    }
+
+    // out[t, o] += scale * dot(B[o], H[t]) — zero Rayon, strictly `crate::pool`!
+    let work_b = t_len * out_dim * rank;
+    if work_b >= PAR_MATMUL_WORK_THRESHOLD && pool::num_threads() > 1 {
+        let out_ptr = SendMutPtr(out_batch.as_mut_ptr());
+        if out_dim >= t_len * 4 && out_dim >= ROW_TILE {
+            let n_workers = out_dim.div_ceil(ROW_TILE).min(pool::num_threads());
+            pool::parallel_for_static(n_workers, |tid, active| {
+                let (o_start, o_end) = row_partition(out_dim, tid, active);
+                for t in 0..t_len {
+                    let h_t = &h_all[t * rank..(t + 1) * rank];
+                    for o in o_start..o_end {
+                        let v = scale * dot_f32(&lora.b[o * rank..(o + 1) * rank], h_t);
+                        // SAFETY: Disjoint `o` ranges across threads.
+                        unsafe {
+                            *{ out_ptr }.0.add(t * out_dim + o) += v;
+                        }
+                    }
+                }
+            });
+        } else {
+            let n_workers = t_len.min(pool::num_threads());
+            pool::parallel_for_static(n_workers, |tid, active| {
+                let (t_start, t_end) = row_partition(t_len, tid, active);
+                for t in t_start..t_end {
+                    let h_t = &h_all[t * rank..(t + 1) * rank];
+                    // SAFETY: Disjoint `t` ranges across threads.
+                    let out_t = unsafe {
+                        std::slice::from_raw_parts_mut({ out_ptr }.0.add(t * out_dim), out_dim)
+                    };
+                    for (o, dst) in out_t.iter_mut().enumerate() {
+                        *dst += scale * dot_f32(&lora.b[o * rank..(o + 1) * rank], h_t);
+                    }
+                }
+            });
+        }
+    } else {
+        for t in 0..t_len {
+            let h_t = &h_all[t * rank..(t + 1) * rank];
+            let out_t = &mut out_batch[t * out_dim..(t + 1) * out_dim];
+            for (o, dst) in out_t.iter_mut().enumerate() {
+                *dst += scale * dot_f32(&lora.b[o * rank..(o + 1) * rank], h_t);
+            }
+        }
+    }
+}
+
 fn lora_forward_add_batch(
     lora: &LoraLinear,
     x_batch: &[f32],
     t_len: usize,
     out_batch: &mut [f32],
 ) -> Vec<f32> {
-    let in_dim = lora.in_dim;
-    let out_dim = lora.out_dim;
-    let rank = lora.rank;
-    let mut h_all = vec![0.0_f32; t_len * rank];
-    for t in 0..t_len {
-        let h = lora.forward_add(
-            &x_batch[t * in_dim..(t + 1) * in_dim],
-            &mut out_batch[t * out_dim..(t + 1) * out_dim],
-        );
-        h_all[t * rank..(t + 1) * rank].copy_from_slice(&h);
-    }
+    let mut h_all = vec![0.0_f32; t_len * lora.rank];
+    lora_forward_add_batch_into(lora, x_batch, t_len, out_batch, &mut h_all);
     h_all
 }
 
-#[inline]
 fn lora_forward_add_batch_no_save(
     lora: &LoraLinear,
     x_batch: &[f32],
@@ -1502,11 +2333,199 @@ fn lora_forward_add_batch_no_save(
 ) {
     let in_dim = lora.in_dim;
     let out_dim = lora.out_dim;
-    for t in 0..t_len {
-        let _ = lora.forward_add(
-            &x_batch[t * in_dim..(t + 1) * in_dim],
-            &mut out_batch[t * out_dim..(t + 1) * out_dim],
+    let rank = lora.rank;
+    let mut h_tile = vec![0.0_f32; t_len.min(T_TILE) * rank];
+    let mut t0 = 0usize;
+    while t0 < t_len {
+        let nb = (t_len - t0).min(T_TILE);
+        lora_forward_add_batch_into(
+            lora,
+            &x_batch[t0 * in_dim..(t0 + nb) * in_dim],
+            nb,
+            &mut out_batch[t0 * out_dim..(t0 + nb) * out_dim],
+            &mut h_tile[..nb * rank],
         );
+        t0 += nb;
+    }
+}
+
+fn lora_backward_batch_impl(
+    lora: &mut LoraLinear,
+    x_batch: &[f32],
+    h_all: &[f32],
+    d_out_batch: &[f32],
+    t_len: usize,
+    mut d_x_batch: Option<&mut [f32]>,
+) {
+    let in_dim = lora.in_dim;
+    let out_dim = lora.out_dim;
+    let rank = lora.rank;
+    let scale = lora.scale;
+    if t_len == 0 {
+        return;
+    }
+
+    let mut d_h = vec![0.0_f32; t_len * rank];
+    let work_b = t_len * out_dim * rank;
+    if work_b >= PAR_MATMUL_WORK_THRESHOLD && pool::num_threads() > 1 {
+        if out_dim >= t_len * 4 && out_dim >= ROW_TILE {
+            let n_workers = out_dim.div_ceil(ROW_TILE).min(pool::num_threads());
+            let mut dh_partials: Vec<Vec<f32>> =
+                (0..n_workers).map(|_| vec![0.0_f32; t_len * rank]).collect();
+            let gb_ptr = SendMutPtr(lora.grad_b.as_mut_ptr());
+            let b_ref = lora.b.as_slice();
+            pool::par_chunks_mut(&mut dh_partials, 1, |tid, slot| {
+                let (o_start, o_end) = row_partition(out_dim, tid, n_workers);
+                let dh_loc = &mut slot[0];
+                for t in 0..t_len {
+                    let h_t = &h_all[t * rank..(t + 1) * rank];
+                    let do_t = &d_out_batch[t * out_dim..(t + 1) * out_dim];
+                    let dh_t = &mut dh_loc[t * rank..(t + 1) * rank];
+                    for o in o_start..o_end {
+                        let s_do = scale * do_t[o];
+                        if s_do == 0.0 {
+                            continue;
+                        }
+                        let b_row = &b_ref[o * rank..(o + 1) * rank];
+                        // SAFETY: Disjoint `o` ranges across threads.
+                        let gb_row = unsafe {
+                            std::slice::from_raw_parts_mut({ gb_ptr }.0.add(o * rank), rank)
+                        };
+                        for r in 0..rank {
+                            gb_row[r] += s_do * h_t[r];
+                            dh_t[r] += s_do * b_row[r];
+                        }
+                    }
+                }
+            });
+            for p in &dh_partials {
+                axpy_f32(&mut d_h, 1.0, p);
+            }
+        } else {
+            let n_t_workers = t_len.min(pool::num_threads());
+            let dh_ptr = SendMutPtr(d_h.as_mut_ptr());
+            let b_ref = lora.b.as_slice();
+            pool::parallel_for_static(n_t_workers, |tid, active| {
+                let (t_start, t_end) = row_partition(t_len, tid, active);
+                for t in t_start..t_end {
+                    let do_t = &d_out_batch[t * out_dim..(t + 1) * out_dim];
+                    // SAFETY: Disjoint `t` ranges across threads.
+                    let dh_t = unsafe {
+                        std::slice::from_raw_parts_mut({ dh_ptr }.0.add(t * rank), rank)
+                    };
+                    for (o, &d_o) in do_t.iter().enumerate() {
+                        let s_do = scale * d_o;
+                        if s_do == 0.0 {
+                            continue;
+                        }
+                        axpy_f32(dh_t, s_do, &b_ref[o * rank..(o + 1) * rank]);
+                    }
+                }
+            });
+            let n_o_workers = out_dim.div_ceil(ROW_TILE).min(pool::num_threads());
+            if n_o_workers > 1 {
+                let gb_ptr = SendMutPtr(lora.grad_b.as_mut_ptr());
+                pool::parallel_for_static(n_o_workers, |tid, active| {
+                    let (o_start, o_end) = row_partition(out_dim, tid, active);
+                    for t in 0..t_len {
+                        let h_t = &h_all[t * rank..(t + 1) * rank];
+                        let do_t = &d_out_batch[t * out_dim..(t + 1) * out_dim];
+                        for (o, &d_o) in do_t.iter().enumerate().take(o_end).skip(o_start) {
+                            let s_do = scale * d_o;
+                            if s_do == 0.0 {
+                                continue;
+                            }
+                            // SAFETY: Disjoint `o` ranges across threads.
+                            let gb_row = unsafe {
+                                std::slice::from_raw_parts_mut({ gb_ptr }.0.add(o * rank), rank)
+                            };
+                            axpy_f32(gb_row, s_do, h_t);
+                        }
+                    }
+                });
+            } else {
+                for t in 0..t_len {
+                    let h_t = &h_all[t * rank..(t + 1) * rank];
+                    let do_t = &d_out_batch[t * out_dim..(t + 1) * out_dim];
+                    for (o, &d_o) in do_t.iter().enumerate() {
+                        let s_do = scale * d_o;
+                        if s_do != 0.0 {
+                            axpy_f32(&mut lora.grad_b[o * rank..(o + 1) * rank], s_do, h_t);
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        for t in 0..t_len {
+            let h_t = &h_all[t * rank..(t + 1) * rank];
+            let do_t = &d_out_batch[t * out_dim..(t + 1) * out_dim];
+            let dh_t = &mut d_h[t * rank..(t + 1) * rank];
+            for (o, &d_o) in do_t.iter().enumerate() {
+                let s_do = scale * d_o;
+                if s_do == 0.0 {
+                    continue;
+                }
+                let b_row = &lora.b[o * rank..(o + 1) * rank];
+                let gb_row = &mut lora.grad_b[o * rank..(o + 1) * rank];
+                for r in 0..rank {
+                    gb_row[r] += s_do * h_t[r];
+                    dh_t[r] += s_do * b_row[r];
+                }
+            }
+        }
+    }
+
+    let work_a = t_len * in_dim * rank;
+    let n_a_workers = t_len.min(pool::num_threads());
+    if work_a >= PAR_MATMUL_WORK_THRESHOLD && n_a_workers > 1 {
+        let mut ga_partials: Vec<Vec<f32>> =
+            (0..n_a_workers).map(|_| vec![0.0_f32; rank * in_dim]).collect();
+        let dx_ptr = d_x_batch.as_deref_mut().map(|s| SendMutPtr(s.as_mut_ptr()));
+        let a_ref = lora.a.as_slice();
+        pool::par_chunks_mut(&mut ga_partials, 1, |tid, slot| {
+            let (t_start, t_end) = row_partition(t_len, tid, n_a_workers);
+            let ga_loc = &mut slot[0];
+            for t in t_start..t_end {
+                let x_t = &x_batch[t * in_dim..(t + 1) * in_dim];
+                let dh_t = &d_h[t * rank..(t + 1) * rank];
+                if let Some(dxp) = dx_ptr {
+                    // SAFETY: Disjoint `t` ranges across threads.
+                    let dx_t = unsafe {
+                        std::slice::from_raw_parts_mut(dxp.0.add(t * in_dim), in_dim)
+                    };
+                    for (r, &dh) in dh_t.iter().enumerate() {
+                        axpy_f32(&mut ga_loc[r * in_dim..(r + 1) * in_dim], dh, x_t);
+                        axpy_f32(dx_t, dh, &a_ref[r * in_dim..(r + 1) * in_dim]);
+                    }
+                } else {
+                    for (r, &dh) in dh_t.iter().enumerate() {
+                        axpy_f32(&mut ga_loc[r * in_dim..(r + 1) * in_dim], dh, x_t);
+                    }
+                }
+            }
+        });
+        for p in &ga_partials {
+            axpy_f32(&mut lora.grad_a, 1.0, p);
+        }
+    } else if let Some(dx_batch) = d_x_batch {
+        for t in 0..t_len {
+            let x_t = &x_batch[t * in_dim..(t + 1) * in_dim];
+            let dh_t = &d_h[t * rank..(t + 1) * rank];
+            let dx_t = &mut dx_batch[t * in_dim..(t + 1) * in_dim];
+            for (r, &dh) in dh_t.iter().enumerate() {
+                axpy_f32(&mut lora.grad_a[r * in_dim..(r + 1) * in_dim], dh, x_t);
+                axpy_f32(dx_t, dh, &lora.a[r * in_dim..(r + 1) * in_dim]);
+            }
+        }
+    } else {
+        for t in 0..t_len {
+            let x_t = &x_batch[t * in_dim..(t + 1) * in_dim];
+            let dh_t = &d_h[t * rank..(t + 1) * rank];
+            for (r, &dh) in dh_t.iter().enumerate() {
+                axpy_f32(&mut lora.grad_a[r * in_dim..(r + 1) * in_dim], dh, x_t);
+            }
+        }
     }
 }
 
@@ -1519,17 +2538,18 @@ fn lora_backward_batch_add(
     t_len: usize,
     d_x_batch: &mut [f32],
 ) {
-    let in_dim = lora.in_dim;
-    let out_dim = lora.out_dim;
-    let rank = lora.rank;
-    for t in 0..t_len {
-        let dx = lora.backward(
-            &x_batch[t * in_dim..(t + 1) * in_dim],
-            &h_all[t * rank..(t + 1) * rank],
-            &d_out_batch[t * out_dim..(t + 1) * out_dim],
-        );
-        axpy_f32(&mut d_x_batch[t * in_dim..(t + 1) * in_dim], 1.0, &dx);
-    }
+    lora_backward_batch_impl(lora, x_batch, h_all, d_out_batch, t_len, Some(d_x_batch));
+}
+
+#[inline]
+fn lora_backward_no_dx_batch(
+    lora: &mut LoraLinear,
+    x_batch: &[f32],
+    h_all: &[f32],
+    d_out_batch: &[f32],
+    t_len: usize,
+) {
+    lora_backward_batch_impl(lora, x_batch, h_all, d_out_batch, t_len, None);
 }
 
 #[inline]
@@ -1581,6 +2601,7 @@ fn rmsnorm_gated_backward(
     d_out: &[f32],
     d_x: &mut [f32],
     d_gate: &mut [f32],
+    g_act_buf: &mut [f32],
 ) {
     let d = x.len();
     let inv_d = (d as f32).recip();
@@ -1595,17 +2616,13 @@ fn rmsnorm_gated_backward(
             GateActivation::Sigmoid => (s, s * (1.0 - s)),
             GateActivation::Silu => (g * s, s * (1.0 + g * (1.0 - s))),
         };
+        g_act_buf[i] = g_act;
         d_gate[i] += d_out[i] * (x[i] * inv_rms) * weight[i] * d_act;
         dot += (d_out[i] * weight[i] * g_act) * x[i];
     }
     let coeff = inv_rms3_over_d * dot;
     for i in 0..d {
-        let s = sigmoid(gate[i]);
-        let g_act = match act {
-            GateActivation::Sigmoid => s,
-            GateActivation::Silu => gate[i] * s,
-        };
-        let u = d_out[i] * weight[i] * g_act;
+        let u = d_out[i] * weight[i] * g_act_buf[i];
         d_x[i] += inv_rms * u - coeff * x[i];
     }
 }
@@ -1731,6 +2748,7 @@ fn hc_mix_forward_batch(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn hc_mix_forward_batch_no_save(
     cfg: &Qwen4Config,
     hc: &HyperConnectionWeights,
@@ -1738,6 +2756,7 @@ fn hc_mix_forward_batch_no_save(
     h_in: &[f32],
     t_len: usize,
     compute_inject: bool,
+    smooth_w8: bool,
     mixed_out: &mut [f32],
 ) -> Vec<f32> {
     let hc_count = cfg.hc_count;
@@ -1758,14 +2777,14 @@ fn hc_mix_forward_batch_no_save(
     }
 
     let mut down = vec![0.0_f32; t_len * hc_lowrank];
-    linear_forward_batch_f32(&hc.down, &norm, t_len, &mut down, false);
+    linear_forward_batch_f32(&hc.down, &norm, t_len, &mut down, smooth_w8);
     lora_forward_add_batch_no_save(&lora.down, &norm, t_len, &mut down);
     for v in &mut down {
         *v = silu(*v * inv_hc);
     }
 
     let mut up = vec![0.0_f32; t_len * hc_hidden];
-    linear_forward_batch_f32(&hc.up, &down, t_len, &mut up, false);
+    linear_forward_batch_f32(&hc.up, &down, t_len, &mut up, smooth_w8);
     lora_forward_add_batch_no_save(&lora.up, &down, t_len, &mut up);
     for v in &mut up {
         *v = sigmoid(*v);
@@ -1923,6 +2942,36 @@ fn hc_inject_backward_batch(
     (d_sub, d_inj)
 }
 
+struct LocalPleRowCache {
+    tags: Vec<usize>,
+    data: Vec<f32>,
+    head_dim: usize,
+}
+
+impl LocalPleRowCache {
+    fn new(head_dim: usize) -> Self {
+        Self {
+            tags: vec![usize::MAX; PLE_CACHE_SLOTS],
+            data: vec![0.0; PLE_CACHE_SLOTS * head_dim],
+            head_dim,
+        }
+    }
+
+    #[inline]
+    fn get_or_decode(&mut self, global_row: usize, row_bytes: &[u8], dst: &mut [f32]) {
+        let slot = global_row & (PLE_CACHE_SLOTS - 1);
+        let base = slot * self.head_dim;
+        if self.tags[slot] == global_row {
+            dst.copy_from_slice(&self.data[base..base + self.head_dim]);
+        } else {
+            decode_bf16_slice(row_bytes, dst);
+            self.data[base..base + self.head_dim].copy_from_slice(dst);
+            self.tags[slot] = global_row;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn ple_lookup_emb_into(
     cfg: &Qwen4Config,
     ple: &PleWeights,
@@ -1930,6 +2979,7 @@ fn ple_lookup_emb_into(
     hist_len: &mut usize,
     token_id: u32,
     mut row_cache: Option<&mut crate::model::PleRowCache>,
+    mut local_cache: Option<&mut LocalPleRowCache>,
     dst_emb: &mut [f32],
 ) {
     let eos = cfg.eos_token_id;
@@ -1970,6 +3020,8 @@ fn ple_lookup_emb_into(
             let dst = &mut dst_emb[h_idx * ple.head_dim..(h_idx + 1) * ple.head_dim];
             if let Some(rc) = row_cache.as_deref_mut() {
                 rc.get_or_decode(row, row_bytes, dst);
+            } else if let Some(lc) = local_cache.as_deref_mut() {
+                lc.get_or_decode(row, row_bytes, dst);
             } else {
                 decode_bf16_slice(row_bytes, dst);
             }
@@ -1996,33 +3048,18 @@ fn ple_forward_seq(
     cfg: &Qwen4Config,
     ple: &PleWeights,
     lora: &PleLora,
-    tokens: &[u32],
+    emb: Vec<f32>,
+    t_len: usize,
     h_buf: &mut [f32],
 ) -> PleSeqSaved {
-    let t_len = tokens.len();
     let hidden = cfg.hidden_size;
     let hc_count = cfg.hc_count;
     let hc_hidden = hc_count * hidden;
-    let emb_dim = cfg.ple_embed_dim;
     let inv_sqrt_hidden = (hidden as f32).sqrt().recip();
     let k_size = cfg.ple_conv_kernel_size;
     let dilation = cfg.ngram_size;
 
     let h_in = h_buf.to_vec();
-    let mut emb = vec![0.0_f32; t_len * emb_dim];
-    let mut hist = vec![cfg.eos_token_id; cfg.ngram_size - 1];
-    let mut hist_len = 0usize;
-    for (t, &tok) in tokens.iter().enumerate() {
-        ple_lookup_emb_into(
-            cfg,
-            ple,
-            &mut hist,
-            &mut hist_len,
-            tok,
-            None,
-            &mut emb[t * emb_dim..(t + 1) * emb_dim],
-        );
-    }
 
     let mut key_raw = vec![0.0_f32; t_len * hc_hidden];
     bf16_forward_batch_f32(&ple.key_proj, &emb, t_len, &mut key_raw);
@@ -2059,11 +3096,7 @@ fn ple_forward_seq(
         let val_t = &val[t * hidden..(t + 1) * hidden];
         for c in 0..hc_count {
             let off = off_t + c * hidden;
-            let rg: f32 = key_norm[off..off + hidden]
-                .iter()
-                .zip(&query_norm[off..off + hidden])
-                .map(|(&kv, &qv)| kv * qv)
-                .sum::<f32>()
+            let rg = dot_f32(&key_norm[off..off + hidden], &query_norm[off..off + hidden])
                 * inv_sqrt_hidden;
             let sign = if rg > 0.0 {
                 1.0_f32
@@ -2116,6 +3149,99 @@ fn ple_forward_seq(
     }
 }
 
+fn ple_forward_seq_no_save(
+    cfg: &Qwen4Config,
+    ple: &PleWeights,
+    lora: &PleLora,
+    tokens: &[u32],
+    row_cache: &mut LocalPleRowCache,
+    h_buf: &mut [f32],
+) -> Vec<f32> {
+    let t_len = tokens.len();
+    let hidden = cfg.hidden_size;
+    let hc_count = cfg.hc_count;
+    let hc_hidden = hc_count * hidden;
+    let emb_dim = cfg.ple_embed_dim;
+    let inv_sqrt_hidden = (hidden as f32).sqrt().recip();
+    let k_size = cfg.ple_conv_kernel_size;
+    let dilation = cfg.ngram_size;
+    let state_len = (k_size - 1) * dilation;
+
+    let mut emb = vec![0.0_f32; t_len * emb_dim];
+    let mut hist = vec![cfg.eos_token_id; cfg.ngram_size - 1];
+    let mut hist_len = 0usize;
+    for (t, &tok) in tokens.iter().enumerate() {
+        ple_lookup_emb_into(
+            cfg,
+            ple,
+            &mut hist,
+            &mut hist_len,
+            tok,
+            None,
+            Some(row_cache),
+            &mut emb[t * emb_dim..(t + 1) * emb_dim],
+        );
+    }
+
+    let mut key_raw = vec![0.0_f32; t_len * hc_hidden];
+    bf16_forward_batch_f32(&ple.key_proj, &emb, t_len, &mut key_raw);
+    lora_forward_add_batch_no_save(&lora.key_proj, &emb, t_len, &mut key_raw);
+
+    let mut val = vec![0.0_f32; t_len * hidden];
+    bf16_forward_batch_f32(&ple.value_proj, &emb, t_len, &mut val);
+    lora_forward_add_batch_no_save(&lora.value_proj, &emb, t_len, &mut val);
+
+    let mut key_norm = vec![0.0_f32; hc_hidden];
+    let mut query_norm = vec![0.0_f32; hc_hidden];
+    let mut gated = vec![0.0_f32; hc_hidden];
+    let mut conv_in = vec![0.0_f32; hc_hidden];
+    let mut conv_state = vec![0.0_f32; hc_hidden * state_len];
+
+    for t in 0..t_len {
+        let off_t = t * hc_hidden;
+        let h_t = &mut h_buf[off_t..off_t + hc_hidden];
+        rmsnorm_one_centered(
+            &key_raw[off_t..off_t + hc_hidden],
+            &ple.norm_key,
+            Some(hidden),
+            cfg.rms_norm_eps,
+            &mut key_norm,
+        );
+        rmsnorm_one_centered(h_t, &ple.norm_query, Some(hidden), cfg.rms_norm_eps, &mut query_norm);
+        let val_t = &val[t * hidden..(t + 1) * hidden];
+        for c in 0..hc_count {
+            let off = c * hidden;
+            let rg = dot_f32(&key_norm[off..off + hidden], &query_norm[off..off + hidden])
+                * inv_sqrt_hidden;
+            let sign = if rg > 0.0 {
+                1.0_f32
+            } else if rg < 0.0 {
+                -1.0_f32
+            } else {
+                0.0_f32
+            };
+            let sg = sigmoid(rg.abs().max(1e-6).sqrt() * sign);
+            for d in 0..hidden {
+                gated[off + d] = sg * val_t[d];
+            }
+        }
+        rmsnorm_one_centered(&gated, &ple.norm_conv, Some(hidden), cfg.rms_norm_eps, &mut conv_in);
+        for ch in 0..hc_hidden {
+            let w = &ple.conv1d[ch * k_size..(ch + 1) * k_size];
+            let st = &mut conv_state[ch * state_len..(ch + 1) * state_len];
+            let x_cur = conv_in[ch];
+            let mut acc = w[k_size - 1] * x_cur;
+            for (j, &wj) in w.iter().enumerate().take(k_size - 1) {
+                acc += wj * st[j * dilation];
+            }
+            st.copy_within(1..state_len, 0);
+            st[state_len - 1] = x_cur;
+            h_t[ch] += gated[ch] + silu(acc);
+        }
+    }
+    emb
+}
+
 fn ple_forward_slot_incremental(
     cfg: &Qwen4Config,
     ple: &PleWeights,
@@ -2143,6 +3269,7 @@ fn ple_forward_slot_incremental(
             &mut state.hist_len,
             tok,
             Some(&mut state.row_cache),
+            None,
             &mut emb[t * emb_dim..(t + 1) * emb_dim],
         );
     }
@@ -2174,11 +3301,7 @@ fn ple_forward_slot_incremental(
         let val_t = &val[t * hidden..(t + 1) * hidden];
         for c in 0..hc_count {
             let off = c * hidden;
-            let rg: f32 = key_norm[off..off + hidden]
-                .iter()
-                .zip(&query_norm[off..off + hidden])
-                .map(|(&kv, &qv)| kv * qv)
-                .sum::<f32>()
+            let rg = dot_f32(&key_norm[off..off + hidden], &query_norm[off..off + hidden])
                 * inv_sqrt_hidden;
             let sign = if rg > 0.0 {
                 1.0_f32
@@ -2227,11 +3350,17 @@ fn ple_backward_seq(
     let mut d_key_raw = vec![0.0_f32; t_len * hc_hidden];
     let mut d_val = vec![0.0_f32; t_len * hidden];
 
+    let mut d_h_out = vec![0.0_f32; hc_hidden];
+    let mut d_h_in = vec![0.0_f32; hc_hidden];
+    let mut d_gated = vec![0.0_f32; hc_hidden];
+    let mut d_key_norm = vec![0.0_f32; hc_hidden];
+    let mut d_query_norm = vec![0.0_f32; hc_hidden];
+
     for t in (0..t_len).rev() {
         let off_t = t * hc_hidden;
-        let d_h_out = d_h[off_t..off_t + hc_hidden].to_vec();
-        let mut d_h_in = d_h_out.clone();
-        let mut d_gated = d_h_out.clone();
+        d_h_out.copy_from_slice(&d_h[off_t..off_t + hc_hidden]);
+        d_h_in.copy_from_slice(&d_h_out);
+        d_gated.copy_from_slice(&d_h_out);
 
         for ch in 0..hc_hidden {
             let d_acc = d_h_out[ch] * silu_deriv(saved.conv_acc[off_t + ch]);
@@ -2255,8 +3384,6 @@ fn ple_backward_seq(
 
         let d_val_t = &mut d_val[t * hidden..(t + 1) * hidden];
         let val_t = &saved.val[t * hidden..(t + 1) * hidden];
-        let mut d_key_norm = vec![0.0_f32; hc_hidden];
-        let mut d_query_norm = vec![0.0_f32; hc_hidden];
         for c in 0..hc_count {
             let off = c * hidden;
             let sg = saved.shaped_gates[t * hc_count + c];
@@ -2298,19 +3425,20 @@ fn ple_backward_seq(
         d_h[off_t..off_t + hc_hidden].copy_from_slice(&d_h_in);
     }
 
-    let emb_dim = cfg.ple_embed_dim;
-    for t in (0..t_len).rev() {
-        let _ = lora.key_proj.backward(
-            &saved.emb[t * emb_dim..(t + 1) * emb_dim],
-            &saved.key_lora_h[t * lora.key_proj.rank..(t + 1) * lora.key_proj.rank],
-            &d_key_raw[t * hc_hidden..(t + 1) * hc_hidden],
-        );
-        let _ = lora.value_proj.backward(
-            &saved.emb[t * emb_dim..(t + 1) * emb_dim],
-            &saved.val_lora_h[t * lora.value_proj.rank..(t + 1) * lora.value_proj.rank],
-            &d_val[t * hidden..(t + 1) * hidden],
-        );
-    }
+    lora_backward_no_dx_batch(
+        &mut lora.key_proj,
+        &saved.emb,
+        &saved.key_lora_h,
+        &d_key_raw,
+        t_len,
+    );
+    lora_backward_no_dx_batch(
+        &mut lora.value_proj,
+        &saved.emb,
+        &saved.val_lora_h,
+        &d_val,
+        t_len,
+    );
 }
 
 const GDN_CKPT_STRIDE: usize = 64;
@@ -2516,6 +3644,59 @@ fn gdn_forward_seq(
     )
 }
 
+fn gdn_forward_seq_no_save(
+    cfg: &Qwen4Config,
+    gdn: &GatedDeltaNetWeights,
+    lora: &GdnLora,
+    x_seq: &[f32],
+    t_len: usize,
+    smooth_w8: bool,
+    sub_outs: &mut [f32],
+) {
+    let n_kh = cfg.linear_num_key_heads;
+    let n_vh = cfg.linear_num_value_heads;
+    let k_hd = cfg.linear_key_head_dim;
+    let v_hd = cfg.linear_value_head_dim;
+    let key_dim = n_kh * k_hd;
+    let val_dim = n_vh * v_hd;
+    let conv_dim = key_dim * 2 + val_dim;
+    let k_size = cfg.linear_conv_kernel_dim;
+    let conv_state_len = k_size - 1;
+    let head_stride = k_hd * v_hd;
+
+    let mut qkv_raws = vec![0.0_f32; t_len * conv_dim];
+    linear_forward_batch_f32(&gdn.in_proj_qkv, x_seq, t_len, &mut qkv_raws, smooth_w8);
+    lora_forward_add_batch_no_save(&lora.in_proj_qkv, x_seq, t_len, &mut qkv_raws);
+
+    let mut z_seq = vec![0.0_f32; t_len * val_dim];
+    linear_forward_batch_f32(&gdn.in_proj_z, x_seq, t_len, &mut z_seq, smooth_w8);
+    lora_forward_add_batch_no_save(&lora.in_proj_z, x_seq, t_len, &mut z_seq);
+
+    let mut b_seq = vec![0.0_f32; t_len * n_vh];
+    linear_forward_batch_f32(&gdn.in_proj_b, x_seq, t_len, &mut b_seq, smooth_w8);
+
+    let mut a_seq = vec![0.0_f32; t_len * n_vh];
+    linear_forward_batch_f32(&gdn.in_proj_a, x_seq, t_len, &mut a_seq, smooth_w8);
+
+    let mut conv_state = vec![0.0_f32; conv_dim * conv_state_len];
+    let mut recurrent_state = vec![0.0_f32; n_vh * head_stride];
+    let mut heads_out = vec![0.0_f32; t_len * val_dim];
+    gdn_recurrence_slot_incremental(
+        cfg,
+        gdn,
+        &mut qkv_raws,
+        &z_seq,
+        &b_seq,
+        &a_seq,
+        t_len,
+        &mut conv_state,
+        &mut recurrent_state,
+        &mut heads_out,
+    );
+    linear_forward_batch_f32(&gdn.out_proj, &heads_out, t_len, sub_outs, smooth_w8);
+    lora_forward_add_batch_no_save(&lora.out_proj, &heads_out, t_len, sub_outs);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn gdn_recurrence_slot_incremental(
     cfg: &Qwen4Config,
@@ -2678,6 +3859,7 @@ fn gdn_backward_seq(
         let mut d_o_raw = vec![0.0_f32; v_hd];
         let mut d_delta = vec![0.0_f32; v_hd];
         let mut d_kv_mem = vec![0.0_f32; v_hd];
+        let mut g_act_buf = vec![0.0_f32; v_hd];
 
         let n_ckpts = t_len.div_ceil(GDN_CKPT_STRIDE);
         let mut s_mat = vec![0.0_f32; head_stride];
@@ -2718,6 +3900,7 @@ fn gdn_backward_seq(
                     &d_heads_all[t * val_dim + vh * v_hd..t * val_dim + (vh + 1) * v_hd],
                     &mut d_o_raw,
                     &mut vg.d_z[t * v_hd..(t + 1) * v_hd],
+                    &mut g_act_buf,
                 );
 
                 let q_vec = &saved.q_seq[t * key_dim + kh * k_hd..t * key_dim + (kh + 1) * k_hd];
@@ -2791,10 +3974,13 @@ fn gdn_backward_seq(
     let mut d_as = vec![0.0_f32; t_len * n_vh];
     let mut d_qkv_raws = vec![0.0_f32; t_len * conv_dim];
 
+    let mut d_q = vec![0.0_f32; key_dim];
+    let mut d_k = vec![0.0_f32; key_dim];
+    let mut d_conv_act = vec![0.0_f32; conv_dim];
+    let mut dq_scaled = vec![0.0_f32; k_hd];
     for t in (0..t_len).rev() {
-        let mut d_q = vec![0.0_f32; key_dim];
-        let mut d_k = vec![0.0_f32; key_dim];
-        let mut d_conv_act = vec![0.0_f32; conv_dim];
+        d_q.fill(0.0);
+        d_k.fill(0.0);
         for (vh, vg) in vh_grads.iter().enumerate() {
             let kh = vh / v_per_k;
             axpy_f32(
@@ -2814,11 +4000,11 @@ fn gdn_backward_seq(
             d_bs[t * n_vh + vh] = vg.d_b[t];
             d_as[t * n_vh + vh] = vg.d_a[t];
         }
+        d_conv_act[..key_dim * 2].fill(0.0);
         for kh in 0..n_kh {
-            let dq_scaled: Vec<f32> = d_q[kh * k_hd..(kh + 1) * k_hd]
-                .iter()
-                .map(|&v| v * q_scale)
-                .collect();
+            for i in 0..k_hd {
+                dq_scaled[i] = d_q[kh * k_hd + i] * q_scale;
+            }
             l2norm_backward_add(
                 &saved.q_pre[t * key_dim + kh * k_hd..t * key_dim + (kh + 1) * k_hd],
                 1e-6,
@@ -2868,11 +4054,6 @@ fn gdn_backward_seq(
     linear_transpose_batch_add(&gdn.in_proj_a, &d_as, t_len, d_x_out);
 }
 
-struct QsaKvhSaved {
-    probs: Vec<Vec<Vec<f32>>>,
-    ctx: Vec<f32>,
-}
-
 struct QsaSeqSaved {
     x_seq: Vec<f32>,
     q_lora_h: Vec<f32>,
@@ -2889,7 +4070,27 @@ struct QsaSeqSaved {
     q_all: Vec<f32>,
     k_all: Vec<f32>,
     v_all: Vec<f32>,
-    by_kvh: Vec<QsaKvhSaved>,
+    ctx: Vec<f32>,
+}
+
+struct QsaSelectScratch {
+    iq_buf: Vec<f32>,
+    k_mean: Vec<f32>,
+    k_comp: Vec<f32>,
+    scores: Vec<(f32, usize)>,
+}
+
+impl QsaSelectScratch {
+    fn new(cfg: &Qwen4Config) -> Self {
+        let i_nq = cfg.indexer_n_heads;
+        let i_hd = cfg.indexer_head_dim;
+        Self {
+            iq_buf: vec![0.0_f32; i_nq * i_hd],
+            k_mean: vec![0.0_f32; i_hd],
+            k_comp: vec![0.0_f32; i_hd],
+            scores: Vec::new(),
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2907,6 +4108,7 @@ fn qsa_select_positions(
     tail_start_pos: &mut usize,
     cos_g: &mut [f32],
     sin_g: &mut [f32],
+    scratch: &mut QsaSelectScratch,
 ) -> Vec<usize> {
     let i_nq = cfg.indexer_n_heads;
     let i_hd = cfg.indexer_head_dim;
@@ -2915,9 +4117,8 @@ fn qsa_select_positions(
     let group_budget = cfg.indexer_budget / compress_ratio;
     let inv_sqrt_ihd = (i_hd as f32).sqrt().recip();
 
-    let mut iq_buf = vec![0.0_f32; i_nq * i_hd];
     for ih in 0..i_nq {
-        let iq_dst = &mut iq_buf[ih * i_hd..(ih + 1) * i_hd];
+        let iq_dst = &mut scratch.iq_buf[ih * i_hd..(ih + 1) * i_hd];
         rmsnorm_one_centered(
             &iqk[ih * i_hd..(ih + 1) * i_hd],
             &qsa.index_q_norm,
@@ -2934,21 +4135,26 @@ fn qsa_select_positions(
     tail_k[*tail_len * i_hd..(*tail_len + 1) * i_hd].copy_from_slice(ik);
     *tail_len += 1;
     if *tail_len == compress_ratio {
-        let mut k_mean = vec![0.0_f32; i_hd];
+        scratch.k_mean.fill(0.0);
         for r in 0..compress_ratio {
             for d in 0..i_hd {
-                k_mean[d] += tail_k[r * i_hd + d];
+                scratch.k_mean[d] += tail_k[r * i_hd + d];
             }
         }
         let inv_r = (compress_ratio as f32).recip();
-        for v in &mut k_mean {
+        for v in &mut scratch.k_mean {
             *v *= inv_r;
         }
-        let mut k_comp = vec![0.0_f32; i_hd];
-        rmsnorm_one_centered(&k_mean, &qsa.index_k_norm, None, eps, &mut k_comp);
+        rmsnorm_one_centered(
+            &scratch.k_mean,
+            &qsa.index_k_norm,
+            None,
+            eps,
+            &mut scratch.k_comp,
+        );
         compute_rope_cos_sin(*tail_start_pos, rope_inv_freq, cos_g, sin_g);
-        apply_partial_rope_in_place(&mut k_comp, cos_g, sin_g);
-        compressed_k.extend_from_slice(&k_comp);
+        apply_partial_rope_in_place(&mut scratch.k_comp, cos_g, sin_g);
+        compressed_k.extend_from_slice(&scratch.k_comp);
         *tail_len = 0;
     }
 
@@ -2958,19 +4164,27 @@ fn qsa_select_positions(
     if complete_groups <= group_budget {
         sel.extend(0..kv_len);
     } else {
-        let mut scores = Vec::with_capacity(complete_groups);
+        scratch.scores.clear();
+        scratch.scores.reserve(complete_groups);
         for g in 0..complete_groups {
             let gk = &compressed_k[g * i_hd..(g + 1) * i_hd];
             let mut sum = 0.0_f32;
             for ih in 0..i_nq {
-                let iq_h = &iq_buf[ih * i_hd..(ih + 1) * i_hd];
-                let dot: f32 = iq_h.iter().zip(gk).map(|(&qv, &kv)| qv * kv).sum();
-                sum += dot.max(0.0);
+                let iq_h = &scratch.iq_buf[ih * i_hd..(ih + 1) * i_hd];
+                sum += dot_f32(iq_h, gk).max(0.0);
             }
-            scores.push((sum * inv_sqrt_ihd, g));
+            scratch.scores.push((sum * inv_sqrt_ihd, g));
         }
-        scores.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        for &(_, g) in scores.iter().take(group_budget) {
+        if group_budget < scratch.scores.len() {
+            scratch
+                .scores
+                .select_nth_unstable_by(group_budget, |a, b| {
+                    b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
+                });
+        }
+        scratch.scores[..group_budget]
+            .sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        for &(_, g) in scratch.scores.iter().take(group_budget) {
             let base = g * compress_ratio;
             sel.extend(base..base + compress_ratio);
         }
@@ -3029,6 +4243,7 @@ fn qsa_forward_seq(
     let mut tail_start_pos = 0usize;
     let mut cos_g = vec![0.0_f32; rope_half];
     let mut sin_g = vec![0.0_f32; rope_half];
+    let mut sel_scratch = QsaSelectScratch::new(cfg);
 
     for t in 0..t_len {
         let cos = &mut cos_all[t * rope_half..(t + 1) * rope_half];
@@ -3069,47 +4284,48 @@ fn qsa_forward_seq(
             &mut tail_start_pos,
             &mut cos_g,
             &mut sin_g,
+            &mut sel_scratch,
         ));
     }
 
     let mut attn_out = vec![0.0_f32; t_len * o_in];
-    let mut by_kvh: Vec<QsaKvhSaved> = (0..n_kv)
-        .map(|_| QsaKvhSaved {
-            probs: Vec::with_capacity(t_len),
-            ctx: vec![0.0_f32; t_len * kv_groups * hd],
-        })
-        .collect();
-
+    let mut ctx = vec![0.0_f32; t_len * o_in];
+    let n_t_blocks = t_len.div_ceil(QSA_T_BLOCK);
+    let total_tasks = n_t_blocks * n_q;
     let attn_out_ptr = SendMutPtr(attn_out.as_mut_ptr());
-    pool::par_chunks_mut(&mut by_kvh, 1, |kvh, slot| {
-        let ks = &mut slot[0];
-        for (t, sel) in sels.iter().enumerate() {
-            let mut t_probs = Vec::with_capacity(kv_groups);
-            for g in 0..kv_groups {
-                let qh = kvh * kv_groups + g;
-                let q_vec = &q_all[t * o_in + qh * hd..t * o_in + (qh + 1) * hd];
-                let mut s_vec = vec![0.0_f32; sel.len()];
-                for (idx, &kt) in sel.iter().enumerate() {
-                    let k_vec = &k_all[kt * kv_out + kvh * hd..kt * kv_out + (kvh + 1) * hd];
-                    s_vec[idx] = dot_f32(q_vec, k_vec) * scale;
-                }
-                softmax_in_place(&mut s_vec);
-                let ctx_h = &mut ks.ctx[(t * kv_groups + g) * hd..(t * kv_groups + g + 1) * hd];
-                for (&w, &kt) in s_vec.iter().zip(sel.iter()) {
-                    let v_vec = &v_all[kt * kv_out + kvh * hd..kt * kv_out + (kvh + 1) * hd];
-                    axpy_f32(ctx_h, w, v_vec);
-                }
-                // SAFETY: Each `kvh` owns strictly disjoint query heads `kvh*kv_groups..(kvh+1)*kv_groups`.
-                let out_h = unsafe {
-                    std::slice::from_raw_parts_mut({ attn_out_ptr }.0.add(t * o_in + qh * hd), hd)
-                };
-                let g_h = &gates[t * o_in + qh * hd..t * o_in + (qh + 1) * hd];
-                for d in 0..hd {
-                    out_h[d] = ctx_h[d] * sigmoid(g_h[d]);
-                }
-                t_probs.push(s_vec);
+    let ctx_ptr = SendMutPtr(ctx.as_mut_ptr());
+
+    pool::parallel_for_dynamic(total_tasks, |task_idx| {
+        let t_blk = task_idx / n_q;
+        let qh = task_idx % n_q;
+        let kvh = qh / kv_groups;
+        let t0 = t_blk * QSA_T_BLOCK;
+        let t1 = (t0 + QSA_T_BLOCK).min(t_len);
+        let mut s_vec = Vec::new();
+        for (t, sel) in sels.iter().enumerate().take(t1).skip(t0) {
+            let q_vec = &q_all[t * o_in + qh * hd..t * o_in + (qh + 1) * hd];
+            s_vec.resize(sel.len(), 0.0);
+            for (idx, &kt) in sel.iter().enumerate() {
+                let k_vec = &k_all[kt * kv_out + kvh * hd..kt * kv_out + (kvh + 1) * hd];
+                s_vec[idx] = dot_f32(q_vec, k_vec) * scale;
             }
-            ks.probs.push(t_probs);
+            softmax_in_place(&mut s_vec);
+            // SAFETY: Each `(t_blk, qh)` owns strictly disjoint `(t, qh)` slices in `ctx` and `attn_out`.
+            let ctx_h = unsafe {
+                std::slice::from_raw_parts_mut({ ctx_ptr }.0.add(t * o_in + qh * hd), hd)
+            };
+            ctx_h.fill(0.0);
+            for (&w, &kt) in s_vec.iter().zip(sel.iter()) {
+                let v_vec = &v_all[kt * kv_out + kvh * hd..kt * kv_out + (kvh + 1) * hd];
+                axpy_f32(ctx_h, w, v_vec);
+            }
+            let out_h = unsafe {
+                std::slice::from_raw_parts_mut({ attn_out_ptr }.0.add(t * o_in + qh * hd), hd)
+            };
+            let g_h = &gates[t * o_in + qh * hd..t * o_in + (qh + 1) * hd];
+            for d in 0..hd {
+                out_h[d] = ctx_h[d] * sigmoid(g_h[d]);
+            }
         }
     });
 
@@ -3135,9 +4351,142 @@ fn qsa_forward_seq(
             q_all,
             k_all,
             v_all,
-            by_kvh,
+            ctx,
         },
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn qsa_forward_seq_no_save(
+    cfg: &Qwen4Config,
+    rope_inv_freq: &[f32],
+    qsa: &QsaWeights,
+    lora: &QsaLora,
+    x_seq: &[f32],
+    t_len: usize,
+    smooth_w8: bool,
+    sub_outs: &mut [f32],
+) {
+    let n_q = cfg.num_attention_heads;
+    let n_kv = cfg.num_key_value_heads;
+    let hd = cfg.head_dim;
+    let o_in = n_q * hd;
+    let kv_out = n_kv * hd;
+    let kv_groups = n_q / n_kv;
+    let scale = (hd as f32).sqrt().recip();
+    let eps = cfg.rms_norm_eps;
+    let rope_half = rope_inv_freq.len();
+    let i_qk_out = (cfg.indexer_n_heads + cfg.indexer_kv_heads) * cfg.indexer_head_dim;
+    let compress_ratio = cfg.indexer_compress_ratio;
+
+    let mut qg_raws = vec![0.0_f32; t_len * o_in * 2];
+    linear_forward_batch_f32(&qsa.q_proj, x_seq, t_len, &mut qg_raws, smooth_w8);
+    lora_forward_add_batch_no_save(&lora.q_proj, x_seq, t_len, &mut qg_raws);
+
+    let mut k_raws = vec![0.0_f32; t_len * kv_out];
+    linear_forward_batch_f32(&qsa.k_proj, x_seq, t_len, &mut k_raws, smooth_w8);
+    lora_forward_add_batch_no_save(&lora.k_proj, x_seq, t_len, &mut k_raws);
+
+    let mut v_all = vec![0.0_f32; t_len * kv_out];
+    linear_forward_batch_f32(&qsa.v_proj, x_seq, t_len, &mut v_all, smooth_w8);
+    lora_forward_add_batch_no_save(&lora.v_proj, x_seq, t_len, &mut v_all);
+
+    let mut iqk_all = vec![0.0_f32; t_len * i_qk_out];
+    linear_forward_batch_f32(&qsa.index_qk_proj, x_seq, t_len, &mut iqk_all, smooth_w8);
+
+    let mut q_all = vec![0.0_f32; t_len * o_in];
+    let mut k_all = vec![0.0_f32; t_len * kv_out];
+    let mut gates = vec![0.0_f32; t_len * o_in];
+    let mut cos = vec![0.0_f32; rope_half];
+    let mut sin = vec![0.0_f32; rope_half];
+    let mut cos_g = vec![0.0_f32; rope_half];
+    let mut sin_g = vec![0.0_f32; rope_half];
+    let mut compressed_k = Vec::new();
+    let mut tail_k = vec![0.0_f32; compress_ratio * cfg.indexer_head_dim];
+    let mut tail_len = 0usize;
+    let mut tail_start_pos = 0usize;
+    let mut sel_scratch = QsaSelectScratch::new(cfg);
+    let mut attn_out = vec![0.0_f32; t_len * o_in];
+    let mut block_sels: Vec<Vec<usize>> = Vec::with_capacity(QSA_T_BLOCK);
+
+    let mut t0 = 0usize;
+    while t0 < t_len {
+        let t1 = (t0 + QSA_T_BLOCK).min(t_len);
+        block_sels.clear();
+        for t in t0..t1 {
+            compute_rope_cos_sin(t, rope_inv_freq, &mut cos, &mut sin);
+            let qg_t = &qg_raws[t * o_in * 2..(t + 1) * o_in * 2];
+            for qh in 0..n_q {
+                let qg_off = qh * hd * 2;
+                let q_dst = &mut q_all[t * o_in + qh * hd..t * o_in + (qh + 1) * hd];
+                rmsnorm_one_centered(&qg_t[qg_off..qg_off + hd], &qsa.q_norm, None, eps, q_dst);
+                apply_partial_rope_in_place(q_dst, &cos, &sin);
+                gates[t * o_in + qh * hd..t * o_in + (qh + 1) * hd]
+                    .copy_from_slice(&qg_t[qg_off + hd..qg_off + hd * 2]);
+            }
+            for kvh in 0..n_kv {
+                let k_dst = &mut k_all[t * kv_out + kvh * hd..t * kv_out + (kvh + 1) * hd];
+                rmsnorm_one_centered(
+                    &k_raws[t * kv_out + kvh * hd..t * kv_out + (kvh + 1) * hd],
+                    &qsa.k_norm,
+                    None,
+                    eps,
+                    k_dst,
+                );
+                apply_partial_rope_in_place(k_dst, &cos, &sin);
+            }
+            block_sels.push(qsa_select_positions(
+                cfg,
+                rope_inv_freq,
+                qsa,
+                &iqk_all[t * i_qk_out..(t + 1) * i_qk_out],
+                t,
+                &cos,
+                &sin,
+                &mut compressed_k,
+                &mut tail_k,
+                &mut tail_len,
+                &mut tail_start_pos,
+                &mut cos_g,
+                &mut sin_g,
+                &mut sel_scratch,
+            ));
+        }
+
+        let attn_out_ptr = SendMutPtr(attn_out.as_mut_ptr());
+        let block_sels_ref = block_sels.as_slice();
+        pool::parallel_for_dynamic(n_q, |qh| {
+            let kvh = qh / kv_groups;
+            let mut s_vec = Vec::new();
+            for (lt, sel) in block_sels_ref.iter().enumerate() {
+                let t = t0 + lt;
+                let q_vec = &q_all[t * o_in + qh * hd..t * o_in + (qh + 1) * hd];
+                s_vec.resize(sel.len(), 0.0);
+                for (idx, &kt) in sel.iter().enumerate() {
+                    let k_vec = &k_all[kt * kv_out + kvh * hd..kt * kv_out + (kvh + 1) * hd];
+                    s_vec[idx] = dot_f32(q_vec, k_vec) * scale;
+                }
+                softmax_in_place(&mut s_vec);
+                // SAFETY: Each `qh` owns strictly disjoint head slices.
+                let out_h = unsafe {
+                    std::slice::from_raw_parts_mut({ attn_out_ptr }.0.add(t * o_in + qh * hd), hd)
+                };
+                out_h.fill(0.0);
+                for (&w, &kt) in s_vec.iter().zip(sel.iter()) {
+                    let v_vec = &v_all[kt * kv_out + kvh * hd..kt * kv_out + (kvh + 1) * hd];
+                    axpy_f32(out_h, w, v_vec);
+                }
+                let g_h = &gates[t * o_in + qh * hd..t * o_in + (qh + 1) * hd];
+                for d in 0..hd {
+                    out_h[d] *= sigmoid(g_h[d]);
+                }
+            }
+        });
+        t0 = t1;
+    }
+
+    linear_forward_batch_f32(&qsa.o_proj, &attn_out, t_len, sub_outs, smooth_w8);
+    lora_forward_add_batch_no_save(&lora.o_proj, &attn_out, t_len, sub_outs);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3185,6 +4534,7 @@ fn qsa_attention_slot_incremental(
     let mut cos_g = vec![0.0_f32; rope_half];
     let mut sin_g = vec![0.0_f32; rope_half];
     let mut k_tmp = vec![0.0_f32; hd];
+    let mut sel_scratch = QsaSelectScratch::new(cfg);
 
     for t in 0..t_len {
         let pos = base_pos + t;
@@ -3224,37 +4574,40 @@ fn qsa_attention_slot_incremental(
             tail_start_pos,
             &mut cos_g,
             &mut sin_g,
+            &mut sel_scratch,
         ));
     }
 
     let attn_out_ptr = SendMutPtr(attn_out.as_mut_ptr());
-    let mut kvh_indices: Vec<usize> = (0..n_kv).collect();
-    pool::par_chunks_mut(&mut kvh_indices, 1, |_, slot| {
-        let kvh = slot[0];
+    let n_t_blocks = t_len.div_ceil(QSA_T_BLOCK);
+    let total_tasks = n_t_blocks * n_q;
+    pool::parallel_for_dynamic(total_tasks, |task_idx| {
+        let t_blk = task_idx / n_q;
+        let qh = task_idx % n_q;
+        let kvh = qh / kv_groups;
+        let t0 = t_blk * QSA_T_BLOCK;
+        let t1 = (t0 + QSA_T_BLOCK).min(t_len);
         let mut scores = Vec::new();
-        for (t, sel) in sels.iter().enumerate() {
+        for (t, sel) in sels.iter().enumerate().take(t1).skip(t0) {
             scores.resize(sel.len(), 0.0);
-            for g in 0..kv_groups {
-                let qh = kvh * kv_groups + g;
-                let q_vec = &q_all[t * o_in + qh * hd..t * o_in + (qh + 1) * hd];
-                for (idx, &kt) in sel.iter().enumerate() {
-                    let k_vec = &k_cache[kt * kv_out + kvh * hd..kt * kv_out + (kvh + 1) * hd];
-                    scores[idx] = dot_f16_f32(q_vec, k_vec) * scale;
-                }
-                softmax_in_place(&mut scores);
-                // SAFETY: Each `kvh` owns strictly disjoint query heads `kvh*kv_groups..(kvh+1)*kv_groups`.
-                let out_h = unsafe {
-                    std::slice::from_raw_parts_mut({ attn_out_ptr }.0.add(t * o_in + qh * hd), hd)
-                };
-                out_h.fill(0.0);
-                for (&w, &kt) in scores.iter().zip(sel.iter()) {
-                    let v_vec = &v_cache[kt * kv_out + kvh * hd..kt * kv_out + (kvh + 1) * hd];
-                    axpy_f16_f32(out_h, w, v_vec);
-                }
-                let g_h = &gates[t * o_in + qh * hd..t * o_in + (qh + 1) * hd];
-                for d in 0..hd {
-                    out_h[d] *= sigmoid(g_h[d]);
-                }
+            let q_vec = &q_all[t * o_in + qh * hd..t * o_in + (qh + 1) * hd];
+            for (idx, &kt) in sel.iter().enumerate() {
+                let k_vec = &k_cache[kt * kv_out + kvh * hd..kt * kv_out + (kvh + 1) * hd];
+                scores[idx] = dot_f16_f32(q_vec, k_vec) * scale;
+            }
+            softmax_in_place(&mut scores);
+            // SAFETY: Each `(t_blk, qh)` owns strictly disjoint `(t, qh)` slices in `attn_out`.
+            let out_h = unsafe {
+                std::slice::from_raw_parts_mut({ attn_out_ptr }.0.add(t * o_in + qh * hd), hd)
+            };
+            out_h.fill(0.0);
+            for (&w, &kt) in scores.iter().zip(sel.iter()) {
+                let v_vec = &v_cache[kt * kv_out + kvh * hd..kt * kv_out + (kvh + 1) * hd];
+                axpy_f16_f32(out_h, w, v_vec);
+            }
+            let g_h = &gates[t * o_in + qh * hd..t * o_in + (qh + 1) * hd];
+            for d in 0..hd {
+                out_h[d] *= sigmoid(g_h[d]);
             }
         }
     });
@@ -3291,86 +4644,99 @@ fn qsa_backward_seq(
     );
     linear_transpose_batch_add(&qsa.o_proj, d_sub_out, t_len, &mut d_attn_all);
 
-    struct KvhGrad {
-        d_qg: Vec<f32>,
+    struct QhGrad {
         d_k: Vec<f32>,
         d_v: Vec<f32>,
     }
-    let mut kvh_grads: Vec<KvhGrad> = (0..n_kv)
-        .map(|_| KvhGrad {
-            d_qg: vec![0.0_f32; t_len * kv_groups * hd * 2],
+    let mut qh_grads: Vec<QhGrad> = (0..n_q)
+        .map(|_| QhGrad {
             d_k: vec![0.0_f32; t_len * hd],
             d_v: vec![0.0_f32; t_len * hd],
         })
         .collect();
+    let mut d_qg_all = vec![0.0_f32; t_len * o_in * 2];
+    let d_qg_ptr = SendMutPtr(d_qg_all.as_mut_ptr());
 
-    pool::par_chunks_mut(&mut kvh_grads, 1, |kvh, slot| {
-        let kg = &mut slot[0];
-        let ks = &saved.by_kvh[kvh];
+    pool::par_chunks_mut(&mut qh_grads, 1, |qh, slot| {
+        let qg = &mut slot[0];
+        let kvh = qh / kv_groups;
         let mut d_ctx = vec![0.0_f32; hd];
         let mut d_q = vec![0.0_f32; hd];
+        let mut probs = Vec::new();
+        let mut d_probs = Vec::new();
+        let mut d_scores = Vec::new();
         for t in (0..t_len).rev() {
             let sel = &saved.sels[t];
             let cos = &saved.cos_all[t * rope_half..(t + 1) * rope_half];
             let sin = &saved.sin_all[t * rope_half..(t + 1) * rope_half];
-            for g in 0..kv_groups {
-                let qh = kvh * kv_groups + g;
-                let dqg_off = (t * kv_groups + g) * hd * 2;
-                let ctx_h = &ks.ctx[(t * kv_groups + g) * hd..(t * kv_groups + g + 1) * hd];
-                for d in 0..hd {
-                    let da = d_attn_all[t * o_in + qh * hd + d];
-                    let gs = sigmoid(saved.gates[t * o_in + qh * hd + d]);
-                    d_ctx[d] = da * gs;
-                    kg.d_qg[dqg_off + hd + d] = da * ctx_h[d] * gs * (1.0 - gs);
-                }
-
-                let probs = &ks.probs[t][g];
-                let mut d_probs = vec![0.0_f32; sel.len()];
-                for (idx, &kt) in sel.iter().enumerate() {
-                    let v_vec = &saved.v_all[kt * kv_out + kvh * hd..kt * kv_out + (kvh + 1) * hd];
-                    d_probs[idx] = d_ctx.iter().zip(v_vec).map(|(&a, &b)| a * b).sum();
-                    axpy_f32(&mut kg.d_v[kt * hd..(kt + 1) * hd], probs[idx], &d_ctx);
-                }
-
-                let mut d_scores = vec![0.0_f32; sel.len()];
-                softmax_backward(probs, &d_probs, &mut d_scores);
-
-                let q_vec = &saved.q_all[t * o_in + qh * hd..t * o_in + (qh + 1) * hd];
-                d_q.fill(0.0);
-                for (idx, &kt) in sel.iter().enumerate() {
-                    let ds = d_scores[idx] * scale;
-                    let k_vec = &saved.k_all[kt * kv_out + kvh * hd..kt * kv_out + (kvh + 1) * hd];
-                    axpy_f32(&mut d_q, ds, k_vec);
-                    axpy_f32(&mut kg.d_k[kt * hd..(kt + 1) * hd], ds, q_vec);
-                }
-                apply_partial_rope_backward_in_place(&mut d_q, cos, sin);
-                rmsnorm_one_centered_backward_add(
-                    &saved.qg_raws[t * o_in * 2 + qh * hd * 2..t * o_in * 2 + qh * hd * 2 + hd],
-                    &qsa.q_norm,
-                    None,
-                    eps,
-                    &d_q,
-                    &mut kg.d_qg[dqg_off..dqg_off + hd],
-                );
+            let ctx_h = &saved.ctx[t * o_in + qh * hd..t * o_in + (qh + 1) * hd];
+            // SAFETY: Each `qh` owns strictly disjoint `(t, qh)` slices in `d_qg_all`.
+            let dqg_slice = unsafe {
+                std::slice::from_raw_parts_mut(
+                    { d_qg_ptr }.0.add(t * o_in * 2 + qh * hd * 2),
+                    hd * 2,
+                )
+            };
+            for d in 0..hd {
+                let da = d_attn_all[t * o_in + qh * hd + d];
+                let gs = sigmoid(saved.gates[t * o_in + qh * hd + d]);
+                d_ctx[d] = da * gs;
+                dqg_slice[hd + d] = da * ctx_h[d] * gs * (1.0 - gs);
             }
+
+            // Recompute softmax probabilities instead of retaining `QsaKvhSaved.probs`.
+            let q_vec = &saved.q_all[t * o_in + qh * hd..t * o_in + (qh + 1) * hd];
+            probs.resize(sel.len(), 0.0);
+            for (idx, &kt) in sel.iter().enumerate() {
+                let k_vec = &saved.k_all[kt * kv_out + kvh * hd..kt * kv_out + (kvh + 1) * hd];
+                probs[idx] = dot_f32(q_vec, k_vec) * scale;
+            }
+            softmax_in_place(&mut probs);
+
+            d_probs.resize(sel.len(), 0.0);
+            for (idx, &kt) in sel.iter().enumerate() {
+                let v_vec = &saved.v_all[kt * kv_out + kvh * hd..kt * kv_out + (kvh + 1) * hd];
+                d_probs[idx] = dot_f32(&d_ctx, v_vec);
+                axpy_f32(&mut qg.d_v[kt * hd..(kt + 1) * hd], probs[idx], &d_ctx);
+            }
+
+            d_scores.resize(sel.len(), 0.0);
+            softmax_backward(&probs, &d_probs, &mut d_scores);
+
+            d_q.fill(0.0);
+            for (idx, &kt) in sel.iter().enumerate() {
+                let ds = d_scores[idx] * scale;
+                let k_vec = &saved.k_all[kt * kv_out + kvh * hd..kt * kv_out + (kvh + 1) * hd];
+                axpy_f32(&mut d_q, ds, k_vec);
+                axpy_f32(&mut qg.d_k[kt * hd..(kt + 1) * hd], ds, q_vec);
+            }
+            apply_partial_rope_backward_in_place(&mut d_q, cos, sin);
+            rmsnorm_one_centered_backward_add(
+                &saved.qg_raws[t * o_in * 2 + qh * hd * 2..t * o_in * 2 + qh * hd * 2 + hd],
+                &qsa.q_norm,
+                None,
+                eps,
+                &d_q,
+                &mut dqg_slice[..hd],
+            );
         }
     });
 
-    let mut d_qg_all = vec![0.0_f32; t_len * o_in * 2];
     let mut d_k_raw_all = vec![0.0_f32; t_len * kv_out];
     let mut d_v_all = vec![0.0_f32; t_len * kv_out];
+    let mut d_k = vec![0.0_f32; hd];
 
     for t in 0..t_len {
         let cos = &saved.cos_all[t * rope_half..(t + 1) * rope_half];
         let sin = &saved.sin_all[t * rope_half..(t + 1) * rope_half];
-        for (kvh, kg) in kvh_grads.iter().enumerate() {
+        for kvh in 0..n_kv {
+            d_k.fill(0.0);
+            let dv_dst = &mut d_v_all[t * kv_out + kvh * hd..t * kv_out + (kvh + 1) * hd];
             for g in 0..kv_groups {
-                let qh = kvh * kv_groups + g;
-                let src = &kg.d_qg[(t * kv_groups + g) * hd * 2..(t * kv_groups + g + 1) * hd * 2];
-                d_qg_all[t * o_in * 2 + qh * hd * 2..t * o_in * 2 + (qh + 1) * hd * 2]
-                    .copy_from_slice(src);
+                let qg = &qh_grads[kvh * kv_groups + g];
+                axpy_f32(&mut d_k, 1.0, &qg.d_k[t * hd..(t + 1) * hd]);
+                axpy_f32(dv_dst, 1.0, &qg.d_v[t * hd..(t + 1) * hd]);
             }
-            let mut d_k = kg.d_k[t * hd..(t + 1) * hd].to_vec();
             apply_partial_rope_backward_in_place(&mut d_k, cos, sin);
             rmsnorm_one_centered_backward_add(
                 &saved.k_raws[t * kv_out + kvh * hd..t * kv_out + (kvh + 1) * hd],
@@ -3380,8 +4746,6 @@ fn qsa_backward_seq(
                 &d_k,
                 &mut d_k_raw_all[t * kv_out + kvh * hd..t * kv_out + (kvh + 1) * hd],
             );
-            d_v_all[t * kv_out + kvh * hd..t * kv_out + (kvh + 1) * hd]
-                .copy_from_slice(&kg.d_v[t * hd..(t + 1) * hd]);
         }
     }
 
@@ -3565,11 +4929,12 @@ fn moe_forward_seq(
         let rank = ls[0].rank;
         let mut h_all = vec![0.0_f32; n_assign * rank];
         for (ai, a) in assigns.iter().enumerate() {
-            let lh = ls[a.exp_idx].forward_add(
+            lora_forward_add_seq_into(
+                &ls[a.exp_idx],
                 &x_seq[a.tok * h..(a.tok + 1) * h],
                 &mut gu_all[ai * 2 * i_moe..(ai + 1) * 2 * i_moe],
+                &mut h_all[ai * rank..(ai + 1) * rank],
             );
-            h_all[ai * rank..(ai + 1) * rank].copy_from_slice(&lh);
         }
         h_all
     });
@@ -3594,11 +4959,12 @@ fn moe_forward_seq(
         let rank = ls[0].rank;
         let mut h_all = vec![0.0_f32; n_assign * rank];
         for (ai, a) in assigns.iter().enumerate() {
-            let lh = ls[a.exp_idx].forward_add(
+            lora_forward_add_seq_into(
+                &ls[a.exp_idx],
                 &mid_all[ai * i_moe..(ai + 1) * i_moe],
                 &mut exp_out_all[ai * h..(ai + 1) * h],
+                &mut h_all[ai * rank..(ai + 1) * rank],
             );
-            h_all[ai * rank..(ai + 1) * rank].copy_from_slice(&lh);
         }
         h_all
     });
@@ -3640,6 +5006,7 @@ fn moe_forward_seq_no_save(
     lora: &MoeLora,
     x_seq: &[f32],
     t_len: usize,
+    smooth_w8: bool,
     sub_out: &mut [f32],
 ) {
     let h = cfg.hidden_size;
@@ -3649,7 +5016,7 @@ fn moe_forward_seq_no_save(
     let k_exp = cfg.num_experts_per_tok;
 
     let mut router_probs = vec![0.0_f32; t_len * n_exp];
-    linear_forward_batch_f32(&moe.gate, x_seq, t_len, &mut router_probs, false);
+    linear_forward_batch_f32(&moe.gate, x_seq, t_len, &mut router_probs, smooth_w8);
     lora_forward_add_batch_no_save(&lora.gate, x_seq, t_len, &mut router_probs);
 
     let mut assigns = Vec::with_capacity(t_len * k_exp);
@@ -3666,11 +5033,11 @@ fn moe_forward_seq_no_save(
     }
 
     let mut sh_gate = vec![0.0_f32; t_len * i_sh];
-    linear_forward_batch_f32(&moe.shared_gate, x_seq, t_len, &mut sh_gate, false);
+    linear_forward_batch_f32(&moe.shared_gate, x_seq, t_len, &mut sh_gate, smooth_w8);
     lora_forward_add_batch_no_save(&lora.shared_gate, x_seq, t_len, &mut sh_gate);
 
     let mut sh_up = vec![0.0_f32; t_len * i_sh];
-    linear_forward_batch_f32(&moe.shared_up, x_seq, t_len, &mut sh_up, false);
+    linear_forward_batch_f32(&moe.shared_up, x_seq, t_len, &mut sh_up, smooth_w8);
     lora_forward_add_batch_no_save(&lora.shared_up, x_seq, t_len, &mut sh_up);
 
     let mut sh_mid = vec![0.0_f32; t_len * i_sh];
@@ -3683,7 +5050,7 @@ fn moe_forward_seq_no_save(
     }
 
     let mut sh_out = vec![0.0_f32; t_len * h];
-    linear_forward_batch_f32(&moe.shared_down, &sh_mid, t_len, &mut sh_out, false);
+    linear_forward_batch_f32(&moe.shared_down, &sh_mid, t_len, &mut sh_out, smooth_w8);
     lora_forward_add_batch_no_save(&lora.shared_down, &sh_mid, t_len, &mut sh_out);
 
     for t in 0..t_len {
@@ -3705,13 +5072,16 @@ fn moe_forward_seq_no_save(
         x_seq,
         t_len,
         &mut gu_all,
-        false,
+        smooth_w8,
     );
     if let Some(ls) = &lora.experts_gate_up {
+        let mut h_buf = vec![0.0_f32; ls[0].rank];
         for (ai, a) in assigns.iter().enumerate() {
-            let _ = ls[a.exp_idx].forward_add(
+            lora_forward_add_seq_into(
+                &ls[a.exp_idx],
                 &x_seq[a.tok * h..(a.tok + 1) * h],
                 &mut gu_all[ai * 2 * i_moe..(ai + 1) * 2 * i_moe],
+                &mut h_buf,
             );
         }
     }
@@ -3730,13 +5100,16 @@ fn moe_forward_seq_no_save(
         &mid_all,
         n_assign,
         &mut exp_out_all,
-        false,
+        smooth_w8,
     );
     if let Some(ls) = &lora.experts_down {
+        let mut h_buf = vec![0.0_f32; ls[0].rank];
         for (ai, a) in assigns.iter().enumerate() {
-            let _ = ls[a.exp_idx].forward_add(
+            lora_forward_add_seq_into(
+                &ls[a.exp_idx],
                 &mid_all[ai * i_moe..(ai + 1) * i_moe],
                 &mut exp_out_all[ai * h..(ai + 1) * h],
+                &mut h_buf,
             );
         }
     }
@@ -3771,6 +5144,7 @@ fn moe_backward_seq_add(
     let mut d_exp_out_all = vec![0.0_f32; n_assign * h];
     let mut d_mid_all = vec![0.0_f32; n_assign * i_moe];
 
+    let mut dh_buf = lora.experts_down.as_ref().map(|ls| vec![0.0_f32; ls[0].rank]);
     for (ai, a) in saved.assigns.iter().enumerate() {
         let ds = &d_sub_out[a.tok * h..(a.tok + 1) * h];
         let eo = &saved.exp_out_all[ai * h..(ai + 1) * h];
@@ -3778,14 +5152,18 @@ fn moe_backward_seq_add(
         for d in 0..h {
             d_exp_out_all[ai * h + d] = ds[d] * a.weight;
         }
-        if let (Some(ls), Some(lh_all)) = (&mut lora.experts_down, &saved.dn_lora_h) {
+        if let (Some(ls), Some(lh_all), Some(dh)) =
+            (&mut lora.experts_down, &saved.dn_lora_h, dh_buf.as_deref_mut())
+        {
             let rank = ls[0].rank;
-            let dm = ls[a.exp_idx].backward(
+            lora_backward_seq_add_into(
+                &mut ls[a.exp_idx],
                 &saved.mid_all[ai * i_moe..(ai + 1) * i_moe],
                 &lh_all[ai * rank..(ai + 1) * rank],
                 &d_exp_out_all[ai * h..(ai + 1) * h],
+                Some(&mut d_mid_all[ai * i_moe..(ai + 1) * i_moe]),
+                dh,
             );
-            d_mid_all[ai * i_moe..(ai + 1) * i_moe].copy_from_slice(&dm);
         }
     }
 
@@ -3808,13 +5186,16 @@ fn moe_backward_seq_add(
     let mut d_x_assign = vec![0.0_f32; n_assign * h];
     if let (Some(ls), Some(lh_all)) = (&mut lora.experts_gate_up, &saved.gu_lora_h) {
         let rank = ls[0].rank;
+        let mut dh = vec![0.0_f32; rank];
         for (ai, a) in saved.assigns.iter().enumerate() {
-            let dx_e = ls[a.exp_idx].backward(
+            lora_backward_seq_add_into(
+                &mut ls[a.exp_idx],
                 &x_seq[a.tok * h..(a.tok + 1) * h],
                 &lh_all[ai * rank..(ai + 1) * rank],
                 &d_gu_all[ai * 2 * i_moe..(ai + 1) * 2 * i_moe],
+                Some(&mut d_x_assign[ai * h..(ai + 1) * h]),
+                &mut dh,
             );
-            d_x_assign[ai * h..(ai + 1) * h].copy_from_slice(&dx_e);
         }
     }
     let gu_groups = group_assigns_by_expert(&saved.assigns, n_exp, false);
@@ -3838,9 +5219,10 @@ fn moe_backward_seq_add(
         }
         assign_ranges[tok] = (start, cur);
     }
+    let mut d_probs = vec![0.0_f32; n_exp];
     for (t, &(start, end)) in assign_ranges.iter().enumerate() {
         let rp = &saved.router_probs[t * n_exp..(t + 1) * n_exp];
-        let mut d_probs = vec![0.0_f32; n_exp];
+        d_probs.fill(0.0);
         if cfg.norm_topk_prob {
             let sum_p: f32 = saved.assigns[start..end]
                 .iter()
@@ -3995,6 +5377,7 @@ fn forward_layers_multi_incremental(
                 h_buf,
                 t_total,
                 true,
+                false,
                 &mut mixed_seq,
             );
             match (&layer.attn, &layer_lora.attn) {
@@ -4086,9 +5469,18 @@ fn forward_layers_multi_incremental(
                 h_buf,
                 t_total,
                 true,
+                false,
                 &mut mixed_seq,
             );
-            moe_forward_seq_no_save(cfg, &layer.mlp, &layer_lora.moe, &mixed_seq, t_total, &mut sub_outs);
+            moe_forward_seq_no_save(
+                cfg,
+                &layer.mlp,
+                &layer_lora.moe,
+                &mixed_seq,
+                t_total,
+                false,
+                &mut sub_outs,
+            );
             hc_inject_batch_in_place(h_buf, &sub_outs, &injs, t_total, cfg);
         }
     }
@@ -4200,9 +5592,18 @@ pub fn forward_multi_slot_with_backbone_lora_into(
                 &h_buf[..n_out * hc_hidden],
                 n_out,
                 true,
+                false,
                 &mut mixed_seq,
             );
-            moe_forward_seq_no_save(cfg, &layer.mlp, &layer_lora.moe, &mixed_seq, n_out, &mut sub_outs);
+            moe_forward_seq_no_save(
+                cfg,
+                &layer.mlp,
+                &layer_lora.moe,
+                &mixed_seq,
+                n_out,
+                false,
+                &mut sub_outs,
+            );
             hc_inject_batch_in_place(&mut h_buf[..n_out * hc_hidden], &sub_outs, &injs, n_out, cfg);
         }
     }
@@ -4214,6 +5615,7 @@ pub fn forward_multi_slot_with_backbone_lora_into(
         &adapter.final_hc,
         &h_buf[..n_out * hc_hidden],
         n_out,
+        false,
         false,
         &mut final_mixed,
     );
@@ -4243,6 +5645,14 @@ pub fn forward_hidden_at_positions_with_backbone_lora_into(
     assert_eq!(out_hidden.len(), positions.len() * hidden);
     if positions.is_empty() {
         return;
+    }
+    for w in positions.windows(2) {
+        assert!(
+            w[0] <= w[1],
+            "positions must be sorted non-decreasing (saw {} before {})",
+            w[0],
+            w[1]
+        );
     }
     let max_pos = *positions.last().unwrap();
     assert!(
@@ -4294,6 +5704,7 @@ pub fn forward_hidden_at_positions_with_backbone_lora_into(
                 &h_sel,
                 n_sel,
                 false,
+                false,
                 &mut out_hidden[batch_start_idx * hidden..pos_idx * hidden],
             );
         }
@@ -4304,8 +5715,9 @@ pub fn forward_hidden_at_positions_with_backbone_lora_into(
 /// Standalone inference forward helper applying a `DRSKLR02` [`Qwen4BackboneLora`] adapter
 /// without modifying `model.rs` hot inference loops.
 ///
-/// Uses the exact base weight matvecs (including `W8R16Buf` when enabled) and F16 QSA KV cache
-/// so zero-LoRA output matches `Qwen4Model::forward_logits_batch_into`.
+/// Chunks input in `PREFILL_CHUNK` (256) blocks and uses exact base weight matvecs (including
+/// `W8R16Buf` when enabled) and F16 QSA KV cache so zero-LoRA output matches
+/// `Qwen4Model::forward_logits_batch_into`.
 pub fn forward_logits_batch_with_backbone_lora(
     model: &Qwen4Model,
     adapter: &Qwen4BackboneLora,
@@ -4313,50 +5725,95 @@ pub fn forward_logits_batch_with_backbone_lora(
     out_logits_batch: &mut [f32],
 ) {
     assert!(!token_ids.is_empty(), "token_ids must be non-empty");
+    let vocab = model.config.lm_head_vocab_size;
+    assert_eq!(out_logits_batch.len(), token_ids.len() * vocab);
     let mut cache = model.new_cache();
-    let mut items = [SlotForwardItem {
-        cache: &mut cache,
-        tokens: token_ids,
-        logits_start: 0,
-    }];
-    forward_multi_slot_with_backbone_lora_into(model, adapter, &mut items, out_logits_batch);
+    let mut offset = 0usize;
+    for chunk in token_ids.chunks(PREFILL_CHUNK) {
+        let len = chunk.len();
+        let mut items = [SlotForwardItem {
+            cache: &mut cache,
+            tokens: chunk,
+            logits_start: 0,
+        }];
+        forward_multi_slot_with_backbone_lora_into(
+            model,
+            adapter,
+            &mut items,
+            &mut out_logits_batch[offset..offset + len * vocab],
+        );
+        offset += len * vocab;
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn forward_layer_no_ckpt(
     model: &Qwen4Model,
     layer_idx: usize,
     layer_lora: &LayerLora,
     tokens: &[u32],
+    ple_row_cache: &mut Option<LocalPleRowCache>,
     h_buf: &mut [f32],
+    mixed_seq: &mut [f32],
+    sub_outs: &mut [f32],
     smooth_w8: bool,
-) {
+) -> Option<Vec<f32>> {
     let cfg = &model.config;
     let layer = &model.layers[layer_idx];
     let t_len = tokens.len();
 
-    if let (Some(ple), Some(ple_lora)) = (&layer.ple, &layer_lora.ple) {
-        let _ = ple_forward_seq(cfg, ple, ple_lora, tokens, h_buf);
-    }
+    let ple_emb = if let (Some(ple), Some(ple_lora)) = (&layer.ple, &layer_lora.ple) {
+        let rc = ple_row_cache.get_or_insert_with(|| LocalPleRowCache::new(ple.head_dim));
+        Some(ple_forward_seq_no_save(cfg, ple, ple_lora, tokens, rc, h_buf))
+    } else {
+        None
+    };
 
     if let (Some(attn_hc), Some(attn_hc_lora)) = (&layer.attn_hc, &layer_lora.attn_hc) {
-        let (mixed_seq, hc_s) =
-            hc_mix_forward_batch(cfg, attn_hc, attn_hc_lora, h_buf, t_len, true, smooth_w8);
-        let sub_outs = match (&layer.attn, &layer_lora.attn) {
+        let injs = hc_mix_forward_batch_no_save(
+            cfg,
+            attn_hc,
+            attn_hc_lora,
+            h_buf,
+            t_len,
+            true,
+            smooth_w8,
+            mixed_seq,
+        );
+        match (&layer.attn, &layer_lora.attn) {
             (LayerAttn::Linear(gdn), LayerAttnLora::Linear(gdn_lora)) => {
-                gdn_forward_seq(cfg, gdn, gdn_lora, &mixed_seq, t_len, smooth_w8).0
+                gdn_forward_seq_no_save(cfg, gdn, gdn_lora, mixed_seq, t_len, smooth_w8, sub_outs);
             }
             (LayerAttn::Full(qsa), LayerAttnLora::Full(qsa_lora)) => {
-                qsa_forward_seq(cfg, &model.rope_inv_freq, qsa, qsa_lora, &mixed_seq, t_len, smooth_w8).0
+                qsa_forward_seq_no_save(
+                    cfg,
+                    &model.rope_inv_freq,
+                    qsa,
+                    qsa_lora,
+                    mixed_seq,
+                    t_len,
+                    smooth_w8,
+                    sub_outs,
+                );
             }
             _ => unreachable!("layer attention mismatch between model and adapter"),
-        };
-        hc_inject_batch_in_place(h_buf, &sub_outs, &hc_s.inj, t_len, cfg);
+        }
+        hc_inject_batch_in_place(h_buf, sub_outs, &injs, t_len, cfg);
     }
 
-    let (mixed_seq, hc_s) =
-        hc_mix_forward_batch(cfg, &layer.mlp_hc, &layer_lora.mlp_hc, h_buf, t_len, true, smooth_w8);
-    let (sub_outs, _) = moe_forward_seq(cfg, &layer.mlp, &layer_lora.moe, &mixed_seq, t_len, smooth_w8);
-    hc_inject_batch_in_place(h_buf, &sub_outs, &hc_s.inj, t_len, cfg);
+    let injs = hc_mix_forward_batch_no_save(
+        cfg,
+        &layer.mlp_hc,
+        &layer_lora.mlp_hc,
+        h_buf,
+        t_len,
+        true,
+        smooth_w8,
+        mixed_seq,
+    );
+    moe_forward_seq_no_save(cfg, &layer.mlp, &layer_lora.moe, mixed_seq, t_len, smooth_w8, sub_outs);
+    hc_inject_batch_in_place(h_buf, sub_outs, &injs, t_len, cfg);
+    ple_emb
 }
 
 /// Run layer-boundary activation-checkpointed forward + exact reverse-mode backward for one
@@ -4379,31 +5836,58 @@ pub fn opd_accumulate_backbone_lora(
     let hidden = cfg.hidden_size;
     let hc_hidden = cfg.hc_count * hidden;
     let vocab = cfg.lm_head_vocab_size;
-    let t_len = token_ids.len();
+    let orig_len = token_ids.len();
     assert_eq!(adapter.layers.len(), model.layers.len());
 
     // Map each position to its OPD target; reject duplicate positions loudly.
     let mut seen = HashSet::with_capacity(targets.len());
-    let mut target_at: Vec<Option<&OpdTarget>> = vec![None; t_len];
+    let mut max_pos = 0usize;
     for tgt in targets {
         assert!(
-            tgt.position < t_len,
-            "target position {} >= seq_len {t_len}",
+            tgt.position < orig_len,
+            "target position {} >= seq_len {orig_len}",
             tgt.position
         );
         assert!(seen.insert(tgt.position), "duplicate target position {}", tgt.position);
+        max_pos = max_pos.max(tgt.position);
+    }
+
+    // Causal slice: tokens past `max_pos` cannot affect any target.
+    let token_ids = &token_ids[..=max_pos];
+    let t_len = token_ids.len();
+    let mut target_at: Vec<Option<&OpdTarget>> = vec![None; t_len];
+    for tgt in targets {
         target_at[tgt.position] = Some(tgt);
     }
 
-    // Checkpointed forward: keep only layer-boundary hyper-hidden inputs.
+    // Checkpointed no-save forward: keep only layer-boundary hyper-hidden inputs and PLE embeddings.
     let mut layer_h_in: Vec<Vec<f32>> = Vec::with_capacity(model.layers.len());
+    let mut ple_emb_cache: Vec<Option<Vec<f32>>> = Vec::with_capacity(model.layers.len());
+    let mut ple_row_cache: Option<LocalPleRowCache> = None;
     let mut h_cur = embed_sequence(model, token_ids);
+    let mut mixed_scratch = vec![0.0_f32; t_len * hidden];
+    let mut sub_scratch = vec![0.0_f32; t_len * hidden];
     for (l_idx, layer_lora) in adapter.layers.iter().enumerate() {
         layer_h_in.push(h_cur.clone());
-        forward_layer_no_ckpt(model, l_idx, layer_lora, token_ids, &mut h_cur, true);
+        let emb_opt = forward_layer_no_ckpt(
+            model,
+            l_idx,
+            layer_lora,
+            token_ids,
+            &mut ple_row_cache,
+            &mut h_cur,
+            &mut mixed_scratch,
+            &mut sub_scratch,
+            true,
+        );
+        ple_emb_cache.push(emb_opt);
     }
+    drop(ple_row_cache);
+    drop(mixed_scratch);
+    drop(sub_scratch);
 
-    // Batched head forward + backward over masked OPD target positions only.
+    // Chunked `lm_head` forward + parallel OPD loss + `lm_head` / `final_hc` backward in
+    // 64-token scoped blocks so peak RAM never holds full `[n_tgt, vocab]` logits/grads.
     let mut d_h = vec![0.0_f32; t_len * hc_hidden];
     let mut tgt_positions = Vec::with_capacity(targets.len());
     let mut tgt_refs = Vec::with_capacity(targets.len());
@@ -4413,118 +5897,171 @@ pub fn opd_accumulate_backbone_lora(
             tgt_refs.push(*tgt);
         }
     }
-    let n_tgt = tgt_positions.len();
-    let mut h_tgt = vec![0.0_f32; n_tgt * hc_hidden];
-    for (i, &t) in tgt_positions.iter().enumerate() {
-        h_tgt[i * hc_hidden..(i + 1) * hc_hidden]
-            .copy_from_slice(&h_cur[t * hc_hidden..(t + 1) * hc_hidden]);
+
+    let mut total_loss = 0.0_f64;
+    let mut c0 = 0usize;
+    while c0 < tgt_positions.len() {
+        let c1 = (c0 + LM_HEAD_CHUNK).min(tgt_positions.len());
+        let c_len = c1 - c0;
+        let c_pos = &tgt_positions[c0..c1];
+        let c_tgts = &tgt_refs[c0..c1];
+
+        let mut h_tgt = vec![0.0_f32; c_len * hc_hidden];
+        for (i, &t) in c_pos.iter().enumerate() {
+            h_tgt[i * hc_hidden..(i + 1) * hc_hidden]
+                .copy_from_slice(&h_cur[t * hc_hidden..(t + 1) * hc_hidden]);
+        }
+        let (mixed_tgt, saved_final_hc) =
+            hc_mix_forward_batch(cfg, &model.final_hc, &adapter.final_hc, &h_tgt, c_len, false, true);
+
+        let mut logits_tgt = vec![0.0_f32; c_len * vocab];
+        linear_forward_batch_f32(&model.lm_head, &mixed_tgt, c_len, &mut logits_tgt, true);
+        let lm_lora_h = lora_forward_add_batch(&adapter.lm_head, &mixed_tgt, c_len, &mut logits_tgt);
+
+        let mut d_logits_tgt = vec![0.0_f32; c_len * vocab];
+        let n_workers = c_len.min(pool::num_threads());
+        let mut partial_losses = vec![0.0_f64; n_workers];
+        let d_logits_ptr = SendMutPtr(d_logits_tgt.as_mut_ptr());
+        let partial_ptr = partial_losses.as_mut_ptr() as usize;
+        let logits_ref = logits_tgt.as_slice();
+        pool::parallel_for_static(n_workers, |tid, active| {
+            let (r_start, r_end) = row_partition(c_len, tid, active);
+            let mut is_topk = match mode {
+                OpdLossMode::TopKHybridKl { .. } => vec![false; vocab],
+                OpdLossMode::ScalarReverseKl => Vec::new(),
+            };
+            let mut local_loss = 0.0_f64;
+            for i in r_start..r_end {
+                let tgt = c_tgts[i];
+                let logits_row = &logits_ref[i * vocab..(i + 1) * vocab];
+                // SAFETY: `i` ranges are strictly disjoint across threads.
+                let d_logits_row = unsafe {
+                    std::slice::from_raw_parts_mut({ d_logits_ptr }.0.add(i * vocab), vocab)
+                };
+                let l = match mode {
+                    OpdLossMode::ScalarReverseKl => opd_scalar_rkl_step_into(
+                        logits_row,
+                        tgt.target_token,
+                        tgt.target_logprob,
+                        grad_scale,
+                        d_logits_row,
+                    ),
+                    OpdLossMode::TopKHybridKl {
+                        fkl_weight,
+                        temperature,
+                    } => opd_topk_hybrid_kl_step_into(
+                        logits_row,
+                        &tgt.top_k_ids,
+                        &tgt.top_k_logits,
+                        tgt.log_z,
+                        tgt.log_tail_z,
+                        fkl_weight,
+                        temperature,
+                        grad_scale,
+                        &mut is_topk,
+                        d_logits_row,
+                    ),
+                };
+                local_loss += l as f64;
+            }
+            // SAFETY: Each `tid` writes its own distinct `partial_losses[tid]` slot.
+            unsafe {
+                *(partial_ptr as *mut f64).add(tid) = local_loss;
+            }
+        });
+        for p in partial_losses {
+            total_loss += p;
+        }
+        drop(logits_tgt);
+
+        let mut d_mixed_tgt = vec![0.0_f32; c_len * hidden];
+        lora_backward_batch_add(
+            &mut adapter.lm_head,
+            &mixed_tgt,
+            &lm_lora_h,
+            &d_logits_tgt,
+            c_len,
+            &mut d_mixed_tgt,
+        );
+        linear_transpose_batch_add(&model.lm_head, &d_logits_tgt, c_len, &mut d_mixed_tgt);
+        drop(d_logits_tgt);
+
+        let mut d_h_tgt = vec![0.0_f32; c_len * hc_hidden];
+        hc_mix_backward_batch_add(
+            cfg,
+            &model.final_hc,
+            &mut adapter.final_hc,
+            &h_tgt,
+            &saved_final_hc,
+            &d_mixed_tgt,
+            None,
+            c_len,
+            &mut d_h_tgt,
+        );
+        for (i, &t) in c_pos.iter().enumerate() {
+            d_h[t * hc_hidden..(t + 1) * hc_hidden]
+                .copy_from_slice(&d_h_tgt[i * hc_hidden..(i + 1) * hc_hidden]);
+        }
+        c0 = c1;
     }
-    let (mixed_tgt, saved_final_hc) =
-        hc_mix_forward_batch(cfg, &model.final_hc, &adapter.final_hc, &h_tgt, n_tgt, false, true);
+    drop(h_cur);
 
-    let mut logits_tgt = vec![0.0_f32; n_tgt * vocab];
-    linear_forward_batch_f32(&model.lm_head, &mixed_tgt, n_tgt, &mut logits_tgt, true);
-    let lm_lora_h = lora_forward_add_batch(&adapter.lm_head, &mixed_tgt, n_tgt, &mut logits_tgt);
-
-    let mut d_logits_tgt = vec![0.0_f32; n_tgt * vocab];
-    let mut total_loss = 0.0_f32;
-    for (i, tgt) in tgt_refs.iter().enumerate() {
-        let logits_row = &logits_tgt[i * vocab..(i + 1) * vocab];
-        let d_logits_row = &mut d_logits_tgt[i * vocab..(i + 1) * vocab];
-        total_loss += match mode {
-            OpdLossMode::ScalarReverseKl => opd_scalar_rkl_step_into(
-                logits_row,
-                tgt.target_token,
-                tgt.target_logprob,
-                grad_scale,
-                d_logits_row,
-            ),
-            OpdLossMode::TopKHybridKl {
-                fkl_weight,
-                temperature,
-            } => opd_topk_hybrid_kl_step_into(
-                logits_row,
-                &tgt.top_k_ids,
-                &tgt.top_k_logits,
-                tgt.log_z,
-                fkl_weight,
-                temperature,
-                grad_scale,
-                d_logits_row,
-            ),
-        };
-    }
-
-    let mut d_mixed_tgt = vec![0.0_f32; n_tgt * hidden];
-    lora_backward_batch_add(
-        &mut adapter.lm_head,
-        &mixed_tgt,
-        &lm_lora_h,
-        &d_logits_tgt,
-        n_tgt,
-        &mut d_mixed_tgt,
-    );
-    linear_transpose_batch_add(&model.lm_head, &d_logits_tgt, n_tgt, &mut d_mixed_tgt);
-
-    let mut d_h_tgt = vec![0.0_f32; n_tgt * hc_hidden];
-    hc_mix_backward_batch_add(
-        cfg,
-        &model.final_hc,
-        &mut adapter.final_hc,
-        &h_tgt,
-        &saved_final_hc,
-        &d_mixed_tgt,
-        None,
-        n_tgt,
-        &mut d_h_tgt,
-    );
-    for (i, &t) in tgt_positions.iter().enumerate() {
-        d_h[t * hc_hidden..(t + 1) * hc_hidden]
-            .copy_from_slice(&d_h_tgt[i * hc_hidden..(i + 1) * hc_hidden]);
-    }
-
-    // Reverse-mode layer-by-layer recompute + batched parallel backward.
+    // Reverse-mode layer-by-layer recompute + batched parallel backward with aggressive drops.
     for l_idx in (0..model.layers.len()).rev() {
         let layer = &model.layers[l_idx];
         let layer_lora = &mut adapter.layers[l_idx];
 
-        let mut h_after_ple = layer_h_in[l_idx].clone();
+        let mut h_after_ple = layer_h_in.pop().unwrap();
+        let ple_emb = ple_emb_cache.pop().unwrap();
         let ple_saved = if let (Some(ple), Some(ple_lora)) = (&layer.ple, &layer_lora.ple) {
-            Some(ple_forward_seq(cfg, ple, ple_lora, token_ids, &mut h_after_ple))
+            Some(ple_forward_seq(
+                cfg,
+                ple,
+                ple_lora,
+                ple_emb.expect("PLE emb cached in forward"),
+                t_len,
+                &mut h_after_ple,
+            ))
         } else {
             None
         };
 
-        let mut h_after_attn = h_after_ple.clone();
-        let attn_saved = if let (Some(attn_hc), Some(attn_hc_lora)) =
-            (&layer.attn_hc, &layer_lora.attn_hc)
-        {
-            let (mixed_seq, hc_saved) =
-                hc_mix_forward_batch(cfg, attn_hc, attn_hc_lora, &h_after_ple, t_len, true, true);
-            let (sub_outs, inner_saved) = match (&layer.attn, &layer_lora.attn) {
-                (LayerAttn::Linear(gdn), LayerAttnLora::Linear(gdn_lora)) => {
-                    let (o, s) = gdn_forward_seq(cfg, gdn, gdn_lora, &mixed_seq, t_len, true);
-                    (o, AttnSeqSaved::Linear(s))
-                }
-                (LayerAttn::Full(qsa), LayerAttnLora::Full(qsa_lora)) => {
-                    let (o, s) = qsa_forward_seq(
-                        cfg,
-                        &model.rope_inv_freq,
-                        qsa,
-                        qsa_lora,
-                        &mixed_seq,
-                        t_len,
-                        true,
-                    );
-                    (o, AttnSeqSaved::Full(s))
-                }
-                _ => unreachable!("layer attention mismatch between model and adapter"),
+        let (h_after_ple_opt, h_after_attn, attn_saved) =
+            if let (Some(attn_hc), Some(attn_hc_lora)) = (&layer.attn_hc, &layer_lora.attn_hc) {
+                let mut h_aa = h_after_ple.clone();
+                let (mixed_seq, hc_saved) = hc_mix_forward_batch(
+                    cfg,
+                    attn_hc,
+                    attn_hc_lora,
+                    &h_after_ple,
+                    t_len,
+                    true,
+                    true,
+                );
+                let (sub_outs, inner_saved) = match (&layer.attn, &layer_lora.attn) {
+                    (LayerAttn::Linear(gdn), LayerAttnLora::Linear(gdn_lora)) => {
+                        let (o, s) = gdn_forward_seq(cfg, gdn, gdn_lora, &mixed_seq, t_len, true);
+                        (o, AttnSeqSaved::Linear(s))
+                    }
+                    (LayerAttn::Full(qsa), LayerAttnLora::Full(qsa_lora)) => {
+                        let (o, s) = qsa_forward_seq(
+                            cfg,
+                            &model.rope_inv_freq,
+                            qsa,
+                            qsa_lora,
+                            &mixed_seq,
+                            t_len,
+                            true,
+                        );
+                        (o, AttnSeqSaved::Full(s))
+                    }
+                    _ => unreachable!("layer attention mismatch between model and adapter"),
+                };
+                hc_inject_batch_in_place(&mut h_aa, &sub_outs, &hc_saved.inj, t_len, cfg);
+                (Some(h_after_ple), h_aa, Some((hc_saved, sub_outs, inner_saved)))
+            } else {
+                (None, h_after_ple, None)
             };
-            hc_inject_batch_in_place(&mut h_after_attn, &sub_outs, &hc_saved.inj, t_len, cfg);
-            Some((hc_saved, sub_outs, inner_saved))
-        } else {
-            None
-        };
 
         // Recompute batched MLP HC + grouped MoE and backprop into `d_h_after_attn`.
         let mut d_h_after_attn = d_h.clone();
@@ -4541,6 +6078,9 @@ pub fn opd_accumulate_backbone_lora(
             moe_forward_seq(cfg, &layer.mlp, &layer_lora.moe, &mlp_mixed, t_len, true);
         let (d_moe_sub, d_mlp_inj) =
             hc_inject_backward_batch(&moe_sub_outs, &mlp_hc_saved.inj, &d_h, t_len, cfg);
+        drop(moe_sub_outs);
+        drop(d_h);
+
         let mut d_mlp_mixed = vec![0.0_f32; t_len * hidden];
         moe_backward_seq_add(
             cfg,
@@ -4552,6 +6092,10 @@ pub fn opd_accumulate_backbone_lora(
             t_len,
             &mut d_mlp_mixed,
         );
+        drop(moe_saved);
+        drop(d_moe_sub);
+        drop(mlp_mixed);
+
         hc_mix_backward_batch_add(
             cfg,
             &layer.mlp_hc,
@@ -4563,14 +6107,29 @@ pub fn opd_accumulate_backbone_lora(
             t_len,
             &mut d_h_after_attn,
         );
+        drop(mlp_hc_saved);
+        drop(d_mlp_mixed);
+        drop(d_mlp_inj);
+        drop(h_after_attn);
 
         // Backprop attention HC + GDN/QSA.
-        let mut d_h_after_ple = d_h_after_attn.clone();
-        if let (Some(attn_hc), Some(attn_hc_lora), Some((hc_saved, sub_outs, inner_saved))) =
-            (&layer.attn_hc, &mut layer_lora.attn_hc, attn_saved)
-        {
+        let mut d_h_after_ple = if let (
+            Some(attn_hc),
+            Some(attn_hc_lora),
+            Some(h_after_ple),
+            Some((hc_saved, sub_outs, inner_saved)),
+        ) = (
+            &layer.attn_hc,
+            &mut layer_lora.attn_hc,
+            h_after_ple_opt,
+            attn_saved,
+        ) {
+            let mut d_hp = d_h_after_attn.clone();
             let (d_sub_all, d_injs) =
                 hc_inject_backward_batch(&sub_outs, &hc_saved.inj, &d_h_after_attn, t_len, cfg);
+            drop(sub_outs);
+            drop(d_h_after_attn);
+
             let mut d_mixed_all = vec![0.0_f32; t_len * hidden];
             match (&layer.attn, &mut layer_lora.attn, inner_saved) {
                 (
@@ -4589,6 +6148,8 @@ pub fn opd_accumulate_backbone_lora(
                 }
                 _ => unreachable!("layer attention mismatch between model and adapter"),
             }
+            drop(d_sub_all);
+
             hc_mix_backward_batch_add(
                 cfg,
                 attn_hc,
@@ -4598,9 +6159,12 @@ pub fn opd_accumulate_backbone_lora(
                 &d_mixed_all,
                 Some(&d_injs),
                 t_len,
-                &mut d_h_after_ple,
+                &mut d_hp,
             );
-        }
+            d_hp
+        } else {
+            d_h_after_attn
+        };
 
         // Backprop PLE.
         if let (Some(ple), Some(ple_lora), Some(ple_s)) =
@@ -4612,7 +6176,7 @@ pub fn opd_accumulate_backbone_lora(
         d_h = d_h_after_ple;
     }
 
-    total_loss
+    total_loss as f32
 }
 
 enum AttnSeqSaved {
