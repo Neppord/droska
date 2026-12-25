@@ -1602,3 +1602,348 @@ fn turn_error_trace_eos_rollback_parity_and_stale_epoch_rejection() {
     send_close(&mut s3);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn prefix_cache_and_mixed_pp_tg_with_drsklr02_match_direct_forward() {
+    use std::sync::Barrier;
+    use std::thread;
+
+    use droska_infer::serve::{TurnErrorKind, TurnStats, TurnTokenTrace};
+    use droska_infer::tokenizer::ChatMessage;
+
+    fn send_recv_turn(
+        stream: &mut TcpStream,
+        reader: &mut BufReader<TcpStream>,
+        req: &ClientRequest,
+        on_first_chunk: Option<impl FnOnce()>,
+    ) -> (TurnStats, TurnTokenTrace) {
+        let s = serde_json::to_string(req).unwrap();
+        stream.write_all(s.as_bytes()).unwrap();
+        stream.write_all(b"\n").unwrap();
+        stream.flush().unwrap();
+        let mut fired = on_first_chunk;
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).unwrap();
+            assert!(n > 0, "server closed connection prematurely");
+            let ev: ServerEvent = serde_json::from_str(line.trim()).unwrap();
+            match ev {
+                ServerEvent::Chunk { .. } => {
+                    if let Some(cb) = fired.take() {
+                        cb();
+                    }
+                }
+                ServerEvent::Done {
+                    stats, token_trace, ..
+                }
+                | ServerEvent::TurnError {
+                    kind: TurnErrorKind::MaxTokens,
+                    stats,
+                    token_trace,
+                    ..
+                } => {
+                    if let Some(cb) = fired.take() {
+                        cb();
+                    }
+                    return (stats, token_trace.expect("expected token_trace"));
+                }
+                ServerEvent::Progress { .. } => {}
+                other => panic!("unexpected server event: {other:?}"),
+            }
+        }
+    }
+
+    fn assert_v2_trace_exact(
+        model: &Qwen4Model,
+        adapter: &Qwen4BackboneLora,
+        expected_prompt: &[u32],
+        trace: &TurnTokenTrace,
+        label: &str,
+    ) {
+        assert_eq!(trace.prompt_ids, expected_prompt, "[{label}] prompt_ids mismatch");
+        assert!(!trace.generated_ids.is_empty(), "[{label}] expected non-empty generation");
+        assert_eq!(
+            trace.generated_ids.len(),
+            trace.generated_logprobs.len(),
+            "[{label}] generated_ids/logprobs length mismatch"
+        );
+        let vocab = model.config.lm_head_vocab_size;
+        let mut full_seq = trace.prompt_ids.clone();
+        full_seq.extend_from_slice(&trace.generated_ids);
+        let p_len = trace.prompt_ids.len();
+        let eval_len = p_len + trace.generated_ids.len() - 1;
+        let mut ref_logits = vec![0.0_f32; eval_len * vocab];
+        forward_logits_batch_with_backbone_lora(model, adapter, &full_seq[..eval_len], &mut ref_logits);
+        for (i, &target_tok) in trace.generated_ids.iter().enumerate() {
+            let pos = p_len - 1 + i;
+            let target_local = model.map_global_to_local(target_tok).unwrap() as usize;
+            let ref_lp = log_softmax_at(&ref_logits[pos * vocab..(pos + 1) * vocab], target_local);
+            let got_lp = trace.generated_logprobs[i];
+            let diff = (got_lp - ref_lp).abs();
+            assert!(
+                diff < 1e-5,
+                "[{label}] logprob mismatch at step {i} (pos={pos}): got={got_lp} ref={ref_lp} diff={diff}"
+            );
+        }
+    }
+
+    let dir = make_temp_dir("v2_prefix_mixed");
+    build_synth_model(&dir, 264, &[], None);
+    write_byte_tokenizer(&dir);
+
+    let model = Arc::new(Qwen4Model::load(&dir).unwrap());
+    let tok = Arc::new(Qwen4Tokenizer::load(&dir).unwrap());
+
+    let mut adapter = Qwen4BackboneLora::new(
+        &model,
+        BackboneLoraConfig {
+            rank: 4,
+            alpha: 8.0,
+            seed: 23,
+            include_routed_experts: true,
+        },
+    );
+    for (idx, m) in adapter.collect_mut().into_iter().enumerate() {
+        for (i, b) in m.b.iter_mut().enumerate() {
+            *b = (((idx * 37 + i) as f32) * 0.23).sin() * 0.15;
+        }
+    }
+    let v2_path = dir.join("test_v2_prefix_mixed.drsklr02");
+    adapter.save_to_file(&v2_path).unwrap();
+    let v2_path_str = v2_path.to_str().unwrap().to_owned();
+
+    let (addr, _accept, _sched) =
+        start_server_with_model(Arc::clone(&model), Arc::clone(&tok), "127.0.0.1:0", 4).unwrap();
+
+    // Load DRSKLR02 on the server.
+    let mut ctl = TcpStream::connect(addr).unwrap();
+    ctl.set_nodelay(true).unwrap();
+    let mut ctl_r = BufReader::new(ctl.try_clone().unwrap());
+    match send_recv(
+        &mut ctl,
+        &mut ctl_r,
+        &ClientRequest::ReloadAdapter {
+            path: Some(v2_path_str.clone()),
+        },
+    ) {
+        ServerEvent::AdapterReloaded { path, format } => {
+            assert_eq!(path.as_deref(), Some(v2_path_str.as_str()));
+            assert_eq!(format.as_deref(), Some("DRSKLR02"));
+        }
+        other => panic!("expected AdapterReloaded DRSKLR02, got {other:?}"),
+    }
+
+    // 1. PrefixCache hit + LoadedAdapter::LoraV2 + return_token_trace + include_logprobs.
+    let system = "You are a helpful assistant.".to_owned();
+    let history = vec![
+        ChatMessage::user("first question"),
+        ChatMessage::assistant(Some("first answer".to_owned()), None, Vec::new()),
+    ];
+    let mut msgs1 = vec![ChatMessage::system(system.clone())];
+    msgs1.extend(history.clone());
+    msgs1.push(ChatMessage::user("alpha task"));
+    let enc1 = tok
+        .encode_chat_with_boundaries(&msgs1, &[], true, ReasoningEffort::Off, true)
+        .unwrap();
+    let mut msgs2 = vec![ChatMessage::system(system.clone())];
+    msgs2.extend(history.clone());
+    msgs2.push(ChatMessage::user("beta different query"));
+    let enc2 = tok
+        .encode_chat_with_boundaries(&msgs2, &[], true, ReasoningEffort::Off, true)
+        .unwrap();
+    let sys_end = enc2.message_ends[0];
+    let history_end = enc2.message_ends[history.len()];
+    assert!(history_end > sys_end && history_end < enc2.token_ids.len());
+
+    let (stats1, trace1) = send_recv_turn(
+        &mut ctl,
+        &mut ctl_r,
+        &ClientRequest::StartTurn {
+            system: system.clone(),
+            history: history.clone(),
+            user: "alpha task".to_owned(),
+            tools: Vec::new(),
+            effort: "off".to_owned(),
+            max_tokens: 8,
+            temperature: Some(0.0),
+            return_token_trace: true,
+            include_logprobs: true,
+        },
+        None::<fn()>,
+    );
+    assert_eq!(stats1.pp_tokens, enc1.token_ids.len());
+    assert_v2_trace_exact(&model, &adapter, &enc1.token_ids, &trace1, "prefix_cold");
+
+    let (stats2, trace2) = send_recv_turn(
+        &mut ctl,
+        &mut ctl_r,
+        &ClientRequest::StartTurn {
+            system,
+            history,
+            user: "beta different query".to_owned(),
+            tools: Vec::new(),
+            effort: "off".to_owned(),
+            max_tokens: 8,
+            temperature: Some(0.0),
+            return_token_trace: true,
+            include_logprobs: true,
+        },
+        None::<fn()>,
+    );
+    assert_eq!(
+        stats2.pp_tokens,
+        enc2.token_ids.len() - history_end,
+        "expected PrefixCache hit at history_end={history_end}"
+    );
+    assert!(stats2.pp_tokens < stats1.pp_tokens);
+    assert!(stats2.pp_tokens < enc2.token_ids.len() - sys_end);
+    assert_v2_trace_exact(&model, &adapter, &enc2.token_ids, &trace2, "prefix_hit");
+    // Sanity-check that the active DRSKLR02 adapter measurably shifted logits relative to base.
+    {
+        let vocab = model.config.lm_head_vocab_size;
+        let mut full_seq = trace2.prompt_ids.clone();
+        full_seq.extend_from_slice(&trace2.generated_ids);
+        let eval_len = full_seq.len() - 1;
+        let mut base_cache = model.new_cache();
+        let mut base_logits = vec![0.0_f32; eval_len * vocab];
+        model.forward_logits_batch_into(&mut base_cache, &full_seq[..eval_len], &mut base_logits);
+        let p_len = trace2.prompt_ids.len();
+        let shifted = trace2.generated_ids.iter().enumerate().any(|(i, &tok_id)| {
+            let pos = p_len - 1 + i;
+            let local = model.map_global_to_local(tok_id).unwrap() as usize;
+            let base_lp = log_softmax_at(&base_logits[pos * vocab..(pos + 1) * vocab], local);
+            (trace2.generated_logprobs[i] - base_lp).abs() > 1e-4
+        });
+        assert!(shifted, "expected non-zero DRSKLR02 adapter delta on cached prefix turn");
+    }
+    send_close(&mut ctl);
+
+    // 2. Mixed concurrent PP+TG under LoadedAdapter::LoraV2 with return_token_trace + include_logprobs.
+    let tg_sys = "tg_stream_sys".to_owned();
+    let tg_user = "start_tg_decoding".to_owned();
+    let pp1_sys = "pp1_long_sys".to_owned();
+    let pp1_user: String = (0..640).map(|i| (b'a' + (i % 26) as u8) as char).collect();
+    let pp2_sys = "pp2_long_sys".to_owned();
+    let pp2_user: String = (0..540).map(|i| (b'A' + (i % 26) as u8) as char).collect();
+
+    let exp_tg = tok
+        .encode_chat(
+            &[ChatMessage::system(tg_sys.clone()), ChatMessage::user(tg_user.clone())],
+            &[],
+            true,
+            ReasoningEffort::Off,
+            true,
+        )
+        .unwrap();
+    let exp_pp1 = tok
+        .encode_chat(
+            &[ChatMessage::system(pp1_sys.clone()), ChatMessage::user(pp1_user.clone())],
+            &[],
+            true,
+            ReasoningEffort::Off,
+            true,
+        )
+        .unwrap();
+    let exp_pp2 = tok
+        .encode_chat(
+            &[ChatMessage::system(pp2_sys.clone()), ChatMessage::user(pp2_user.clone())],
+            &[],
+            true,
+            ReasoningEffort::Off,
+            true,
+        )
+        .unwrap();
+    assert!(exp_pp1.len() > 256 && exp_pp2.len() > 256);
+
+    let mut tg_stream = TcpStream::connect(addr).unwrap();
+    tg_stream.set_nodelay(true).unwrap();
+    let mut tg_r = BufReader::new(tg_stream.try_clone().unwrap());
+
+    let mut pp1_stream = TcpStream::connect(addr).unwrap();
+    pp1_stream.set_nodelay(true).unwrap();
+    let mut pp1_r = BufReader::new(pp1_stream.try_clone().unwrap());
+
+    let mut pp2_stream = TcpStream::connect(addr).unwrap();
+    pp2_stream.set_nodelay(true).unwrap();
+    let mut pp2_r = BufReader::new(pp2_stream.try_clone().unwrap());
+
+    let barrier = Arc::new(Barrier::new(3));
+    let b_tg = Arc::clone(&barrier);
+    let b_pp1 = Arc::clone(&barrier);
+    let b_pp2 = Arc::clone(&barrier);
+
+    let h_pp1 = thread::spawn(move || {
+        b_pp1.wait();
+        let (_, tr) = send_recv_turn(
+            &mut pp1_stream,
+            &mut pp1_r,
+            &ClientRequest::StartTurn {
+                system: pp1_sys,
+                history: Vec::new(),
+                user: pp1_user,
+                tools: Vec::new(),
+                effort: "off".to_owned(),
+                max_tokens: 8,
+                temperature: Some(0.0),
+                return_token_trace: true,
+                include_logprobs: true,
+            },
+            None::<fn()>,
+        );
+        send_close(&mut pp1_stream);
+        tr
+    });
+    let h_pp2 = thread::spawn(move || {
+        b_pp2.wait();
+        let (_, tr) = send_recv_turn(
+            &mut pp2_stream,
+            &mut pp2_r,
+            &ClientRequest::StartTurn {
+                system: pp2_sys,
+                history: Vec::new(),
+                user: pp2_user,
+                tools: Vec::new(),
+                effort: "off".to_owned(),
+                max_tokens: 8,
+                temperature: Some(0.0),
+                return_token_trace: true,
+                include_logprobs: true,
+            },
+            None::<fn()>,
+        );
+        send_close(&mut pp2_stream);
+        tr
+    });
+
+    // Wait until the TG stream emits its first chunk (so it is in ReadyToDecode), then release
+    // both multi-chunk PP requests simultaneously to overlap PP+TG under LoraV2.
+    let (_, tr_tg) = send_recv_turn(
+        &mut tg_stream,
+        &mut tg_r,
+        &ClientRequest::StartTurn {
+            system: tg_sys,
+            history: Vec::new(),
+            user: tg_user,
+            tools: Vec::new(),
+            effort: "off".to_owned(),
+            max_tokens: 64,
+            temperature: Some(0.0),
+            return_token_trace: true,
+            include_logprobs: true,
+        },
+        Some(move || {
+            b_tg.wait();
+        }),
+    );
+    send_close(&mut tg_stream);
+    let tr_pp1 = h_pp1.join().unwrap();
+    let tr_pp2 = h_pp2.join().unwrap();
+
+    assert!(tr_tg.generated_ids.len() >= 16, "tg stream stopped too early: {}", tr_tg.generated_ids.len());
+    assert_v2_trace_exact(&model, &adapter, &exp_tg, &tr_tg, "mixed_tg");
+    assert_v2_trace_exact(&model, &adapter, &exp_pp1, &tr_pp1, "mixed_pp1");
+    assert_v2_trace_exact(&model, &adapter, &exp_pp2, &tr_pp2, "mixed_pp2");
+
+    let _ = fs::remove_dir_all(&dir);
+}

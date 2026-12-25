@@ -626,8 +626,9 @@ impl ShardWriter {
         while !hdr_bytes.len().is_multiple_of(8) {
             hdr_bytes.push(b' ');
         }
+        let file = File::create(&tmp_path)?;
         self.tmp_paths.push(tmp_path.clone());
-        let mut w = BufWriter::new(File::create(&tmp_path)?);
+        let mut w = BufWriter::new(file);
         w.write_all(&(hdr_bytes.len() as u64).to_le_bytes())?;
         w.write_all(&hdr_bytes)?;
         for t in &self.pending {
@@ -643,6 +644,24 @@ impl ShardWriter {
         Ok(())
     }
 
+    fn stage_index_tmp(
+        &mut self,
+        weight_map: &BTreeMap<String, String>,
+    ) -> Result<PathBuf, InferError> {
+        let index_json = serde_json::json!({
+            "metadata": { "total_size": self.total_bytes },
+            "weight_map": weight_map,
+        });
+        let index_bytes = serde_json::to_vec_pretty(&index_json)?;
+        let index_tmp = self.out_dir.join("model.safetensors.index.json.tmp");
+        let mut index_file = File::create(&index_tmp)?;
+        self.tmp_paths.push(index_tmp.clone());
+        index_file.write_all(&index_bytes)?;
+        index_file.flush()?;
+        index_file.sync_all()?;
+        Ok(index_tmp)
+    }
+
     fn finish(mut self) -> Result<(usize, u64), InferError> {
         self.flush_shard()?;
         let n = self.shard_paths.len();
@@ -651,31 +670,33 @@ impl ShardWriter {
                 "merge produced zero output tensors".into(),
             ));
         }
-        clean_stale_output_files(&self.out_dir)?;
         if n == 1 {
+            clean_stale_output_files(&self.out_dir)?;
             let (tmp, _) = &self.shard_paths[0];
             fs::rename(tmp, self.out_dir.join("model.safetensors"))?;
             self.tmp_paths.retain(|p| p != tmp);
+            clean_orphan_tmp_files(&self.out_dir)?;
             return Ok((1, self.total_bytes));
         }
         let mut weight_map = BTreeMap::new();
         let shard_paths = std::mem::take(&mut self.shard_paths);
+        let mut shard_targets = Vec::with_capacity(n);
         for (i, (tmp, names)) in shard_paths.into_iter().enumerate() {
             let final_name = format!("model-{:05}-of-{n:05}.safetensors", i + 1);
-            fs::rename(&tmp, self.out_dir.join(&final_name))?;
-            self.tmp_paths.retain(|p| p != &tmp);
             for name in names {
                 weight_map.insert(name, final_name.clone());
             }
+            shard_targets.push((tmp, final_name));
         }
-        let index_json = serde_json::json!({
-            "metadata": { "total_size": self.total_bytes },
-            "weight_map": weight_map,
-        });
-        fs::write(
-            self.out_dir.join("model.safetensors.index.json"),
-            serde_json::to_string_pretty(&index_json)?,
-        )?;
+        let index_tmp = self.stage_index_tmp(&weight_map)?;
+        clean_stale_output_files(&self.out_dir)?;
+        for (tmp, final_name) in shard_targets {
+            fs::rename(&tmp, self.out_dir.join(&final_name))?;
+            self.tmp_paths.retain(|p| p != &tmp);
+        }
+        fs::rename(&index_tmp, self.out_dir.join("model.safetensors.index.json"))?;
+        self.tmp_paths.retain(|p| p != &index_tmp);
+        clean_orphan_tmp_files(&self.out_dir)?;
         Ok((n, self.total_bytes))
     }
 }
@@ -744,9 +765,26 @@ fn clean_stale_output_files(out_dir: &Path) -> Result<(), InferError> {
         let Some(name) = file_name.to_str() else {
             continue;
         };
-        let is_stale_model = name.starts_with("model") && name.contains(".safetensors");
+        let is_stale_model =
+            name.starts_with("model") && name.contains(".safetensors") && !name.ends_with(".tmp");
         let ft = entry.file_type()?;
         if is_stale_model && (ft.is_file() || ft.is_symlink()) {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+fn clean_orphan_tmp_files(out_dir: &Path) -> Result<(), InferError> {
+    for entry in fs::read_dir(out_dir)? {
+        let entry = entry?;
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let is_orphan_tmp = name.starts_with("model") && name.ends_with(".tmp");
+        let ft = entry.file_type()?;
+        if is_orphan_tmp && (ft.is_file() || ft.is_symlink()) {
             fs::remove_file(entry.path())?;
         }
     }
@@ -1498,5 +1536,112 @@ mod tests {
         for d in [dir_w8, out_w8, dir_bf16, out_bf16] {
             let _ = fs::remove_dir_all(&d);
         }
+    }
+
+    #[test]
+    fn staged_index_rollback_and_orphan_tmp_cleanup() {
+        let base_dir = make_temp_dir("orphan_base");
+        let out_dir = make_temp_dir("orphan_out");
+        let missing_dir = out_dir.join("does_not_exist");
+        let hidden = 64usize;
+        let vocab = 4usize;
+        let adapter_path = write_minimal_config_and_v1_adapter(&base_dir, hidden, vocab);
+
+        // 1. flush_shard does not register tmp_path if File::create fails.
+        {
+            let mut sw = ShardWriter::new(&missing_dir);
+            sw.push("t".to_owned(), "BF16".to_owned(), vec![2], vec![0u8; 4])
+                .unwrap();
+            assert!(sw.flush_shard().is_err());
+            assert!(sw.tmp_paths.is_empty());
+        }
+
+        // 2. Staged index survives clean_stale_output_files and is removed on drop rollback
+        //    without disturbing prior checkpoint files.
+        let prev_model = b"prior-model";
+        let prev_index = br#"{"weight_map":{"old":"model.safetensors"}}"#;
+        fs::write(out_dir.join("model.safetensors"), prev_model).unwrap();
+        fs::write(out_dir.join("model.safetensors.index.json"), prev_index).unwrap();
+        {
+            let mut sw = ShardWriter::new(&out_dir);
+            sw.push("t1".to_owned(), "BF16".to_owned(), vec![2], vec![1u8; 4])
+                .unwrap();
+            sw.flush_shard().unwrap();
+            sw.push("t2".to_owned(), "BF16".to_owned(), vec![2], vec![2u8; 4])
+                .unwrap();
+            sw.flush_shard().unwrap();
+            let mut wmap = BTreeMap::new();
+            wmap.insert("t1".to_owned(), "model-00001-of-00002.safetensors".to_owned());
+            wmap.insert("t2".to_owned(), "model-00002-of-00002.safetensors".to_owned());
+            let idx_tmp = sw.stage_index_tmp(&wmap).unwrap();
+            assert_eq!(idx_tmp, out_dir.join("model.safetensors.index.json.tmp"));
+            assert!(idx_tmp.is_file());
+            assert!(sw.tmp_paths.contains(&idx_tmp));
+            assert_eq!(sw.tmp_paths.len(), 3);
+        }
+        assert!(!out_dir.join("model-00001.tmp").exists());
+        assert!(!out_dir.join("model-00002.tmp").exists());
+        assert!(!out_dir.join("model.safetensors.index.json.tmp").exists());
+        assert_eq!(fs::read(out_dir.join("model.safetensors")).unwrap(), prev_model);
+        assert_eq!(
+            fs::read(out_dir.join("model.safetensors.index.json")).unwrap(),
+            prev_index
+        );
+
+        // 3. Multi-shard finish writes shards + staged index, skips .tmp during stale cleanup,
+        //    renames cleanly, and removes pre-existing orphaned model-00099.tmp.
+        fs::write(out_dir.join("model-00099.tmp"), b"orphan").unwrap();
+        fs::write(out_dir.join("keep.txt"), b"keep").unwrap();
+        {
+            let mut sw = ShardWriter::new(&out_dir);
+            sw.push("t1".to_owned(), "BF16".to_owned(), vec![2], vec![1u8; 4])
+                .unwrap();
+            sw.flush_shard().unwrap();
+            sw.push("t2".to_owned(), "BF16".to_owned(), vec![2], vec![2u8; 4])
+                .unwrap();
+            sw.flush_shard().unwrap();
+            let (n, total_bytes) = sw.finish().unwrap();
+            assert_eq!((n, total_bytes), (2, 8));
+        }
+        assert!(out_dir.join("model-00001-of-00002.safetensors").is_file());
+        assert!(out_dir.join("model-00002-of-00002.safetensors").is_file());
+        assert!(out_dir.join("model.safetensors.index.json").is_file());
+        assert!(!out_dir.join("model.safetensors").exists());
+        assert!(!out_dir.join("model.safetensors.index.json.tmp").exists());
+        assert!(!out_dir.join("model-00099.tmp").exists());
+        assert!(out_dir.join("keep.txt").is_file());
+        let idx: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(out_dir.join("model.safetensors.index.json")).unwrap())
+                .unwrap();
+        assert_eq!(idx["metadata"]["total_size"], 8);
+        assert_eq!(idx["weight_map"]["t1"], "model-00001-of-00002.safetensors");
+        assert_eq!(idx["weight_map"]["t2"], "model-00002-of-00002.safetensors");
+
+        // 4. Single-shard end-to-end merge also cleans orphaned model-00099.tmp.
+        write_safetensors(
+            &base_dir.join("model.safetensors"),
+            &[(
+                "lm_head.weight",
+                "BF16",
+                vec![vocab, hidden],
+                vec![0u8; vocab * hidden * 2],
+            )],
+        );
+        fs::write(out_dir.join("model-00099.tmp"), b"orphan2").unwrap();
+        let summary = merge_adapter_into_checkpoint(
+            &base_dir,
+            &adapter_path,
+            &out_dir,
+            MergeOutputFormat::Preserve,
+        )
+        .unwrap();
+        assert_eq!(summary.num_shards, 1);
+        assert!(out_dir.join("model.safetensors").is_file());
+        assert!(!out_dir.join("model.safetensors.index.json").exists());
+        assert!(!out_dir.join("model-00099.tmp").exists());
+        assert!(out_dir.join("keep.txt").is_file());
+
+        let _ = fs::remove_dir_all(&base_dir);
+        let _ = fs::remove_dir_all(&out_dir);
     }
 }
