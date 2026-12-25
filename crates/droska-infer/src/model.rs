@@ -2749,12 +2749,13 @@ fn step_gdn_multi(
             })
             .collect();
         let ch_chunks = conv_dim.div_ceil(64);
-        pool::parallel_for_dynamic(n_slots_w * ch_chunks, |task| {
-            let si = task / ch_chunks;
-            let ci = task % ch_chunks;
-            let (len, qkv_p, st_p) = conv_meta[si];
-            let ch0 = ci * 64;
-            let n_ch = (conv_dim - ch0).min(64);
+        let total_units = n_slots_w * ch_chunks;
+        let target_tasks = (pool::num_threads() * 2).min(64);
+        let units_per_task = total_units.div_ceil(target_tasks).max(1);
+        let n_tasks = total_units.div_ceil(units_per_task);
+        pool::parallel_for_dynamic(n_tasks, |task| {
+            let unit_start = task * units_per_task;
+            let unit_end = (unit_start + units_per_task).min(total_units);
             let mut s0 = [0.0_f32; 64];
             let mut s1 = [0.0_f32; 64];
             let mut s2 = [0.0_f32; 64];
@@ -2762,44 +2763,51 @@ fn step_gdn_multi(
             let mut w1 = [0.0_f32; 64];
             let mut w2 = [0.0_f32; 64];
             let mut w3 = [0.0_f32; 64];
-            for k in 0..n_ch {
-                let ch = ch0 + k;
-                let w = &gdn.conv1d[ch * 4..(ch + 1) * 4];
-                w0[k] = w[0];
-                w1[k] = w[1];
-                w2[k] = w[2];
-                w3[k] = w[3];
-                // SAFETY: Each `(si, ch)` owns disjoint `conv_state[ch * 3..+3]`.
-                unsafe {
-                    let st = st_p.0.add(ch * 3);
-                    s0[k] = *st;
-                    s1[k] = *st.add(1);
-                    s2[k] = *st.add(2);
-                }
-            }
-            // Iterate `lt` outer and contiguous `k = 0..n_ch` inner to eliminate 32 KiB L1d stride conflicts.
-            for lt in 0..len {
-                // SAFETY: Each `(si, ch0..ch0+n_ch)` owns disjoint contiguous slice within row `lt`.
-                let row = unsafe {
-                    std::slice::from_raw_parts_mut(qkv_p.0.add(lt * conv_dim + ch0), n_ch)
-                };
+            for unit in unit_start..unit_end {
+                let si = unit / ch_chunks;
+                let ci = unit % ch_chunks;
+                let (len, qkv_p, st_p) = conv_meta[si];
+                let ch0 = ci * 64;
+                let n_ch = (conv_dim - ch0).min(64);
                 for k in 0..n_ch {
-                    let x_cur = row[k];
-                    let acc = w0[k] * s0[k] + w1[k] * s1[k] + w2[k] * s2[k] + w3[k] * x_cur;
-                    s0[k] = s1[k];
-                    s1[k] = s2[k];
-                    s2[k] = x_cur;
-                    row[k] = acc;
+                    let ch = ch0 + k;
+                    let w = &gdn.conv1d[ch * 4..(ch + 1) * 4];
+                    w0[k] = w[0];
+                    w1[k] = w[1];
+                    w2[k] = w[2];
+                    w3[k] = w[3];
+                    // SAFETY: Each `(si, ch)` owns disjoint `conv_state[ch * 3..+3]`.
+                    unsafe {
+                        let st = st_p.0.add(ch * 3);
+                        s0[k] = *st;
+                        s1[k] = *st.add(1);
+                        s2[k] = *st.add(2);
+                    }
                 }
-            }
-            for k in 0..n_ch {
-                let ch = ch0 + k;
-                // SAFETY: Each `(si, ch)` owns disjoint `conv_state[ch * 3..+3]`.
-                unsafe {
-                    let st = st_p.0.add(ch * 3);
-                    *st = s0[k];
-                    *st.add(1) = s1[k];
-                    *st.add(2) = s2[k];
+                // Iterate `lt` outer and contiguous `k = 0..n_ch` inner to eliminate 32 KiB L1d stride conflicts.
+                for lt in 0..len {
+                    // SAFETY: Each `(si, ch0..ch0+n_ch)` owns disjoint contiguous slice within row `lt`.
+                    let row = unsafe {
+                        std::slice::from_raw_parts_mut(qkv_p.0.add(lt * conv_dim + ch0), n_ch)
+                    };
+                    for k in 0..n_ch {
+                        let x_cur = row[k];
+                        let acc = w0[k] * s0[k] + w1[k] * s1[k] + w2[k] * s2[k] + w3[k] * x_cur;
+                        s0[k] = s1[k];
+                        s1[k] = s2[k];
+                        s2[k] = x_cur;
+                        row[k] = acc;
+                    }
+                }
+                for k in 0..n_ch {
+                    let ch = ch0 + k;
+                    // SAFETY: Each `(si, ch)` owns disjoint `conv_state[ch * 3..+3]`.
+                    unsafe {
+                        let st = st_p.0.add(ch * 3);
+                        *st = s0[k];
+                        *st.add(1) = s1[k];
+                        *st.add(2) = s2[k];
+                    }
                 }
             }
         });

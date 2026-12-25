@@ -182,6 +182,7 @@ fn run() -> Result<(), InferError> {
         None => resolve_hf_snapshot(DEFAULT_MODEL_REPO)?,
     };
 
+    droska_infer::pool::pin_current_to_core0();
     let load_start = Instant::now();
     let tokenizer = Qwen4Tokenizer::load(&model_dir)?;
     let model = Qwen4Model::load(&model_dir)?;

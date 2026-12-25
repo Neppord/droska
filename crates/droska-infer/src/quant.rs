@@ -4549,6 +4549,7 @@ pub fn matmat_experts_par(
             r += n_r;
         }
     }
+    tasks.sort_unstable_by_key(|t| std::cmp::Reverse(t.3 * t.5));
     let out_ptr = SendMutPtr(out_all.as_mut_ptr());
     let need_tile = !(has_avx512f() && matches!(weight, ExpertWeight::W8G64 { .. }));
     let tasks_ref = tasks.as_slice();
