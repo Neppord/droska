@@ -438,7 +438,7 @@ fn parse_merge_adapter_args(mut args: impl Iterator<Item = String>) -> Result<Co
 }
 
 fn run_train_opd(args: TrainOpdArgs) -> Result<(), InferError> {
-    let model = Qwen4Model::load(&args.model_dir)?;
+    let model = Qwen4Model::load_for_training(&args.model_dir)?;
     let raw = fs::read_to_string(&args.rollouts)?;
 
     let mut dataset: Vec<(Vec<u32>, Vec<OpdTarget>)> = Vec::new();

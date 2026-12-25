@@ -163,6 +163,10 @@ def stop_process(proc: subprocess.Popen[str]) -> None:
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait()
+    if proc.stdout is not None:
+        proc.stdout.close()
+    if proc.stderr is not None:
+        proc.stderr.close()
 
 
 def start_infer_server(
@@ -498,10 +502,17 @@ def run_multi_round(
 ) -> None:
     if args.rounds < 1:
         raise SystemExit("error: --rounds must be >= 1")
-    if args.trainer not in (None, "droska-infer"):
-        raise SystemExit("error: multi-round mode only supports --trainer droska-infer")
+    trainer = args.trainer or "droska-infer"
+    if trainer == "droska-infer":
+        if args.student_model_dir is None:
+            raise SystemExit("error: --rounds with --trainer droska-infer requires --student-model-dir")
+    elif args.watch_dir is None:
+        raise SystemExit("error: --rounds with --trainer watch-dir requires --watch-dir")
+    if args.student_addr is None and args.student_model_dir is None:
+        raise SystemExit("error: --rounds requires --student-model-dir or --student-addr")
+    if args.merge_out_dir is not None and args.student_model_dir is None:
+        raise SystemExit("error: --merge-out-dir requires --student-model-dir")
     for flag, val in (
-        ("--student-model-dir", args.student_model_dir),
         ("--work-dir", args.work_dir),
         ("--gym-run-name", args.gym_run_name),
         ("--gym-tasks-per-round", args.gym_tasks_per_round),
@@ -521,121 +532,153 @@ def run_multi_round(
     sock_dir = Path(tempfile.mkdtemp(prefix="droska-opd-"))
     os.chmod(sock_dir, 0o700)
     student_sock = sock_dir / "student.sock"
-    student_addr = f"unix:{student_sock}"
-    student_proc: subprocess.Popen[str] | None = None
-    teacher_proc: subprocess.Popen[str] | None = None
+    teacher_sock = sock_dir / "teacher.sock"
     current_adapter: str | None = args.in_adapter
     final_adapter: Path | None = None
 
     try:
-        student_proc = start_infer_server(
-            infer_bin=infer_bin,
-            model_dir=args.student_model_dir,
-            sock_path=student_sock,
-            max_slots=args.gym_jobs,
-            adapter=args.in_adapter,
-            role="Student",
-            stderr_log=work_dir / "student_server.log",
-        )
-        print(
-            f"Started persistent student server at {student_addr} "
-            f"(max_slots={args.gym_jobs}, pid={student_proc.pid})",
-            flush=True,
-        )
-        if args.teacher_addr is None:
-            assert args.teacher_model_dir is not None
-            teacher_sock = sock_dir / "teacher.sock"
-            teacher_proc = start_infer_server(
-                infer_bin=infer_bin,
-                model_dir=args.teacher_model_dir,
-                sock_path=teacher_sock,
-                max_slots=1,
-                adapter=None,
-                role="Teacher",
-                stderr_log=work_dir / "teacher_server.log",
-            )
-            active_teacher_addr = f"unix:{teacher_sock}"
-            print(
-                f"Started persistent teacher server at {active_teacher_addr} "
-                f"(pid={teacher_proc.pid})",
-                flush=True,
-            )
-        else:
-            active_teacher_addr = args.teacher_addr
-
         for round_idx in range(1, args.rounds + 1):
             start = (round_idx - 1) * args.gym_tasks_per_round
             round_run_name = f"{args.gym_run_name}_r{round_idx}"
-            gym_cmd = [
-                sys.executable,
-                str(EVAL_GYM_SCRIPT),
-                "--run-name",
-                round_run_name,
-                "--infer-addr",
-                student_addr,
-                "--droska-bin",
-                str(droska_bin),
-                "--start",
-                str(start),
-                "--limit",
-                str(args.gym_tasks_per_round),
-                "--jobs",
-                str(args.gym_jobs),
-                "--max-ticks",
-                str(args.gym_max_ticks),
-                "--task-timeout",
-                str(args.gym_task_timeout),
-                "--seed",
-                str(args.gym_seed),
-            ]
-            if args.gym_dataset is not None:
-                gym_cmd.extend(["--dataset-path", args.gym_dataset])
-            if args.gym_subset is not None:
-                gym_cmd.extend(["--subset", args.gym_subset])
-            if args.gym_difficulty is not None:
-                gym_cmd.extend(["--difficulty", args.gym_difficulty])
 
-            print(
-                f"[round {round_idx}/{args.rounds}] Running: {' '.join(gym_cmd)}",
-                flush=True,
-            )
-            subprocess.run(gym_cmd, check=True)
+            # 1. Rollout phase: start local student only for this phase unless external --student-addr was supplied.
+            student_proc: subprocess.Popen[str] | None = None
+            try:
+                if args.student_addr is None:
+                    student_sock.unlink(missing_ok=True)
+                    student_proc = start_infer_server(
+                        infer_bin=infer_bin,
+                        model_dir=args.student_model_dir,
+                        sock_path=student_sock,
+                        max_slots=args.gym_jobs,
+                        adapter=current_adapter,
+                        role="Student",
+                        stderr_log=work_dir / "student_server.log",
+                    )
+                    active_student_addr = f"unix:{student_sock}"
+                    print(
+                        f"[round {round_idx}/{args.rounds}] Started student server at {active_student_addr} "
+                        f"(max_slots={args.gym_jobs}, adapter={current_adapter}, pid={student_proc.pid})",
+                        flush=True,
+                    )
+                else:
+                    active_student_addr = args.student_addr
 
+                gym_cmd = [
+                    sys.executable,
+                    str(EVAL_GYM_SCRIPT),
+                    "--run-name",
+                    round_run_name,
+                    "--infer-addr",
+                    active_student_addr,
+                    "--droska-bin",
+                    str(droska_bin),
+                    "--start",
+                    str(start),
+                    "--limit",
+                    str(args.gym_tasks_per_round),
+                    "--jobs",
+                    str(args.gym_jobs),
+                    "--max-ticks",
+                    str(args.gym_max_ticks),
+                    "--task-timeout",
+                    str(args.gym_task_timeout),
+                    "--seed",
+                    str(args.gym_seed),
+                ]
+                if args.gym_dataset is not None:
+                    gym_cmd.extend(["--dataset-path", args.gym_dataset])
+                if args.gym_subset is not None:
+                    gym_cmd.extend(["--subset", args.gym_subset])
+                if args.gym_difficulty is not None:
+                    gym_cmd.extend(["--difficulty", args.gym_difficulty])
+                if args.gym_style is not None:
+                    gym_cmd.extend(["--style", args.gym_style])
+
+                print(
+                    f"[round {round_idx}/{args.rounds}] Running: {' '.join(gym_cmd)}",
+                    flush=True,
+                )
+                subprocess.run(gym_cmd, check=True)
+            finally:
+                if student_proc is not None:
+                    stop_process(student_proc)
+                    student_sock.unlink(missing_ok=True)
+
+            # 2. Scoring phase: start local teacher only for this phase unless external --teacher-addr was supplied.
             rollouts_path = KODCODE_RUNS_DIR / round_run_name / "opd_rollouts.jsonl"
             scored_path = work_dir / f"scored_r{round_idx}.jsonl"
-            scored = score_rollouts(
-                rollouts_path=rollouts_path,
-                scored_out_path=scored_path,
-                teacher_addr=active_teacher_addr,
-                teacher_model_dir=None,
-                infer_bin=infer_bin,
-                top_k=top_k,
-                rpc_timeout=args.rpc_timeout,
-            )
+            teacher_proc: subprocess.Popen[str] | None = None
+            try:
+                if args.teacher_addr is None:
+                    teacher_sock.unlink(missing_ok=True)
+                    teacher_proc = start_infer_server(
+                        infer_bin=infer_bin,
+                        model_dir=args.teacher_model_dir,
+                        sock_path=teacher_sock,
+                        max_slots=1,
+                        adapter=None,
+                        role="Teacher",
+                        stderr_log=work_dir / "teacher_server.log",
+                    )
+                    active_teacher_addr = f"unix:{teacher_sock}"
+                    print(
+                        f"[round {round_idx}/{args.rounds}] Started teacher server at {active_teacher_addr} "
+                        f"(pid={teacher_proc.pid})",
+                        flush=True,
+                    )
+                else:
+                    active_teacher_addr = args.teacher_addr
+
+                scored = score_rollouts(
+                    rollouts_path=rollouts_path,
+                    scored_out_path=scored_path,
+                    teacher_addr=active_teacher_addr,
+                    teacher_model_dir=None,
+                    infer_bin=infer_bin,
+                    top_k=top_k,
+                    rpc_timeout=args.rpc_timeout,
+                )
+            finally:
+                if teacher_proc is not None:
+                    stop_process(teacher_proc)
+                    teacher_sock.unlink(missing_ok=True)
+
             if not scored:
                 raise RuntimeError(f"No scorable rollouts found in {rollouts_path}")
 
-            out_adapter = work_dir / f"adapter_r{round_idx}{ADAPTER_SUFFIX}"
-            run_train_opd(
-                infer_bin=infer_bin,
-                student_model_dir=args.student_model_dir,
-                scored_path=scored_path,
-                out_adapter=out_adapter,
-                in_adapter=current_adapter,
-                mode=args.mode,
-                fkl_weight=args.fkl_weight,
-                temperature=args.temperature,
-                rank=args.rank,
-                alpha=args.alpha,
-                lr=args.lr,
-                max_grad_norm=args.max_grad_norm,
-                steps=args.steps,
-            )
-            reload_student_adapter(
-                student_addr=student_addr,
-                adapter_path=out_adapter,
-                rpc_timeout=args.rpc_timeout,
-            )
+            # 3. Training phase.
+            if trainer == "droska-infer":
+                out_adapter = run_train_opd(
+                    infer_bin=infer_bin,
+                    student_model_dir=args.student_model_dir,
+                    scored_path=scored_path,
+                    out_adapter=work_dir / f"adapter_r{round_idx}{ADAPTER_SUFFIX}",
+                    in_adapter=current_adapter,
+                    mode=args.mode,
+                    fkl_weight=args.fkl_weight,
+                    temperature=args.temperature,
+                    rank=args.rank,
+                    alpha=args.alpha,
+                    lr=args.lr,
+                    max_grad_norm=args.max_grad_norm,
+                    steps=args.steps,
+                )
+            else:
+                out_adapter = publish_watch_dir_batch(
+                    watch_dir=Path(args.watch_dir),
+                    scored=scored,
+                    adapter_timeout=args.adapter_timeout,
+                    poll_interval=args.poll_interval,
+                )
+
+            # 4. Reload external student server; local student restarts with --adapter next round.
+            if args.student_addr is not None:
+                reload_student_adapter(
+                    student_addr=args.student_addr,
+                    adapter_path=out_adapter,
+                    rpc_timeout=args.rpc_timeout,
+                )
             current_adapter = str(out_adapter)
             final_adapter = out_adapter
             print(
@@ -644,10 +687,6 @@ def run_multi_round(
                 flush=True,
             )
     finally:
-        if teacher_proc is not None:
-            stop_process(teacher_proc)
-        if student_proc is not None:
-            stop_process(student_proc)
         shutil.rmtree(sock_dir, ignore_errors=True)
 
     if args.merge_out_dir is not None:
@@ -679,6 +718,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--gym-task-timeout", type=int, default=300)
     parser.add_argument("--gym-subset", default=None)
     parser.add_argument("--gym-difficulty", default=None)
+    parser.add_argument("--gym-style", default=None)
     parser.add_argument("--gym-seed", type=int, default=0)
     parser.add_argument("--work-dir", default=None)
     parser.add_argument("--merge-out-dir", default=None)

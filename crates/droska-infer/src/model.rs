@@ -740,6 +740,7 @@ fn load_linear_weight(
     rows: usize,
     cols: usize,
     reg_cb: Option<&Arc<FwhtRegD4Codebook>>,
+    build_w8_r16: bool,
 ) -> Result<LinearWeight, InferError> {
     let reg_name = format!("{name}.fwht_reg_d4_g32");
     if store.contains(&reg_name) {
@@ -769,7 +770,15 @@ fn load_linear_weight(
             )));
         }
         let data = store.u8_tensor(&w8_name, &[rows, w8_row_bytes(cols)])?;
-        return Ok(LinearWeight::from_w8_g64(data, rows, cols));
+        if build_w8_r16 {
+            return Ok(LinearWeight::from_w8_g64(data, rows, cols));
+        }
+        return Ok(LinearWeight::W8G64 {
+            data,
+            r16: None,
+            rows,
+            cols,
+        });
     }
     let w4_name = format!("{name}.fwht_w4_g64");
     if store.contains(&w4_name) {
@@ -791,6 +800,7 @@ fn load_expert_weight(
     rows: usize,
     cols: usize,
     reg_cb: Option<&Arc<FwhtRegD4Codebook>>,
+    build_w8_r16: bool,
 ) -> Result<ExpertWeight, InferError> {
     let reg_name = format!("{name}.fwht_reg_d4_g32");
     if store.contains(&reg_name) {
@@ -822,7 +832,16 @@ fn load_expert_weight(
             )));
         }
         let data = store.u8_tensor(&w8_name, &[num_experts, rows, w8_row_bytes(cols)])?;
-        return Ok(ExpertWeight::from_w8_g64(data, num_experts, rows, cols));
+        if build_w8_r16 {
+            return Ok(ExpertWeight::from_w8_g64(data, num_experts, rows, cols));
+        }
+        return Ok(ExpertWeight::W8G64 {
+            data,
+            r16: None,
+            num_experts,
+            rows,
+            cols,
+        });
     }
     let w4_name = format!("{name}.fwht_w4_g64");
     if store.contains(&w4_name) {
@@ -850,6 +869,7 @@ fn load_hc_weights(
     cfg: &Qwen4Config,
     use_combine: bool,
     reg_cb: Option<&Arc<FwhtRegD4Codebook>>,
+    build_w8_r16: bool,
 ) -> Result<HyperConnectionWeights, InferError> {
     let hc_hidden = cfg.hc_count * cfg.hidden_size;
     let hc_norm = store
@@ -861,6 +881,7 @@ fn load_hc_weights(
         cfg.hc_lowrank,
         hc_hidden,
         reg_cb,
+        build_w8_r16,
     )?;
     let up = load_linear_weight(
         store,
@@ -868,6 +889,7 @@ fn load_hc_weights(
         hc_hidden,
         cfg.hc_lowrank,
         reg_cb,
+        build_w8_r16,
     )?;
     let inject = if use_combine {
         Some(store.bf16_tensor(
@@ -965,6 +987,7 @@ fn load_gdn_weights(
     layer_prefix: &str,
     cfg: &Qwen4Config,
     reg_cb: Option<&Arc<FwhtRegD4Codebook>>,
+    build_w8_r16: bool,
 ) -> Result<GatedDeltaNetWeights, InferError> {
     let key_dim = cfg.linear_num_key_heads * cfg.linear_key_head_dim;
     let val_dim = cfg.linear_num_value_heads * cfg.linear_value_head_dim;
@@ -978,6 +1001,7 @@ fn load_gdn_weights(
             conv_dim,
             cfg.hidden_size,
             reg_cb,
+            build_w8_r16,
         )?,
         in_proj_z: load_linear_weight(
             store,
@@ -985,6 +1009,7 @@ fn load_gdn_weights(
             val_dim,
             cfg.hidden_size,
             reg_cb,
+            build_w8_r16,
         )?,
         in_proj_b: LinearWeight::Bf16(store.bf16_tensor(&format!("{p}.in_proj_b.weight"), &[cfg.linear_num_value_heads, cfg.hidden_size])?),
         in_proj_a: LinearWeight::Bf16(store.bf16_tensor(&format!("{p}.in_proj_a.weight"), &[cfg.linear_num_value_heads, cfg.hidden_size])?),
@@ -1000,6 +1025,7 @@ fn load_gdn_weights(
             cfg.hidden_size,
             val_dim,
             reg_cb,
+            build_w8_r16,
         )?,
     })
 }
@@ -1009,6 +1035,7 @@ fn load_qsa_weights(
     layer_prefix: &str,
     cfg: &Qwen4Config,
     reg_cb: Option<&Arc<FwhtRegD4Codebook>>,
+    build_w8_r16: bool,
 ) -> Result<QsaWeights, InferError> {
     let p = format!("{layer_prefix}.self_attn");
     let q_out = cfg.num_attention_heads * cfg.head_dim * 2;
@@ -1017,10 +1044,10 @@ fn load_qsa_weights(
     let i_qk_out = (cfg.indexer_n_heads + cfg.indexer_kv_heads) * cfg.indexer_head_dim;
 
     Ok(QsaWeights {
-        q_proj: load_linear_weight(store, &format!("{p}.q_proj.weight"), q_out, cfg.hidden_size, reg_cb)?,
-        k_proj: load_linear_weight(store, &format!("{p}.k_proj.weight"), kv_out, cfg.hidden_size, reg_cb)?,
-        v_proj: load_linear_weight(store, &format!("{p}.v_proj.weight"), kv_out, cfg.hidden_size, reg_cb)?,
-        o_proj: load_linear_weight(store, &format!("{p}.o_proj.weight"), cfg.hidden_size, o_in, reg_cb)?,
+        q_proj: load_linear_weight(store, &format!("{p}.q_proj.weight"), q_out, cfg.hidden_size, reg_cb, build_w8_r16)?,
+        k_proj: load_linear_weight(store, &format!("{p}.k_proj.weight"), kv_out, cfg.hidden_size, reg_cb, build_w8_r16)?,
+        v_proj: load_linear_weight(store, &format!("{p}.v_proj.weight"), kv_out, cfg.hidden_size, reg_cb, build_w8_r16)?,
+        o_proj: load_linear_weight(store, &format!("{p}.o_proj.weight"), cfg.hidden_size, o_in, reg_cb, build_w8_r16)?,
         q_norm: store.bf16_tensor(&format!("{p}.q_norm.weight"), &[cfg.head_dim])?.to_f32_vec(),
         k_norm: store.bf16_tensor(&format!("{p}.k_norm.weight"), &[cfg.head_dim])?.to_f32_vec(),
         index_qk_proj: LinearWeight::Bf16(store.bf16_tensor(
@@ -1042,6 +1069,7 @@ fn load_moe_weights(
     num_experts: usize,
     cfg: &Qwen4Config,
     reg_cb: Option<&Arc<FwhtRegD4Codebook>>,
+    build_w8_r16: bool,
 ) -> Result<MoeWeights, InferError> {
     let p = format!("{layer_prefix}.mlp");
     let h = cfg.hidden_size;
@@ -1058,6 +1086,7 @@ fn load_moe_weights(
             2 * i_moe,
             h,
             reg_cb,
+            build_w8_r16,
         )?,
         experts_down: load_expert_weight(
             store,
@@ -1066,6 +1095,7 @@ fn load_moe_weights(
             h,
             i_moe,
             reg_cb,
+            build_w8_r16,
         )?,
         shared_gate: load_linear_weight(
             store,
@@ -1073,6 +1103,7 @@ fn load_moe_weights(
             i_sh,
             h,
             reg_cb,
+            build_w8_r16,
         )?,
         shared_up: load_linear_weight(
             store,
@@ -1080,6 +1111,7 @@ fn load_moe_weights(
             i_sh,
             h,
             reg_cb,
+            build_w8_r16,
         )?,
         shared_down: load_linear_weight(
             store,
@@ -1087,6 +1119,7 @@ fn load_moe_weights(
             h,
             i_sh,
             reg_cb,
+            build_w8_r16,
         )?,
         shared_expert_gate: store.bf16_tensor(&format!("{p}.shared_expert_gate.weight"), &[1, h])?,
     })
@@ -1095,6 +1128,15 @@ fn load_moe_weights(
 impl Qwen4Model {
     /// Load Qwen4-MoE configuration and memory-mapped BF16 or FWHT-quantized weights from a snapshot directory.
     pub fn load(snapshot_dir: &Path) -> Result<Self, InferError> {
+        Self::load_with_options(snapshot_dir, true)
+    }
+
+    /// Load Qwen4-MoE weights for OPD training without building `w8_r16` inference repack buffers.
+    pub fn load_for_training(snapshot_dir: &Path) -> Result<Self, InferError> {
+        Self::load_with_options(snapshot_dir, false)
+    }
+
+    fn load_with_options(snapshot_dir: &Path, build_w8_r16: bool) -> Result<Self, InferError> {
         let config = Qwen4Config::from_dir(snapshot_dir)?;
         let gen_config = GenerationConfig::from_dir(snapshot_dir, &config)?;
         let store = SafetensorsStore::open(snapshot_dir, |name| {
@@ -1127,6 +1169,7 @@ impl Qwen4Model {
             config.lm_head_vocab_size,
             config.hidden_size,
             reg_cb.as_ref(),
+            build_w8_r16,
         )?;
         if lm_head.is_fwht() {
             return Err(InferError::InvalidWeights(
@@ -1163,6 +1206,7 @@ impl Qwen4Model {
             &config,
             false,
             reg_cb.as_ref(),
+            build_w8_r16,
         )?;
 
         let mut ple_shard_store: Option<SafetensorsStore> = None;
@@ -1201,8 +1245,15 @@ impl Qwen4Model {
                         &config,
                         true,
                         reg_cb.as_ref(),
+                        build_w8_r16,
                     )?),
-                    LayerAttn::Linear(load_gdn_weights(&store, &prefix, &config, reg_cb.as_ref())?),
+                    LayerAttn::Linear(load_gdn_weights(
+                        &store,
+                        &prefix,
+                        &config,
+                        reg_cb.as_ref(),
+                        build_w8_r16,
+                    )?),
                 ),
                 LayerType::FullAttention => (
                     Some(load_hc_weights(
@@ -1211,8 +1262,15 @@ impl Qwen4Model {
                         &config,
                         true,
                         reg_cb.as_ref(),
+                        build_w8_r16,
                     )?),
-                    LayerAttn::Full(load_qsa_weights(&store, &prefix, &config, reg_cb.as_ref())?),
+                    LayerAttn::Full(load_qsa_weights(
+                        &store,
+                        &prefix,
+                        &config,
+                        reg_cb.as_ref(),
+                        build_w8_r16,
+                    )?),
                 ),
                 LayerType::MlpOnly => (None, LayerAttn::None),
             };
@@ -1222,6 +1280,7 @@ impl Qwen4Model {
                 &config,
                 true,
                 reg_cb.as_ref(),
+                build_w8_r16,
             )?;
             let mlp = load_moe_weights(
                 &store,
@@ -1229,6 +1288,7 @@ impl Qwen4Model {
                 config.layer_num_experts[l_idx],
                 &config,
                 reg_cb.as_ref(),
+                build_w8_r16,
             )?;
             layers.push(DecoderLayerWeights {
                 ple,
@@ -1251,6 +1311,42 @@ impl Qwen4Model {
             kept_ids,
             global_to_local,
             rope_inv_freq,
+        })
+    }
+
+    /// Return `true` if any `w8_g64` weight holds a repacked `w8_r16` inference buffer.
+    pub fn has_w8_r16(&self) -> bool {
+        let lin = |w: &LinearWeight| matches!(w, LinearWeight::W8G64 { r16: Some(_), .. });
+        let hc = |h: &HyperConnectionWeights| lin(&h.down) || lin(&h.up);
+        if lin(&self.lm_head) || hc(&self.final_hc) {
+            return true;
+        }
+        self.layers.iter().any(|l| {
+            l.attn_hc.as_ref().is_some_and(hc)
+                || match &l.attn {
+                    LayerAttn::Linear(g) => {
+                        lin(&g.in_proj_qkv)
+                            || lin(&g.in_proj_z)
+                            || lin(&g.in_proj_b)
+                            || lin(&g.in_proj_a)
+                            || lin(&g.out_proj)
+                    }
+                    LayerAttn::Full(q) => {
+                        lin(&q.q_proj)
+                            || lin(&q.k_proj)
+                            || lin(&q.v_proj)
+                            || lin(&q.o_proj)
+                            || lin(&q.index_qk_proj)
+                    }
+                    LayerAttn::None => false,
+                }
+                || hc(&l.mlp_hc)
+                || lin(&l.mlp.gate)
+                || l.mlp.experts_gate_up.is_w8_r16()
+                || l.mlp.experts_down.is_w8_r16()
+                || lin(&l.mlp.shared_gate)
+                || lin(&l.mlp.shared_up)
+                || lin(&l.mlp.shared_down)
         })
     }
 
