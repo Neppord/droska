@@ -1,0 +1,849 @@
+#!/usr/bin/env python3
+"""Run KodCode/KodCode-V1 tasks inside offline Docker (--network=none) and record OPD token traces."""
+
+from __future__ import annotations
+
+import argparse
+import ast
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import itertools
+import json
+import math
+import os
+from pathlib import Path
+import random
+import re
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+RUNS_DIR = REPO_ROOT / "benchmarks" / "kodcode" / "runs"
+DOCKERFILE_DIR = REPO_ROOT / "docker" / "kodcode"
+DOCKER_IMAGE = "droska-kodcode:latest"
+DEFAULT_DATASET_ID = "KodCode/KodCode-V1"
+DEFAULT_MAX_TICKS = 25
+DEFAULT_TASK_TIMEOUT_SEC = 300
+DEFAULT_GRADE_TIMEOUT_SEC = 30
+DEFAULT_DROSKA_BIN = REPO_ROOT / "target" / "debug" / "droska"
+
+TASK_GITIGNORE = "__pycache__/\n*.pyc\n.pytest_cache/\n"
+TASK_DROSKA_CONFIG = (
+    "tools:\n"
+    "  - list_dir\n"
+    "  - read_file\n"
+    "  - edit_file\n"
+    "  - write_file\n"
+    "  - ticket\n"
+    "  - python\n"
+)
+
+_CONTAINER_SEQ = itertools.count(1)
+_CONTAINER_LOCK = threading.Lock()
+_ACTIVE_CONTAINERS: set[str] = set()
+
+
+def _next_container_name(prefix: str, slug: str) -> str:
+    safe_slug = re.sub(r"[^a-zA-Z0-9_.-]", "-", slug)
+    return f"droska-kc-{prefix}-{safe_slug}-{os.getpid()}-{next(_CONTAINER_SEQ)}"
+
+
+def _register_container(name: str) -> None:
+    with _CONTAINER_LOCK:
+        _ACTIVE_CONTAINERS.add(name)
+
+
+def _unregister_container(name: str) -> None:
+    with _CONTAINER_LOCK:
+        _ACTIVE_CONTAINERS.discard(name)
+
+
+def _force_remove_container(name: str) -> None:
+    subprocess.run(
+        ["docker", "rm", "-f", name],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def _cleanup_all_containers() -> None:
+    with _CONTAINER_LOCK:
+        names = list(_ACTIVE_CONTAINERS)
+        _ACTIVE_CONTAINERS.clear()
+    for name in names:
+        _force_remove_container(name)
+
+
+def build_env() -> dict[str, str]:
+    env = os.environ.copy()
+    home = os.path.expanduser("~")
+    prefix = f"{home}/.cargo/bin:{home}/.local/bin"
+    env["PATH"] = f"{prefix}:{env['PATH']}" if env.get("PATH") else prefix
+    return env
+
+
+def task_id_of(row: dict) -> str:
+    if "question_id" in row:
+        return str(row["question_id"])
+    return str(row["task_id"])
+
+
+def difficulty_of(row: dict) -> str | None:
+    if "gpt_difficulty" in row:
+        val = row["gpt_difficulty"]
+    else:
+        val = row.get("difficulty")
+    return None if val is None else str(val)
+
+
+def unescape_test_source(raw: str) -> str:
+    """Safely unescape string-literal-wrapped pytest sources using ast.literal_eval only when needed."""
+    text = raw
+    for _ in range(2):
+        stripped = text.strip()
+        if not stripped:
+            return text
+        try:
+            tree = ast.parse(stripped)
+        except SyntaxError:
+            if "\\n" in text and "\n" not in text:
+                for quote in ('"', "'"):
+                    try:
+                        candidate = ast.literal_eval(f"{quote}{text}{quote}")
+                    except (SyntaxError, ValueError):
+                        continue
+                    if isinstance(candidate, str):
+                        text = candidate
+                        break
+                else:
+                    return text
+                continue
+            return text
+        if (
+            len(tree.body) == 1
+            and isinstance(tree.body[0], ast.Expr)
+            and isinstance(tree.body[0].value, ast.Constant)
+            and isinstance(tree.body[0].value.value, str)
+        ):
+            evaluated = ast.literal_eval(stripped)
+            if isinstance(evaluated, str):
+                text = evaluated
+                continue
+        return text
+    return text
+
+
+def parse_test_info(raw: object) -> list[dict]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return []
+        try:
+            parsed = ast.literal_eval(stripped)
+        except (SyntaxError, ValueError):
+            parsed = json.loads(stripped)
+    else:
+        parsed = raw
+    if not isinstance(parsed, list):
+        raise ValueError(f"Expected test_info to be a list, got {type(parsed).__name__}")
+    return parsed
+
+
+def build_solution_stub(problem: dict) -> str:
+    entries = parse_test_info(problem.get("test_info"))
+    blocks: list[str] = []
+    for entry in entries:
+        declaration = (entry.get("function_declaration") or "").strip()
+        if not declaration:
+            name = (entry.get("function_name") or "").strip()
+            if not name:
+                continue
+            params = (entry.get("parameter_list") or "").strip()
+            declaration = f"def {name}({params}):"
+        elif not declaration.endswith(":"):
+            declaration = f"{declaration}:"
+
+        lines = [declaration]
+        docstring = entry.get("docstring")
+        if docstring:
+            quote = "'''" if '"""' in docstring else '"""'
+            doc_lines = str(docstring).strip("\n").splitlines()
+            if len(doc_lines) == 1:
+                lines.append(f"    {quote}{doc_lines[0]}{quote}")
+            else:
+                lines.append(f"    {quote}")
+                for line in doc_lines:
+                    lines.append(f"    {line}" if line else "")
+                lines.append(f"    {quote}")
+        lines.append("    pass")
+        blocks.append("\n".join(lines))
+
+    if not blocks:
+        return "# Implement the solution for this task.\n"
+    return "\n\n".join(blocks) + "\n"
+
+
+def load_dataset_rows(dataset_path: str | None) -> list[dict]:
+    if dataset_path is not None:
+        path = Path(dataset_path)
+        if not path.is_file():
+            raise FileNotFoundError(f"Dataset file not found: {path}")
+        if path.suffix == ".jsonl":
+            with path.open("r", encoding="utf-8") as fh:
+                return [json.loads(line) for line in fh if line.strip()]
+        if path.suffix == ".parquet":
+            try:
+                import pyarrow.parquet as pq  # type: ignore[import-not-found]
+            except ImportError:
+                from datasets import load_dataset  # type: ignore[import-not-found]
+
+                ds = load_dataset("parquet", data_files=str(path), split="train")
+                return [dict(row) for row in ds]
+            table = pq.read_table(path)
+            return table.to_pylist()
+        raise ValueError(f"Unsupported --dataset-path extension {path.suffix!r} (expected .jsonl or .parquet)")
+
+    from datasets import load_dataset  # type: ignore[import-not-found]
+
+    ds = load_dataset(DEFAULT_DATASET_ID, split="train")
+    return [dict(row) for row in ds]
+
+
+def select_tasks(
+    rows: list[dict],
+    subset: str | None,
+    difficulty: str | None,
+    start: int,
+    limit: int | None,
+    seed: int,
+    shuffle: bool,
+) -> list[dict]:
+    filtered = rows
+    if subset is not None:
+        target_subset = subset.lower()
+        filtered = [r for r in filtered if str(r.get("subset", "")).lower() == target_subset]
+    if difficulty is not None:
+        target_diff = difficulty.lower()
+        filtered = [
+            r for r in filtered if (difficulty_of(r) or "").lower() == target_diff
+        ]
+    if shuffle:
+        filtered = list(filtered)
+        random.Random(seed).shuffle(filtered)
+    end = start + limit if limit is not None else len(filtered)
+    return filtered[start:end]
+
+
+def ensure_docker_image() -> None:
+    inspect = subprocess.run(
+        ["docker", "image", "inspect", DOCKER_IMAGE],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    if inspect.returncode != 0:
+        print(f"Building Docker image {DOCKER_IMAGE} from {DOCKERFILE_DIR} ...", flush=True)
+        subprocess.run(
+            ["docker", "build", "-t", DOCKER_IMAGE, str(DOCKERFILE_DIR)],
+            check=True,
+        )
+
+
+def init_task_repo(task_dir: Path, problem: dict) -> None:
+    if task_dir.exists():
+        shutil.rmtree(task_dir)
+    task_dir.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "-C", str(task_dir), "init", "-q"], check=True)
+    subprocess.run(
+        ["git", "-C", str(task_dir), "config", "user.name", "Droska Eval"],
+        check=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(task_dir), "config", "user.email", "eval@droska.local"],
+        check=True,
+    )
+    (task_dir / ".gitignore").write_text(TASK_GITIGNORE, encoding="utf-8")
+    (task_dir / ".droska.yml").write_text(TASK_DROSKA_CONFIG, encoding="utf-8")
+    (task_dir / "solution.py").write_text(build_solution_stub(problem), encoding="utf-8")
+    subprocess.run(
+        ["git", "-C", str(task_dir), "add", ".gitignore", ".droska.yml", "solution.py"],
+        check=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(task_dir), "commit", "-q", "-m", "Initial KodCode stub"],
+        check=True,
+    )
+
+
+def grade_solution(task_dir: Path, problem: dict, slug: str) -> tuple[bool, str | None]:
+    solution_path = task_dir / "solution.py"
+    if not solution_path.is_file():
+        return False, "solution.py missing"
+    test_src = unescape_test_source(problem["test"])
+    grade_name = _next_container_name("grade", slug)
+    _register_container(grade_name)
+    try:
+        with tempfile.TemporaryDirectory(prefix="droska-kc-grade-") as grade_dir_str:
+            grade_dir = Path(grade_dir_str)
+            shutil.copy2(solution_path, grade_dir / "solution.py")
+            (grade_dir / "test_solution.py").write_text(test_src, encoding="utf-8")
+            proc = subprocess.run(
+                [
+                    "docker",
+                    "run",
+                    "--rm",
+                    "--name",
+                    grade_name,
+                    "--network=none",
+                    "--user",
+                    f"{os.getuid()}:{os.getgid()}",
+                    "--read-only",
+                    "--tmpfs",
+                    "/tmp:rw,nosuid,nodev,size=64m",
+                    "--cap-drop=ALL",
+                    "--security-opt=no-new-privileges:true",
+                    "--memory=512m",
+                    "--cpus=1",
+                    "--pids-limit=256",
+                    "-e",
+                    "HOME=/tmp",
+                    "-e",
+                    "TMPDIR=/tmp",
+                    "-e",
+                    "PYTHONDONTWRITEBYTECODE=1",
+                    "-v",
+                    f"{grade_dir.resolve()}:/workspace:ro",
+                    "-w",
+                    "/workspace",
+                    DOCKER_IMAGE,
+                    "pytest",
+                    "-q",
+                    "-o",
+                    "cache_dir=/tmp/.pytest_cache",
+                    "test_solution.py",
+                ],
+                text=True,
+                capture_output=True,
+                timeout=DEFAULT_GRADE_TIMEOUT_SEC,
+            )
+    except subprocess.TimeoutExpired:
+        _force_remove_container(grade_name)
+        return False, f"docker grading timed out after {DEFAULT_GRADE_TIMEOUT_SEC}s"
+    finally:
+        _unregister_container(grade_name)
+    if proc.returncode == 0:
+        return True, None
+    err = (proc.stderr or proc.stdout).strip()
+    return False, err[-800:] if err else f"docker exited with {proc.returncode}"
+
+
+def validate_token_trace(trace: dict, source: str) -> tuple[list[int], list[bool], list[float]]:
+    token_ids = trace["token_ids"]
+    assistant_mask = trace["assistant_mask"]
+    student_logprobs = trace["student_logprobs"]
+    if (
+        not isinstance(token_ids, list)
+        or not isinstance(assistant_mask, list)
+        or not isinstance(student_logprobs, list)
+    ):
+        raise ValueError(f"{source}: token_trace fields must be lists")
+    if len(assistant_mask) != len(token_ids):
+        raise ValueError(
+            f"{source}: assistant_mask length ({len(assistant_mask)}) != token_ids length ({len(token_ids)})"
+        )
+    if not all(isinstance(t, int) and not isinstance(t, bool) for t in token_ids):
+        raise ValueError(f"{source}: token_ids must contain integers")
+    if not all(isinstance(m, bool) for m in assistant_mask):
+        raise ValueError(f"{source}: assistant_mask must contain booleans")
+    if not all(
+        isinstance(lp, (int, float)) and not isinstance(lp, bool) and math.isfinite(lp)
+        for lp in student_logprobs
+    ):
+        raise ValueError(f"{source}: student_logprobs must contain finite floats")
+    score_positions = [i - 1 for i in range(1, len(token_ids)) if assistant_mask[i]]
+    if len(student_logprobs) != len(score_positions):
+        raise ValueError(
+            f"{source}: student_logprobs length ({len(student_logprobs)}) != "
+            f"score_positions length ({len(score_positions)})"
+        )
+    return token_ids, assistant_mask, [float(lp) for lp in student_logprobs]
+
+
+def extract_rollouts(task_dir: Path, task_id: str, passed: bool) -> list[dict]:
+    transcripts_dir = task_dir / ".droska" / "transcripts"
+    if not transcripts_dir.is_dir():
+        return []
+    rollouts: list[dict] = []
+    for path in sorted(transcripts_dir.glob("*.json")):
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        trace = payload.get("token_trace")
+        if trace is None:
+            continue
+        token_ids, assistant_mask, student_logprobs = validate_token_trace(
+            trace, str(path)
+        )
+        rollouts.append(
+            {
+                "task_id": task_id,
+                "passed": passed,
+                "token_ids": token_ids,
+                "assistant_mask": assistant_mask,
+                "student_logprobs": student_logprobs,
+                "role": payload["role"],
+                "phase": payload["phase"],
+            }
+        )
+    return rollouts
+
+
+def count_files(directory: Path, suffix: str) -> int:
+    if not directory.is_dir():
+        return 0
+    return sum(1 for p in directory.iterdir() if p.is_file() and p.suffix == suffix)
+
+
+def atomic_write_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f".{path.name}.tmp")
+    with tmp_path.open("w", encoding="utf-8") as fh:
+        fh.write(content)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp_path, path)
+
+
+def atomic_write_json(path: Path, payload: dict) -> None:
+    atomic_write_text(path, json.dumps(payload))
+
+
+def atomic_write_jsonl(path: Path, records: list[dict]) -> None:
+    content = "".join(json.dumps(rec) + "\n" for rec in records)
+    atomic_write_text(path, content)
+
+
+def run_task(
+    problem: dict,
+    run_dir: Path,
+    droska_bin: Path,
+    sock_path: Path,
+    max_ticks: int,
+    task_timeout: int,
+    record_token_trace: bool,
+) -> tuple[dict, list[dict]]:
+    task_id = task_id_of(problem)
+    slug = re.sub(r"[^a-zA-Z0-9_.-]", "_", task_id)
+    task_dir = run_dir / "repos" / slug
+    logs_dir = run_dir / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    log_path = logs_dir / f"{slug}.droska.log"
+
+    init_task_repo(task_dir, problem)
+
+    goal_prompt = (
+        f"{problem['question'].strip()}\n\n"
+        "Implement the required solution in `solution.py`. "
+        "Preserve any existing function signatures, imports, and docstrings in `solution.py`. "
+        "Verify your implementation with `python3` without leaving untracked files."
+    )
+
+    started = time.monotonic()
+    active_path = run_dir / "active" / f"{slug}.json"
+    stats_dir = run_dir / "active" / f"{slug}.stats.d"
+    stats_dir.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(
+        active_path,
+        {
+            "task_id": task_id,
+            "subset": problem.get("subset"),
+            "difficulty": difficulty_of(problem),
+            "started_at_unix": time.time(),
+            "pid": os.getpid(),
+        },
+    )
+    container_name = _next_container_name("run", slug)
+    _register_container(container_name)
+    droska_exit_code: int | None = None
+    droska_error: str | None = None
+
+    try:
+        cmd = [
+            "docker",
+            "run",
+            "--rm",
+            "--init",
+            "--name",
+            container_name,
+            "--network=none",
+            "--user",
+            f"{os.getuid()}:{os.getgid()}",
+            "--read-only",
+            "--tmpfs",
+            "/tmp:rw,nosuid,nodev,size=256m",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges:true",
+            "--memory=1g",
+            "--cpus=2",
+            "--pids-limit=256",
+            "-e",
+            "HOME=/tmp",
+            "-e",
+            "TMPDIR=/tmp",
+            "-e",
+            "PYTHONDONTWRITEBYTECODE=1",
+            "-e",
+            "DROSKA_STATS_FILE=/run/droska-stats/stats.json",
+            "-e",
+            "GIT_CONFIG_COUNT=1",
+            "-e",
+            "GIT_CONFIG_KEY_0=safe.directory",
+            "-e",
+            "GIT_CONFIG_VALUE_0=/workspace",
+        ]
+        if record_token_trace:
+            cmd.extend(["-e", "DROSKA_RECORD_TOKEN_TRACE=1"])
+        cmd.extend(
+            [
+                "-v",
+                f"{task_dir.resolve()}:/workspace:rw",
+                "-v",
+                f"{stats_dir.resolve()}:/run/droska-stats:rw",
+                "-v",
+                f"{droska_bin}:/usr/local/bin/droska:ro",
+                "-v",
+                f"{sock_path}:/run/droska-infer.sock",
+                "-w",
+                "/workspace",
+                DOCKER_IMAGE,
+                "sh",
+                "-ec",
+                'droska goal --root /workspace -- "$1" && exec droska run --root /workspace --until-done --max-ticks "$2" --infer-addr unix:/run/droska-infer.sock',
+                "droska-kodcode",
+                goal_prompt,
+                str(max_ticks),
+            ]
+        )
+        with log_path.open("w", encoding="utf-8") as log_fh:
+            try:
+                run_proc = subprocess.run(
+                    cmd,
+                    stdout=log_fh,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    timeout=task_timeout,
+                )
+                droska_exit_code = run_proc.returncode
+                if run_proc.returncode != 0:
+                    droska_error = f"droska container exited with {run_proc.returncode}"
+            except subprocess.TimeoutExpired:
+                _force_remove_container(container_name)
+                droska_exit_code = -1
+                droska_error = f"droska run timed out after {task_timeout}s"
+
+        duration_sec = round(time.monotonic() - started, 2)
+        if droska_error is not None:
+            log_tail = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            error_lines = [line for line in log_tail if line.startswith("error:")]
+            if error_lines:
+                droska_error = error_lines[-1][:400]
+
+        grade_passed, grade_error = grade_solution(task_dir, problem, slug)
+        tickets = count_files(task_dir / ".droska" / "tickets", ".md")
+        transcripts = count_files(task_dir / ".droska" / "transcripts", ".json")
+        status_proc = subprocess.run(
+            ["git", "-C", str(task_dir), "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        clean_worktree = status_proc.stdout.strip() == ""
+        passed = grade_passed and droska_exit_code == 0 and clean_worktree
+        rollouts = extract_rollouts(task_dir, task_id, passed)
+    finally:
+        _unregister_container(container_name)
+        shutil.rmtree(stats_dir, ignore_errors=True)
+        active_path.unlink(missing_ok=True)
+
+    record = {
+        "task_id": task_id,
+        "subset": problem.get("subset"),
+        "difficulty": difficulty_of(problem),
+        "droska_exit_code": droska_exit_code,
+        "passed": passed,
+        "duration_sec": duration_sec,
+        "tickets": tickets,
+        "transcripts": transcripts,
+        "rollouts": len(rollouts),
+        "clean_worktree": clean_worktree,
+        "grade_error": grade_error,
+        "droska_error": droska_error,
+    }
+    return record, rollouts
+
+
+def load_existing_results(results_path: Path) -> dict[str, dict]:
+    if not results_path.is_file():
+        return {}
+    records: dict[str, dict] = {}
+    with results_path.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            if line.strip():
+                rec = json.loads(line)
+                records[rec["task_id"]] = rec
+    return records
+
+
+def print_result(rec: dict) -> None:
+    tag = "PASS" if rec["passed"] else "FAIL"
+    print(
+        f"[{tag}] {rec['task_id']} in {rec['duration_sec']:.1f}s "
+        f"| droska_rc={rec['droska_exit_code']} | tickets={rec['tickets']} "
+        f"| transcripts={rec['transcripts']} | rollouts={rec['rollouts']}",
+        flush=True,
+    )
+
+
+def print_summary(selected: list[dict], records: dict[str, dict]) -> None:
+    ordered = [records[task_id_of(p)] for p in selected if task_id_of(p) in records]
+    total = len(ordered)
+    passed = sum(1 for r in ordered if r["passed"])
+    pct = (100.0 * passed / total) if total else 0.0
+    avg_sec = (sum(r["duration_sec"] for r in ordered) / total) if total else 0.0
+    total_tickets = sum(r["tickets"] for r in ordered)
+    total_tr = sum(r["transcripts"] for r in ordered)
+    total_rollouts = sum(r["rollouts"] for r in ordered)
+
+    print("\n=== KodCode Gym Summary ===")
+    print(
+        f"pass@1 = {passed}/{total} ({pct:.1f}%) | avg_duration={avg_sec:.1f}s "
+        f"| total_tickets={total_tickets} | total_transcripts={total_tr} "
+        f"| total_rollouts={total_rollouts}"
+    )
+    failures = [r for r in ordered if not r["passed"]]
+    if failures:
+        print("Failures:")
+        for r in failures:
+            reason = (
+                r["grade_error"]
+                or r["droska_error"]
+                or ("dirty worktree" if not r.get("clean_worktree", True) else "unknown failure")
+            )
+            first_line = reason.splitlines()[-1][:200]
+            print(f"  - {r['task_id']}: {first_line}")
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dataset-path", default=None)
+    parser.add_argument("--subset", default=None)
+    parser.add_argument("--difficulty", default=None)
+    parser.add_argument("--start", type=int, default=0)
+    parser.add_argument("--limit", type=int, default=None)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--shuffle", action="store_true")
+    parser.add_argument("--run-name", default="kodcode")
+    parser.add_argument("--model-dir", required=True)
+    parser.add_argument("--droska-bin", default=str(DEFAULT_DROSKA_BIN))
+    parser.add_argument("--jobs", type=int, default=1)
+    parser.add_argument("--max-ticks", type=int, default=DEFAULT_MAX_TICKS)
+    parser.add_argument("--task-timeout", type=int, default=DEFAULT_TASK_TIMEOUT_SEC)
+    parser.add_argument(
+        "--record-token-trace",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+    )
+    return parser.parse_args()
+
+
+def start_infer_server(
+    droska_bin: Path,
+    model_dir: str,
+    max_slots: int,
+    sock_path: Path,
+    run_dir: Path,
+    env: dict[str, str],
+) -> subprocess.Popen[str]:
+    infer_bin = droska_bin.parent / "droska-infer"
+    if not infer_bin.is_file():
+        raise FileNotFoundError(
+            f"Expected droska-infer binary next to {droska_bin}: {infer_bin}"
+        )
+    listen = f"unix:{sock_path}"
+    cmd = [
+        str(infer_bin),
+        "serve",
+        "--model-dir",
+        model_dir,
+        "--listen",
+        listen,
+        "--max-slots",
+        str(max_slots),
+    ]
+    stderr_log = run_dir / "infer_server.log"
+    err_fh = stderr_log.open("a", encoding="utf-8")
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=err_fh,
+        text=True,
+        env=env,
+    )
+    err_fh.close()
+    assert proc.stdout is not None
+    deadline = time.monotonic() + 180.0
+    line = ""
+    while time.monotonic() < deadline:
+        ready_line = proc.stdout.readline()
+        if ready_line:
+            line = ready_line.strip()
+            break
+        if proc.poll() is not None:
+            break
+        time.sleep(0.05)
+    if not line.startswith("READY listen=") or not sock_path.exists():
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        stderr_tail = (
+            stderr_log.read_text(encoding="utf-8", errors="replace")[-1000:]
+            if stderr_log.is_file()
+            else ""
+        )
+        raise RuntimeError(
+            f"droska-infer serve failed to start (stdout={line!r}, rc={proc.returncode}): {stderr_tail}"
+        )
+    print(
+        f"Started droska-infer serve at {listen} (max_slots={max_slots}, pid={proc.pid})",
+        flush=True,
+    )
+    return proc
+
+
+def main() -> None:
+    args = parse_args()
+    droska_bin = Path(args.droska_bin).resolve()
+    if not droska_bin.is_file():
+        raise SystemExit(f"error: droska binary not found: {droska_bin}")
+
+    rows = load_dataset_rows(args.dataset_path)
+    selected = select_tasks(
+        rows,
+        subset=args.subset,
+        difficulty=args.difficulty,
+        start=args.start,
+        limit=args.limit,
+        seed=args.seed,
+        shuffle=args.shuffle,
+    )
+    ensure_docker_image()
+
+    run_dir = RUNS_DIR / args.run_name
+    run_dir.mkdir(parents=True, exist_ok=True)
+    results_path = run_dir / "results.jsonl"
+    rollouts_path = run_dir / "opd_rollouts.jsonl"
+    records = load_existing_results(results_path)
+    pending = [p for p in selected if task_id_of(p) not in records]
+
+    atomic_write_json(
+        run_dir / "manifest.json",
+        {
+            "run_name": args.run_name,
+            "benchmark": "kodcode-v1",
+            "dataset_path": args.dataset_path,
+            "subset": args.subset,
+            "difficulty": args.difficulty,
+            "seed": args.seed,
+            "shuffle": args.shuffle,
+            "sandbox": "docker:network=none",
+            "model_dir": args.model_dir,
+            "record_token_trace": args.record_token_trace,
+            "started_at_unix": time.time(),
+            "max_ticks": args.max_ticks,
+            "task_timeout_sec": args.task_timeout,
+            "jobs": args.jobs,
+            "tasks": [
+                {
+                    "task_id": task_id_of(p),
+                    "subset": p.get("subset"),
+                    "difficulty": difficulty_of(p),
+                }
+                for p in selected
+            ],
+        },
+    )
+    print(
+        f"Run '{args.run_name}': {len(selected)} selected, "
+        f"{len(selected) - len(pending)} cached, {len(pending)} pending "
+        f"(sandbox=docker:network=none, model_dir={args.model_dir}, "
+        f"record_token_trace={args.record_token_trace}, max_ticks={args.max_ticks}, jobs={args.jobs})",
+        flush=True,
+    )
+
+    env = build_env()
+    write_lock = threading.Lock()
+
+    def handle_result(rec: dict, rollouts: list[dict]) -> None:
+        with write_lock:
+            records[rec["task_id"]] = rec
+            atomic_write_jsonl(results_path, list(records.values()))
+            if rollouts:
+                with rollouts_path.open("a", encoding="utf-8") as fh:
+                    for item in rollouts:
+                        fh.write(json.dumps(item) + "\n")
+                    fh.flush()
+                    os.fsync(fh.fileno())
+            print_result(rec)
+
+    if pending:
+        sock_dir = Path(tempfile.mkdtemp(prefix="droska-kc-"))
+        os.chmod(sock_dir, 0o700)
+        sock_path = sock_dir / "infer.sock"
+        server_proc: subprocess.Popen[str] | None = None
+        try:
+            server_proc = start_infer_server(
+                droska_bin,
+                args.model_dir,
+                max(1, args.jobs),
+                sock_path,
+                run_dir,
+                env,
+            )
+            with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
+                futures = [
+                    pool.submit(
+                        run_task,
+                        problem,
+                        run_dir,
+                        droska_bin,
+                        sock_path,
+                        args.max_ticks,
+                        args.task_timeout,
+                        args.record_token_trace,
+                    )
+                    for problem in pending
+                ]
+                for fut in as_completed(futures):
+                    rec, rollouts = fut.result()
+                    handle_result(rec, rollouts)
+        finally:
+            _cleanup_all_containers()
+            if server_proc is not None and server_proc.poll() is None:
+                server_proc.terminate()
+                try:
+                    server_proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    server_proc.kill()
+                    server_proc.wait()
+            shutil.rmtree(sock_dir, ignore_errors=True)
+
+    print_summary(selected, records)
+
+
+if __name__ == "__main__":
+    main()
