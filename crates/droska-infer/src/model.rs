@@ -16,21 +16,22 @@ use crate::config::{GenerationConfig, LayerType, Qwen4Config};
 use crate::error::InferError;
 use crate::hebbian::HebbianDownAdapter;
 use crate::ops::{
-    add_scaled_f32, apply_partial_rope_in_place, axpy_bf16_f32, axpy_f16_f32, axpy_f16_f32_8q,
-    axpy_f32, compute_rope_cos_sin, compute_rope_inv_freq, decode_bf16_slice, dot_bf16_f32,
-    dot_f16_f32, dot_f16_f32_8q, f32_slice_to_f16, f32_to_f16, indexer_score_4q, l2norm_in_place,
-    matvec_bf16, mul_add_vec_f32, mul_sigmoid_in_place, qsa_dot_8q_block, qsa_v_accum_8q_block,
-    rmsnorm_gated_in_place, rmsnorm_one_centered, sigmoid, sigmoid_slice_in_place, silu,
+    apply_partial_rope_in_place, axpy_and_rmsnorm_one_centered_in_place, axpy_bf16_f32,
+    axpy_f16_f32, axpy_f16_f32_8q, axpy_f32, compute_rope_cos_sin, compute_rope_inv_freq,
+    decode_bf16_slice, dot_bf16_f32, dot_f16_f32, dot_f16_f32_8q, f32_slice_to_f16, f32_to_f16,
+    indexer_score_4q, l2norm_in_place, matvec_bf16, mul_sigmoid_in_place, qsa_dot_8q_block,
+    qsa_v_accum_8q_block, rmsnorm_gated_in_place, rmsnorm_one_centered, sigmoid, silu,
     silu_slice_in_place, softmax_in_place, softplus, swiglu_in_place, swiglu_slice,
 };
 use crate::quant::{
     ExpertWeight, FWHT_REG_D4_SUPER_BLOCK, FWHT_W4_GROUP, FwhtRegD4Codebook, LinearWeight,
     QuantAct16, W8_GROUP, decode_row_w8_g64, fwht_f32, fwht_f32_in_place, fwht_reg_d4_row_bytes,
-    fwht_w4_row_bytes, matmat_bf16, matmat_experts_down_with_shared_par,
-    matmat_experts_indexed_par, matmat_experts_indexed_prequant_par, matmat_f32, matmat_fused_par,
-    matmat_fused_par_prequant, matmat_router_and_quantize_x_par,
-    matvec_experts_down_with_shared_par, matvec_experts_topk_par, matvec_f32, matvec_fused_par,
-    matvec_fused_par_prequant, step_moe_fused_experts_and_shared_par, w8_row_bytes,
+    fwht_w4_row_bytes, hc_down_and_inject_par, hc_up_fused_mix_par, matmat_bf16,
+    matmat_experts_down_with_shared_par, matmat_experts_indexed_par,
+    matmat_experts_indexed_prequant_par, matmat_fused_par, matmat_fused_par_prequant,
+    matmat_router_and_quantize_x_par, matvec_experts_down_with_shared_par, matvec_experts_topk_par,
+    matvec_fused_par, matvec_fused_par_prequant, step_moe_fused_experts_and_shared_par,
+    w8_row_bytes,
 };
 use crate::safetensors::{Bf16Tensor, FileBf16Tensor, SafetensorsStore};
 
@@ -196,12 +197,10 @@ pub(crate) enum AttnState {
 
 struct Scratch {
     h_buf: Vec<f32>,
-    h_next_buf: Vec<f32>,
     hc_norm_buf: Vec<f32>,
     hc_norm_rot_buf: Vec<f32>,
     hc_down_buf: Vec<f32>,
     hc_down_rot_buf: Vec<f32>,
-    hc_up_buf: Vec<f32>,
     hc_inject_buf: Vec<f32>,
     mixed_buf: Vec<f32>,
     mixed_rot_buf: Vec<f32>,
@@ -1654,12 +1653,10 @@ impl Qwen4Model {
             attn_states,
             scratch: Scratch {
                 h_buf: vec![0.0; hc_hidden],
-                h_next_buf: vec![0.0; hc_hidden],
                 hc_norm_buf: vec![0.0; hc_hidden],
                 hc_norm_rot_buf: vec![0.0; hc_hidden],
                 hc_down_buf: vec![0.0; cfg.hc_lowrank],
                 hc_down_rot_buf: vec![0.0; cfg.hc_lowrank],
-                hc_up_buf: vec![0.0; hc_hidden],
                 hc_inject_buf: vec![0.0; cfg.hc_count],
                 mixed_buf: vec![0.0; cfg.hidden_size],
                 mixed_rot_buf: vec![0.0; cfg.hidden_size],
@@ -1993,10 +1990,12 @@ impl Qwen4Model {
 
         compute_rope_cos_sin(cache.pos, &self.rope_inv_freq, &mut s.cos_buf, &mut s.sin_buf);
 
+        let mut norm_ready = false;
         for (l_idx, layer) in self.layers.iter().enumerate() {
             if let Some(ple) = &layer.ple {
                 let ple_state = cache.ple_states[l_idx].as_mut().unwrap();
                 step_ple(cfg, ple, ple_state, token_id, s);
+                norm_ready = false;
             }
 
             if let Some(attn_hc) = &layer.attn_hc {
@@ -2008,9 +2007,9 @@ impl Qwen4Model {
                     &mut s.hc_norm_rot_buf,
                     &mut s.hc_down_buf,
                     &mut s.hc_down_rot_buf,
-                    &mut s.hc_up_buf,
                     &mut s.mixed_buf,
                     Some(&mut s.hc_inject_buf),
+                    norm_ready,
                 );
 
                 match (&layer.attn, &mut cache.attn_states[l_idx]) {
@@ -2023,8 +2022,15 @@ impl Qwen4Model {
                     _ => unreachable!("layer type mismatch between model and cache"),
                 }
 
-                hc_inject(&s.h_buf, &s.sub_out_buf, &s.hc_inject_buf, &mut s.h_next_buf, cfg);
-                std::mem::swap(&mut s.h_buf, &mut s.h_next_buf);
+                hc_inject_and_norm_in_place(
+                    &mut s.h_buf,
+                    &s.sub_out_buf,
+                    &s.hc_inject_buf,
+                    &layer.mlp_hc.hc_norm,
+                    &mut s.hc_norm_buf,
+                    cfg,
+                );
+                norm_ready = true;
             } else {
                 debug_assert!(matches!(layer.attn, LayerAttn::None));
                 debug_assert!(matches!(cache.attn_states[l_idx], AttnState::None));
@@ -2038,15 +2044,41 @@ impl Qwen4Model {
                 &mut s.hc_norm_rot_buf,
                 &mut s.hc_down_buf,
                 &mut s.hc_down_rot_buf,
-                &mut s.hc_up_buf,
                 &mut s.mixed_buf,
                 Some(&mut s.hc_inject_buf),
+                norm_ready,
             );
 
             step_moe(cfg, l_idx, &layer.mlp, s, hebbian.as_deref_mut());
 
-            hc_inject(&s.h_buf, &s.sub_out_buf, &s.hc_inject_buf, &mut s.h_next_buf, cfg);
-            std::mem::swap(&mut s.h_buf, &mut s.h_next_buf);
+            let next_norm = if l_idx + 1 < self.layers.len() {
+                let next = &self.layers[l_idx + 1];
+                if next.ple.is_some() {
+                    None
+                } else {
+                    Some(
+                        next.attn_hc
+                            .as_ref()
+                            .map_or(&next.mlp_hc.hc_norm, |hc| &hc.hc_norm),
+                    )
+                }
+            } else {
+                Some(&self.final_hc.hc_norm)
+            };
+            if let Some(nw) = next_norm {
+                hc_inject_and_norm_in_place(
+                    &mut s.h_buf,
+                    &s.sub_out_buf,
+                    &s.hc_inject_buf,
+                    nw,
+                    &mut s.hc_norm_buf,
+                    cfg,
+                );
+                norm_ready = true;
+            } else {
+                hc_inject_in_place(&mut s.h_buf, &s.sub_out_buf, &s.hc_inject_buf, cfg);
+                norm_ready = false;
+            }
 
             on_layer(l_idx, &s.h_buf);
         }
@@ -2062,9 +2094,9 @@ impl Qwen4Model {
             &mut s.hc_norm_rot_buf,
             &mut s.hc_down_buf,
             &mut s.hc_down_rot_buf,
-            &mut s.hc_up_buf,
             &mut s.mixed_buf,
             None,
+            norm_ready,
         );
         out_hidden.copy_from_slice(&s.mixed_buf);
     }
@@ -2327,13 +2359,16 @@ impl Qwen4Model {
             tokens: chunk,
             logits_start: t_len,
         }];
+        let mut norm_ready = false;
         for (l_idx, layer) in self.layers[..limit].iter().enumerate() {
             if let Some(ple) = &layer.ple {
                 step_ple_multi(cfg, ple, l_idx, &mut one_slot, &ranges, t_len, b);
+                norm_ready = false;
             }
 
+            let run_mlp = last_stateful.is_none_or(|idx| l_idx < idx);
             if let Some(attn_hc) = &layer.attn_hc {
-                hc_mix_batch(cfg, attn_hc, t_len, b, true);
+                hc_mix_batch(cfg, attn_hc, t_len, b, true, norm_ready);
                 match &layer.attn {
                     LayerAttn::Linear(gdn) => {
                         step_gdn_multi(cfg, gdn, l_idx, &mut one_slot, &ranges, t_len, b);
@@ -2352,16 +2387,33 @@ impl Qwen4Model {
                     }
                     LayerAttn::None => unreachable!("layer type mismatch between model and cache"),
                 }
-                hc_inject_batch(cfg, t_len, b);
+                if run_mlp {
+                    hc_inject_and_norm_batch(cfg, t_len, &layer.mlp_hc.hc_norm, b);
+                    norm_ready = true;
+                } else {
+                    hc_inject_batch(cfg, t_len, b);
+                    norm_ready = false;
+                }
             } else {
                 debug_assert!(matches!(layer.attn, LayerAttn::None));
                 debug_assert!(matches!(one_slot[0].cache.attn_states[l_idx], AttnState::None));
             }
 
-            if last_stateful.is_none_or(|idx| l_idx < idx) {
-                hc_mix_batch(cfg, &layer.mlp_hc, t_len, b, true);
+            if run_mlp {
+                hc_mix_batch(cfg, &layer.mlp_hc, t_len, b, true, norm_ready);
                 step_moe_batch(cfg, &layer.mlp, t_len, b);
-                hc_inject_batch(cfg, t_len, b);
+                if l_idx + 1 < limit && self.layers[l_idx + 1].ple.is_none() {
+                    let next = &self.layers[l_idx + 1];
+                    let nw = next
+                        .attn_hc
+                        .as_ref()
+                        .map_or(&next.mlp_hc.hc_norm, |hc| &hc.hc_norm);
+                    hc_inject_and_norm_batch(cfg, t_len, nw, b);
+                    norm_ready = true;
+                } else {
+                    hc_inject_batch(cfg, t_len, b);
+                    norm_ready = false;
+                }
             }
         }
 
@@ -2426,6 +2478,7 @@ impl Qwen4Model {
         let s = &mut cache.scratch;
         s.h_buf
             .copy_from_slice(&b.h_buf[(last_t_len - 1) * hc_hidden..last_t_len * hc_hidden]);
+        let mut norm_ready = false;
         for (l_idx, layer) in self.layers.iter().enumerate().skip(last_stateful) {
             if l_idx > last_stateful {
                 debug_assert!(layer.ple.is_none());
@@ -2440,13 +2493,25 @@ impl Qwen4Model {
                 &mut s.hc_norm_rot_buf,
                 &mut s.hc_down_buf,
                 &mut s.hc_down_rot_buf,
-                &mut s.hc_up_buf,
                 &mut s.mixed_buf,
                 Some(&mut s.hc_inject_buf),
+                norm_ready,
             );
             step_moe(cfg, l_idx, &layer.mlp, s, None);
-            hc_inject(&s.h_buf, &s.sub_out_buf, &s.hc_inject_buf, &mut s.h_next_buf, cfg);
-            std::mem::swap(&mut s.h_buf, &mut s.h_next_buf);
+            let next_nw = if l_idx + 1 < self.layers.len() {
+                &self.layers[l_idx + 1].mlp_hc.hc_norm
+            } else {
+                &self.final_hc.hc_norm
+            };
+            hc_inject_and_norm_in_place(
+                &mut s.h_buf,
+                &s.sub_out_buf,
+                &s.hc_inject_buf,
+                next_nw,
+                &mut s.hc_norm_buf,
+                cfg,
+            );
+            norm_ready = true;
         }
 
         hc_mix_only(
@@ -2457,9 +2522,9 @@ impl Qwen4Model {
             &mut s.hc_norm_rot_buf,
             &mut s.hc_down_buf,
             &mut s.hc_down_rot_buf,
-            &mut s.hc_up_buf,
             &mut s.mixed_buf,
             None,
+            norm_ready,
         );
         out_last_hidden.copy_from_slice(&s.mixed_buf);
     }
@@ -2508,9 +2573,9 @@ impl Qwen4Model {
                     &mut s.hc_norm_rot_buf,
                     &mut s.hc_down_buf,
                     &mut s.hc_down_rot_buf,
-                    &mut s.hc_up_buf,
                     &mut b.mixed_all[t * hidden..(t + 1) * hidden],
                     None,
+                    false,
                 );
             }
             self.lm_head.matmat(
@@ -2590,9 +2655,9 @@ impl Qwen4Model {
                     &mut s.hc_norm_rot_buf,
                     &mut s.hc_down_buf,
                     &mut s.hc_down_rot_buf,
-                    &mut s.hc_up_buf,
                     &mut out_hidden[pos_idx * hidden..(pos_idx + 1) * hidden],
                     None,
+                    false,
                 );
                 pos_idx += 1;
             }
@@ -2718,12 +2783,15 @@ impl Qwen4Model {
 
         let last_stateful = self.last_stateful_layer();
         let limit = last_stateful.map_or(self.layers.len(), |idx| idx + 1);
+        let mut norm_ready = false;
         for (l_idx, layer) in self.layers[..limit].iter().enumerate() {
             if let Some(ple) = &layer.ple {
                 step_ple_multi(cfg, ple, l_idx, slots, &ranges, t_total, b);
+                norm_ready = false;
             }
+            let run_mlp = last_stateful.is_none_or(|idx| l_idx < idx);
             if let Some(attn_hc) = &layer.attn_hc {
-                hc_mix_batch(cfg, attn_hc, t_total, b, true);
+                hc_mix_batch(cfg, attn_hc, t_total, b, true, norm_ready);
                 match &layer.attn {
                     LayerAttn::Linear(gdn) => {
                         step_gdn_multi(cfg, gdn, l_idx, slots, &ranges, t_total, b);
@@ -2742,14 +2810,31 @@ impl Qwen4Model {
                     }
                     LayerAttn::None => unreachable!("attn_hc present with LayerAttn::None"),
                 }
-                hc_inject_batch(cfg, t_total, b);
+                if run_mlp {
+                    hc_inject_and_norm_batch(cfg, t_total, &layer.mlp_hc.hc_norm, b);
+                    norm_ready = true;
+                } else {
+                    hc_inject_batch(cfg, t_total, b);
+                    norm_ready = false;
+                }
             } else {
                 debug_assert!(matches!(layer.attn, LayerAttn::None));
             }
-            if last_stateful.is_none_or(|idx| l_idx < idx) {
-                hc_mix_batch(cfg, &layer.mlp_hc, t_total, b, true);
+            if run_mlp {
+                hc_mix_batch(cfg, &layer.mlp_hc, t_total, b, true, norm_ready);
                 step_moe_batch(cfg, &layer.mlp, t_total, b);
-                hc_inject_batch(cfg, t_total, b);
+                if l_idx + 1 < limit && self.layers[l_idx + 1].ple.is_none() {
+                    let next = &self.layers[l_idx + 1];
+                    let nw = next
+                        .attn_hc
+                        .as_ref()
+                        .map_or(&next.mlp_hc.hc_norm, |hc| &hc.hc_norm);
+                    hc_inject_and_norm_batch(cfg, t_total, nw, b);
+                    norm_ready = true;
+                } else {
+                    hc_inject_batch(cfg, t_total, b);
+                    norm_ready = false;
+                }
             }
         }
 
@@ -2780,15 +2865,23 @@ impl Qwen4Model {
             debug_assert_eq!(dst_t, n_out);
         }
 
+        let mut tail_norm_ready = false;
         if let Some(ls) = last_stateful {
-            for layer in &self.layers[ls..] {
-                hc_mix_batch(cfg, &layer.mlp_hc, n_out, b, true);
+            let tail_layers = &self.layers[ls..];
+            for (ti, layer) in tail_layers.iter().enumerate() {
+                hc_mix_batch(cfg, &layer.mlp_hc, n_out, b, true, tail_norm_ready);
                 step_moe_batch(cfg, &layer.mlp, n_out, b);
-                hc_inject_batch(cfg, n_out, b);
+                let next_nw = if ti + 1 < tail_layers.len() {
+                    &tail_layers[ti + 1].mlp_hc.hc_norm
+                } else {
+                    &self.final_hc.hc_norm
+                };
+                hc_inject_and_norm_batch(cfg, n_out, next_nw, b);
+                tail_norm_ready = true;
             }
         }
 
-        hc_mix_batch(cfg, &self.final_hc, n_out, b, false);
+        hc_mix_batch(cfg, &self.final_hc, n_out, b, false, tail_norm_ready);
         if let Some(oh) = out_hidden {
             oh.copy_from_slice(&b.mixed_all[..n_out * hidden]);
         }
@@ -4030,7 +4123,6 @@ struct BatchScratch {
     hc_norm_rot_all: Vec<f32>,
     hc_down_all: Vec<f32>,
     hc_down_rot_all: Vec<f32>,
-    hc_up_all: Vec<f32>,
     hc_inject_all: Vec<f32>,
     mixed_all: Vec<f32>,
     mixed_rot_all: Vec<f32>,
@@ -4092,7 +4184,6 @@ impl BatchScratch {
             hc_norm_rot_all: vec![0.0; max_t * hc_hidden],
             hc_down_all: vec![0.0; max_t * cfg.hc_lowrank],
             hc_down_rot_all: vec![0.0; max_t * cfg.hc_lowrank],
-            hc_up_all: vec![0.0; max_t * hc_hidden],
             hc_inject_all: vec![0.0; max_t * cfg.hc_count],
             mixed_all: vec![0.0; max_t * h],
             mixed_rot_all: vec![0.0; max_t * h],
@@ -4153,6 +4244,7 @@ fn hc_mix_batch(
     t_len: usize,
     b: &mut BatchScratch,
     compute_inject: bool,
+    norm_ready: bool,
 ) {
     let hc_count = cfg.hc_count;
     let hidden = cfg.hidden_size;
@@ -4161,19 +4253,25 @@ fn hc_mix_batch(
     let inv_hc = 1.0 / (hc_count as f32);
 
     let norm_all = &mut b.hc_norm_all[..t_len * hc_hidden];
-    let h_ro = &b.h_buf[..t_len * hc_hidden];
-    if t_len >= 2 {
-        pool::par_chunks_mut(norm_all, hc_hidden, |t, out_t| {
-            rmsnorm_one_centered(
-                &h_ro[t * hc_hidden..(t + 1) * hc_hidden],
-                &hc.hc_norm,
-                Some(hidden),
-                cfg.rms_norm_eps,
-                out_t,
-            );
-        });
-    } else {
-        rmsnorm_one_centered(h_ro, &hc.hc_norm, Some(hidden), cfg.rms_norm_eps, norm_all);
+    if !norm_ready {
+        let h_ro = &b.h_buf[..t_len * hc_hidden];
+        if t_len >= 2 {
+            // Parallelize across `t_len * hc_count` streams so S=2..15 saturates all cores.
+            pool::par_chunks_mut(norm_all, hidden, |sc, out_s| {
+                let c = sc % hc_count;
+                let h_off = sc * hidden;
+                let w_off = c * hidden;
+                rmsnorm_one_centered(
+                    &h_ro[h_off..h_off + hidden],
+                    &hc.hc_norm[w_off..w_off + hidden],
+                    None,
+                    cfg.rms_norm_eps,
+                    out_s,
+                );
+            });
+        } else {
+            rmsnorm_one_centered(h_ro, &hc.hc_norm, Some(hidden), cfg.rms_norm_eps, norm_all);
+        }
     }
     let down_in = if hc.down.is_fwht() {
         let rot = &mut b.hc_norm_rot_all[..t_len * hc_hidden];
@@ -4183,11 +4281,18 @@ fn hc_mix_batch(
         &*norm_all
     };
     let down_all = &mut b.hc_down_all[..t_len * lowrank];
-    hc.down.matmat(down_in, t_len, down_all);
-    for v in down_all.iter_mut() {
-        *v *= inv_hc;
-    }
-    silu_slice_in_place(down_all);
+    let inject_opt = if compute_inject && let Some(inj_w) = &hc.inject {
+        Some((
+            inj_w.as_slice(),
+            &*norm_all,
+            hc_count,
+            &mut b.hc_inject_all[..t_len * hc_count],
+        ))
+    } else {
+        None
+    };
+    hc_down_and_inject_par(&hc.down, down_in, t_len, inv_hc, down_all, inject_opt);
+
     let up_in = if hc.up.is_fwht() {
         let rot = &mut b.hc_down_rot_all[..t_len * lowrank];
         fwht_f32_batch(down_all, lowrank, t_len, rot);
@@ -4195,72 +4300,73 @@ fn hc_mix_batch(
     } else {
         &*down_all
     };
-    let up_all = &mut b.hc_up_all[..t_len * hc_hidden];
-    hc.up.matmat(up_in, t_len, up_all);
-
     let mixed_all = &mut b.mixed_all[..t_len * hidden];
+    hc_up_fused_mix_par(&hc.up, up_in, norm_all, t_len, hc_count, hidden, mixed_all);
+}
+
+fn hc_inject_batch(cfg: &Qwen4Config, t_len: usize, b: &mut BatchScratch) {
+    let hc_count = cfg.hc_count;
+    let hidden = cfg.hidden_size;
+    let hc_hidden = hc_count * hidden;
+    let sub_ro = &b.sub_out_all[..t_len * hidden];
+    let inj_ro = &b.hc_inject_all[..t_len * hc_count];
     if t_len >= 2 {
-        let up_ptr = SendMutPtr(up_all.as_mut_ptr());
-        pool::par_chunks_mut(mixed_all, hidden, |t, m| {
-            // SAFETY: Each `t` owns disjoint `up_all[t * hc_hidden..(t + 1) * hc_hidden]`.
-            let u_t = unsafe {
-                std::slice::from_raw_parts_mut({ up_ptr }.0.add(t * hc_hidden), hc_hidden)
-            };
-            sigmoid_slice_in_place(u_t);
-            m.fill(0.0);
-            let x_t = &norm_all[t * hc_hidden..(t + 1) * hc_hidden];
-            for c in 0..hc_count {
-                let off = c * hidden;
-                mul_add_vec_f32(m, &u_t[off..off + hidden], &x_t[off..off + hidden]);
-            }
-            for v in m.iter_mut() {
-                *v *= inv_hc;
-            }
+        // Parallelize across `t_len * hc_count` streams so S=2..15 saturates all cores.
+        pool::par_chunks_mut(&mut b.h_buf[..t_len * hc_hidden], hidden, |sc, h_s| {
+            let t = sc / hc_count;
+            let c = sc % hc_count;
+            let w = inj_ro[t * hc_count + c];
+            let sub_t = &sub_ro[t * hidden..(t + 1) * hidden];
+            axpy_f32(h_s, w, sub_t);
         });
     } else {
-        sigmoid_slice_in_place(up_all);
-        mixed_all.fill(0.0);
-        for c in 0..hc_count {
+        let h_t = &mut b.h_buf[..hc_hidden];
+        for (c, &w) in inj_ro.iter().enumerate().take(hc_count) {
             let off = c * hidden;
-            mul_add_vec_f32(mixed_all, &up_all[off..off + hidden], &norm_all[off..off + hidden]);
-        }
-        for v in mixed_all.iter_mut() {
-            *v *= inv_hc;
-        }
-    }
-
-    if compute_inject && let Some(inj_w) = &hc.inject {
-        let inj_all = &mut b.hc_inject_all[..t_len * hc_count];
-        matmat_f32(inj_w, hc_count, hc_hidden, norm_all, t_len, inj_all);
-        for v in inj_all.iter_mut() {
-            *v *= inv_hc;
-        }
-        sigmoid_slice_in_place(inj_all);
-        for v in inj_all.iter_mut() {
-            *v *= 2.0;
+            axpy_f32(&mut h_t[off..off + hidden], w, sub_ro);
         }
     }
 }
 
-fn hc_inject_batch(cfg: &Qwen4Config, t_len: usize, b: &mut BatchScratch) {
-    let hc_hidden = cfg.hc_count * cfg.hidden_size;
+fn hc_inject_and_norm_batch(
+    cfg: &Qwen4Config,
+    t_len: usize,
+    next_hc_norm: &[f32],
+    b: &mut BatchScratch,
+) {
+    let hc_count = cfg.hc_count;
     let hidden = cfg.hidden_size;
+    let hc_hidden = hc_count * hidden;
     let sub_ro = &b.sub_out_all[..t_len * hidden];
-    let inj_ro = &b.hc_inject_all[..t_len * cfg.hc_count];
+    let inj_ro = &b.hc_inject_all[..t_len * hc_count];
+    let eps = cfg.rms_norm_eps;
     if t_len >= 2 {
-        pool::par_chunks_mut(&mut b.h_buf[..t_len * hc_hidden], hc_hidden, |t, h_t| {
+        let norm_ptr = SendMutPtr(b.hc_norm_all.as_mut_ptr());
+        pool::par_chunks_mut(&mut b.h_buf[..t_len * hc_hidden], hidden, |sc, h_s| {
+            let t = sc / hc_count;
+            let c = sc % hc_count;
+            let w = inj_ro[t * hc_count + c];
             let sub_t = &sub_ro[t * hidden..(t + 1) * hidden];
-            let inj_t = &inj_ro[t * cfg.hc_count..(t + 1) * cfg.hc_count];
-            for (c, &w) in inj_t.iter().enumerate().take(cfg.hc_count) {
-                let off = c * hidden;
-                axpy_f32(&mut h_t[off..off + hidden], w, sub_t);
-            }
+            let nw = &next_hc_norm[c * hidden..(c + 1) * hidden];
+            // SAFETY: Each stream index `sc` owns strictly disjoint `[sc * hidden..(sc + 1) * hidden)`.
+            let norm_s = unsafe {
+                std::slice::from_raw_parts_mut({ norm_ptr }.0.add(sc * hidden), hidden)
+            };
+            axpy_and_rmsnorm_one_centered_in_place(h_s, w, sub_t, nw, eps, norm_s);
         });
     } else {
         let h_t = &mut b.h_buf[..hc_hidden];
-        for (c, &w) in inj_ro.iter().enumerate().take(cfg.hc_count) {
+        let norm_t = &mut b.hc_norm_all[..hc_hidden];
+        for (c, &w) in inj_ro.iter().enumerate().take(hc_count) {
             let off = c * hidden;
-            axpy_f32(&mut h_t[off..off + hidden], w, sub_ro);
+            axpy_and_rmsnorm_one_centered_in_place(
+                &mut h_t[off..off + hidden],
+                w,
+                sub_ro,
+                &next_hc_norm[off..off + hidden],
+                eps,
+                &mut norm_t[off..off + hidden],
+            );
         }
     }
 }
@@ -4567,69 +4673,71 @@ fn hc_mix_only(
     norm_rot_buf: &mut [f32],
     down_buf: &mut [f32],
     down_rot_buf: &mut [f32],
-    up_buf: &mut [f32],
     mixed_out: &mut [f32],
     inject_out: Option<&mut Vec<f32>>,
+    norm_ready: bool,
 ) {
     let hc_count = cfg.hc_count;
     let hidden = cfg.hidden_size;
     let inv_hc = 1.0 / (hc_count as f32);
 
-    rmsnorm_one_centered(hyper_input, &hc.hc_norm, Some(hidden), cfg.rms_norm_eps, norm_buf);
-    if hc.down.is_fwht() {
+    if !norm_ready {
+        rmsnorm_one_centered(hyper_input, &hc.hc_norm, Some(hidden), cfg.rms_norm_eps, norm_buf);
+    }
+    let down_in = if hc.down.is_fwht() {
         fwht_f32(norm_buf, norm_rot_buf);
-        hc.down.matvec(norm_rot_buf, down_buf);
+        &*norm_rot_buf
     } else {
-        hc.down.matvec(norm_buf, down_buf);
-    }
-    for v in down_buf.iter_mut() {
-        *v *= inv_hc;
-    }
-    silu_slice_in_place(down_buf);
-    if hc.up.is_fwht() {
+        &*norm_buf
+    };
+    let inject_opt = match (&hc.inject, inject_out) {
+        (Some(inj_w), Some(inj_out)) => Some((inj_w.as_slice(), &*norm_buf, hc_count, inj_out.as_mut_slice())),
+        _ => None,
+    };
+    hc_down_and_inject_par(&hc.down, down_in, 1, inv_hc, down_buf, inject_opt);
+
+    let up_in = if hc.up.is_fwht() {
         fwht_f32(down_buf, down_rot_buf);
-        hc.up.matvec(down_rot_buf, up_buf);
+        &*down_rot_buf
     } else {
-        hc.up.matvec(down_buf, up_buf);
-    }
-    sigmoid_slice_in_place(up_buf);
-
-    mixed_out.fill(0.0);
-    for c in 0..hc_count {
-        let off = c * hidden;
-        let u = &up_buf[off..off + hidden];
-        let x = &norm_buf[off..off + hidden];
-        for d in 0..hidden {
-            mixed_out[d] += u[d] * x[d];
-        }
-    }
-    for v in mixed_out.iter_mut() {
-        *v *= inv_hc;
-    }
-
-    if let (Some(inj_w), Some(inj_out)) = (&hc.inject, inject_out) {
-        matvec_f32(inj_w, hc_count, hc_count * hidden, norm_buf, inj_out);
-        for v in inj_out.iter_mut() {
-            *v *= inv_hc;
-        }
-        sigmoid_slice_in_place(inj_out);
-        for v in inj_out.iter_mut() {
-            *v *= 2.0;
-        }
-    }
+        &*down_buf
+    };
+    hc_up_fused_mix_par(&hc.up, up_in, norm_buf, 1, hc_count, hidden, mixed_out);
 }
 
-fn hc_inject(
-    hyper_input: &[f32],
+fn hc_inject_in_place(
+    h_buf: &mut [f32],
     sub_out: &[f32],
     inject_w: &[f32],
-    out: &mut [f32],
     cfg: &Qwen4Config,
 ) {
     let hidden = cfg.hidden_size;
     for (c, &w) in inject_w.iter().enumerate().take(cfg.hc_count) {
         let off = c * hidden;
-        add_scaled_f32(&mut out[off..off + hidden], &hyper_input[off..off + hidden], sub_out, w);
+        axpy_f32(&mut h_buf[off..off + hidden], w, sub_out);
+    }
+}
+
+fn hc_inject_and_norm_in_place(
+    h_buf: &mut [f32],
+    sub_out: &[f32],
+    inject_w: &[f32],
+    next_hc_norm: &[f32],
+    norm_out: &mut [f32],
+    cfg: &Qwen4Config,
+) {
+    let hidden = cfg.hidden_size;
+    let eps = cfg.rms_norm_eps;
+    for (c, &w) in inject_w.iter().enumerate().take(cfg.hc_count) {
+        let off = c * hidden;
+        axpy_and_rmsnorm_one_centered_in_place(
+            &mut h_buf[off..off + hidden],
+            w,
+            sub_out,
+            &next_hc_norm[off..off + hidden],
+            eps,
+            &mut norm_out[off..off + hidden],
+        );
     }
 }
 
@@ -5612,12 +5720,10 @@ mod tests {
         let hc_hidden = cfg.hc_count * h;
         Scratch {
             h_buf: vec![0.0; hc_hidden],
-            h_next_buf: vec![0.0; hc_hidden],
             hc_norm_buf: vec![0.0; hc_hidden],
             hc_norm_rot_buf: vec![0.0; hc_hidden],
             hc_down_buf: vec![0.0; cfg.hc_lowrank],
             hc_down_rot_buf: vec![0.0; cfg.hc_lowrank],
-            hc_up_buf: vec![0.0; hc_hidden],
             hc_inject_buf: vec![0.0; cfg.hc_count],
             mixed_buf: vec![0.0; h],
             mixed_rot_buf: vec![0.0; h],
@@ -5777,6 +5883,204 @@ mod tests {
                 assert!(
                     max_diff < 1e-5,
                     "{label} B={b_sz} MoE max_diff={max_diff} (expected < 1e-5)"
+                );
+            }
+        }
+    }
+
+    /// Reference unfused HC mix + residual inject + next HC mix over `t_len` tokens.
+    fn hc_two_step_reference(
+        cfg: &Qwen4Config,
+        hc0: &HyperConnectionWeights,
+        hc1: &HyperConnectionWeights,
+        h_init: &[f32],
+        sub_out: &[f32],
+        t_len: usize,
+    ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        use crate::ops::{mul_add_vec_f32, sigmoid_slice_in_place};
+        use crate::quant::matmat_f32;
+
+        let hc_count = cfg.hc_count;
+        let hidden = cfg.hidden_size;
+        let hc_hidden = hc_count * hidden;
+        let lowrank = cfg.hc_lowrank;
+        let inv_hc = 1.0 / (hc_count as f32);
+
+        let run_mix = |hc: &HyperConnectionWeights, h_in: &[f32]| -> (Vec<f32>, Vec<f32>) {
+            let mut norm_all = vec![0.0_f32; t_len * hc_hidden];
+            for t in 0..t_len {
+                rmsnorm_one_centered(
+                    &h_in[t * hc_hidden..(t + 1) * hc_hidden],
+                    &hc.hc_norm,
+                    Some(hidden),
+                    cfg.rms_norm_eps,
+                    &mut norm_all[t * hc_hidden..(t + 1) * hc_hidden],
+                );
+            }
+            let mut down_all = vec![0.0_f32; t_len * lowrank];
+            hc.down.matmat(&norm_all, t_len, &mut down_all);
+            for v in &mut down_all {
+                *v *= inv_hc;
+            }
+            silu_slice_in_place(&mut down_all);
+            let mut up_all = vec![0.0_f32; t_len * hc_hidden];
+            hc.up.matmat(&down_all, t_len, &mut up_all);
+            let mut mixed_all = vec![0.0_f32; t_len * hidden];
+            for t in 0..t_len {
+                let u_t = &mut up_all[t * hc_hidden..(t + 1) * hc_hidden];
+                sigmoid_slice_in_place(u_t);
+                let x_t = &norm_all[t * hc_hidden..(t + 1) * hc_hidden];
+                let m = &mut mixed_all[t * hidden..(t + 1) * hidden];
+                for c in 0..hc_count {
+                    let off = c * hidden;
+                    if t_len == 1 {
+                        for d in 0..hidden {
+                            m[d] += u_t[off + d] * x_t[off + d];
+                        }
+                    } else {
+                        mul_add_vec_f32(m, &u_t[off..off + hidden], &x_t[off..off + hidden]);
+                    }
+                }
+                for v in m.iter_mut() {
+                    *v *= inv_hc;
+                }
+            }
+            let mut inj_all = vec![0.0_f32; t_len * hc_count];
+            if let Some(inj_w) = &hc.inject {
+                matmat_f32(inj_w, hc_count, hc_hidden, &norm_all, t_len, &mut inj_all);
+                for v in &mut inj_all {
+                    *v *= inv_hc;
+                }
+                sigmoid_slice_in_place(&mut inj_all);
+                for v in &mut inj_all {
+                    *v *= 2.0;
+                }
+            }
+            (mixed_all, inj_all)
+        };
+
+        let (m0, inj0) = run_mix(hc0, h_init);
+        let mut h_mid = h_init.to_vec();
+        for t in 0..t_len {
+            let sub_t = &sub_out[t * hidden..(t + 1) * hidden];
+            for c in 0..hc_count {
+                let off = t * hc_hidden + c * hidden;
+                axpy_f32(&mut h_mid[off..off + hidden], inj0[t * hc_count + c], sub_t);
+            }
+        }
+        let (m1, _) = run_mix(hc1, &h_mid);
+        (m0, h_mid, m1)
+    }
+
+    #[test]
+    fn hc_fused_mix_inject_and_rmsnorm_match_unfused_bf16_and_w8r16() {
+        let mut seed = 0x11_dead_beef_0042_u64;
+        let hc_count = 4usize;
+        let hidden = 128usize;
+        let hc_hidden = hc_count * hidden;
+        let lowrank = 64usize;
+        let mut cfg = make_test_moe_config(8, 2, hidden, 64, 64);
+        cfg.hc_count = hc_count;
+        cfg.hc_lowrank = lowrank;
+
+        let make_hc_bf16 = |seed: &mut u64| HyperConnectionWeights {
+            hc_norm: (0..hc_hidden).map(|_| test_lcg(seed) * 0.2).collect(),
+            down: make_bf16_linear(lowrank, hc_hidden, seed, 0.12),
+            up: make_bf16_linear(hc_hidden, lowrank, seed, 0.12),
+            inject: Some((0..hc_count * hc_hidden).map(|_| test_lcg(seed) * 0.12).collect()),
+        };
+        let make_hc_w8 = |seed: &mut u64| HyperConnectionWeights {
+            hc_norm: (0..hc_hidden).map(|_| test_lcg(seed) * 0.2).collect(),
+            down: make_w8_linear(lowrank, hc_hidden, seed, 0.0012),
+            up: make_w8_linear(hc_hidden, lowrank, seed, 0.0012),
+            inject: Some((0..hc_count * hc_hidden).map(|_| test_lcg(seed) * 0.12).collect()),
+        };
+
+        let hc0_bf16 = make_hc_bf16(&mut seed);
+        let hc1_bf16 = make_hc_bf16(&mut seed);
+        let hc0_w8 = make_hc_w8(&mut seed);
+        let hc1_w8 = make_hc_w8(&mut seed);
+
+        let mut scratch = make_test_scratch(&cfg);
+        let mut batch_scratch = BatchScratch::new(&cfg, 64, 16);
+
+        for (label, hc0, hc1) in [
+            ("BF16", &hc0_bf16, &hc1_bf16),
+            ("W8R16", &hc0_w8, &hc1_w8),
+        ] {
+            for &b_sz in &[1usize, 4, 16, 64] {
+                let h_init: Vec<f32> = (0..b_sz * hc_hidden).map(|_| test_lcg(&mut seed)).collect();
+                let sub_out: Vec<f32> = (0..b_sz * hidden).map(|_| test_lcg(&mut seed)).collect();
+                let (exp_m0, exp_h, exp_m1) =
+                    hc_two_step_reference(&cfg, hc0, hc1, &h_init, &sub_out, b_sz);
+
+                let (got_m0, got_h, got_m1) = if b_sz == 1 {
+                    scratch.h_buf.copy_from_slice(&h_init);
+                    scratch.sub_out_buf.copy_from_slice(&sub_out);
+                    hc_mix_only(
+                        &cfg,
+                        hc0,
+                        &scratch.h_buf,
+                        &mut scratch.hc_norm_buf,
+                        &mut scratch.hc_norm_rot_buf,
+                        &mut scratch.hc_down_buf,
+                        &mut scratch.hc_down_rot_buf,
+                        &mut scratch.mixed_buf,
+                        Some(&mut scratch.hc_inject_buf),
+                        false,
+                    );
+                    let m0 = scratch.mixed_buf.clone();
+                    hc_inject_and_norm_in_place(
+                        &mut scratch.h_buf,
+                        &scratch.sub_out_buf,
+                        &scratch.hc_inject_buf,
+                        &hc1.hc_norm,
+                        &mut scratch.hc_norm_buf,
+                        &cfg,
+                    );
+                    let h_mid = scratch.h_buf.clone();
+                    hc_mix_only(
+                        &cfg,
+                        hc1,
+                        &scratch.h_buf,
+                        &mut scratch.hc_norm_buf,
+                        &mut scratch.hc_norm_rot_buf,
+                        &mut scratch.hc_down_buf,
+                        &mut scratch.hc_down_rot_buf,
+                        &mut scratch.mixed_buf,
+                        None,
+                        true,
+                    );
+                    (m0, h_mid, scratch.mixed_buf.clone())
+                } else {
+                    batch_scratch.h_buf[..b_sz * hc_hidden].copy_from_slice(&h_init);
+                    batch_scratch.sub_out_all[..b_sz * hidden].copy_from_slice(&sub_out);
+                    hc_mix_batch(&cfg, hc0, b_sz, &mut batch_scratch, true, false);
+                    let m0 = batch_scratch.mixed_all[..b_sz * hidden].to_vec();
+                    hc_inject_and_norm_batch(&cfg, b_sz, &hc1.hc_norm, &mut batch_scratch);
+                    let h_mid = batch_scratch.h_buf[..b_sz * hc_hidden].to_vec();
+                    hc_mix_batch(&cfg, hc1, b_sz, &mut batch_scratch, false, true);
+                    (m0, h_mid, batch_scratch.mixed_all[..b_sz * hidden].to_vec())
+                };
+
+                let d_m0 = exp_m0
+                    .iter()
+                    .zip(&got_m0)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0_f32, f32::max);
+                let d_h = exp_h
+                    .iter()
+                    .zip(&got_h)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0_f32, f32::max);
+                let d_m1 = exp_m1
+                    .iter()
+                    .zip(&got_m1)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0_f32, f32::max);
+                assert!(
+                    d_m0 < 1e-5 && d_h < 1e-5 && d_m1 < 1e-5,
+                    "{label} B={b_sz} HC fused diff: m0={d_m0} h={d_h} m1={d_m1}"
                 );
             }
         }

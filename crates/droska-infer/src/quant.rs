@@ -1745,6 +1745,7 @@ thread_local! {
         const { RefCell::new(Vec::new()) };
     static FUSED_MOE_TASKS_TLS: RefCell<Vec<FusedMoeTask>> = const { RefCell::new(Vec::new()) };
     static FUSED_MOE_TLS: RefCell<FusedMoeTls> = RefCell::new(FusedMoeTls::default());
+    static HC_UP_TLS: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
 }
 
 struct ActScratchGuard {
@@ -2613,6 +2614,50 @@ fn w8r16_1tok_row_range_avx512(
 
 #[cfg(target_arch = "x86_64")]
 #[allow(clippy::too_many_arguments)]
+fn w8r16_1tok_row_range_avx512_out0(
+    r16: &W8R16Buf,
+    expert_idx: usize,
+    cols: usize,
+    act: &QuantAct16,
+    tok_idx: usize,
+    row_start: usize,
+    n_rows: usize,
+    out_ptr: SendMutPtr,
+) {
+    debug_assert!(row_start.is_multiple_of(32));
+    let ng = r16.n_col_groups;
+    let n16 = cols / 16;
+    let group_bytes = ng * W8R16_BLOCK_BYTES;
+    let base_ptr = unsafe { r16.as_ptr().add(expert_idx * r16.expert_bytes()) };
+    let q_ptr = unsafe { act.q.as_ptr().add(tok_idx * cols) };
+    let d_ptr = unsafe { act.d.as_ptr().add(tok_idx * n16) };
+    let s_ptr = unsafe { act.sum128.as_ptr().add(tok_idx * n16) };
+    let out_raw = out_ptr.0;
+    let r_end = row_start + n_rows;
+
+    let mut r = row_start;
+    while r + 64 <= r_end {
+        let rg = r / 32;
+        unsafe {
+            let ga = base_ptr.add(rg * group_bytes);
+            let gb = ga.add(group_bytes);
+            w8r16_4groups_1tok_avx512(ga, gb, ng, q_ptr, d_ptr, s_ptr, out_raw, r - row_start);
+        }
+        r += 64;
+    }
+    while r < r_end {
+        let valid = (r_end - r).min(32);
+        let rg = r / 32;
+        unsafe {
+            let g0 = base_ptr.add(rg * group_bytes);
+            w8r16_2groups_1tok_avx512(g0, ng, q_ptr, d_ptr, s_ptr, out_raw, r - row_start, valid);
+        }
+        r += valid;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
 fn w8r16_panels_row_range_avx512(
     r16: &W8R16Buf,
     expert_idx: usize,
@@ -2643,6 +2688,45 @@ fn w8r16_panels_row_range_avx512(
                 out_raw,
                 r,
                 total_rows,
+                valid,
+            );
+        }
+        r += valid;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
+fn w8r16_panels_row_range_avx512_out0(
+    r16: &W8R16Buf,
+    expert_idx: usize,
+    out_stride: usize,
+    panels_bytes: &[u8],
+    descs: &[PanelDesc],
+    row_start: usize,
+    n_rows: usize,
+    out_ptr: SendMutPtr,
+) {
+    debug_assert!(row_start.is_multiple_of(32));
+    let ng = r16.n_col_groups;
+    let group_bytes = ng * W8R16_BLOCK_BYTES;
+    let base_ptr = unsafe { r16.as_ptr().add(expert_idx * r16.expert_bytes()) };
+    let out_raw = out_ptr.0;
+    let r_end = row_start + n_rows;
+    let mut r = row_start;
+
+    while r < r_end {
+        let valid = (r_end - r).min(32);
+        let rg = r / 32;
+        unsafe {
+            w8r16_2groups_exec_panels_avx512(
+                base_ptr.add(rg * group_bytes),
+                ng,
+                panels_bytes,
+                descs,
+                out_raw,
+                r - row_start,
+                out_stride,
                 valid,
             );
         }
@@ -4600,6 +4684,664 @@ impl LinearWeight {
             gemm_rows_f32(&w_tile[..4 * cols], n_r, cols, x_batch, batch, out_ptr, r, total_rows);
             r += n_r;
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn matmat_row_range_out0(
+        &self,
+        x_batch: &[f32],
+        batch: usize,
+        row_start: usize,
+        n_rows: usize,
+        out_ptr: SendMutPtr,
+        w_tile: &mut [f32],
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        if let Self::W8G64 { data, cols, .. } = self
+            && has_avx512f()
+        {
+            let rb = w8_row_bytes(*cols);
+            matmat_w8_g64_row_range_avx512(
+                &data.bytes()[row_start * rb..],
+                rb,
+                *cols,
+                x_batch,
+                batch,
+                0,
+                n_rows,
+                out_ptr,
+                n_rows,
+            );
+            return;
+        }
+        let (bytes, cols, row_bytes, kind): (&[u8], usize, usize, Option<&FwhtRegD4Codebook>) = match self {
+            Self::Bf16(t) => (t.bytes(), t.shape[1], t.shape[1] * 2, None),
+            Self::W8R16 { .. } => unreachable!("W8R16 handled directly in hc_up_fused_mix_par"),
+            Self::W8G64 { data, cols, .. } => (data.bytes(), *cols, w8_row_bytes(*cols), None),
+            Self::FwhtW4G64 { data, cols, .. } => (data.bytes(), *cols, fwht_w4_row_bytes(*cols), None),
+            Self::FwhtRegD4G32 {
+                data,
+                cols,
+                codebook,
+                ..
+            } => (data.bytes(), *cols, fwht_reg_d4_row_bytes(*cols), Some(codebook.as_ref())),
+        };
+        let r_end = row_start + n_rows;
+        let mut r = row_start;
+        while r < r_end {
+            let n_r = (r_end - r).min(4);
+            for ri in 0..n_r {
+                let off = (r + ri) * row_bytes;
+                let row = &bytes[off..off + row_bytes];
+                let dst = &mut w_tile[ri * cols..(ri + 1) * cols];
+                match self {
+                    Self::Bf16(_) => decode_row_bf16(row, cols, dst),
+                    Self::W8R16 { .. } => unreachable!(),
+                    Self::W8G64 { .. } => decode_row_w8_g64(row, cols, dst),
+                    Self::FwhtW4G64 { .. } => decode_row_fwht_w4_g64(row, cols, dst),
+                    Self::FwhtRegD4G32 { .. } => {
+                        decode_row_fwht_reg_d4_g32(row, cols, kind.unwrap(), dst)
+                    }
+                }
+            }
+            gemm_rows_f32(&w_tile[..4 * cols], n_r, cols, x_batch, batch, out_ptr, r - row_start, n_rows);
+            r += n_r;
+        }
+    }
+}
+
+/// Borrowed arguments for fusing `hc.inject` (`inj_w`, `norm_all`, `hc_count`, `inj_out`) into `hc.down`.
+pub type HcInjectArgs<'a> = (&'a [f32], &'a [f32], usize, &'a mut [f32]);
+
+/// Fused Hyper-Connection `hc.down` (+ inline `* inv_hc` + `silu`) and `hc.inject` (`norm_all -> inj_out`)
+/// in a single parallel dispatch, eliminating the separate `hc.inject` barrier, the `norm_all` L3/DRAM reload,
+/// and the single-threaded `silu` pass over `down_out`.
+#[allow(clippy::too_many_arguments)]
+pub fn hc_down_and_inject_par(
+    down: &LinearWeight,
+    down_in: &[f32],
+    batch: usize,
+    inv_hc: f32,
+    down_out: &mut [f32],
+    inject: Option<HcInjectArgs<'_>>,
+) {
+    let rows = down.rows();
+    let cols = down.cols();
+    assert_eq!(down_in.len(), batch * cols);
+    assert_eq!(down_out.len(), batch * rows);
+    if let Some((w, norm, hc_c, out)) = &inject {
+        assert_eq!(w.len(), *hc_c * cols);
+        assert_eq!(norm.len(), batch * cols);
+        assert_eq!(out.len(), batch * *hc_c);
+    }
+    if batch == 0 {
+        return;
+    }
+
+    let finish_inject = |inj_out: &mut [f32]| {
+        for v in inj_out.iter_mut() {
+            *v *= inv_hc;
+        }
+        crate::ops::sigmoid_slice_in_place(inj_out);
+        for v in inj_out.iter_mut() {
+            *v *= 2.0;
+        }
+    };
+
+    let mut inject = inject;
+    if batch == 1 {
+        let inline_silu = rows.is_multiple_of(16);
+        let down_out_ptr = SendMutPtr(down_out.as_mut_ptr());
+        let inj_meta = inject.as_mut().map(|(w, norm, hc_c, out)| {
+            assert_eq!(w.len(), *hc_c * cols);
+            assert_eq!(norm.len(), cols);
+            assert_eq!(out.len(), *hc_c);
+            (*w, *norm, *hc_c, SendMutPtr(out.as_mut_ptr()))
+        });
+
+        #[cfg(target_arch = "x86_64")]
+        if let LinearWeight::W8R16 { r16, .. } = down {
+            let mut guard = ActScratchGuard::take(0);
+            guard.act.quantize_seq(down_in, 1, cols);
+            if rows * cols < PAR_WORK_THRESHOLD || rows < 32 {
+                w8r16_1tok_row_range_avx512(r16, 0, cols, &guard.act, 0, 0, rows, down_out_ptr);
+                crate::ops::scale_silu_slice_in_place(down_out, inv_hc);
+                if let Some((inj_w, norm_all, hc_count, inj_out)) = inject {
+                    matvec_f32(inj_w, hc_count, cols, norm_all, inj_out);
+                    finish_inject(inj_out);
+                }
+                return;
+            }
+            let chunk_rows = par_chunk_rows_r16(rows, true);
+            let n_down = rows.div_ceil(chunk_rows);
+            let n_inj = usize::from(inj_meta.is_some());
+            let act_ref = &guard.act;
+            pool::parallel_for_dynamic(n_inj + n_down, |ti| {
+                if ti < n_inj {
+                    let (inj_w, norm_all, hc_count, inj_ptr) = inj_meta.unwrap();
+                    // SAFETY: Task 0 exclusively owns `inj_out[..hc_count]`.
+                    let dst = unsafe { std::slice::from_raw_parts_mut(inj_ptr.0, hc_count) };
+                    matvec_f32(inj_w, hc_count, cols, norm_all, dst);
+                    finish_inject(dst);
+                } else {
+                    let ci = ti - n_inj;
+                    let r_start = ci * chunk_rows;
+                    let n_r = (rows - r_start).min(chunk_rows);
+                    w8r16_1tok_row_range_avx512(
+                        r16, 0, cols, act_ref, 0, r_start, n_r, down_out_ptr,
+                    );
+                    if inline_silu {
+                        // SAFETY: Task owns disjoint `[r_start..r_start + n_r)`.
+                        let dst = unsafe {
+                            std::slice::from_raw_parts_mut({ down_out_ptr }.0.add(r_start), n_r)
+                        };
+                        crate::ops::scale_silu_slice_in_place(dst, inv_hc);
+                    }
+                }
+            });
+            if !inline_silu {
+                crate::ops::scale_silu_slice_in_place(down_out, inv_hc);
+            }
+            return;
+        }
+
+        if rows * cols < PAR_WORK_THRESHOLD || rows < 16 {
+            down.matvec_row_range(down_in, 0, down_out);
+            crate::ops::scale_silu_slice_in_place(down_out, inv_hc);
+            if let Some((inj_w, norm_all, hc_count, inj_out)) = inject {
+                matvec_f32(inj_w, hc_count, cols, norm_all, inj_out);
+                finish_inject(inj_out);
+            }
+            return;
+        }
+        let chunk_rows = if inline_silu {
+            (par_chunk_rows(rows).div_ceil(16) * 16).clamp(16, 64).min(rows)
+        } else {
+            par_chunk_rows(rows)
+        };
+        let n_down = rows.div_ceil(chunk_rows);
+        let n_inj = usize::from(inj_meta.is_some());
+        pool::parallel_for_dynamic(n_inj + n_down, |ti| {
+            if ti < n_inj {
+                let (inj_w, norm_all, hc_count, inj_ptr) = inj_meta.unwrap();
+                // SAFETY: Task 0 exclusively owns `inj_out[..hc_count]`.
+                let dst = unsafe { std::slice::from_raw_parts_mut(inj_ptr.0, hc_count) };
+                matvec_f32(inj_w, hc_count, cols, norm_all, dst);
+                finish_inject(dst);
+            } else {
+                let ci = ti - n_inj;
+                let r_start = ci * chunk_rows;
+                let n_r = (rows - r_start).min(chunk_rows);
+                // SAFETY: Each task owns disjoint `[r_start..r_start + n_r)`.
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut({ down_out_ptr }.0.add(r_start), n_r)
+                };
+                down.matvec_row_range(down_in, r_start, dst);
+                if inline_silu {
+                    crate::ops::scale_silu_slice_in_place(dst, inv_hc);
+                }
+            }
+        });
+        if !inline_silu {
+            crate::ops::scale_silu_slice_in_place(down_out, inv_hc);
+        }
+        return;
+    }
+
+    // Batched path (`batch >= 2`): fuse `hc.down` (+ inline `scale_silu_slice_in_place`) + `hc.inject`.
+    let inline_silu = rows.is_multiple_of(16);
+    let n_threads = pool::num_threads();
+    let down_out_ptr = SendMutPtr(down_out.as_mut_ptr());
+    let inj_meta = inject.as_mut().map(|(w, norm, hc_c, out)| {
+        assert_eq!(w.len(), *hc_c * cols);
+        assert_eq!(norm.len(), batch * cols);
+        assert_eq!(out.len(), batch * *hc_c);
+        (*w, *norm, *hc_c, SendMutPtr(out.as_mut_ptr()))
+    });
+    let inj_chunk_t = if batch >= 8 {
+        (batch.div_ceil(n_threads * 2).div_ceil(4) * 4).clamp(4, 16)
+    } else {
+        batch
+    };
+    let n_inj = if inj_meta.is_some() {
+        batch.div_ceil(inj_chunk_t)
+    } else {
+        0
+    };
+    let run_inj_chunk = |ci: usize| {
+        let (inj_w, norm_all, hc_count, inj_ptr) = inj_meta.unwrap();
+        let t0 = ci * inj_chunk_t;
+        let nb = (batch - t0).min(inj_chunk_t);
+        let sub_out = SendMutPtr(unsafe { inj_ptr.0.add(t0 * hc_count) });
+        let sub_x = &norm_all[t0 * cols..(t0 + nb) * cols];
+        let mut r = 0usize;
+        while r < hc_count {
+            let n_r = (hc_count - r).min(4);
+            gemm_rows_f32(
+                &inj_w[r * cols..(r + n_r) * cols],
+                n_r,
+                cols,
+                sub_x,
+                nb,
+                sub_out,
+                r,
+                hc_count,
+            );
+            r += n_r;
+        }
+    };
+
+    #[cfg(target_arch = "x86_64")]
+    if let LinearWeight::W8R16 { r16, .. } = down {
+        let mut guard = ActScratchGuard::take(0);
+        guard.panels.pack_f32_contiguous(down_in, batch, cols);
+        let p_bytes = guard.panels.bytes.as_slice();
+        let p_descs = guard.panels.descs.as_slice();
+        if rows * cols * batch < PAR_WORK_THRESHOLD || rows < 32 {
+            w8r16_panels_row_range_avx512(r16, 0, rows, p_bytes, p_descs, 0, rows, down_out_ptr);
+            crate::ops::scale_silu_slice_in_place(down_out, inv_hc);
+            if let Some((inj_w, norm_all, hc_count, inj_out)) = inject {
+                matmat_f32(inj_w, hc_count, cols, norm_all, batch, inj_out);
+                finish_inject(inj_out);
+            }
+            return;
+        }
+        let n_r32 = rows.div_ceil(32);
+        if n_r32 < n_threads && p_descs.len() >= 2 {
+            let b_splits = n_threads.div_ceil(n_r32).min(p_descs.len());
+            let mut desc_tok_off = Vec::with_capacity(b_splits + 1);
+            let mut desc_idx_off = Vec::with_capacity(b_splits + 1);
+            let mut acc_tok = 0usize;
+            for bi in 0..b_splits {
+                let d_start = (bi * p_descs.len()) / b_splits;
+                let d_end = ((bi + 1) * p_descs.len()) / b_splits;
+                desc_idx_off.push(d_start);
+                desc_tok_off.push(acc_tok);
+                for pd in &p_descs[d_start..d_end] {
+                    acc_tok += pd.width;
+                }
+            }
+            desc_idx_off.push(p_descs.len());
+            desc_tok_off.push(acc_tok);
+            let n_down = n_r32 * b_splits;
+            pool::parallel_for_dynamic(n_inj + n_down, |ti| {
+                if ti < n_inj {
+                    run_inj_chunk(ti);
+                    return;
+                }
+                let di = ti - n_inj;
+                let rg = di / b_splits;
+                let bi = di % b_splits;
+                let r_start = rg * 32;
+                let n_r = (rows - r_start).min(32);
+                let d_start = desc_idx_off[bi];
+                let d_end = desc_idx_off[bi + 1];
+                let tok_start = desc_tok_off[bi];
+                let tok_end = desc_tok_off[bi + 1];
+                let sub_out = SendMutPtr(unsafe { { down_out_ptr }.0.add(tok_start * rows) });
+                w8r16_panels_row_range_avx512(
+                    r16,
+                    0,
+                    rows,
+                    p_bytes,
+                    &p_descs[d_start..d_end],
+                    r_start,
+                    n_r,
+                    sub_out,
+                );
+                if inline_silu {
+                    for t in tok_start..tok_end {
+                        // SAFETY: Task owns disjoint `[tok_start..tok_end) x [r_start..r_start+n_r)`.
+                        let dst = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                { down_out_ptr }.0.add(t * rows + r_start),
+                                n_r,
+                            )
+                        };
+                        crate::ops::scale_silu_slice_in_place(dst, inv_hc);
+                    }
+                }
+            });
+        } else {
+            let chunk_rows = par_chunk_rows_r16(rows, false);
+            let n_down = rows.div_ceil(chunk_rows);
+            pool::parallel_for_dynamic(n_inj + n_down, |ti| {
+                if ti < n_inj {
+                    run_inj_chunk(ti);
+                    return;
+                }
+                let ci = ti - n_inj;
+                let r_start = ci * chunk_rows;
+                let n_r = (rows - r_start).min(chunk_rows);
+                w8r16_panels_row_range_avx512(
+                    r16, 0, rows, p_bytes, p_descs, r_start, n_r, down_out_ptr,
+                );
+                if inline_silu {
+                    for t in 0..batch {
+                        // SAFETY: Task owns disjoint `[r_start..r_start + n_r)` for every `t`.
+                        let dst = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                { down_out_ptr }.0.add(t * rows + r_start),
+                                n_r,
+                            )
+                        };
+                        crate::ops::scale_silu_slice_in_place(dst, inv_hc);
+                    }
+                }
+            });
+        }
+        if !inline_silu {
+            crate::ops::scale_silu_slice_in_place(down_out, inv_hc);
+        }
+        if let Some((_, _, _, inj_out)) = inject {
+            finish_inject(inj_out);
+        }
+        return;
+    }
+
+    let need_tile = !(has_avx512f() && matches!(down, LinearWeight::W8G64 { .. }));
+    if rows * cols * batch < PAR_WORK_THRESHOLD || rows < 16 {
+        let mut w_tile = if need_tile {
+            vec![0.0_f32; 4 * cols]
+        } else {
+            Vec::new()
+        };
+        down.matmat_row_range(down_in, batch, 0, rows, down_out_ptr, rows, &mut w_tile);
+        crate::ops::scale_silu_slice_in_place(down_out, inv_hc);
+        if let Some((inj_w, norm_all, hc_count, inj_out)) = inject {
+            matmat_f32(inj_w, hc_count, cols, norm_all, batch, inj_out);
+            finish_inject(inj_out);
+        }
+        return;
+    }
+    let chunk_rows = if inline_silu {
+        (par_chunk_rows(rows).div_ceil(16) * 16).clamp(16, 64).min(rows)
+    } else {
+        par_chunk_rows(rows)
+    };
+    let n_down = rows.div_ceil(chunk_rows);
+    pool::parallel_for_dynamic(n_inj + n_down, |ti| {
+        if ti < n_inj {
+            run_inj_chunk(ti);
+            return;
+        }
+        let ci = ti - n_inj;
+        let r_start = ci * chunk_rows;
+        let n_r = (rows - r_start).min(chunk_rows);
+        if need_tile {
+            W_TILE_TLS.with(|cell| {
+                let mut w_tile = cell.borrow_mut();
+                let need = 4 * cols;
+                if w_tile.len() < need {
+                    w_tile.resize(need, 0.0);
+                }
+                down.matmat_row_range(
+                    down_in,
+                    batch,
+                    r_start,
+                    n_r,
+                    down_out_ptr,
+                    rows,
+                    &mut w_tile[..need],
+                );
+            });
+        } else {
+            down.matmat_row_range(down_in, batch, r_start, n_r, down_out_ptr, rows, &mut []);
+        }
+        if inline_silu {
+            for t in 0..batch {
+                // SAFETY: Task owns disjoint `[r_start..r_start + n_r)` for every `t`.
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut({ down_out_ptr }.0.add(t * rows + r_start), n_r)
+                };
+                crate::ops::scale_silu_slice_in_place(dst, inv_hc);
+            }
+        }
+    });
+    if !inline_silu {
+        crate::ops::scale_silu_slice_in_place(down_out, inv_hc);
+    }
+    if let Some((_, _, _, inj_out)) = inject {
+        finish_inject(inj_out);
+    }
+}
+
+/// Fused Hyper-Connection `hc.up` + `sigmoid` + `hc_count`-stream weighted mix epilogue:
+/// partitions output hidden channels `0..hidden` across worker threads (saturating all 16 cores
+/// for every `batch >= 1`) and computes each channel slice's `hc.up` rows in an L1d-resident
+/// buffer, eliminating the `[batch, hc_count * hidden]` `hc_up_all` DRAM traffic and epilogue barrier.
+#[allow(clippy::too_many_arguments)]
+pub fn hc_up_fused_mix_par(
+    up: &LinearWeight,
+    up_in: &[f32],
+    norm_all: &[f32],
+    batch: usize,
+    hc_count: usize,
+    hidden: usize,
+    mixed_out: &mut [f32],
+) {
+    let cols = up.cols();
+    let hc_hidden = hc_count * hidden;
+    assert!(hc_count > 0);
+    assert_eq!(up.rows(), hc_hidden);
+    assert_eq!(up_in.len(), batch * cols);
+    assert_eq!(norm_all.len(), batch * hc_hidden);
+    assert_eq!(mixed_out.len(), batch * hidden);
+    if batch == 0 || hidden == 0 {
+        return;
+    }
+    let inv_hc = 1.0 / (hc_count as f32);
+
+    let can_channel_split = !up.is_w8_r16() || hidden.is_multiple_of(32);
+    if !can_channel_split {
+        let mut up_all = vec![0.0_f32; batch * hc_hidden];
+        up.matmat(up_in, batch, &mut up_all);
+        if batch == 1 {
+            crate::ops::sigmoid_slice_in_place(&mut up_all);
+            mixed_out.fill(0.0);
+            for c in 0..hc_count {
+                let off = c * hidden;
+                for d in 0..hidden {
+                    mixed_out[d] += up_all[off + d] * norm_all[off + d];
+                }
+            }
+            for v in mixed_out.iter_mut() {
+                *v *= inv_hc;
+            }
+        } else {
+            for t in 0..batch {
+                let m = &mut mixed_out[t * hidden..(t + 1) * hidden];
+                m.fill(0.0);
+                for c in 0..hc_count {
+                    let off = t * hc_hidden + c * hidden;
+                    let u_s = &up_all[off..off + hidden];
+                    let x_s = &norm_all[off..off + hidden];
+                    if c + 1 == hc_count {
+                        crate::ops::sigmoid_mul_add_scale_f32(m, u_s, x_s, inv_hc);
+                    } else {
+                        crate::ops::sigmoid_mul_add_f32(m, u_s, x_s);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    let chunk_d = if up.is_w8_r16() {
+        if batch == 1 && hidden >= 1024 && hidden.is_multiple_of(64) {
+            64
+        } else {
+            32
+        }
+    } else if hidden >= 16 {
+        (hidden.div_ceil(pool::num_threads() * 4).div_ceil(16) * 16)
+            .clamp(16, 64)
+            .min(hidden)
+    } else {
+        hidden
+    };
+    let n_chunks = hidden.div_ceil(chunk_d);
+
+    #[cfg(target_arch = "x86_64")]
+    let guard_opt: Option<ActScratchGuard> = if up.is_w8_r16() {
+        let mut g = ActScratchGuard::take(0);
+        if batch == 1 {
+            g.act.quantize_seq(up_in, 1, cols);
+        } else {
+            g.panels.pack_f32_contiguous(up_in, batch, cols);
+        }
+        Some(g)
+    } else {
+        None
+    };
+
+    #[cfg(target_arch = "x86_64")]
+    let act_ref = guard_opt.as_ref().map(|g| &g.act);
+    #[cfg(target_arch = "x86_64")]
+    let panels_ref = guard_opt.as_ref().map(|g| &g.panels);
+    let need_tile = !up.is_w8_r16() && batch >= 2 && !(has_avx512f() && matches!(up, LinearWeight::W8G64 { .. }));
+    let mixed_ptr = SendMutPtr(mixed_out.as_mut_ptr());
+
+    let run_chunk = |ci: usize| {
+        let d_start = ci * chunk_d;
+        let n_d = (hidden - d_start).min(chunk_d);
+        HC_UP_TLS.with(|cell| {
+            let mut u_buf = cell.borrow_mut();
+            let u_need = batch * n_d;
+            if u_buf.len() < u_need {
+                u_buf.resize(u_need, 0.0);
+            }
+            let u_slice = &mut u_buf[..u_need];
+            let u_ptr = SendMutPtr(u_slice.as_mut_ptr());
+
+            if batch == 1 {
+                // SAFETY: Each `ci` owns strictly disjoint `[d_start..d_start + n_d)`.
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut({ mixed_ptr }.0.add(d_start), n_d)
+                };
+                dst.fill(0.0);
+                for c in 0..hc_count {
+                    let w_row_start = c * hidden + d_start;
+                    let done = {
+                        #[cfg(target_arch = "x86_64")]
+                        {
+                            if let LinearWeight::W8R16 { r16, .. } = up {
+                                w8r16_1tok_row_range_avx512_out0(
+                                    r16,
+                                    0,
+                                    cols,
+                                    act_ref.unwrap(),
+                                    0,
+                                    w_row_start,
+                                    n_d,
+                                    u_ptr,
+                                );
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        #[cfg(not(target_arch = "x86_64"))]
+                        {
+                            false
+                        }
+                    };
+                    if !done {
+                        up.matvec_row_range(up_in, w_row_start, u_slice);
+                    }
+                    crate::ops::sigmoid_slice_in_place(u_slice);
+                    let x_s = &norm_all[w_row_start..w_row_start + n_d];
+                    for d in 0..n_d {
+                        dst[d] += u_slice[d] * x_s[d];
+                    }
+                }
+                for v in dst.iter_mut() {
+                    *v *= inv_hc;
+                }
+            } else {
+                for t in 0..batch {
+                    // SAFETY: Each `ci` owns disjoint `[t * hidden + d_start.. + n_d)` across all `t`.
+                    let m_t = unsafe {
+                        std::slice::from_raw_parts_mut({ mixed_ptr }.0.add(t * hidden + d_start), n_d)
+                    };
+                    m_t.fill(0.0);
+                }
+                for c in 0..hc_count {
+                    let w_row_start = c * hidden + d_start;
+                    let done = {
+                        #[cfg(target_arch = "x86_64")]
+                        {
+                            if let LinearWeight::W8R16 { r16, .. } = up {
+                                let p = panels_ref.unwrap();
+                                w8r16_panels_row_range_avx512_out0(
+                                    r16,
+                                    0,
+                                    n_d,
+                                    &p.bytes,
+                                    &p.descs,
+                                    w_row_start,
+                                    n_d,
+                                    u_ptr,
+                                );
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        #[cfg(not(target_arch = "x86_64"))]
+                        {
+                            false
+                        }
+                    };
+                    if !done {
+                        if need_tile {
+                            W_TILE_TLS.with(|wt_cell| {
+                                let mut w_tile = wt_cell.borrow_mut();
+                                let need = 4 * cols;
+                                if w_tile.len() < need {
+                                    w_tile.resize(need, 0.0);
+                                }
+                                up.matmat_row_range_out0(
+                                    up_in,
+                                    batch,
+                                    w_row_start,
+                                    n_d,
+                                    u_ptr,
+                                    &mut w_tile[..need],
+                                );
+                            });
+                        } else {
+                            up.matmat_row_range_out0(up_in, batch, w_row_start, n_d, u_ptr, &mut []);
+                        }
+                    }
+                    let is_last = c + 1 == hc_count;
+                    for t in 0..batch {
+                        let u_t = &u_slice[t * n_d..(t + 1) * n_d];
+                        let x_t = &norm_all[t * hc_hidden + w_row_start..t * hc_hidden + w_row_start + n_d];
+                        // SAFETY: Each `ci` owns disjoint `[t * hidden + d_start.. + n_d)`.
+                        let m_t = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                { mixed_ptr }.0.add(t * hidden + d_start),
+                                n_d,
+                            )
+                        };
+                        if is_last {
+                            crate::ops::sigmoid_mul_add_scale_f32(m_t, u_t, x_t, inv_hc);
+                        } else {
+                            crate::ops::sigmoid_mul_add_f32(m_t, u_t, x_t);
+                        }
+                    }
+                }
+            }
+        });
+    };
+
+    if n_chunks == 1 || hc_hidden * cols * batch < PAR_WORK_THRESHOLD {
+        for ci in 0..n_chunks {
+            run_chunk(ci);
+        }
+    } else {
+        pool::parallel_for_dynamic(n_chunks, run_chunk);
     }
 }
 
