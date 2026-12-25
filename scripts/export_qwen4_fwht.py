@@ -477,6 +477,79 @@ def run_self_test() -> None:
                 raise AssertionError("expected ValueError when dropping PLE layer 1")
             except ValueError as exc:
                 assert "PLE" in str(exc), f"unexpected ValueError message: {exc}"
+
+            # Verify out_dir == hf_dir / base_snap raises ValueError before touching shards
+            shard1_path = hf_dir / "model-00001-of-00002.safetensors"
+            shard2_path = hf_dir / "model-00002-of-00002.safetensors"
+            index_path = hf_dir / "model.safetensors.index.json"
+            shard1_bytes = shard1_path.read_bytes()
+            shard2_bytes = shard2_path.read_bytes()
+            index_bytes = index_path.read_bytes()
+            try:
+                export_from_hf(
+                    argparse.Namespace(
+                        from_hf=str(hf_dir),
+                        out_dir=str(hf_dir),
+                        preset="w8",
+                        codebooks=str(DEFAULT_CODEBOOKS),
+                        threads=4,
+                        drop_attn="",
+                    )
+                )
+                raise AssertionError("expected ValueError when out_dir == from_hf")
+            except ValueError as exc:
+                assert "--out-dir must differ from --from-hf" in str(exc), str(exc)
+            assert shard1_path.read_bytes() == shard1_bytes
+            assert shard2_path.read_bytes() == shard2_bytes
+            assert index_path.read_bytes() == index_bytes
+
+            try:
+                export_model(
+                    argparse.Namespace(
+                        base_snap=str(hf_dir),
+                        out_dir=str(hf_dir),
+                        ckpt=str(DEFAULT_CKPT),
+                        preset="w8",
+                        codebooks=str(DEFAULT_CODEBOOKS),
+                        threads=4,
+                    )
+                )
+                raise AssertionError("expected ValueError when out_dir == base_snap")
+            except ValueError as exc:
+                assert "--out-dir must differ from --base-snapshot" in str(exc), str(exc)
+            assert shard1_path.read_bytes() == shard1_bytes
+            assert shard2_path.read_bytes() == shard2_bytes
+            assert index_path.read_bytes() == index_bytes
+
+            # Verify out-of-range ple_layer_ids rejected upfront
+            for bad_ple in ([0], [4]):
+                bad_ple_dir = td / f"hf_bad_ple_{bad_ple[0]}"
+                bad_ple_dir.mkdir()
+                (bad_ple_dir / "config.json").write_text(
+                    json.dumps({
+                        "text_config": {
+                            "vocab_size": vocab,
+                            "hidden_size": h,
+                            "num_hidden_layers": 3,
+                            "ple_layer_ids": bad_ple,
+                        }
+                    }),
+                    encoding="utf-8",
+                )
+                try:
+                    export_from_hf(
+                        argparse.Namespace(
+                            from_hf=str(bad_ple_dir),
+                            out_dir=str(td / f"out_bad_ple_{bad_ple[0]}"),
+                            preset="w8",
+                            codebooks=str(DEFAULT_CODEBOOKS),
+                            threads=4,
+                            drop_attn="",
+                        )
+                    )
+                    raise AssertionError(f"expected ValueError for ple_layer_ids={bad_ple}")
+                except ValueError as exc:
+                    assert "PLE layer id" in str(exc), f"unexpected ValueError message: {exc}"
         finally:
             HF_OUTPUT_SHARD_BYTES = prev_shard_bytes
 
@@ -782,6 +855,14 @@ def _new_bytes_by_group() -> Dict[str, int]:
     }
 
 
+def _validate_ple_layer_ids(text_cfg: Dict[str, Any], num_layers: int) -> List[int]:
+    ple_layer_ids = [int(lid) for lid in text_cfg.get("ple_layer_ids", [])]
+    for lid in ple_layer_ids:
+        if not (1 <= lid <= num_layers):
+            raise ValueError(f"PLE layer id {lid} out of range 1..{num_layers}")
+    return ple_layer_ids
+
+
 def _clean_stale_output_shards(out_dir: Path) -> None:
     for pattern in ("model*.safetensors*", ".tmp-shard-*"):
         for stale in out_dir.glob(pattern):
@@ -818,6 +899,8 @@ def export_model(args: argparse.Namespace) -> None:
     preset = PRESETS[args.preset]
     out_dir = Path(args.out_dir)
     base_snap = Path(args.base_snap).resolve()
+    if out_dir.resolve() == base_snap:
+        raise ValueError("--out-dir must differ from --base-snapshot")
     out_dir.mkdir(parents=True, exist_ok=True)
 
     t0 = time.perf_counter()
@@ -826,6 +909,7 @@ def export_model(args: argparse.Namespace) -> None:
     base_cfg_raw = json.loads((base_snap / "config.json").read_text(encoding="utf-8"))
     text_cfg = base_cfg_raw.get("text_config", base_cfg_raw)
     full_vocab = int(text_cfg["vocab_size"])
+    ple_layer_ids = _validate_ple_layer_ids(text_cfg, int(text_cfg["num_hidden_layers"]))
 
     gen = load_reap64_cpu_lowmem(Path(args.ckpt))
     model = gen.model
@@ -884,8 +968,9 @@ def export_model(args: argparse.Namespace) -> None:
     layer_E = [layer_num_experts[i] for i in range(num_layers)]
 
     # Verify PLE i64 metadata arrays exist for every non-dropped PLE layer
-    for ple_lid in text_cfg.get("ple_layer_ids", []):
-        l_idx = int(ple_lid) - 1
+    _validate_ple_layer_ids(text_cfg, num_layers)
+    for ple_lid in ple_layer_ids:
+        l_idx = ple_lid - 1
         for suf in PLE_I64_SUFFIXES:
             key = f"model.language_model.layers.{l_idx}{suf}"
             assert key in out_tensors, f"Missing PLE metadata tensor: {key}"
@@ -917,6 +1002,8 @@ def export_from_hf(args: argparse.Namespace) -> None:
     preset = PRESETS[args.preset]
     hf_dir = Path(args.from_hf).resolve()
     out_dir = Path(args.out_dir)
+    if out_dir.resolve() == hf_dir:
+        raise ValueError("--out-dir must differ from --from-hf")
     out_dir.mkdir(parents=True, exist_ok=True)
 
     t0 = time.perf_counter()
@@ -926,6 +1013,7 @@ def export_from_hf(args: argparse.Namespace) -> None:
     text_cfg = base_cfg_raw.get("text_config", base_cfg_raw)
     full_vocab = int(text_cfg["vocab_size"])
     expected_layers = int(text_cfg["num_hidden_layers"])
+    ple_layer_ids = _validate_ple_layer_ids(text_cfg, expected_layers)
 
     index_path = hf_dir / "model.safetensors.index.json"
     if index_path.is_file():
@@ -943,7 +1031,7 @@ def export_from_hf(args: argparse.Namespace) -> None:
             input_shards = [("model.safetensors", sorted(f.keys()))]
 
     dropped_set = parse_drop_attn(args.drop_attn, expected_layers)
-    ple_layers = {int(lid) - 1 for lid in text_cfg.get("ple_layer_ids", [])}
+    ple_layers = {lid - 1 for lid in ple_layer_ids}
     dropped_ple = sorted(dropped_set & ple_layers)
     if dropped_ple:
         raise ValueError(
@@ -1028,8 +1116,8 @@ def export_from_hf(args: argparse.Namespace) -> None:
     assert set(layer_num_experts.keys()) == set(range(expected_layers)), (
         f"expected experts for layers 0..{expected_layers - 1}, got {sorted(layer_num_experts.keys())}"
     )
-    for ple_lid in text_cfg.get("ple_layer_ids", []):
-        l_idx = int(ple_lid) - 1
+    for ple_lid in ple_layer_ids:
+        l_idx = ple_lid - 1
         for suf in PLE_I64_SUFFIXES:
             key = f"model.language_model.layers.{l_idx}{suf}"
             assert key in exported_keys, f"Missing PLE metadata tensor: {key}"

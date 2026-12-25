@@ -47,6 +47,7 @@ TASK_DROSKA_CONFIG = (
 _CONTAINER_SEQ = itertools.count(1)
 _CONTAINER_LOCK = threading.Lock()
 _ACTIVE_CONTAINERS: set[str] = set()
+_shutdown_event = threading.Event()
 
 
 def _next_container_name(prefix: str, slug: str) -> str:
@@ -333,10 +334,14 @@ def init_task_repo(task_dir: Path, problem: dict) -> None:
 
 
 def grade_solution(task_dir: Path, problem: dict, slug: str) -> tuple[bool, str | None]:
+    if _shutdown_event.is_set():
+        return False, "shutdown requested"
     solution_path = task_dir / "solution.py"
     if not solution_path.is_file():
         return False, "solution.py missing"
     test_src = unescape_test_source(problem["test"])
+    if _shutdown_event.is_set():
+        return False, "shutdown requested"
     grade_name = _next_container_name("grade", slug)
     _register_container(grade_name)
     try:
@@ -344,6 +349,8 @@ def grade_solution(task_dir: Path, problem: dict, slug: str) -> tuple[bool, str 
             grade_dir = Path(grade_dir_str)
             shutil.copy2(solution_path, grade_dir / "solution.py")
             (grade_dir / "test_solution.py").write_text(test_src, encoding="utf-8")
+            if _shutdown_event.is_set():
+                return False, "shutdown requested"
             proc = subprocess.run(
                 [
                     "docker",
@@ -497,6 +504,8 @@ def run_task(
     logs_dir.mkdir(parents=True, exist_ok=True)
     log_path = logs_dir / f"{slug}.droska.log"
 
+    if _shutdown_event.is_set():
+        raise RuntimeError("shutdown requested")
     init_task_repo(task_dir, problem)
 
     goal_prompt = (
@@ -520,6 +529,8 @@ def run_task(
             "pid": os.getpid(),
         },
     )
+    if _shutdown_event.is_set():
+        raise RuntimeError("shutdown requested")
     container_name = _next_container_name("run", slug)
     _register_container(container_name)
     droska_exit_code: int | None = None
@@ -608,6 +619,8 @@ def run_task(
             if error_lines:
                 droska_error = error_lines[-1][:400]
 
+        if _shutdown_event.is_set():
+            raise RuntimeError("shutdown requested")
         grade_passed, grade_error = grade_solution(task_dir, problem, slug)
         tickets = count_files(task_dir / ".droska" / "tickets", ".md")
         transcripts = count_files(task_dir / ".droska" / "transcripts", ".json")
@@ -782,6 +795,7 @@ def stop_infer_server(proc: subprocess.Popen[str]) -> None:
 
 
 def _handle_sigterm(_signum: int, _frame: object) -> None:
+    _shutdown_event.set()
     raise SystemExit(128 + signal.SIGTERM)
 
 
@@ -814,15 +828,14 @@ def start_infer_server(
     if adapter is not None:
         cmd.extend(["--adapter", adapter])
     stderr_log = run_dir / "infer_server.log"
-    err_fh = stderr_log.open("a", encoding="utf-8")
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=err_fh,
-        text=True,
-        env=env,
-    )
-    err_fh.close()
+    with stderr_log.open("a", encoding="utf-8") as err_fh:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=err_fh,
+            text=True,
+            env=env,
+        )
     try:
         line = _read_ready_line(proc, startup_timeout)
     except BaseException:
@@ -847,8 +860,17 @@ def start_infer_server(
 
 
 def main() -> None:
+    _shutdown_event.clear()
     signal.signal(signal.SIGTERM, _handle_sigterm)
     args = parse_args()
+    if args.max_ticks < 1:
+        raise SystemExit("error: --max-ticks must be >= 1")
+    if args.jobs < 1:
+        raise SystemExit("error: --jobs must be >= 1")
+    if args.task_timeout <= 0:
+        raise SystemExit("error: --task-timeout must be > 0")
+    if not (math.isfinite(args.server_startup_timeout) and args.server_startup_timeout > 0.0):
+        raise SystemExit("error: --server-startup-timeout must be finite and > 0")
     if args.max_tokens is not None and args.max_tokens < 1:
         raise SystemExit("error: --max-tokens must be >= 1")
     external_sock_path: Path | None = None
@@ -863,6 +885,10 @@ def main() -> None:
             raise SystemExit(f"error: {exc}") from exc
         if not external_sock_path.exists():
             raise SystemExit(f"error: inference socket not found: {external_sock_path}")
+    if args.model_dir is not None and not Path(args.model_dir).is_dir():
+        raise SystemExit(f"error: --model-dir not found: {args.model_dir}")
+    if args.adapter is not None and not Path(args.adapter).is_file():
+        raise SystemExit(f"error: --adapter not found: {args.adapter}")
 
     droska_bin = Path(args.droska_bin).resolve()
     if not droska_bin.is_file():
@@ -1013,9 +1039,11 @@ def main() -> None:
                     rollouts = []
                 handle_result(rec, rollouts)
         finally:
+            _shutdown_event.set()
             _cleanup_all_containers()
             if pool is not None:
                 pool.shutdown(wait=True, cancel_futures=True)
+            _cleanup_all_containers()
             if server_proc is not None:
                 stop_infer_server(server_proc)
             if sock_dir is not None:

@@ -80,6 +80,7 @@ class _MockInferHandler(socketserver.StreamRequestHandler):
                         "target_token": token_ids[pos + 1],
                         "target_logprob": -0.25 - 0.1 * pos,
                         "log_z": 10.5,
+                        "log_tail_z": 1.5 - 0.25 * pos,
                         "top_k_ids": [] if top_k == 0 else [token_ids[pos + 1], 42],
                         "top_k_logits": [] if top_k == 0 else [10.25, 8.0],
                     }
@@ -532,6 +533,12 @@ class TestExportDropAttn(unittest.TestCase):
 
 
 class TestGymInferAddrAndAdapter(unittest.TestCase):
+    def setUp(self) -> None:
+        gym._shutdown_event.clear()
+
+    def tearDown(self) -> None:
+        gym._shutdown_event.clear()
+
     def test_parse_args_mutually_exclusive(self) -> None:
         args_model = gym.parse_args(["--model-dir", "/models/s", "--adapter", "/tmp/a.drsklr02"])
         self.assertEqual(args_model.model_dir, "/models/s")
@@ -1002,6 +1009,101 @@ with mock.patch.object(gym, "ensure_docker_image"):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_shutdown_event_blocks_grade_and_post_cleanup_spawns(self) -> None:
+        problem = {
+            "question_id": "Shut_001",
+            "subset": "Prefill",
+            "gpt_difficulty": "easy",
+            "question": "Return 1.",
+            "test": "def test_ok(): assert True\n",
+            "test_info": [],
+        }
+        self.addCleanup(gym._shutdown_event.clear)
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            task_dir = td / "repo"
+            task_dir.mkdir()
+            (task_dir / "solution.py").write_text("x = 1\n", encoding="utf-8")
+            fake_droska = td / "droska"
+            fake_droska.write_text("#!/usr/bin/env sh\nexit 0\n", encoding="utf-8")
+            fake_droska.chmod(fake_droska.stat().st_mode | stat.S_IXUSR)
+
+            gym._shutdown_event.set()
+            with mock.patch.object(gym.subprocess, "run") as mock_run:
+                passed, err = gym.grade_solution(task_dir, problem, "shut_001")
+            self.assertEqual((passed, err), (False, "shutdown requested"))
+            mock_run.assert_not_called()
+
+            with (
+                mock.patch.object(gym, "init_task_repo") as mock_init,
+                mock.patch.object(gym, "grade_solution") as mock_grade,
+                mock.patch.object(gym.subprocess, "run") as mock_run,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "shutdown requested"):
+                    gym.run_task(problem, td / "run", fake_droska, td / "s.sock", 5, 30, True, None)
+            mock_init.assert_not_called()
+            mock_run.assert_not_called()
+            mock_grade.assert_not_called()
+
+            # Simulate docker rm -f killing the run container (rc=137) after shutdown starts.
+            gym._shutdown_event.clear()
+
+            def fake_docker_killed(cmd, *args, **kwargs):
+                gym._shutdown_event.set()
+                return subprocess.CompletedProcess(args=cmd, returncode=137, stdout="", stderr="")
+
+            with (
+                mock.patch.object(gym, "init_task_repo", side_effect=lambda d, _p: d.mkdir(parents=True, exist_ok=True)),
+                mock.patch.object(gym, "grade_solution") as mock_grade,
+                mock.patch.object(gym.subprocess, "run", side_effect=fake_docker_killed),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "shutdown requested"):
+                    gym.run_task(problem, td / "run2", fake_droska, td / "s.sock", 5, 30, True, None)
+            mock_grade.assert_not_called()
+
+    def test_model_dir_and_adapter_validated_before_fresh_wipe(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            fake_droska = td / "droska"
+            fake_droska.write_text("#!/usr/bin/env sh\nexit 0\n", encoding="utf-8")
+            fake_droska.chmod(fake_droska.stat().st_mode | stat.S_IXUSR)
+            existing_model = td / "model"
+            existing_model.mkdir()
+            runs_dir = td / "runs"
+            run_dir = runs_dir / "keep_me"
+            run_dir.mkdir(parents=True)
+            keep_file = run_dir / "keep.txt"
+            keep_file.write_text("important", encoding="utf-8")
+
+            cases = [
+                (["--model-dir", str(td / "missing_model")], "--model-dir not found"),
+                (
+                    ["--model-dir", str(existing_model), "--adapter", str(td / "missing.drsklr02")],
+                    "--adapter not found",
+                ),
+            ]
+            for extra_args, expected in cases:
+                with self.subTest(expected=expected):
+                    proc = subprocess.run(
+                        [
+                            sys.executable,
+                            str(SCRIPTS_DIR / "eval_kodcode_gym.py"),
+                            "--runs-dir",
+                            str(runs_dir),
+                            "--run-name",
+                            "keep_me",
+                            "--fresh",
+                            "--droska-bin",
+                            str(fake_droska),
+                            *extra_args,
+                        ],
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertIn(expected, proc.stderr)
+                    self.assertTrue(keep_file.is_file())
+
 
 class TestOpdOrchestrator(unittest.TestCase):
     def setUp(self) -> None:
@@ -1067,6 +1169,7 @@ class TestOpdOrchestrator(unittest.TestCase):
         )
         self.assertEqual([s["position"] for s in line["teacher_scores"]], [1, 2])
         self.assertEqual([s["target_token"] for s in line["teacher_scores"]], [3, 4])
+        self.assertEqual([s["log_tail_z"] for s in line["teacher_scores"]], [1.25, 1.0])
         self.assertEqual(line["teacher_scores"][0]["top_k_ids"], [])
         self.assertEqual(line["teacher_scores"][0]["top_k_logits"], [])
 
@@ -1082,6 +1185,7 @@ class TestOpdOrchestrator(unittest.TestCase):
             server_startup_timeout=5.0,
         )
         line_topk = json.loads(out_topk.read_text(encoding="utf-8").strip())
+        self.assertEqual([s["log_tail_z"] for s in line_topk["teacher_scores"]], [1.25, 1.0])
         self.assertEqual(line_topk["teacher_scores"][0]["top_k_ids"], [3, 42])
         self.assertEqual(line_topk["teacher_scores"][0]["top_k_logits"], [10.25, 8.0])
 
@@ -1327,6 +1431,7 @@ if subcmd == "serve":
                             "target_token": tids[pos + 1],
                             "target_logprob": -0.3,
                             "log_z": 9.0,
+                            "log_tail_z": -1.5,
                             "top_k_ids": [] if top_k == 0 else [tids[pos + 1], 7],
                             "top_k_logits": [] if top_k == 0 else [8.5, 6.0],
                         }}
@@ -1963,6 +2068,190 @@ out_dir.mkdir(parents=True, exist_ok=True)
                 ],
                 "--gym-max-tokens must be >= 1",
             ),
+            (
+                [
+                    "--rollouts",
+                    str(self.rollouts_path),
+                    "--teacher-addr",
+                    "unix:",
+                    "--student-addr",
+                    f"unix:{self.student_sock}",
+                    "--trainer",
+                    "watch-dir",
+                    "--watch-dir",
+                    str(self.tmp_dir),
+                ],
+                "--teacher-addr unix: path must be non-empty",
+            ),
+            (
+                [
+                    "--rollouts",
+                    str(self.rollouts_path),
+                    "--teacher-addr",
+                    f"unix:{self.teacher_sock}",
+                    "--student-addr",
+                    "unix:",
+                    "--trainer",
+                    "watch-dir",
+                    "--watch-dir",
+                    str(self.tmp_dir),
+                ],
+                "--student-addr unix: path must be non-empty",
+            ),
+            (
+                [
+                    "--rollouts",
+                    str(self.rollouts_path),
+                    "--teacher-addr",
+                    f"unix:{self.teacher_sock}",
+                    "--fkl-weight",
+                    "1.5",
+                ],
+                "--fkl-weight",
+            ),
+            (
+                [
+                    "--rollouts",
+                    str(self.rollouts_path),
+                    "--teacher-addr",
+                    f"unix:{self.teacher_sock}",
+                    "--fkl-weight",
+                    "nan",
+                ],
+                "--fkl-weight",
+            ),
+            (
+                [
+                    "--rollouts",
+                    str(self.rollouts_path),
+                    "--teacher-addr",
+                    f"unix:{self.teacher_sock}",
+                    "--temperature",
+                    "0",
+                ],
+                "--temperature",
+            ),
+            (
+                [
+                    "--rollouts",
+                    str(self.rollouts_path),
+                    "--teacher-addr",
+                    f"unix:{self.teacher_sock}",
+                    "--rank",
+                    "0",
+                ],
+                "--rank",
+            ),
+            (
+                [
+                    "--rollouts",
+                    str(self.rollouts_path),
+                    "--teacher-addr",
+                    f"unix:{self.teacher_sock}",
+                    "--alpha",
+                    "-1",
+                ],
+                "--alpha",
+            ),
+            (
+                [
+                    "--rollouts",
+                    str(self.rollouts_path),
+                    "--teacher-addr",
+                    f"unix:{self.teacher_sock}",
+                    "--lr",
+                    "0",
+                ],
+                "--lr",
+            ),
+            (
+                [
+                    "--rollouts",
+                    str(self.rollouts_path),
+                    "--teacher-addr",
+                    f"unix:{self.teacher_sock}",
+                    "--max-grad-norm",
+                    "0",
+                ],
+                "--max-grad-norm",
+            ),
+            (
+                [
+                    "--rollouts",
+                    str(self.rollouts_path),
+                    "--teacher-addr",
+                    f"unix:{self.teacher_sock}",
+                    "--steps",
+                    "0",
+                ],
+                "--steps",
+            ),
+            (
+                [
+                    "--rollouts",
+                    str(self.rollouts_path),
+                    "--teacher-addr",
+                    f"unix:{self.teacher_sock}",
+                    "--gym-max-ticks",
+                    "0",
+                ],
+                "--gym-max-ticks",
+            ),
+            (
+                [
+                    "--rollouts",
+                    str(self.rollouts_path),
+                    "--teacher-addr",
+                    f"unix:{self.teacher_sock}",
+                    "--gym-task-timeout",
+                    "0",
+                ],
+                "--gym-task-timeout",
+            ),
+            (
+                [
+                    "--rollouts",
+                    str(self.rollouts_path),
+                    "--teacher-addr",
+                    f"unix:{self.teacher_sock}",
+                    "--rpc-timeout",
+                    "0",
+                ],
+                "--rpc-timeout",
+            ),
+            (
+                [
+                    "--rollouts",
+                    str(self.rollouts_path),
+                    "--teacher-addr",
+                    f"unix:{self.teacher_sock}",
+                    "--server-startup-timeout",
+                    "inf",
+                ],
+                "--server-startup-timeout",
+            ),
+            (
+                [
+                    "--rollouts",
+                    str(self.rollouts_path),
+                    "--teacher-addr",
+                    f"unix:{self.teacher_sock}",
+                    "--adapter-timeout",
+                    "-1",
+                ],
+                "--adapter-timeout",
+            ),
+            (
+                [
+                    "--rollouts",
+                    str(self.rollouts_path),
+                    "--teacher-addr",
+                    f"unix:{self.teacher_sock}",
+                    "--poll-interval",
+                    "0",
+                ],
+                "--poll-interval",
+            ),
         ]
         for args, expected_msg in bad_cases:
             with self.subTest(expected=expected_msg):
@@ -2001,6 +2290,182 @@ out_dir.mkdir(parents=True, exist_ok=True)
             )
         self.assertTrue(raised_once)
         self.assertEqual(found, final_adapter)
+
+    def test_wait_for_updated_adapter_detects_inode_change_and_skips_dotfiles(self) -> None:
+        watch_dir = self.tmp_dir / "watch_ino"
+        watch_dir.mkdir()
+        hidden = watch_dir / ".hidden.drsklr02"
+        hidden.write_bytes(b"hidden")
+        adapter = watch_dir / "step.drsklr02"
+        adapter.write_bytes(b"aaaa")
+        before = opd.snapshot_adapters(watch_dir)
+        self.assertEqual(list(before.keys()), [adapter])
+
+        orig_st = adapter.stat()
+        replacement = watch_dir / ".step.drsklr02.tmp"
+        replacement.write_bytes(b"bbbb")
+        os.utime(replacement, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+        self.assertNotEqual(replacement.stat().st_ino, orig_st.st_ino)
+        os.replace(replacement, adapter)
+
+        found = opd.wait_for_updated_adapter(
+            watch_dir=watch_dir,
+            before=before,
+            timeout=1.0,
+            poll_interval=0.01,
+        )
+        self.assertEqual(found, adapter)
+
+    def test_load_and_validate_rollouts_requires_task_id_and_passed(self) -> None:
+        base_row = {
+            "task_id": "Prefill_001",
+            "passed": True,
+            "token_ids": [1, 2, 3],
+            "assistant_mask": [False, False, True],
+            "student_logprobs": [-0.2],
+        }
+        for label, row, exc_type in (
+            ("missing_task_id", {k: v for k, v in base_row.items() if k != "task_id"}, KeyError),
+            ("missing_passed", {k: v for k, v in base_row.items() if k != "passed"}, KeyError),
+            ("bad_task_id", {**base_row, "task_id": 123}, ValueError),
+            ("bad_passed", {**base_row, "passed": "false"}, ValueError),
+        ):
+            with self.subTest(case=label):
+                p = self.tmp_dir / f"{label}.jsonl"
+                p.write_text(json.dumps(row) + "\n", encoding="utf-8")
+                with self.assertRaises(exc_type):
+                    opd.load_and_validate_rollouts(p)
+
+    def test_sigterm_during_gym_cmd_sends_sigterm_not_sigkill(self) -> None:
+        started_flag = self.tmp_dir / "gym_started"
+        term_flag = self.tmp_dir / "gym_got_sigterm"
+        mock_gym = self.tmp_dir / "mock_gym_sigterm.py"
+        mock_gym.write_text(
+            f"""#!/usr/bin/env python3
+import pathlib, signal, time
+def _on_term(_sig, _frame):
+    pathlib.Path({str(term_flag)!r}).write_text("sigterm", encoding="utf-8")
+    raise SystemExit(128 + signal.SIGTERM)
+signal.signal(signal.SIGTERM, _on_term)
+pathlib.Path({str(started_flag)!r}).write_text("1", encoding="utf-8")
+time.sleep(30)
+""",
+            encoding="utf-8",
+        )
+        fake_droska = self.tmp_dir / "droska_sig"
+        fake_droska.write_text("#!/usr/bin/env sh\nexit 0\n", encoding="utf-8")
+        fake_droska.chmod(fake_droska.stat().st_mode | stat.S_IXUSR)
+        watch_dir = self.tmp_dir / "watch_sig"
+        watch_dir.mkdir()
+        driver = self.tmp_dir / "opd_sig_driver.py"
+        driver.write_text(
+            f"""import pathlib, sys
+sys.path.insert(0, {str(SCRIPTS_DIR)!r})
+import run_opd_loop as opd
+opd.EVAL_GYM_SCRIPT = pathlib.Path({str(mock_gym)!r})
+sys.argv = [
+    "run_opd_loop.py",
+    "--rounds", "1",
+    "--teacher-addr", {f"unix:{self.teacher_sock}"!r},
+    "--student-addr", {f"unix:{self.student_sock}"!r},
+    "--trainer", "watch-dir",
+    "--watch-dir", {str(watch_dir)!r},
+    "--droska-bin", {str(fake_droska)!r},
+    "--gym-run-name", "sig_r",
+    "--gym-tasks-per-round", "1",
+    "--work-dir", {str(self.tmp_dir / "work_sig")!r},
+]
+opd.main()
+""",
+            encoding="utf-8",
+        )
+        proc = subprocess.Popen(
+            [sys.executable, str(driver)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not started_flag.exists():
+            time.sleep(0.02)
+        self.assertTrue(started_flag.exists())
+        proc.send_signal(signal.SIGTERM)
+        proc.wait(timeout=5.0)
+        self.assertEqual(proc.returncode, 128 + signal.SIGTERM)
+        self.assertEqual(term_flag.read_text(encoding="utf-8"), "sigterm")
+        proc.stdout.close()
+        proc.stderr.close()
+
+    def test_mid_round_local_student_crash_raises_runtime_error(self) -> None:
+        events_log = self.tmp_dir / "events_student_crash.jsonl"
+        work_dir = self.tmp_dir / "work_student_crash"
+        teacher_dir = self.tmp_dir / "teacher_crash"
+        student_dir = self.tmp_dir / "student_crash"
+        teacher_dir.mkdir()
+        student_dir.mkdir()
+        fake_droska, mock_infer, _ = self._write_mock_multiround_tools(events_log)
+
+        crash_gym = self.tmp_dir / "mock_gym_kill_student.py"
+        crash_gym.write_text(
+            f"""#!/usr/bin/env python3
+import json, os, pathlib, signal, sys, time
+events = [json.loads(line) for line in pathlib.Path({str(events_log)!r}).read_text(encoding="utf-8").splitlines() if line.strip()]
+student_pid = next(e["pid"] for e in events if e["kind"] == "serve" and e["role"] == "student")
+os.kill(student_pid, signal.SIGKILL)
+deadline = time.monotonic() + 5.0
+while time.monotonic() < deadline:
+    try:
+        os.kill(student_pid, 0)
+    except ProcessLookupError:
+        break
+    time.sleep(0.02)
+args = sys.argv[1:]
+out_dir = pathlib.Path(args[args.index("--runs-dir") + 1]) / args[args.index("--run-name") + 1]
+out_dir.mkdir(parents=True, exist_ok=True)
+(out_dir / "opd_rollouts.jsonl").write_text(json.dumps({{
+    "task_id": "Task_0",
+    "passed": True,
+    "token_ids": [1, 2, 3, 4],
+    "assistant_mask": [False, False, True, True],
+    "student_logprobs": [-0.3, -0.7],
+}}) + "\\n", encoding="utf-8")
+""",
+            encoding="utf-8",
+        )
+        crash_gym.chmod(crash_gym.stat().st_mode | stat.S_IXUSR)
+
+        argv = [
+            "run_opd_loop.py",
+            "--rounds",
+            "1",
+            "--teacher-model-dir",
+            str(teacher_dir),
+            "--student-model-dir",
+            str(student_dir),
+            "--droska-infer-bin",
+            str(mock_infer),
+            "--droska-bin",
+            str(fake_droska),
+            "--gym-run-name",
+            "opd_crash",
+            "--gym-tasks-per-round",
+            "1",
+            "--work-dir",
+            str(work_dir),
+        ]
+        with (
+            mock.patch.object(opd, "EVAL_GYM_SCRIPT", crash_gym),
+            mock.patch.object(sys, "argv", argv),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "Student server exited unexpectedly mid-round"):
+                opd.main()
+
+        events = [
+            json.loads(line)
+            for line in events_log.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        self.assertEqual([e for e in events if e["kind"] == "serve" and e["role"] == "teacher"], [])
 
     def test_opd_start_teacher_server_timeout_and_log_file(self) -> None:
         fake_infer = self.tmp_dir / "hang_teacher"
