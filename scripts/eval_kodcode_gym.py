@@ -13,8 +13,11 @@ import os
 from pathlib import Path
 import random
 import re
+import selectors
 import shutil
+import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -27,7 +30,8 @@ DEFAULT_DATASET_ID = "KodCode/KodCode-V1"
 DEFAULT_MAX_TICKS = 25
 DEFAULT_TASK_TIMEOUT_SEC = 300
 DEFAULT_GRADE_TIMEOUT_SEC = 30
-DEFAULT_DROSKA_BIN = REPO_ROOT / "target" / "debug" / "droska"
+DEFAULT_SERVER_STARTUP_TIMEOUT_SEC = 300.0
+DEFAULT_DROSKA_BIN = REPO_ROOT / "target" / "release" / "droska"
 
 TASK_GITIGNORE = "__pycache__/\n*.pyc\n.pytest_cache/\n"
 TASK_DROSKA_CONFIG = (
@@ -153,10 +157,54 @@ def parse_test_info(raw: object) -> list[dict]:
     return parsed
 
 
+def _solution_imported_names(test_source: str | None) -> set[str] | None:
+    if not test_source:
+        return None
+    try:
+        tree = ast.parse(unescape_test_source(test_source))
+    except SyntaxError:
+        return None
+    names: set[str] = set()
+    solution_aliases: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "solution":
+            for alias in node.names:
+                if alias.name == "*":
+                    return None
+                names.add(alias.name)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "solution":
+                    solution_aliases.add(alias.asname or alias.name)
+    if solution_aliases:
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Attribute)
+                and isinstance(node.value, ast.Name)
+                and node.value.id in solution_aliases
+            ):
+                names.add(node.attr)
+    return names
+
+
+def _entry_symbol_name(entry: dict) -> str:
+    name = (entry.get("function_name") or "").strip()
+    if name:
+        return name
+    declaration = (entry.get("function_declaration") or "").strip()
+    match = re.match(r"^(?:async\s+)?(?:def|class)\s+([A-Za-z_]\w*)", declaration)
+    return match.group(1) if match else ""
+
+
 def build_solution_stub(problem: dict) -> str:
     entries = parse_test_info(problem.get("test_info"))
+    imported_names = _solution_imported_names(problem.get("test"))
     blocks: list[str] = []
     for entry in entries:
+        if imported_names is not None:
+            sym = _entry_symbol_name(entry)
+            if sym not in imported_names:
+                continue
         declaration = (entry.get("function_declaration") or "").strip()
         if not declaration:
             name = (entry.get("function_name") or "").strip()
@@ -325,6 +373,8 @@ def grade_solution(task_dir: Path, problem: dict, slug: str) -> tuple[bool, str 
                     "-w",
                     "/workspace",
                     DOCKER_IMAGE,
+                    "python3",
+                    "-m",
                     "pytest",
                     "-q",
                     "-o",
@@ -349,7 +399,7 @@ def grade_solution(task_dir: Path, problem: dict, slug: str) -> tuple[bool, str 
 def validate_token_trace(trace: dict, source: str) -> tuple[list[int], list[bool], list[float]]:
     token_ids = trace["token_ids"]
     assistant_mask = trace["assistant_mask"]
-    student_logprobs = trace["student_logprobs"]
+    student_logprobs = trace.get("student_logprobs", [])
     if (
         not isinstance(token_ids, list)
         or not isinstance(assistant_mask, list)
@@ -438,6 +488,7 @@ def run_task(
     max_ticks: int,
     task_timeout: int,
     record_token_trace: bool,
+    max_tokens: int | None,
 ) -> tuple[dict, list[dict]]:
     task_id = task_id_of(problem)
     slug = re.sub(r"[^a-zA-Z0-9_.-]", "_", task_id)
@@ -510,6 +561,8 @@ def run_task(
         ]
         if record_token_trace:
             cmd.extend(["-e", "DROSKA_RECORD_TOKEN_TRACE=1"])
+        if max_tokens is not None:
+            cmd.extend(["-e", f"DROSKA_MAX_TOKENS={max_tokens}"])
         cmd.extend(
             [
                 "-v",
@@ -661,7 +714,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--shuffle", action="store_true")
+    parser.add_argument("--runs-dir", default=str(RUNS_DIR))
     parser.add_argument("--run-name", default="kodcode")
+    parser.add_argument("--fresh", action="store_true")
     infer_group = parser.add_mutually_exclusive_group(required=True)
     infer_group.add_argument("--model-dir", default=None)
     infer_group.add_argument("--infer-addr", default=None)
@@ -669,13 +724,65 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--droska-bin", default=str(DEFAULT_DROSKA_BIN))
     parser.add_argument("--jobs", type=int, default=1)
     parser.add_argument("--max-ticks", type=int, default=DEFAULT_MAX_TICKS)
+    parser.add_argument("--max-tokens", type=int, default=None)
     parser.add_argument("--task-timeout", type=int, default=DEFAULT_TASK_TIMEOUT_SEC)
+    parser.add_argument(
+        "--server-startup-timeout",
+        type=float,
+        default=DEFAULT_SERVER_STARTUP_TIMEOUT_SEC,
+    )
     parser.add_argument(
         "--record-token-trace",
         action=argparse.BooleanOptionalAction,
         default=True,
     )
     return parser.parse_args(argv)
+
+
+def _read_ready_line(proc: subprocess.Popen[str], timeout: float) -> str:
+    assert proc.stdout is not None
+    fd = proc.stdout.fileno()
+    os.set_blocking(fd, False)
+    deadline = time.monotonic() + timeout
+    buf = bytearray()
+    with selectors.DefaultSelector() as selector:
+        selector.register(fd, selectors.EVENT_READ)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            events = selector.select(timeout=min(remaining, 0.2))
+            if not events:
+                if proc.poll() is not None:
+                    break
+                continue
+            try:
+                chunk = os.read(fd, 4096)
+            except BlockingIOError:
+                continue
+            if not chunk:
+                break
+            buf.extend(chunk)
+            nl_idx = buf.find(b"\n")
+            if nl_idx != -1:
+                return buf[:nl_idx].decode("utf-8", errors="replace").strip()
+    return buf.decode("utf-8", errors="replace").strip()
+
+
+def stop_infer_server(proc: subprocess.Popen[str]) -> None:
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+    if proc.stdout is not None:
+        proc.stdout.close()
+
+
+def _handle_sigterm(_signum: int, _frame: object) -> None:
+    raise SystemExit(128 + signal.SIGTERM)
 
 
 def start_infer_server(
@@ -686,6 +793,7 @@ def start_infer_server(
     run_dir: Path,
     env: dict[str, str],
     adapter: str | None,
+    startup_timeout: float,
 ) -> subprocess.Popen[str]:
     infer_bin = droska_bin.parent / "droska-infer"
     if not infer_bin.is_file():
@@ -715,25 +823,13 @@ def start_infer_server(
         env=env,
     )
     err_fh.close()
-    assert proc.stdout is not None
-    deadline = time.monotonic() + 180.0
-    line = ""
-    while time.monotonic() < deadline:
-        ready_line = proc.stdout.readline()
-        if ready_line:
-            line = ready_line.strip()
-            break
-        if proc.poll() is not None:
-            break
-        time.sleep(0.05)
+    try:
+        line = _read_ready_line(proc, startup_timeout)
+    except BaseException:
+        stop_infer_server(proc)
+        raise
     if not line.startswith("READY listen=") or not sock_path.exists():
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
+        stop_infer_server(proc)
         stderr_tail = (
             stderr_log.read_text(encoding="utf-8", errors="replace")[-1000:]
             if stderr_log.is_file()
@@ -751,7 +847,10 @@ def start_infer_server(
 
 
 def main() -> None:
+    signal.signal(signal.SIGTERM, _handle_sigterm)
     args = parse_args()
+    if args.max_tokens is not None and args.max_tokens < 1:
+        raise SystemExit("error: --max-tokens must be >= 1")
     external_sock_path: Path | None = None
     if args.infer_addr is not None:
         if args.adapter is not None:
@@ -782,10 +881,14 @@ def main() -> None:
     )
     ensure_docker_image()
 
-    run_dir = RUNS_DIR / args.run_name
+    run_dir = Path(args.runs_dir) / args.run_name
+    if args.fresh and run_dir.exists():
+        shutil.rmtree(run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
     results_path = run_dir / "results.jsonl"
     rollouts_path = run_dir / "opd_rollouts.jsonl"
+    if args.record_token_trace:
+        rollouts_path.touch(exist_ok=True)
     records = load_existing_results(results_path)
     pending = [p for p in selected if task_id_of(p) not in records]
 
@@ -807,6 +910,7 @@ def main() -> None:
             "record_token_trace": args.record_token_trace,
             "started_at_unix": time.time(),
             "max_ticks": args.max_ticks,
+            "max_tokens": args.max_tokens,
             "task_timeout_sec": args.task_timeout,
             "jobs": args.jobs,
             "tasks": [
@@ -851,6 +955,7 @@ def main() -> None:
     if pending:
         sock_dir: Path | None = None
         server_proc: subprocess.Popen[str] | None = None
+        pool: ThreadPoolExecutor | None = None
         if external_sock_path is not None:
             sock_path = external_sock_path
         else:
@@ -869,37 +974,66 @@ def main() -> None:
                     run_dir,
                     env,
                     args.adapter,
+                    args.server_startup_timeout,
                 )
-            with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
-                futures = [
-                    pool.submit(
-                        run_task,
-                        problem,
-                        run_dir,
-                        droska_bin,
-                        sock_path,
-                        args.max_ticks,
-                        args.task_timeout,
-                        args.record_token_trace,
-                    )
-                    for problem in pending
-                ]
-                for fut in as_completed(futures):
+            pool = ThreadPoolExecutor(max_workers=max(1, args.jobs))
+            futures = {
+                pool.submit(
+                    run_task,
+                    problem,
+                    run_dir,
+                    droska_bin,
+                    sock_path,
+                    args.max_ticks,
+                    args.task_timeout,
+                    args.record_token_trace,
+                    args.max_tokens,
+                ): problem
+                for problem in pending
+            }
+            for fut in as_completed(futures):
+                problem = futures[fut]
+                try:
                     rec, rollouts = fut.result()
-                    handle_result(rec, rollouts)
+                except Exception as exc:
+                    rec = {
+                        "task_id": task_id_of(problem),
+                        "subset": problem.get("subset"),
+                        "difficulty": difficulty_of(problem),
+                        "droska_exit_code": -1,
+                        "passed": False,
+                        "duration_sec": 0.0,
+                        "tickets": 0,
+                        "transcripts": 0,
+                        "rollouts": 0,
+                        "clean_worktree": False,
+                        "grade_error": None,
+                        "droska_error": f"{type(exc).__name__}: {exc}",
+                    }
+                    rollouts = []
+                handle_result(rec, rollouts)
         finally:
             _cleanup_all_containers()
-            if server_proc is not None and server_proc.poll() is None:
-                server_proc.terminate()
-                try:
-                    server_proc.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    server_proc.kill()
-                    server_proc.wait()
+            if pool is not None:
+                pool.shutdown(wait=True, cancel_futures=True)
+            if server_proc is not None:
+                stop_infer_server(server_proc)
             if sock_dir is not None:
                 shutil.rmtree(sock_dir, ignore_errors=True)
 
     print_summary(selected, records)
+    if args.record_token_trace:
+        rollout_count = sum(
+            1
+            for line in rollouts_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        )
+        if rollout_count == 0:
+            print(
+                f"WARNING: 0 OPD rollouts written to {rollouts_path}",
+                file=sys.stderr,
+                flush=True,
+            )
 
 
 if __name__ == "__main__":

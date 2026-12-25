@@ -7,6 +7,7 @@ import ast
 import json
 import os
 from pathlib import Path
+import signal
 import socket
 import socketserver
 import stat
@@ -93,7 +94,7 @@ class _MockInferHandler(socketserver.StreamRequestHandler):
                 resp = {
                     "type": "adapter_reloaded",
                     "path": req["path"],
-                    "format": "drsklr02",
+                    "format": "DRSKLR02",
                 }
             else:
                 resp = {"type": "error", "message": f"unexpected request: {req_type}"}
@@ -265,6 +266,93 @@ class TestKodCodeFixtureAndRepo(unittest.TestCase):
         empty_stub = gym.build_solution_stub({"test_info": []})
         compile(empty_stub, "solution.py", "exec")
 
+    def test_build_solution_stub_filters_by_ast_imports(self) -> None:
+        info = [
+            {"function_name": "add", "function_declaration": "def add(a, b):"},
+            {"function_name": "helper", "function_declaration": "def helper(x):"},
+            {"function_declaration": "def mul(a, b):"},
+        ]
+        # Explicit import (with alias) keeps only original imported symbol name
+        stub_explicit = gym.build_solution_stub(
+            {
+                "test_info": info,
+                "test": "from solution import add as my_add\ndef test_a(): assert my_add(1, 2) == 3\n",
+            }
+        )
+        self.assertIn("def add(a, b):", stub_explicit)
+        self.assertNotIn("def helper", stub_explicit)
+        self.assertNotIn("def mul", stub_explicit)
+
+        # Missing function_name falls back to declaration name
+        stub_decl = gym.build_solution_stub(
+            {
+                "test_info": info,
+                "test": "from solution import mul\ndef test_m(): assert mul(2, 3) == 6\n",
+            }
+        )
+        self.assertIn("def mul(a, b):", stub_decl)
+        self.assertNotIn("def add", stub_decl)
+        self.assertNotIn("def helper", stub_decl)
+
+        # Module import collects attribute accesses on module alias
+        stub_mod = gym.build_solution_stub(
+            {
+                "test_info": info,
+                "test": "import solution as sol\ndef test_m(): assert sol.mul(2, 3) == 6\n",
+            }
+        )
+        self.assertIn("def mul(a, b):", stub_mod)
+        self.assertNotIn("def add", stub_mod)
+        self.assertNotIn("def helper", stub_mod)
+
+        # Wildcard import falls back to all functions
+        stub_wild = gym.build_solution_stub(
+            {
+                "test_info": info,
+                "test": "from solution import *\ndef test_a(): assert add(1, 2) == 3\n",
+            }
+        )
+        self.assertIn("def add(a, b):", stub_wild)
+        self.assertIn("def helper(x):", stub_wild)
+        self.assertIn("def mul(a, b):", stub_wild)
+
+        # AST parse failure falls back to all functions
+        stub_syntax_err = gym.build_solution_stub(
+            {
+                "test_info": info,
+                "test": "def broken(:\n",
+            }
+        )
+        self.assertIn("def add(a, b):", stub_syntax_err)
+        self.assertIn("def helper(x):", stub_syntax_err)
+        self.assertIn("def mul(a, b):", stub_syntax_err)
+
+        # Valid test importing nothing from solution emits comment stub
+        stub_none = gym.build_solution_stub(
+            {
+                "test_info": info,
+                "test": "import pytest\ndef test_noop(): assert True\n",
+            }
+        )
+        self.assertEqual(stub_none, "# Implement the solution for this task.\n")
+
+    def test_grade_solution_uses_python3_m_pytest(self) -> None:
+        problem = {"question_id": "Prefill_cmd", "test": "def test_ok(): pass\n", "test_info": []}
+        with tempfile.TemporaryDirectory() as tmp:
+            task_dir = Path(tmp) / "repo"
+            gym.init_task_repo(task_dir, problem)
+            fake_proc = subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
+            with mock.patch.object(gym.subprocess, "run", return_value=fake_proc) as mock_run:
+                passed, err = gym.grade_solution(task_dir, problem, "prefill_cmd")
+            self.assertTrue(passed)
+            self.assertIsNone(err)
+            cmd = mock_run.call_args.args[0]
+            img_idx = cmd.index(gym.DOCKER_IMAGE)
+            self.assertEqual(cmd[img_idx + 1 : img_idx + 4], ["python3", "-m", "pytest"])
+
+    def test_default_droska_bin_points_to_release(self) -> None:
+        self.assertEqual(gym.DEFAULT_DROSKA_BIN, gym.REPO_ROOT / "target" / "release" / "droska")
+
     def test_unescape_test_source(self) -> None:
         plain = "from solution import add\n\ndef test_add():\n    assert add(1, 2) == 3\n"
         self.assertEqual(gym.unescape_test_source(plain), plain)
@@ -402,6 +490,18 @@ class TestTranscriptTokenTraceExtraction(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         gym.extract_rollouts(task_dir, "bad", passed=False)
 
+    def test_validate_token_trace_missing_student_logprobs_uses_default(self) -> None:
+        tids, mask, lps = gym.validate_token_trace(
+            {"token_ids": [1, 2], "assistant_mask": [False, False]},
+            "empty_mask",
+        )
+        self.assertEqual((tids, mask, lps), ([1, 2], [False, False], []))
+        with self.assertRaises(ValueError):
+            gym.validate_token_trace(
+                {"token_ids": [1, 2], "assistant_mask": [False, True]},
+                "missing_lps",
+            )
+
 
 def _load_parse_drop_attn():
     src = (SCRIPTS_DIR / "export_qwen4_fwht.py").read_text(encoding="utf-8")
@@ -537,12 +637,12 @@ srv.close()
                     run_dir=td,
                     env=os.environ.copy(),
                     adapter=adapter,
+                    startup_timeout=5.0,
                 )
                 try:
                     self.assertTrue(sock_path.exists())
                 finally:
-                    proc.terminate()
-                    proc.wait(timeout=5)
+                    gym.stop_infer_server(proc)
 
             invocations = [
                 json.loads(line)
@@ -555,6 +655,267 @@ srv.close()
                 invocations[1][invocations[1].index("--adapter") : invocations[1].index("--adapter") + 2],
                 ["--adapter", str(td / "init.drsklr02")],
             )
+
+    def test_start_infer_server_enforces_selector_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            fake_droska = td / "droska"
+            fake_droska.write_text("#!/usr/bin/env sh\nexit 0\n", encoding="utf-8")
+            fake_droska.chmod(fake_droska.stat().st_mode | stat.S_IXUSR)
+            fake_infer = td / "droska-infer"
+            fake_infer.write_text(
+                "#!/usr/bin/env python3\nimport time\ntime.sleep(30)\n",
+                encoding="utf-8",
+            )
+            fake_infer.chmod(fake_infer.stat().st_mode | stat.S_IXUSR)
+
+            t0 = time.monotonic()
+            with self.assertRaises(RuntimeError) as ctx:
+                gym.start_infer_server(
+                    droska_bin=fake_droska,
+                    model_dir="/models/student",
+                    max_slots=1,
+                    sock_path=td / "hang.sock",
+                    run_dir=td,
+                    env=os.environ.copy(),
+                    adapter=None,
+                    startup_timeout=0.3,
+                )
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 2.5)
+            self.assertIn("failed to start", str(ctx.exception))
+
+    def test_gym_fresh_runs_dir_max_tokens_empty_rollouts_and_isolation(self) -> None:
+        import io
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            sock_path = td / "external.sock"
+            srv = _MockInferUnixServer(str(sock_path), max_slots=2)
+            srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+            srv_thread.start()
+            try:
+                fake_droska = td / "droska"
+                fake_droska.write_text("#!/usr/bin/env sh\nexit 0\n", encoding="utf-8")
+                fake_droska.chmod(fake_droska.stat().st_mode | stat.S_IXUSR)
+                dataset_path = td / "kc.jsonl"
+                rows = [
+                    {
+                        "question_id": "Task_fail",
+                        "subset": "Prefill",
+                        "gpt_difficulty": "easy",
+                        "question": "Fail.",
+                        "test": "def test_ok(): assert True\n",
+                        "test_info": [],
+                    },
+                    {
+                        "question_id": "Task_ok",
+                        "subset": "Prefill",
+                        "gpt_difficulty": "easy",
+                        "question": "Ok.",
+                        "test": "def test_ok(): assert True\n",
+                        "test_info": [],
+                    },
+                ]
+                dataset_path.write_text(
+                    "".join(json.dumps(r) + "\n" for r in rows),
+                    encoding="utf-8",
+                )
+                runs_dir = td / "custom_runs"
+                stale_dir = runs_dir / "fresh_run"
+                stale_dir.mkdir(parents=True)
+                stale_marker = stale_dir / "stale.txt"
+                stale_marker.write_text("old", encoding="utf-8")
+                seen_max_tokens: list[int | None] = []
+
+                def fake_run_task(
+                    problem,
+                    run_dir,
+                    droska_bin,
+                    task_sock_path,
+                    max_ticks,
+                    task_timeout,
+                    record_token_trace,
+                    max_tokens,
+                ):
+                    seen_max_tokens.append(max_tokens)
+                    tid = gym.task_id_of(problem)
+                    if tid == "Task_fail":
+                        raise RuntimeError("boom")
+                    return (
+                        {
+                            "task_id": tid,
+                            "subset": problem.get("subset"),
+                            "difficulty": gym.difficulty_of(problem),
+                            "droska_exit_code": 0,
+                            "passed": True,
+                            "duration_sec": 0.1,
+                            "tickets": 1,
+                            "transcripts": 1,
+                            "rollouts": 0,
+                            "clean_worktree": True,
+                            "grade_error": None,
+                            "droska_error": None,
+                        },
+                        [],
+                    )
+
+                stderr_buf = io.StringIO()
+                with (
+                    mock.patch.object(gym, "ensure_docker_image"),
+                    mock.patch.object(gym, "run_task", side_effect=fake_run_task),
+                    mock.patch.object(sys, "stderr", stderr_buf),
+                    mock.patch.object(
+                        sys,
+                        "argv",
+                        [
+                            "eval_kodcode_gym.py",
+                            "--dataset-path",
+                            str(dataset_path),
+                            "--runs-dir",
+                            str(runs_dir),
+                            "--run-name",
+                            "fresh_run",
+                            "--fresh",
+                            "--max-tokens",
+                            "2048",
+                            "--infer-addr",
+                            f"unix:{sock_path}",
+                            "--droska-bin",
+                            str(fake_droska),
+                        ],
+                    ),
+                ):
+                    gym.main()
+
+                self.assertFalse(stale_marker.exists())
+                self.assertEqual(seen_max_tokens, [2048, 2048])
+                rollouts_file = stale_dir / "opd_rollouts.jsonl"
+                self.assertTrue(rollouts_file.is_file())
+                self.assertEqual(rollouts_file.read_text(encoding="utf-8"), "")
+                self.assertIn("WARNING: 0 OPD rollouts", stderr_buf.getvalue())
+                results = {
+                    rec["task_id"]: rec
+                    for rec in (
+                        json.loads(line)
+                        for line in (stale_dir / "results.jsonl").read_text(encoding="utf-8").splitlines()
+                        if line.strip()
+                    )
+                }
+                self.assertFalse(results["Task_fail"]["passed"])
+                self.assertIn("RuntimeError: boom", results["Task_fail"]["droska_error"])
+                self.assertTrue(results["Task_ok"]["passed"])
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_run_task_passes_max_tokens_env(self) -> None:
+        problem = {
+            "question_id": "Tok_001",
+            "subset": "Prefill",
+            "gpt_difficulty": "easy",
+            "question": "Return 1.",
+            "test": "def test_ok(): assert True\n",
+            "test_info": [],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            fake_droska = td / "droska"
+            fake_droska.write_text("#!/usr/bin/env sh\nexit 0\n", encoding="utf-8")
+            fake_droska.chmod(fake_droska.stat().st_mode | stat.S_IXUSR)
+            cmds: list[list[str]] = []
+
+            def fake_subproc(cmd, *args, **kwargs):
+                cmds.append(cmd)
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+            with (
+                mock.patch.object(gym, "init_task_repo", side_effect=lambda d, _p: d.mkdir(parents=True, exist_ok=True)),
+                mock.patch.object(gym, "grade_solution", return_value=(True, None)),
+                mock.patch.object(gym, "extract_rollouts", return_value=[]),
+                mock.patch.object(gym.subprocess, "run", side_effect=fake_subproc),
+            ):
+                gym.run_task(problem, td / "run", fake_droska, td / "s.sock", 5, 30, True, 4096)
+                gym.run_task(problem, td / "run", fake_droska, td / "s.sock", 5, 30, True, None)
+
+            docker_cmds = [c for c in cmds if c[0] == "docker"]
+            self.assertEqual(len(docker_cmds), 2)
+            self.assertIn("DROSKA_MAX_TOKENS=4096", docker_cmds[0])
+            self.assertFalse(any(a.startswith("DROSKA_MAX_TOKENS=") for a in docker_cmds[1]))
+
+    def test_gym_sigterm_handler_cleans_up_and_exits_143(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            fake_droska = td / "droska"
+            fake_droska.write_text("#!/usr/bin/env sh\nexit 0\n", encoding="utf-8")
+            fake_droska.chmod(fake_droska.stat().st_mode | stat.S_IXUSR)
+            stopped_flag = td / "server_stopped.txt"
+            started_flag = td / "server_started.txt"
+            fake_infer = td / "droska-infer"
+            fake_infer.write_text(
+                f"""#!/usr/bin/env python3
+import pathlib, signal, sys, time
+pathlib.Path({str(started_flag)!r}).write_text("1", encoding="utf-8")
+def _stop(_sig, _frame):
+    pathlib.Path({str(stopped_flag)!r}).write_text("1", encoding="utf-8")
+    raise SystemExit(0)
+signal.signal(signal.SIGTERM, _stop)
+time.sleep(30)
+""",
+                encoding="utf-8",
+            )
+            fake_infer.chmod(fake_infer.stat().st_mode | stat.S_IXUSR)
+            dataset_path = td / "kc.jsonl"
+            dataset_path.write_text(
+                json.dumps(
+                    {
+                        "question_id": "Sig_001",
+                        "question": "Return 1.",
+                        "test": "def test_ok(): pass\n",
+                        "test_info": [],
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            model_dir = td / "model"
+            model_dir.mkdir()
+            driver = td / "driver.py"
+            driver.write_text(
+                f"""import sys
+from unittest import mock
+sys.path.insert(0, {str(SCRIPTS_DIR)!r})
+import eval_kodcode_gym as gym
+with mock.patch.object(gym, "ensure_docker_image"):
+    sys.argv = [
+        "eval_kodcode_gym.py",
+        "--dataset-path", {str(dataset_path)!r},
+        "--runs-dir", {str(td / "runs")!r},
+        "--run-name", "sigterm_run",
+        "--model-dir", {str(model_dir)!r},
+        "--droska-bin", {str(fake_droska)!r},
+        "--server-startup-timeout", "30",
+    ]
+    gym.main()
+""",
+                encoding="utf-8",
+            )
+            proc = subprocess.Popen(
+                [sys.executable, str(driver)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and not started_flag.exists():
+                time.sleep(0.02)
+            self.assertTrue(started_flag.exists())
+            proc.send_signal(signal.SIGTERM)
+            proc.wait(timeout=5.0)
+            self.assertEqual(proc.returncode, 128 + signal.SIGTERM)
+            self.assertTrue(stopped_flag.exists())
+            proc.stdout.close()
+            proc.stderr.close()
 
     def test_main_with_external_unix_infer_addr_reuses_socket(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -592,6 +953,7 @@ srv.close()
                     max_ticks,
                     task_timeout,
                     record_token_trace,
+                    max_tokens,
                 ):
                     seen_socks.append(task_sock_path)
                     rec = {
@@ -688,6 +1050,7 @@ class TestOpdOrchestrator(unittest.TestCase):
             infer_bin=Path("/nonexistent"),
             top_k=0,
             rpc_timeout=10.0,
+            server_startup_timeout=5.0,
         )
         self.assertEqual(len(scored_scalar), 1)
         line = json.loads(out_scalar.read_text(encoding="utf-8").strip())
@@ -716,6 +1079,7 @@ class TestOpdOrchestrator(unittest.TestCase):
             infer_bin=Path("/nonexistent"),
             top_k=64,
             rpc_timeout=10.0,
+            server_startup_timeout=5.0,
         )
         line_topk = json.loads(out_topk.read_text(encoding="utf-8").strip())
         self.assertEqual(line_topk["teacher_scores"][0]["top_k_ids"], [3, 42])
@@ -728,19 +1092,29 @@ class TestOpdOrchestrator(unittest.TestCase):
         self.assertEqual(score_reqs[1]["top_k"], 64)
 
     def test_trainer_droska_infer_cli_and_reload(self) -> None:
-        args_file = self.tmp_dir / "captured_args.json"
+        args_file = self.tmp_dir / "captured_args.jsonl"
         out_adapter = self.tmp_dir / "next.drsklr02"
         in_adapter = self.tmp_dir / "prev.drsklr02"
         in_adapter.write_bytes(b"DRSKLR02")
+        student_dir = self.tmp_dir / "student_model"
+        student_dir.mkdir()
+        merge_dir = self.tmp_dir / "merged_single"
         scored_out = self.tmp_dir / "scored_opd_rollouts.jsonl"
         mock_bin = self.tmp_dir / "mock-droska-infer"
         mock_bin.write_text(
             f"""#!/usr/bin/env python3
 import json, pathlib, sys
 args = sys.argv[1:]
-pathlib.Path({str(args_file)!r}).write_text(json.dumps(args), encoding="utf-8")
-out_idx = args.index("--out-adapter") + 1
-pathlib.Path(args[out_idx]).write_bytes(b"DRSKLR02-next")
+with pathlib.Path({str(args_file)!r}).open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(args) + "\\n")
+if args[0] == "train-opd":
+    out_idx = args.index("--out-adapter") + 1
+    pathlib.Path(args[out_idx]).write_bytes(b"DRSKLR02-next")
+elif args[0] == "merge-adapter":
+    out_idx = args.index("--out-dir") + 1
+    out_dir = pathlib.Path(args[out_idx])
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "config.json").write_text("{{}}", encoding="utf-8")
 """,
             encoding="utf-8",
         )
@@ -763,11 +1137,15 @@ pathlib.Path(args[out_idx]).write_bytes(b"DRSKLR02-next")
                 "--trainer",
                 "droska-infer",
                 "--student-model-dir",
-                "/models/student",
+                str(student_dir),
                 "--out-adapter",
                 str(out_adapter),
                 "--in-adapter",
                 str(in_adapter),
+                "--merge-out-dir",
+                str(merge_dir),
+                "--merge-format",
+                "w8",
                 "--mode",
                 "topk-hybrid",
                 "--top-k",
@@ -792,37 +1170,55 @@ pathlib.Path(args[out_idx]).write_bytes(b"DRSKLR02-next")
             check=True,
         )
         self.assertIn("Reloaded student", proc.stdout)
-        captured = json.loads(args_file.read_text(encoding="utf-8"))
+        captured_all = [
+            json.loads(line)
+            for line in args_file.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
         self.assertEqual(
-            captured,
+            captured_all,
             [
-                "train-opd",
-                "--model-dir",
-                "/models/student",
-                "--rollouts",
-                str(scored_out),
-                "--out-adapter",
-                str(out_adapter),
-                "--in-adapter",
-                str(in_adapter),
-                "--mode",
-                "topk-hybrid",
-                "--fkl-weight",
-                "0.4",
-                "--temperature",
-                "1.5",
-                "--rank",
-                "16",
-                "--alpha",
-                "32.0",
-                "--lr",
-                "0.0002",
-                "--max-grad-norm",
-                "0.5",
-                "--steps",
-                "3",
+                [
+                    "train-opd",
+                    "--model-dir",
+                    str(student_dir),
+                    "--rollouts",
+                    str(scored_out),
+                    "--out-adapter",
+                    str(out_adapter),
+                    "--in-adapter",
+                    str(in_adapter),
+                    "--mode",
+                    "topk-hybrid",
+                    "--fkl-weight",
+                    "0.4",
+                    "--temperature",
+                    "1.5",
+                    "--rank",
+                    "16",
+                    "--alpha",
+                    "32.0",
+                    "--lr",
+                    "0.0002",
+                    "--max-grad-norm",
+                    "0.5",
+                    "--steps",
+                    "3",
+                ],
+                [
+                    "merge-adapter",
+                    "--model-dir",
+                    str(student_dir),
+                    "--adapter",
+                    str(out_adapter),
+                    "--out-dir",
+                    str(merge_dir),
+                    "--format",
+                    "w8",
+                ],
             ],
         )
+        self.assertTrue((merge_dir / "config.json").is_file())
         reload_reqs = [r for r in self.student.requests if r["type"] == "reload_adapter"]
         self.assertEqual(reload_reqs, [{"type": "reload_adapter", "path": str(out_adapter.resolve())}])
 
@@ -885,7 +1281,7 @@ pathlib.Path(args[out_idx]).write_bytes(b"DRSKLR02-next")
     def _write_mock_multiround_tools(
         self,
         events_log: Path,
-        runs_dir: Path,
+        empty_rollouts: bool = False,
     ) -> tuple[Path, Path, Path]:
         fake_droska = self.tmp_dir / "droska"
         fake_droska.write_text("#!/usr/bin/env sh\nexit 0\n", encoding="utf-8")
@@ -938,7 +1334,7 @@ if subcmd == "serve":
                     ]
                     resp = {{"type": "sequence_scores", "scores": scores, "pp_tokens": len(tids), "pp_ms": 0.5}}
                 elif rtype == "reload_adapter":
-                    resp = {{"type": "adapter_reloaded", "path": req["path"], "format": "drsklr02"}}
+                    resp = {{"type": "adapter_reloaded", "path": req["path"], "format": "DRSKLR02"}}
                 else:
                     resp = {{"type": "error", "message": f"unexpected {{rtype}}"}}
                 self.wfile.write((json.dumps(resp) + "\\n").encode("utf-8"))
@@ -972,28 +1368,33 @@ else:
         mock_infer.chmod(mock_infer.stat().st_mode | stat.S_IXUSR)
 
         mock_gym = self.tmp_dir / "mock_eval_kodcode_gym.py"
-        mock_gym.write_text(
-            f"""#!/usr/bin/env python3
-import json, pathlib, sys
-EVENTS = pathlib.Path({str(events_log)!r})
-RUNS_DIR = pathlib.Path({str(runs_dir)!r})
-args = sys.argv[1:]
-with EVENTS.open("a", encoding="utf-8") as fh:
-    fh.write(json.dumps({{"kind": "gym", "args": args}}) + "\\n")
-run_name = args[args.index("--run-name") + 1]
-start = int(args[args.index("--start") + 1])
-out_dir = RUNS_DIR / run_name
-out_dir.mkdir(parents=True, exist_ok=True)
-rollout = {{
-    "task_id": f"Task_{{start}}",
+        body_write = (
+            '(out_dir / "opd_rollouts.jsonl").write_text("", encoding="utf-8")'
+            if empty_rollouts
+            else """rollout = {
+    "task_id": f"Task_{start}",
     "passed": True,
     "token_ids": [1, 2, 3, 4],
     "assistant_mask": [False, False, True, True],
     "student_logprobs": [-0.3, -0.7],
     "role": "worker",
     "phase": "implement",
-}}
-(out_dir / "opd_rollouts.jsonl").write_text(json.dumps(rollout) + "\\n", encoding="utf-8")
+}
+(out_dir / "opd_rollouts.jsonl").write_text(json.dumps(rollout) + "\\n", encoding="utf-8")"""
+        )
+        mock_gym.write_text(
+            f"""#!/usr/bin/env python3
+import json, pathlib, sys
+EVENTS = pathlib.Path({str(events_log)!r})
+args = sys.argv[1:]
+with EVENTS.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"kind": "gym", "args": args}}) + "\\n")
+runs_dir = pathlib.Path(args[args.index("--runs-dir") + 1])
+run_name = args[args.index("--run-name") + 1]
+start = int(args[args.index("--start") + 1])
+out_dir = runs_dir / run_name
+out_dir.mkdir(parents=True, exist_ok=True)
+{body_write}
 """,
             encoding="utf-8",
         )
@@ -1002,35 +1403,44 @@ rollout = {{
 
     def test_multi_round_sequential_servers_chaining_and_merge(self) -> None:
         events_log = self.tmp_dir / "events.jsonl"
-        runs_dir = self.tmp_dir / "kc_runs"
         work_dir = self.tmp_dir / "work"
         merge_dir = self.tmp_dir / "merged_student"
+        teacher_dir = self.tmp_dir / "teacher_model"
+        student_dir = self.tmp_dir / "student_model"
+        teacher_dir.mkdir()
+        student_dir.mkdir()
+        dataset_path = self.tmp_dir / "kodcode.jsonl"
+        dataset_path.write_text("{}\n", encoding="utf-8")
         init_adapter = self.tmp_dir / "init.drsklr02"
         init_adapter.write_bytes(b"DRSKLR02-init")
-        fake_droska, mock_infer, mock_gym = self._write_mock_multiround_tools(events_log, runs_dir)
+        fake_droska, mock_infer, mock_gym = self._write_mock_multiround_tools(events_log)
 
         argv = [
             "run_opd_loop.py",
             "--rounds",
             "2",
             "--teacher-model-dir",
-            "/models/teacher",
+            str(teacher_dir),
             "--student-model-dir",
-            "/models/student",
+            str(student_dir),
             "--droska-infer-bin",
             str(mock_infer),
             "--droska-bin",
             str(fake_droska),
             "--gym-dataset",
-            "/data/kodcode.jsonl",
+            str(dataset_path),
             "--gym-run-name",
             "opd_test",
+            "--gym-start",
+            "5",
             "--gym-tasks-per-round",
             "4",
             "--gym-jobs",
             "3",
             "--gym-max-ticks",
             "12",
+            "--gym-max-tokens",
+            "2048",
             "--gym-task-timeout",
             "90",
             "--gym-subset",
@@ -1039,6 +1449,7 @@ rollout = {{
             "easy",
             "--gym-style",
             "instruct",
+            "--gym-shuffle",
             "--gym-seed",
             "42",
             "--work-dir",
@@ -1052,7 +1463,6 @@ rollout = {{
         ]
         with (
             mock.patch.object(opd, "EVAL_GYM_SCRIPT", mock_gym),
-            mock.patch.object(opd, "KODCODE_RUNS_DIR", runs_dir),
             mock.patch.object(sys, "argv", argv),
         ):
             opd.main()
@@ -1106,18 +1516,29 @@ rollout = {{
         gyms = [e["args"] for e in events if e["kind"] == "gym"]
         self.assertEqual(len(gyms), 2)
         for idx, g_args in enumerate(gyms, start=1):
+            self.assertEqual(g_args[g_args.index("--runs-dir") + 1], str(work_dir / "gym_runs"))
             self.assertEqual(g_args[g_args.index("--run-name") + 1], f"opd_test_r{idx}")
-            self.assertEqual(g_args[g_args.index("--start") + 1], str((idx - 1) * 4))
+            self.assertIn("--fresh", g_args)
+            self.assertIn("--shuffle", g_args)
+            self.assertEqual(g_args[g_args.index("--start") + 1], str(5 + (idx - 1) * 4))
             self.assertEqual(g_args[g_args.index("--limit") + 1], "4")
             self.assertEqual(g_args[g_args.index("--infer-addr") + 1], student_sock_addr)
-            self.assertEqual(g_args[g_args.index("--dataset-path") + 1], "/data/kodcode.jsonl")
+            self.assertEqual(g_args[g_args.index("--dataset-path") + 1], str(dataset_path))
             self.assertEqual(g_args[g_args.index("--subset") + 1], "Prefill")
             self.assertEqual(g_args[g_args.index("--difficulty") + 1], "easy")
             self.assertEqual(g_args[g_args.index("--style") + 1], "instruct")
             self.assertEqual(g_args[g_args.index("--seed") + 1], "42")
             self.assertEqual(g_args[g_args.index("--jobs") + 1], "3")
             self.assertEqual(g_args[g_args.index("--max-ticks") + 1], "12")
+            self.assertEqual(g_args[g_args.index("--max-tokens") + 1], "2048")
             self.assertEqual(g_args[g_args.index("--task-timeout") + 1], "90")
+
+        teacher_log = (work_dir / "teacher_server.log").read_text(encoding="utf-8")
+        self.assertIn("=== round 1/2 teacher start ===", teacher_log)
+        self.assertIn("=== round 2/2 teacher start ===", teacher_log)
+        student_log = (work_dir / "student_server.log").read_text(encoding="utf-8")
+        self.assertIn("=== round 1/2 student start ===", student_log)
+        self.assertIn("=== round 2/2 student start ===", student_log)
 
         score_rpcs = [
             e for e in events if e["kind"] == "rpc" and e["role"] == "teacher" and e["req"]["type"] == "score_sequence"
@@ -1147,7 +1568,7 @@ rollout = {{
                 [
                     "merge-adapter",
                     "--model-dir",
-                    "/models/student",
+                    str(student_dir),
                     "--adapter",
                     str(r2_adapter),
                     "--out-dir",
@@ -1161,11 +1582,12 @@ rollout = {{
 
     def test_multi_round_external_student_watch_dir_reloads_each_round(self) -> None:
         events_log = self.tmp_dir / "events_watch.jsonl"
-        runs_dir = self.tmp_dir / "kc_runs_watch"
         work_dir = self.tmp_dir / "work_watch"
         watch_dir = self.tmp_dir / "watch_multi"
         watch_dir.mkdir()
-        fake_droska, mock_infer, mock_gym = self._write_mock_multiround_tools(events_log, runs_dir)
+        init_adapter = self.tmp_dir / "init_watch.drsklr02"
+        init_adapter.write_bytes(b"DRSKLR02-init")
+        fake_droska, mock_infer, mock_gym = self._write_mock_multiround_tools(events_log)
 
         produced_adapters: list[Path] = []
         stop_evt = threading.Event()
@@ -1196,6 +1618,8 @@ rollout = {{
                 f"unix:{self.teacher_sock}",
                 "--student-addr",
                 f"unix:{self.student_sock}",
+                "--in-adapter",
+                str(init_adapter),
                 "--trainer",
                 "watch-dir",
                 "--watch-dir",
@@ -1217,7 +1641,6 @@ rollout = {{
             ]
             with (
                 mock.patch.object(opd, "EVAL_GYM_SCRIPT", mock_gym),
-                mock.patch.object(opd, "KODCODE_RUNS_DIR", runs_dir),
                 mock.patch.object(sys, "argv", argv),
             ):
                 opd.main()
@@ -1236,14 +1659,16 @@ rollout = {{
         reloads = [r for r in self.student.requests if r["type"] == "reload_adapter"]
         self.assertEqual(
             reloads,
-            [{"type": "reload_adapter", "path": str(p)} for p in produced_adapters],
+            [{"type": "reload_adapter", "path": str(init_adapter.resolve())}]
+            + [{"type": "reload_adapter", "path": str(p)} for p in produced_adapters],
         )
 
     def test_multi_round_external_teacher_no_init_adapter_no_merge(self) -> None:
         events_log = self.tmp_dir / "events_ext.jsonl"
-        runs_dir = self.tmp_dir / "kc_runs_ext"
         work_dir = self.tmp_dir / "work_ext"
-        fake_droska, mock_infer, mock_gym = self._write_mock_multiround_tools(events_log, runs_dir)
+        student_dir = self.tmp_dir / "student_ext"
+        student_dir.mkdir()
+        fake_droska, mock_infer, mock_gym = self._write_mock_multiround_tools(events_log)
 
         argv = [
             "run_opd_loop.py",
@@ -1252,7 +1677,7 @@ rollout = {{
             "--teacher-addr",
             f"unix:{self.teacher_sock}",
             "--student-model-dir",
-            "/models/student",
+            str(student_dir),
             "--droska-infer-bin",
             str(mock_infer),
             "--droska-bin",
@@ -1266,7 +1691,6 @@ rollout = {{
         ]
         with (
             mock.patch.object(opd, "EVAL_GYM_SCRIPT", mock_gym),
-            mock.patch.object(opd, "KODCODE_RUNS_DIR", runs_dir),
             mock.patch.object(sys, "argv", argv),
         ):
             opd.main()
@@ -1296,6 +1720,362 @@ rollout = {{
             2,
         )
 
+    def test_empty_rollouts_fail_before_teacher_server_launch(self) -> None:
+        empty_rollouts = self.tmp_dir / "empty_rollouts.jsonl"
+        empty_rollouts.write_text("", encoding="utf-8")
+        teacher_dir = self.tmp_dir / "teacher_empty"
+        teacher_dir.mkdir()
+        student_dir = self.tmp_dir / "student_empty"
+        student_dir.mkdir()
+        events_log = self.tmp_dir / "events_empty.jsonl"
+        fake_droska, mock_infer, mock_gym = self._write_mock_multiround_tools(
+            events_log,
+            empty_rollouts=True,
+        )
+
+        # Single-round score_rollouts must reject before spawning teacher.
+        with mock.patch.object(opd, "start_teacher_server") as mock_start:
+            with self.assertRaises(RuntimeError):
+                opd.score_rollouts(
+                    rollouts_path=empty_rollouts,
+                    scored_out_path=self.tmp_dir / "scored_empty.jsonl",
+                    teacher_addr=None,
+                    teacher_model_dir=str(teacher_dir),
+                    infer_bin=mock_infer,
+                    top_k=64,
+                    rpc_timeout=10.0,
+                    server_startup_timeout=5.0,
+                )
+            mock_start.assert_not_called()
+
+        # Multi-round mode must reject before launching teacher server.
+        argv = [
+            "run_opd_loop.py",
+            "--rounds",
+            "1",
+            "--teacher-model-dir",
+            str(teacher_dir),
+            "--student-model-dir",
+            str(student_dir),
+            "--droska-infer-bin",
+            str(mock_infer),
+            "--droska-bin",
+            str(fake_droska),
+            "--gym-run-name",
+            "opd_empty",
+            "--gym-tasks-per-round",
+            "1",
+            "--work-dir",
+            str(self.tmp_dir / "work_empty"),
+        ]
+        with (
+            mock.patch.object(opd, "EVAL_GYM_SCRIPT", mock_gym),
+            mock.patch.object(sys, "argv", argv),
+        ):
+            with self.assertRaises(RuntimeError):
+                opd.main()
+
+        events = [
+            json.loads(line)
+            for line in events_log.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        self.assertEqual([e for e in events if e["kind"] == "serve" and e["role"] == "teacher"], [])
+
+    def test_opd_defaults_and_upfront_validation(self) -> None:
+        with mock.patch.object(
+            sys,
+            "argv",
+            ["run_opd_loop.py", "--rollouts", str(self.rollouts_path), "--teacher-addr", f"unix:{self.teacher_sock}"],
+        ):
+            defaults = opd.parse_args()
+        self.assertEqual(defaults.rpc_timeout, 900.0)
+        self.assertEqual(defaults.gym_task_timeout, 1200)
+        self.assertEqual(defaults.server_startup_timeout, 300.0)
+        self.assertEqual(defaults.gym_start, 0)
+        self.assertFalse(defaults.gym_shuffle)
+        self.assertIsNone(defaults.gym_max_tokens)
+
+        student_dir = self.tmp_dir / "val_student"
+        student_dir.mkdir()
+        fake_droska = self.tmp_dir / "val_droska"
+        fake_droska.write_text("#!/usr/bin/env sh\nexit 0\n", encoding="utf-8")
+        fake_droska.chmod(fake_droska.stat().st_mode | stat.S_IXUSR)
+        fake_infer = self.tmp_dir / "val_infer"
+        fake_infer.write_text("#!/usr/bin/env sh\nexit 0\n", encoding="utf-8")
+        fake_infer.chmod(fake_infer.stat().st_mode | stat.S_IXUSR)
+
+        bad_cases = [
+            (
+                [
+                    "--rollouts",
+                    str(self.rollouts_path),
+                    "--teacher-addr",
+                    f"unix:{self.teacher_sock}",
+                    "--student-addr",
+                    f"unix:{self.student_sock}",
+                    "--trainer",
+                    "droska-infer",
+                    "--student-model-dir",
+                    str(student_dir),
+                    "--out-adapter",
+                    str(self.tmp_dir / "o.drsklr02"),
+                    "--droska-infer-bin",
+                    str(fake_infer),
+                    "--mode",
+                    "topk-hybrid",
+                    "--top-k",
+                    "0",
+                ],
+                "top-k >= 1",
+            ),
+            (
+                [
+                    "--rollouts",
+                    str(self.rollouts_path),
+                    "--teacher-addr",
+                    f"unix:{self.teacher_sock}",
+                    "--student-addr",
+                    f"unix:{self.student_sock}",
+                    "--trainer",
+                    "droska-infer",
+                    "--student-model-dir",
+                    str(student_dir),
+                    "--merge-out-dir",
+                    str(student_dir),
+                    "--out-adapter",
+                    str(self.tmp_dir / "o.drsklr02"),
+                    "--droska-infer-bin",
+                    str(fake_infer),
+                ],
+                "must differ from --student-model-dir",
+            ),
+            (
+                [
+                    "--rounds",
+                    "1",
+                    "--teacher-addr",
+                    f"unix:{self.teacher_sock}",
+                    "--student-addr",
+                    "127.0.0.1:8080",
+                    "--trainer",
+                    "watch-dir",
+                    "--watch-dir",
+                    str(self.tmp_dir),
+                    "--work-dir",
+                    str(self.tmp_dir / "w"),
+                    "--gym-run-name",
+                    "r",
+                    "--gym-tasks-per-round",
+                    "1",
+                    "--droska-bin",
+                    str(fake_droska),
+                ],
+                "unix:<path>",
+            ),
+            (
+                [
+                    "--rounds",
+                    "1",
+                    "--teacher-addr",
+                    f"unix:{self.teacher_sock}",
+                    "--student-model-dir",
+                    str(student_dir),
+                    "--work-dir",
+                    str(self.tmp_dir / "w2"),
+                    "--gym-run-name",
+                    "r",
+                    "--gym-tasks-per-round",
+                    "1",
+                    "--gym-seed",
+                    "42",
+                    "--droska-bin",
+                    str(fake_droska),
+                    "--droska-infer-bin",
+                    str(fake_infer),
+                ],
+                "--gym-seed requires --gym-shuffle",
+            ),
+            (
+                [
+                    "--rounds",
+                    "1",
+                    "--teacher-addr",
+                    f"unix:{self.teacher_sock}",
+                    "--student-model-dir",
+                    str(self.tmp_dir / "missing_student"),
+                    "--work-dir",
+                    str(self.tmp_dir / "w3"),
+                    "--gym-run-name",
+                    "r",
+                    "--gym-tasks-per-round",
+                    "1",
+                    "--droska-bin",
+                    str(fake_droska),
+                    "--droska-infer-bin",
+                    str(fake_infer),
+                ],
+                "--student-model-dir not found",
+            ),
+            (
+                [
+                    "--rounds",
+                    "1",
+                    "--teacher-addr",
+                    f"unix:{self.teacher_sock}",
+                    "--student-model-dir",
+                    str(student_dir),
+                    "--work-dir",
+                    str(self.tmp_dir / "w4"),
+                    "--gym-run-name",
+                    "r",
+                    "--gym-tasks-per-round",
+                    "1",
+                    "--gym-start",
+                    "-1",
+                    "--droska-bin",
+                    str(fake_droska),
+                    "--droska-infer-bin",
+                    str(fake_infer),
+                ],
+                "--gym-start must be >= 0",
+            ),
+            (
+                [
+                    "--rounds",
+                    "1",
+                    "--teacher-addr",
+                    f"unix:{self.teacher_sock}",
+                    "--student-model-dir",
+                    str(student_dir),
+                    "--work-dir",
+                    str(self.tmp_dir / "w5"),
+                    "--gym-run-name",
+                    "r",
+                    "--gym-tasks-per-round",
+                    "1",
+                    "--gym-max-tokens",
+                    "0",
+                    "--droska-bin",
+                    str(fake_droska),
+                    "--droska-infer-bin",
+                    str(fake_infer),
+                ],
+                "--gym-max-tokens must be >= 1",
+            ),
+        ]
+        for args, expected_msg in bad_cases:
+            with self.subTest(expected=expected_msg):
+                proc = subprocess.run(
+                    [sys.executable, str(SCRIPTS_DIR / "run_opd_loop.py"), *args],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn(expected_msg, proc.stderr)
+
+    def test_wait_for_updated_adapter_ignores_file_not_found_race(self) -> None:
+        watch_dir = self.tmp_dir / "watch_race"
+        watch_dir.mkdir()
+        vanishing = watch_dir / "vanish.drsklr02"
+        vanishing.write_bytes(b"temp")
+        final_adapter = watch_dir / "final.drsklr02"
+        final_adapter.write_bytes(b"ready")
+
+        orig_stat = Path.stat
+        raised_once = False
+
+        def flaky_stat(path_self: Path, *args, **kwargs):
+            nonlocal raised_once
+            if path_self == vanishing and not raised_once:
+                raised_once = True
+                raise FileNotFoundError("vanished during atomic rename")
+            return orig_stat(path_self, *args, **kwargs)
+
+        with mock.patch.object(Path, "stat", flaky_stat):
+            found = opd.wait_for_updated_adapter(
+                watch_dir=watch_dir,
+                before={},
+                timeout=1.0,
+                poll_interval=0.01,
+            )
+        self.assertTrue(raised_once)
+        self.assertEqual(found, final_adapter)
+
+    def test_opd_start_teacher_server_timeout_and_log_file(self) -> None:
+        fake_infer = self.tmp_dir / "hang_teacher"
+        fake_infer.write_text(
+            "#!/usr/bin/env python3\nimport sys, time\nsys.stderr.write('teacher booting\\n')\nsys.stderr.flush()\ntime.sleep(30)\n",
+            encoding="utf-8",
+        )
+        fake_infer.chmod(fake_infer.stat().st_mode | stat.S_IXUSR)
+        log_path = self.tmp_dir / "teacher_timeout.log"
+        t0 = time.monotonic()
+        with self.assertRaises(RuntimeError) as ctx:
+            opd.start_teacher_server(
+                infer_bin=fake_infer,
+                model_dir=str(self.tmp_dir),
+                sock_path=self.tmp_dir / "t.sock",
+                stderr_log=log_path,
+                timeout=0.3,
+            )
+        self.assertLess(time.monotonic() - t0, 2.5)
+        self.assertIn("teacher booting", str(ctx.exception))
+        self.assertIn("teacher booting", log_path.read_text(encoding="utf-8"))
+
+    def test_opd_sigterm_exits_143_and_stops_server(self) -> None:
+        started_flag = self.tmp_dir / "opd_srv_started"
+        stopped_flag = self.tmp_dir / "opd_srv_stopped"
+        fake_infer = self.tmp_dir / "sigterm_infer"
+        fake_infer.write_text(
+            f"""#!/usr/bin/env python3
+import pathlib, signal, time
+pathlib.Path({str(started_flag)!r}).write_text("1", encoding="utf-8")
+def _stop(_sig, _frame):
+    pathlib.Path({str(stopped_flag)!r}).write_text("1", encoding="utf-8")
+    raise SystemExit(0)
+signal.signal(signal.SIGTERM, _stop)
+time.sleep(30)
+""",
+            encoding="utf-8",
+        )
+        fake_infer.chmod(fake_infer.stat().st_mode | stat.S_IXUSR)
+        teacher_dir = self.tmp_dir / "sig_teacher"
+        teacher_dir.mkdir()
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                str(SCRIPTS_DIR / "run_opd_loop.py"),
+                "--rollouts",
+                str(self.rollouts_path),
+                "--teacher-model-dir",
+                str(teacher_dir),
+                "--student-addr",
+                f"unix:{self.student_sock}",
+                "--droska-infer-bin",
+                str(fake_infer),
+                "--trainer",
+                "watch-dir",
+                "--watch-dir",
+                str(self.tmp_dir),
+                "--server-startup-timeout",
+                "30",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not started_flag.exists():
+            time.sleep(0.02)
+        self.assertTrue(started_flag.exists())
+        proc.send_signal(signal.SIGTERM)
+        proc.wait(timeout=5.0)
+        self.assertEqual(proc.returncode, 128 + signal.SIGTERM)
+        self.assertTrue(stopped_flag.exists())
+        proc.stdout.close()
+        proc.stderr.close()
+
     def test_tcp_client_ping_and_unload_adapter(self) -> None:
         tcp_server = _MockInferTcpServer(("127.0.0.1", 0), max_slots=8)
         port = tcp_server.server_address[1]
@@ -1306,7 +2086,7 @@ rollout = {{
                 self.assertEqual(client.ping(), {"type": "pong", "max_slots": 8})
                 self.assertEqual(
                     client.reload_adapter(None),
-                    {"type": "adapter_reloaded", "path": None, "format": "drsklr02"},
+                    {"type": "adapter_reloaded", "path": None, "format": "DRSKLR02"},
                 )
         finally:
             tcp_server.shutdown()
