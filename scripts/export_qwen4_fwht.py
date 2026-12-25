@@ -372,7 +372,7 @@ def run_self_test() -> None:
         assert not _should_skip_hf_key("model.language_model.layers.1.mlp.shared_expert.gate_proj.weight", dropped_test)
         assert not _should_skip_hf_key("model.language_model.layers.0.linear_attn.in_proj_qkv.weight", dropped_test)
 
-        # Verify shard-streaming --from-hf export on a synthetic 2-shard Qwen4 snapshot
+        # Verify shard-streaming --from-hf export on a synthetic 2-shard 3-layer Qwen4 snapshot
         hf_dir = td / "hf_snap"
         out_dir = td / "hf_out_w8"
         hf_dir.mkdir()
@@ -383,6 +383,8 @@ def run_self_test() -> None:
         l0_dn_orig = torch.randn((num_exp, h, i_moe), dtype=torch.bfloat16)
         l1_gu_orig = torch.randn((num_exp, 2 * i_moe, h), dtype=torch.bfloat16)
         l1_dn_orig = torch.randn((num_exp, h, i_moe), dtype=torch.bfloat16)
+        l2_gu_orig = torch.randn((num_exp, 2 * i_moe, h), dtype=torch.bfloat16)
+        l2_dn_orig = torch.randn((num_exp, h, i_moe), dtype=torch.bfloat16)
 
         shard1 = {
             "lm_head.weight": lm_head_orig,
@@ -403,6 +405,9 @@ def run_self_test() -> None:
             "model.language_model.layers.1.ple.ple_embedding.ngram_heads_offsets": torch.tensor([0, 4], dtype=torch.int64),
             "model.language_model.layers.1.ple.ple_embedding.ngram_heads_vocab_sizes": torch.tensor([4, 4], dtype=torch.int64),
             "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight": torch.randn((8, 8), dtype=torch.bfloat16),
+            "model.language_model.layers.2.mlp.experts.gate_up_proj": l2_gu_orig,
+            "model.language_model.layers.2.mlp.experts.down_proj": l2_dn_orig,
+            "model.language_model.layers.2.self_attn.q_proj.weight": torch.randn((h, h), dtype=torch.bfloat16),
         }
         save_file(shard1, str(hf_dir / "model-00001-of-00002.safetensors"))
         save_file(shard2, str(hf_dir / "model-00002-of-00002.safetensors"))
@@ -417,7 +422,7 @@ def run_self_test() -> None:
                 "text_config": {
                     "vocab_size": vocab,
                     "hidden_size": h,
-                    "num_hidden_layers": 2,
+                    "num_hidden_layers": 3,
                     "ple_layer_ids": [2],
                     "dropped_attn_layers": [1],
                 }
@@ -426,6 +431,12 @@ def run_self_test() -> None:
         )
         for fname in ("generation_config.json", "tiktoken.model", "tokenizer_config.json"):
             (hf_dir / fname).write_text("{}", encoding="utf-8")
+
+        out_dir.mkdir()
+        stale_shard = out_dir / "model-00099-of-00099.safetensors"
+        stale_tmp = out_dir / ".tmp-shard-00099.safetensors"
+        stale_shard.write_bytes(b"stale")
+        stale_tmp.write_bytes(b"stale")
 
         global HF_OUTPUT_SHARD_BYTES
         prev_shard_bytes = HF_OUTPUT_SHARD_BYTES
@@ -449,11 +460,28 @@ def run_self_test() -> None:
                     preset="w8",
                     codebooks=str(DEFAULT_CODEBOOKS),
                     threads=4,
-                    drop_attn="1",
+                    drop_attn="2",
                 )
             )
+            try:
+                export_from_hf(
+                    argparse.Namespace(
+                        from_hf=str(hf_dir),
+                        out_dir=str(td / "hf_out_drop_ple"),
+                        preset="w8",
+                        codebooks=str(DEFAULT_CODEBOOKS),
+                        threads=4,
+                        drop_attn="1",
+                    )
+                )
+                raise AssertionError("expected ValueError when dropping PLE layer 1")
+            except ValueError as exc:
+                assert "PLE" in str(exc), f"unexpected ValueError message: {exc}"
         finally:
             HF_OUTPUT_SHARD_BYTES = prev_shard_bytes
+
+        assert not stale_shard.exists(), "stale output shard was not removed"
+        assert not stale_tmp.exists(), "stale tmp shard was not removed"
 
         out_idx = json.loads((out_dir / "model.safetensors.index.json").read_text(encoding="utf-8"))
         out_wmap = out_idx["weight_map"]
@@ -480,6 +508,9 @@ def run_self_test() -> None:
             "model.language_model.layers.1.ple.ple_embedding.layer_multipliers",
             "model.language_model.layers.1.ple.ple_embedding.ngram_heads_offsets",
             "model.language_model.layers.1.ple.ple_embedding.ngram_heads_vocab_sizes",
+            "model.language_model.layers.2.mlp.experts.gate_up_proj.w8_g64",
+            "model.language_model.layers.2.mlp.experts.down_proj.w8_g64",
+            "model.language_model.layers.2.self_attn.q_proj.weight.w8_g64",
         ):
             assert expected in out_wmap, f"missing expected tensor {expected}"
 
@@ -500,18 +531,56 @@ def run_self_test() -> None:
         assert out_cfg["quantization"] == {"preset": "w8"}
         assert out_cfg["ple_base_snapshot"] == str(hf_dir.resolve())
         assert out_cfg["lm_head_vocab_size"] == vocab
-        assert out_cfg["layer_num_experts"] == [num_exp, num_exp]
+        assert out_cfg["layer_num_experts"] == [num_exp, num_exp, num_exp]
         assert "dropped_attn_layers" not in out_cfg
         for fname in ("generation_config.json", "tiktoken.model", "tokenizer_config.json"):
             assert (out_dir / fname).is_file()
 
         drop_idx = json.loads((out_dir_drop / "model.safetensors.index.json").read_text(encoding="utf-8"))
         drop_wmap = drop_idx["weight_map"]
-        assert "model.language_model.layers.1.self_attn.q_proj.weight.w8_g64" not in drop_wmap
-        assert "model.language_model.layers.1.mlp.experts.gate_up_proj.w8_g64" in drop_wmap
+        assert "model.language_model.layers.2.self_attn.q_proj.weight.w8_g64" not in drop_wmap
+        assert "model.language_model.layers.2.mlp.experts.gate_up_proj.w8_g64" in drop_wmap
+        assert "model.language_model.layers.1.self_attn.q_proj.weight.w8_g64" in drop_wmap
         assert "model.language_model.layers.0.linear_attn.in_proj_qkv.weight.w8_g64" in drop_wmap
         drop_cfg = json.loads((out_dir_drop / "config.json").read_text(encoding="utf-8"))["text_config"]
-        assert drop_cfg["dropped_attn_layers"] == [1]
+        assert drop_cfg["dropped_attn_layers"] == [2]
+
+        # Verify ple_base_snapshot is preserved when ngram_embedding.shard_ is absent
+        hf_no_ple = td / "hf_no_ple"
+        out_no_ple = td / "out_no_ple"
+        hf_no_ple.mkdir()
+        no_ple_tensors = {
+            "lm_head.weight": lm_head_orig,
+            "model.language_model.embed_tokens.weight": embed_orig,
+            "model.language_model.layers.0.mlp.experts.gate_up_proj": l0_gu_orig,
+            "model.language_model.layers.0.mlp.experts.down_proj": l0_dn_orig,
+        }
+        save_file(no_ple_tensors, str(hf_no_ple / "model.safetensors"))
+        (hf_no_ple / "config.json").write_text(
+            json.dumps({
+                "text_config": {
+                    "vocab_size": vocab,
+                    "hidden_size": h,
+                    "num_hidden_layers": 1,
+                    "ple_base_snapshot": "/orig/ple_snap",
+                }
+            }),
+            encoding="utf-8",
+        )
+        for fname in ("generation_config.json", "tiktoken.model", "tokenizer_config.json"):
+            (hf_no_ple / fname).write_text("{}", encoding="utf-8")
+        export_from_hf(
+            argparse.Namespace(
+                from_hf=str(hf_no_ple),
+                out_dir=str(out_no_ple),
+                preset="w8",
+                codebooks=str(DEFAULT_CODEBOOKS),
+                threads=4,
+                drop_attn="",
+            )
+        )
+        no_ple_cfg = json.loads((out_no_ple / "config.json").read_text(encoding="utf-8"))["text_config"]
+        assert no_ple_cfg["ple_base_snapshot"] == "/orig/ple_snap"
 
     print(f"[self-test] PASS reg_d4_max_diff={diff_reg:.2e} w4_max_diff={diff_w4:.2e} from_hf_shards={len(set(out_wmap.values()))}")
 
@@ -713,6 +782,13 @@ def _new_bytes_by_group() -> Dict[str, int]:
     }
 
 
+def _clean_stale_output_shards(out_dir: Path) -> None:
+    for pattern in ("model*.safetensors*", ".tmp-shard-*"):
+        for stale in out_dir.glob(pattern):
+            if stale.is_file() or stale.is_symlink():
+                stale.unlink()
+
+
 def _copy_tokenizer_files(src_dir: Path, out_dir: Path) -> None:
     for fname in ("generation_config.json", "tiktoken.model", "tokenizer_config.json"):
         src = src_dir / fname
@@ -820,6 +896,7 @@ def export_model(args: argparse.Namespace) -> None:
     text_cfg["ple_base_snapshot"] = str(base_snap)
     _apply_quantization_config(text_cfg, args.preset, cb_scale)
 
+    _clean_stale_output_shards(out_dir)
     out_cfg_path = out_dir / "config.json"
     out_cfg_path.write_text(json.dumps(base_cfg_raw, indent=2) + "\n", encoding="utf-8")
     _copy_tokenizer_files(base_snap, out_dir)
@@ -866,6 +943,14 @@ def export_from_hf(args: argparse.Namespace) -> None:
             input_shards = [("model.safetensors", sorted(f.keys()))]
 
     dropped_set = parse_drop_attn(args.drop_attn, expected_layers)
+    ple_layers = {int(lid) - 1 for lid in text_cfg.get("ple_layer_ids", [])}
+    dropped_ple = sorted(dropped_set & ple_layers)
+    if dropped_ple:
+        raise ValueError(
+            f"--drop-attn cannot drop PLE layers (0-indexed): {dropped_ple}"
+        )
+    has_ple_shards = any("ngram_embedding.shard_" in k for _, keys in input_shards for k in keys)
+    _clean_stale_output_shards(out_dir)
     dense_suffix_set = set(DENSE_QUANT_SUFFIXES)
     layer_num_experts: Dict[int, int] = {}
     bytes_by_group = _new_bytes_by_group()
@@ -980,7 +1065,8 @@ def export_from_hf(args: argparse.Namespace) -> None:
         text_cfg.pop("dropped_attn_layers", None)
     text_cfg["layer_num_experts"] = [layer_num_experts[i] for i in range(expected_layers)]
     text_cfg["lm_head_vocab_size"] = full_vocab
-    text_cfg["ple_base_snapshot"] = str(hf_dir)
+    if has_ple_shards:
+        text_cfg["ple_base_snapshot"] = str(hf_dir)
     _apply_quantization_config(text_cfg, args.preset, cb_scale)
     (out_dir / "config.json").write_text(json.dumps(base_cfg_raw, indent=2) + "\n", encoding="utf-8")
     _copy_tokenizer_files(hf_dir, out_dir)
@@ -1020,6 +1106,8 @@ def main() -> None:
         return
     if not args.out_dir:
         parser.error("--out-dir is required unless --self-test is passed")
+    if args.drop_attn.strip() and not args.from_hf:
+        parser.error("--drop-attn requires --from-hf")
     if args.from_hf:
         export_from_hf(args)
     else:
