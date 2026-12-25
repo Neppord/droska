@@ -27,7 +27,8 @@ use crate::tokenizer::{ChatMessage, Qwen4Tokenizer, ReasoningEffort};
 use crate::train::log_softmax_at;
 
 const DEFAULT_MAX_BATCH_TOKENS: usize = 256;
-const PREFILL_CHUNK: usize = 256;
+const MIN_PP_RESERVE: usize = 64;
+const SRPF_MAX_SKIPS: u32 = 4;
 const SCORE_LOGITS_BATCH: usize = 64;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(1000);
 const MAX_POOLED_CHECKPOINTS: usize = 8;
@@ -341,6 +342,18 @@ impl PrefixCache {
         self.entries
             .iter()
             .position(|e| e.hash == hash && e.snapshot.fed_tokens() == tokens)
+    }
+
+    fn peek_matched_len(&self, prompt_ids: &[u32], lookup_boundaries: &[(usize, u64)]) -> usize {
+        for &(end, hash) in lookup_boundaries.iter().rev() {
+            if end == 0 || end >= prompt_ids.len() {
+                continue;
+            }
+            if self.find_exact(&prompt_ids[..end], hash).is_some() {
+                return end;
+            }
+        }
+        0
     }
 
     fn lookup_longest(
@@ -721,25 +734,161 @@ fn maybe_send_progress(turn: &mut ActiveTurn, is_prefill: bool, prefill_done: us
     send_progress(turn, is_prefill, prefill_done);
 }
 
-fn enqueue_pp(pp_queue: &mut VecDeque<usize>, slot_id: usize) {
-    if !pp_queue.contains(&slot_id) {
-        pp_queue.push_back(slot_id);
+struct PrefillEntry {
+    slot_id: usize,
+    skips: u32,
+}
+
+/// Shortest-Remaining-Prefill-First (SRPF) queue with per-entry aging so short continuations
+/// jump ahead of long cold prefills while guaranteeing long prefills never starve.
+#[derive(Default)]
+struct PrefillQueue {
+    entries: Vec<PrefillEntry>,
+}
+
+impl PrefillQueue {
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn enqueue(&mut self, slot_id: usize) {
+        if !self.entries.iter().any(|e| e.slot_id == slot_id) {
+            self.entries.push(PrefillEntry { slot_id, skips: 0 });
+        }
+    }
+
+    fn remove(&mut self, slot_id: usize) {
+        self.entries.retain(|e| e.slot_id != slot_id);
+    }
+
+    fn prune_non_prefill(&mut self, slots: &[Option<Slot>]) {
+        self.entries.retain(|e| {
+            slots[e.slot_id]
+                .as_ref()
+                .is_some_and(|sl| matches!(sl.phase, SlotPhase::Prefill { .. }))
+        });
+    }
+
+    fn select_next_by(
+        &self,
+        exclude: &[usize],
+        rem_of: impl Fn(usize) -> Option<usize>,
+    ) -> Option<usize> {
+        let mut best: Option<(usize, bool, u32, usize, usize)> = None;
+        for (idx, entry) in self.entries.iter().enumerate() {
+            if exclude.contains(&entry.slot_id) {
+                continue;
+            }
+            let Some(rem) = rem_of(entry.slot_id) else {
+                continue;
+            };
+            let aged = entry.skips >= SRPF_MAX_SKIPS;
+            let better = match best {
+                None => true,
+                Some((_, best_aged, best_skips, best_rem, best_idx)) => match (aged, best_aged) {
+                    (true, false) => true,
+                    (false, true) => false,
+                    (true, true) => {
+                        (std::cmp::Reverse(entry.skips), rem, idx)
+                            < (std::cmp::Reverse(best_skips), best_rem, best_idx)
+                    }
+                    (false, false) => {
+                        (rem, std::cmp::Reverse(entry.skips), idx)
+                            < (best_rem, std::cmp::Reverse(best_skips), best_idx)
+                    }
+                },
+            };
+            if better {
+                best = Some((entry.slot_id, aged, entry.skips, rem, idx));
+            }
+        }
+        best.map(|(sid, _, _, _, _)| sid)
+    }
+
+    fn select_next(
+        &self,
+        slots: &[Option<Slot>],
+        prefix_cache: &PrefixCache,
+        exclude: &[usize],
+    ) -> Option<usize> {
+        self.select_next_by(exclude, |sid| {
+            let slot = slots[sid].as_ref()?;
+            effective_remaining_pp(slot, prefix_cache)
+        })
+    }
+
+    fn finish_step(&mut self, scheduled_ids: &[usize], finished_ids: &[usize]) {
+        if scheduled_ids.is_empty() {
+            return;
+        }
+        // An entry was skipped iff a later-arrived entry (higher queue index) ran ahead of it.
+        // Earlier-arrived entries running in FIFO order do not increment `skips`, so a cold wave
+        // of identical StartTurns lets slot 0 finish populating `PrefixCache` before followers run.
+        let max_scheduled_idx = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| scheduled_ids.contains(&e.slot_id))
+            .map(|(i, _)| i)
+            .max();
+        if let Some(max_idx) = max_scheduled_idx {
+            for (idx, entry) in self.entries.iter_mut().enumerate() {
+                if scheduled_ids.contains(&entry.slot_id) {
+                    entry.skips = 0;
+                } else if idx < max_idx {
+                    entry.skips = entry.skips.saturating_add(1);
+                }
+            }
+        }
+        self.entries.retain(|e| !finished_ids.contains(&e.slot_id));
     }
 }
 
-fn drop_slot(
+fn effective_remaining_pp(slot: &Slot, prefix_cache: &PrefixCache) -> Option<usize> {
+    let SlotPhase::Prefill {
+        tokens,
+        offset,
+        lookup_boundaries,
+        ..
+    } = &slot.phase
+    else {
+        return None;
+    };
+    let rem = tokens.len() - *offset;
+    if *offset == 0 && !lookup_boundaries.is_empty() {
+        let matched = prefix_cache.peek_matched_len(tokens, lookup_boundaries);
+        Some(rem.saturating_sub(matched))
+    } else {
+        Some(rem)
+    }
+}
+
+/// Halt compute and recycle the slot's cache state without releasing the `SlotPool` lease.
+/// Used when a mid-turn disconnect is noticed before the client handler sends `DropSlot`.
+fn abort_slot_compute(
     slot_id: usize,
     slots: &mut [Option<Slot>],
-    pp_queue: &mut VecDeque<usize>,
-    pool: &SlotPool,
+    pp_queue: &mut PrefillQueue,
     caches: &mut CachePools,
 ) {
-    pp_queue.retain(|&id| id != slot_id);
+    pp_queue.remove(slot_id);
     if let Some(slot) = slots[slot_id].take() {
         let occupied = slots.iter().filter(|s| s.is_some()).count();
         caches.recycle_slot(slot, occupied);
-        pool.release(slot_id);
     }
+}
+
+/// Tear down any remaining slot state and unconditionally return `slot_id` to `SlotPool`
+/// (including when an earlier `StartTurn` failed before initializing `slots[slot_id]`).
+fn drop_slot(
+    slot_id: usize,
+    slots: &mut [Option<Slot>],
+    pp_queue: &mut PrefillQueue,
+    pool: &SlotPool,
+    caches: &mut CachePools,
+) {
+    abort_slot_compute(slot_id, slots, pp_queue, caches);
+    pool.release(slot_id);
 }
 
 fn score_logits_row(
@@ -976,7 +1125,7 @@ fn handle_cmd(
     active_adapter: Option<&LoadedAdapter>,
     adapter_epoch: u64,
     slots: &mut [Option<Slot>],
-    pp_queue: &mut VecDeque<usize>,
+    pp_queue: &mut PrefillQueue,
     pool: &SlotPool,
     caches: &mut CachePools,
     prefix_cache: &mut PrefixCache,
@@ -1096,7 +1245,7 @@ fn handle_cmd(
                     },
                 },
             });
-            enqueue_pp(pp_queue, slot_id);
+            pp_queue.enqueue(slot_id);
         }
         SchedCmd::ContinueTurn {
             slot_id,
@@ -1120,7 +1269,7 @@ fn handle_cmd(
                 return true;
             }
             if start_continuation_turn(slot, suffix, enqueued_at, reply) {
-                enqueue_pp(pp_queue, slot_id);
+                pp_queue.enqueue(slot_id);
             }
         }
     }
@@ -1460,7 +1609,8 @@ fn scheduler_loop(
     let hidden = model.config.hidden_size;
     crate::pool::pin_current_to_core0();
     let mut slots: Vec<Option<Slot>> = (0..max_slots).map(|_| None).collect();
-    let mut pp_queue: VecDeque<usize> = VecDeque::new();
+    let mut pp_queue = PrefillQueue::default();
+    let mut tg_cursor: usize = 0;
     let mut caches = CachePools::default();
     let mut prefix_cache = PrefixCache::new(PREFIX_CACHE_CAPACITY);
     let mut scratch: MultiSlotScratch = model.new_multi_slot_scratch(DEFAULT_MAX_BATCH_TOKENS);
@@ -1535,15 +1685,7 @@ fn scheduler_loop(
             }
         }
 
-        while let Some(&front) = pp_queue.front() {
-            let is_pp = slots[front]
-                .as_ref()
-                .is_some_and(|sl| matches!(sl.phase, SlotPhase::Prefill { .. }));
-            if is_pp {
-                break;
-            }
-            pp_queue.pop_front();
-        }
+        pp_queue.prune_non_prefill(&slots);
 
         let runnable_count = slots
             .iter()
@@ -1553,14 +1695,119 @@ fn scheduler_loop(
             continue;
         }
 
-        // Strict PP-first policy: if any prefill is queued, run ONLY the head PP slot;
-        // otherwise batch all runnable TG slots together.
+        // Sarathi-style mixed chunked-prefill + TG batching within DEFAULT_MAX_BATCH_TOKENS:
+        // 1) Admit waiting TG slots first using a rotating cursor across 0..max_slots (reserving
+        //    MIN_PP_RESERVE tokens when `pp_queue` is non-empty so prefills never starve).
+        // 2) Fill remaining token budget from SRPF `pp_queue` (coalescing short PP slots).
+        // 3) Place PP items FIRST (longest chunk first) ahead of TG items for `step_gdn_multi` LPT.
         let step_t0 = Instant::now();
-        let mut prepared: Vec<(usize, PreparedStep)> = Vec::with_capacity(runnable_count);
+        let mut prepared_tg: Vec<(usize, PreparedStep)> = Vec::with_capacity(runnable_count);
         let mut used_tokens = 0usize;
 
-        if let Some(&pp_sid) = pp_queue.front() {
-            let slot = slots[pp_sid].as_mut().expect("front pp_queue slot exists");
+        let tg_budget = if pp_queue.is_empty() {
+            DEFAULT_MAX_BATCH_TOKENS
+        } else {
+            DEFAULT_MAX_BATCH_TOKENS - MIN_PP_RESERVE
+        };
+        let mut first_skipped_tg: Option<usize> = None;
+        let mut next_tg_cursor = tg_cursor;
+        for off in 0..max_slots {
+            let slot_id = (tg_cursor + off) % max_slots;
+            let Some(slot) = slots[slot_id].as_mut() else {
+                continue;
+            };
+            if !matches!(
+                slot.phase,
+                SlotPhase::ReadyToDecode { .. } | SlotPhase::ReplayCommit { .. }
+            ) {
+                continue;
+            }
+            let phase = std::mem::replace(&mut slot.phase, SlotPhase::Idle);
+            match phase {
+                SlotPhase::ReplayCommit { tokens, turn } => {
+                    if used_tokens + tokens.len() > tg_budget {
+                        slot.phase = SlotPhase::ReplayCommit { tokens, turn };
+                        first_skipped_tg.get_or_insert(slot_id);
+                        continue;
+                    }
+                    used_tokens += tokens.len();
+                    prepared_tg.push((slot_id, PreparedStep::ReplayCommit { tokens, turn }));
+                    next_tg_cursor = (slot_id + 1) % max_slots;
+                }
+                SlotPhase::ReadyToDecode {
+                    token: next_id,
+                    mut turn,
+                } => {
+                    if used_tokens + 1 > tg_budget {
+                        slot.phase = SlotPhase::ReadyToDecode {
+                            token: next_id,
+                            turn,
+                        };
+                        first_skipped_tg.get_or_insert(slot_id);
+                        continue;
+                    }
+                    let remaining = turn.max_new_tokens - turn.generated_ids.len();
+                    let max_draft = if remaining >= 2 {
+                        slot.sampling.prompt_lookup_draft.min(remaining - 1)
+                    } else {
+                        0
+                    };
+                    slot.lookup
+                        .push_and_draft(next_id, max_draft, &model, &mut slot.draft_buf);
+                    if !slot.draft_buf.is_empty()
+                        && used_tokens + 1 + slot.draft_buf.len() <= tg_budget
+                    {
+                        let draft_len = slot.draft_buf.len();
+                        let need = 1 + draft_len;
+                        turn.draft_steps += 1;
+                        turn.draft_proposed += draft_len;
+                        let mut ckpt = slot
+                            .checkpoint
+                            .take()
+                            .unwrap_or_else(|| caches.acquire_checkpoint());
+                        slot.cache.save_checkpoint(&mut ckpt);
+                        slot.checkpoint = Some(ckpt);
+                        let mut toks = Vec::with_capacity(need);
+                        toks.push(next_id);
+                        toks.extend_from_slice(&slot.draft_buf);
+                        used_tokens += need;
+                        prepared_tg.push((
+                            slot_id,
+                            PreparedStep::DecodeDraft {
+                                tokens: toks,
+                                draft_len,
+                                turn,
+                            },
+                        ));
+                    } else {
+                        used_tokens += 1;
+                        prepared_tg.push((
+                            slot_id,
+                            PreparedStep::DecodeSingle {
+                                token: next_id,
+                                turn,
+                            },
+                        ));
+                    }
+                    next_tg_cursor = (slot_id + 1) % max_slots;
+                }
+                SlotPhase::Idle | SlotPhase::Prefill { .. } => {
+                    unreachable!("non-TG slot filtered before match")
+                }
+            }
+        }
+        tg_cursor = first_skipped_tg.unwrap_or(next_tg_cursor);
+
+        let mut rem_budget = DEFAULT_MAX_BATCH_TOKENS - used_tokens;
+        let mut prepared_pp: Vec<(usize, PreparedStep)> = Vec::new();
+        let mut scheduled_pp_ids: Vec<usize> = Vec::new();
+        let mut finished_pp_ids: Vec<usize> = Vec::new();
+        while rem_budget > 0 {
+            let Some(pp_sid) = pp_queue.select_next(&slots, &prefix_cache, &scheduled_pp_ids)
+            else {
+                break;
+            };
+            let slot = slots[pp_sid].as_mut().expect("selected pp_queue slot exists");
             let phase = std::mem::replace(&mut slot.phase, SlotPhase::Idle);
             let SlotPhase::Prefill {
                 mut tokens,
@@ -1571,11 +1818,12 @@ fn scheduler_loop(
                 mut turn,
             } = phase
             else {
-                unreachable!("front pp_queue slot validated as Prefill");
+                unreachable!("selected pp_queue slot validated as Prefill");
             };
             // Re-check PrefixCache lazily before chunk 0 so concurrent cold bursts hit snapshots
             // populated while this request was waiting in `pp_queue`.
-            if offset == 0 && !lookup_boundaries.is_empty()
+            if offset == 0
+                && !lookup_boundaries.is_empty()
                 && let Some(snap) = prefix_cache.lookup_longest(&tokens, &lookup_boundaries)
             {
                 let matched_len = snap.seq_len();
@@ -1589,18 +1837,19 @@ fn scheduler_loop(
             let (chunk_len, save_snapshot_after) = match save_boundaries.first().copied() {
                 Some(b) if b > offset && b < tokens.len() => {
                     let to_b = b - offset;
-                    if to_b <= PREFILL_CHUNK {
+                    if to_b <= rem_budget {
                         (to_b, true)
                     } else {
-                        (PREFILL_CHUNK, false)
+                        (rem_budget, false)
                     }
                 }
-                _ => (rem.min(PREFILL_CHUNK), false),
+                _ => (rem.min(rem_budget), false),
             };
             let is_final = offset + chunk_len == tokens.len();
             let sub = tokens[offset..offset + chunk_len].to_vec();
             let logits_start = if is_final { chunk_len - 1 } else { chunk_len };
-            prepared.push((
+            rem_budget -= chunk_len;
+            prepared_pp.push((
                 pp_sid,
                 PreparedStep::Prefill {
                     tokens: sub,
@@ -1614,81 +1863,19 @@ fn scheduler_loop(
                     turn,
                 },
             ));
-        } else {
-            for (slot_id, slot_opt) in slots.iter_mut().enumerate() {
-                let Some(slot) = slot_opt.as_mut() else {
-                    continue;
-                };
-                let phase = std::mem::replace(&mut slot.phase, SlotPhase::Idle);
-                match phase {
-                    SlotPhase::Idle => {}
-                    SlotPhase::Prefill { .. } => unreachable!("pp_queue empty when scheduling TG"),
-                    SlotPhase::ReplayCommit { tokens, turn } => {
-                        if used_tokens + tokens.len() > DEFAULT_MAX_BATCH_TOKENS {
-                            slot.phase = SlotPhase::ReplayCommit { tokens, turn };
-                            continue;
-                        }
-                        used_tokens += tokens.len();
-                        prepared.push((slot_id, PreparedStep::ReplayCommit { tokens, turn }));
-                    }
-                    SlotPhase::ReadyToDecode {
-                        token: next_id,
-                        mut turn,
-                    } => {
-                        if used_tokens + 1 > DEFAULT_MAX_BATCH_TOKENS {
-                            slot.phase = SlotPhase::ReadyToDecode {
-                                token: next_id,
-                                turn,
-                            };
-                            continue;
-                        }
-                        let remaining = turn.max_new_tokens - turn.generated_ids.len();
-                        let max_draft = if remaining >= 2 {
-                            slot.sampling.prompt_lookup_draft.min(remaining - 1)
-                        } else {
-                            0
-                        };
-                        slot.lookup
-                            .push_and_draft(next_id, max_draft, &model, &mut slot.draft_buf);
-                        if !slot.draft_buf.is_empty()
-                            && used_tokens + 1 + slot.draft_buf.len() <= DEFAULT_MAX_BATCH_TOKENS
-                        {
-                            let draft_len = slot.draft_buf.len();
-                            let need = 1 + draft_len;
-                            turn.draft_steps += 1;
-                            turn.draft_proposed += draft_len;
-                            let mut ckpt = slot
-                                .checkpoint
-                                .take()
-                                .unwrap_or_else(|| caches.acquire_checkpoint());
-                            slot.cache.save_checkpoint(&mut ckpt);
-                            slot.checkpoint = Some(ckpt);
-                            let mut toks = Vec::with_capacity(need);
-                            toks.push(next_id);
-                            toks.extend_from_slice(&slot.draft_buf);
-                            used_tokens += need;
-                            prepared.push((
-                                slot_id,
-                                PreparedStep::DecodeDraft {
-                                    tokens: toks,
-                                    draft_len,
-                                    turn,
-                                },
-                            ));
-                        } else {
-                            used_tokens += 1;
-                            prepared.push((
-                                slot_id,
-                                PreparedStep::DecodeSingle {
-                                    token: next_id,
-                                    turn,
-                                },
-                            ));
-                        }
-                    }
-                }
+            scheduled_pp_ids.push(pp_sid);
+            if is_final {
+                finished_pp_ids.push(pp_sid);
+            } else {
+                // Either `rem_budget == 0` or we paused at a `save_boundary` to populate `PrefixCache`.
+                break;
             }
         }
+        pp_queue.finish_step(&scheduled_pp_ids, &finished_pp_ids);
+
+        prepared_pp.sort_unstable_by_key(|(_, step)| std::cmp::Reverse(step.tokens().len()));
+        let mut prepared = prepared_pp;
+        prepared.extend(prepared_tg);
 
         if prepared.is_empty() {
             continue;
@@ -1826,9 +2013,6 @@ fn scheduler_loop(
                     let visible_done = offset.saturating_sub(hidden_prefix_len);
                     if is_final {
                         turn.tg_ms += sample_ms;
-                        if pp_queue.front() == Some(&slot_id) {
-                            pp_queue.pop_front();
-                        }
                         slot.turn_lookup_len = slot.lookup.len();
                         send_progress(&mut turn, true, visible_done);
                         let (sampled, sampled_lp) = match job.result {
@@ -2079,7 +2263,7 @@ fn scheduler_loop(
             }
         }
         for sid in post_drop_ids {
-            drop_slot(sid, &mut slots, &mut pp_queue, &pool, &mut caches);
+            abort_slot_compute(sid, &mut slots, &mut pp_queue, &mut caches);
         }
     }
 }
@@ -3399,5 +3583,94 @@ mod tests {
         assert!(shift_save_boundaries(&save_b, encoded.message_ends[2], encoded.token_ids.len() - encoded.message_ends[2]).is_empty());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prefill_queue_srpf_ordering_and_aging_prevent_starvation() {
+        let mut q = PrefillQueue::default();
+        // Enqueue long prefill (slot 0: 2000 tok) before short prefills (slot 1: 120, slot 2: 80).
+        q.enqueue(0);
+        q.enqueue(1);
+        q.enqueue(2);
+        let mut rem = [2000usize, 120, 80, 90, 70, 60];
+
+        // Step 1: shortest (slot 2, 80 tok) jumps ahead of slot 0 (2000 tok) and slot 1 (120 tok).
+        let pick1 = q.select_next_by(&[], |sid| Some(rem[sid])).unwrap();
+        assert_eq!(pick1, 2);
+        q.finish_step(&[2], &[2]);
+
+        // Step 2: slot 1 (120 tok) runs next; slot 0 has skips == 2.
+        let pick2 = q.select_next_by(&[], |sid| Some(rem[sid])).unwrap();
+        assert_eq!(pick2, 1);
+        q.finish_step(&[1], &[1]);
+
+        // Steps 3..4: two more short continuations arrive and skip ahead of slot 0.
+        q.enqueue(3);
+        let pick3 = q.select_next_by(&[], |sid| Some(rem[sid])).unwrap();
+        assert_eq!(pick3, 3);
+        q.finish_step(&[3], &[3]);
+
+        q.enqueue(4);
+        let pick4 = q.select_next_by(&[], |sid| Some(rem[sid])).unwrap();
+        assert_eq!(pick4, 4);
+        q.finish_step(&[4], &[4]);
+
+        // Now slot 0 has been skipped SRPF_MAX_SKIPS (4) times: even when an even shorter
+        // continuation (slot 5, 60 tok) arrives, aging MUST schedule slot 0 first!
+        q.enqueue(5);
+        let pick5 = q.select_next_by(&[], |sid| Some(rem[sid])).unwrap();
+        assert_eq!(pick5, 0, "aged long prefill must not starve after SRPF_MAX_SKIPS skips");
+        rem[0] -= 256;
+        q.finish_step(&[0], &[]);
+
+        // After slot 0 runs a chunk, its skip counter resets and short slot 5 wins next.
+        let pick6 = q.select_next_by(&[], |sid| Some(rem[sid])).unwrap();
+        assert_eq!(pick6, 5);
+        q.finish_step(&[5], &[5]);
+        assert_eq!(q.select_next_by(&[], |sid| Some(rem[sid])), Some(0));
+
+        // Equal-length cold burst: slot 0 running in FIFO order must NOT age later followers so
+        // slot 0 completes a >4-chunk shared prefix and populates PrefixCache for every follower.
+        let mut burst = PrefillQueue::default();
+        burst.enqueue(0);
+        burst.enqueue(1);
+        let mut burst_rem = [1600usize, 1600];
+        for _ in 0..6 {
+            let pick = burst.select_next_by(&[], |sid| Some(burst_rem[sid])).unwrap();
+            assert_eq!(pick, 0, "FIFO leader must keep running until prefix finishes");
+            burst_rem[0] = burst_rem[0].saturating_sub(256);
+            burst.finish_step(&[0], &[]);
+        }
+        assert_eq!(burst.entries[1].skips, 0);
+    }
+
+    #[test]
+    fn drop_slot_releases_pool_on_uninitialized_slot_and_abort_avoids_double_release() {
+        let pool = SlotPool::new(1);
+        let mut slots: Vec<Option<Slot>> = vec![None];
+        let mut pp_queue = PrefillQueue::default();
+        let mut caches = CachePools::default();
+
+        // Failed StartTurn init leaves `slots[0] == None`; DropSlot must still release the lease.
+        let sid = pool.acquire();
+        assert_eq!(sid, 0);
+        assert!(pool.free.lock().unwrap().is_empty());
+        drop_slot(sid, &mut slots, &mut pp_queue, &pool, &mut caches);
+        assert_eq!(*pool.free.lock().unwrap(), vec![0]);
+
+        // Mid-turn abort followed by client DropSlot must release `slot_id` exactly once.
+        let sid2 = pool.acquire();
+        assert_eq!(sid2, 0);
+        abort_slot_compute(sid2, &mut slots, &mut pp_queue, &mut caches);
+        assert!(
+            pool.free.lock().unwrap().is_empty(),
+            "abort_slot_compute must not release SlotPool before DropSlot"
+        );
+        drop_slot(sid2, &mut slots, &mut pp_queue, &pool, &mut caches);
+        assert_eq!(
+            *pool.free.lock().unwrap(),
+            vec![0],
+            "DropSlot must release slot_id exactly once"
+        );
     }
 }

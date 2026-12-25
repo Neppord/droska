@@ -3647,3 +3647,215 @@ fn synthetic_qwen4_prefix_snapshot_and_serve_prefix_cache_bit_exact() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn synthetic_qwen4_serve_mixed_pp_tg_bit_exact_and_no_tg_freeze() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpStream;
+    use std::sync::Arc;
+    use std::sync::mpsc;
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64;
+    use droska_infer::serve::{ClientRequest, ServerEvent, TurnStats, start_server_with_model};
+
+    let dir = std::env::temp_dir().join(format!(
+        "droska-syn-mixed-pp-tg-{}",
+        std::process::id()
+    ));
+    let (model, _vocab, _hidden) = build_multi_slot_test_model(&dir, 264);
+    let mut lines = Vec::new();
+    for b in 0..=255u8 {
+        lines.push(format!("{} {b}", BASE64.encode([b])));
+    }
+    fs::write(dir.join("tiktoken.model"), lines.join("\n")).unwrap();
+    fs::write(
+        dir.join("tokenizer_config.json"),
+        serde_json::json!({
+            "added_tokens_decoder": {
+                "256": { "content": "<|im_start|>" },
+                "257": { "content": "<|im_end|>" },
+                "258": { "content": "<tool_call>" },
+                "259": { "content": "</tool_call>" },
+                "260": { "content": "<think>" },
+                "261": { "content": "</think>" },
+                "262": { "content": "<|endoftext|>" },
+                "263": { "content": "<|pad|>" }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let tok = Arc::new(Qwen4Tokenizer::load(&dir).unwrap());
+    let model = Arc::new(model);
+
+    let (addr, _accept, _sched) =
+        start_server_with_model(Arc::clone(&model), Arc::clone(&tok), "127.0.0.1:0", 4).unwrap();
+
+    let req_tg = ClientRequest::StartTurn {
+        system: "tg_sys".to_owned(),
+        history: Vec::new(),
+        user: "decode stream".to_owned(),
+        tools: Vec::new(),
+        effort: "off".to_owned(),
+        max_tokens: 14,
+        temperature: Some(0.0),
+        return_token_trace: false,
+        include_logprobs: false,
+    };
+    // Long multi-chunk prefill (~1,400 tokens -> >= 6 chunks of 256) with a distinct system prompt.
+    let req_long_pp = ClientRequest::StartTurn {
+        system: "long_pp_sys".to_owned(),
+        history: Vec::new(),
+        user: "0123456789abcdef".repeat(88),
+        tools: Vec::new(),
+        effort: "off".to_owned(),
+        max_tokens: 4,
+        temperature: Some(0.0),
+        return_token_trace: false,
+        include_logprobs: false,
+    };
+    // Short 1-chunk prefill launched alongside the long PP to exercise SRPF + coalescing + mixed TG.
+    let req_short_pp = ClientRequest::StartTurn {
+        system: "short_pp_sys".to_owned(),
+        history: Vec::new(),
+        user: "quick".to_owned(),
+        tools: Vec::new(),
+        effort: "off".to_owned(),
+        max_tokens: 4,
+        temperature: Some(0.0),
+        return_token_trace: false,
+        include_logprobs: false,
+    };
+
+    let run_solo_ref = |req: &ClientRequest| -> String {
+        let (ref_addr, _ra, _rs) = start_server_with_model(
+            Arc::clone(&model),
+            Arc::clone(&tok),
+            "127.0.0.1:0",
+            1,
+        )
+        .unwrap();
+        let mut stream = TcpStream::connect(ref_addr).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let payload = serde_json::to_string(req).unwrap() + "\n";
+        stream.write_all(payload.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        let mut chunks = String::new();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).unwrap();
+            assert!(n > 0);
+            let ev: ServerEvent = serde_json::from_str(line.trim()).unwrap();
+            match ev {
+                ServerEvent::Chunk { text } => chunks.push_str(&text),
+                ServerEvent::Done { .. } | ServerEvent::TurnError { .. } => break,
+                ServerEvent::Error { message } => panic!("solo ref error: {message}"),
+                _ => {}
+            }
+        }
+        chunks
+    };
+
+    let ref_tg = run_solo_ref(&req_tg);
+    let ref_long = run_solo_ref(&req_long_pp);
+    let ref_short = run_solo_ref(&req_short_pp);
+
+    let (first_chunk_tx, first_chunk_rx) = mpsc::channel::<()>();
+    let req_tg_c = req_tg.clone();
+    let tg_handle = std::thread::spawn(move || -> (String, TurnStats, usize) {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let payload = serde_json::to_string(&req_tg_c).unwrap() + "\n";
+        stream.write_all(payload.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        let mut chunks = String::new();
+        let mut chunk_events = 0usize;
+        let mut line = String::new();
+        let mut signaled = false;
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).unwrap();
+            assert!(n > 0);
+            let ev: ServerEvent = serde_json::from_str(line.trim()).unwrap();
+            match ev {
+                ServerEvent::Chunk { text } => {
+                    chunks.push_str(&text);
+                    chunk_events += 1;
+                    if !signaled {
+                        signaled = true;
+                        let _ = first_chunk_tx.send(());
+                    }
+                }
+                ServerEvent::Done { stats, .. } | ServerEvent::TurnError { stats, .. } => {
+                    return (chunks, stats, chunk_events);
+                }
+                ServerEvent::Error { message } => panic!("tg client error: {message}"),
+                _ => {}
+            }
+        }
+    });
+
+    // Wait until the TG stream is actively decoding before firing the long + short prefills.
+    first_chunk_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("TG stream must emit first chunk promptly");
+
+    let run_client = |req: ClientRequest| {
+        std::thread::spawn(move || -> (String, TurnStats) {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let payload = serde_json::to_string(&req).unwrap() + "\n";
+            stream.write_all(payload.as_bytes()).unwrap();
+            stream.flush().unwrap();
+            let mut chunks = String::new();
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let n = reader.read_line(&mut line).unwrap();
+                assert!(n > 0);
+                let ev: ServerEvent = serde_json::from_str(line.trim()).unwrap();
+                match ev {
+                    ServerEvent::Chunk { text } => chunks.push_str(&text),
+                    ServerEvent::Done { stats, .. } | ServerEvent::TurnError { stats, .. } => {
+                        return (chunks, stats);
+                    }
+                    ServerEvent::Error { message } => panic!("pp client error: {message}"),
+                    _ => {}
+                }
+            }
+        })
+    };
+
+    let long_handle = run_client(req_long_pp);
+    let short_handle = run_client(req_short_pp);
+
+    let (out_tg, stats_tg, chunk_events) = tg_handle.join().unwrap();
+    let (out_long, stats_long) = long_handle.join().unwrap();
+    let (out_short, stats_short) = short_handle.join().unwrap();
+
+    // 1. Mixed PP+TG must produce bit-exact identical output to unmixed solo execution.
+    assert_eq!(out_tg, ref_tg, "mixed TG stream must match solo reference bit-exact");
+    assert_eq!(out_long, ref_long, "mixed long PP must match solo reference bit-exact");
+    assert_eq!(out_short, ref_short, "mixed short PP must match solo reference bit-exact");
+    assert!(chunk_events > 0);
+    assert!(stats_long.pp_ms > 0.0 && stats_short.pp_ms > 0.0);
+
+    // 2. Under Sarathi mixed PP+TG, the active TG stream is admitted on EVERY step alongside the
+    //    long prefill instead of freezing in `queue_ms` for the entire duration of `long_pp.pp_ms`.
+    assert!(
+        stats_tg.queue_ms < stats_long.pp_ms * 0.5,
+        "TG stream should not freeze behind long PP: tg_stats={stats_tg:?} long_stats={stats_long:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
