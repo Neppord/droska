@@ -11,7 +11,7 @@ use droska_protocol::{
     MikadoStartExperimentOutput, RolloutTokenTrace, ToolBackendKind, ToolDescriptor, ToolError,
 };
 use droska_store::ticket;
-use droska_tools::{ToolRegistry, WizardExecutor, WizardToolRequest};
+use droska_tools::{ToolRegistry, WizardExecutor, WizardProgressEvent, WizardToolRequest};
 use serde_json::{Map, Value};
 
 use crate::error::AgentError;
@@ -25,8 +25,8 @@ use crate::requester::{
 use crate::verifier::{VerificationOutcome, TicketVerifier, run_verifier_for_event_loop_with_backend};
 use crate::shared_model::SharedQwen4;
 use crate::executor::{
-    agent_err_to_tool_err, execute_multi_shot_wizard_tool_with_backend,
-    execute_single_shot_wizard_tool_with_backend,
+    agent_err_to_tool_err, execute_multi_shot_wizard_tool_with_progress,
+    execute_single_shot_wizard_tool_with_progress,
 };
 
 const MAX_PARSE_RETRIES: usize = 2;
@@ -1246,6 +1246,14 @@ impl AgentWizardExecutor {
 
 impl WizardExecutor for AgentWizardExecutor {
     fn execute_wizard_tool(&self, req: &WizardToolRequest<'_>) -> Result<Value, ToolError> {
+        self.execute_wizard_tool_with_progress(req, &mut |_| {})
+    }
+
+    fn execute_wizard_tool_with_progress(
+        &self,
+        req: &WizardToolRequest<'_>,
+        on_event: &mut dyn FnMut(WizardProgressEvent),
+    ) -> Result<Value, ToolError> {
         let cwd = req.cwd.unwrap_or(&self.root);
         let role_label = match req.descriptor.backend {
             ToolBackendKind::SingleShotWizard => "single-shot-wizard",
@@ -1255,29 +1263,31 @@ impl WizardExecutor for AgentWizardExecutor {
             }
         };
         let label = self.provider.log_tag(role_label);
-        match self.provider.model_hint() {
-            Some(model) => eprintln!(
-                "[{label}] executing '{}' ({model}) in {}",
+        let start_msg = match self.provider.model_hint() {
+            Some(model) => format!(
+                "executing '{}' ({model}) in {}",
                 req.descriptor.name,
                 cwd.display()
             ),
-            None => eprintln!(
-                "[{label}] executing '{}' in {}",
-                req.descriptor.name,
-                cwd.display()
-            ),
-        }
+            None => format!("executing '{}' in {}", req.descriptor.name, cwd.display()),
+        };
+        eprintln!("[{label}] {start_msg}");
+        on_event(WizardProgressEvent::Log(start_msg));
 
         let res = self
             .provider
             .with_backend(|backend, on_chunk| match req.descriptor.backend {
                 ToolBackendKind::SingleShotWizard => {
-                    execute_single_shot_wizard_tool_with_backend(cwd, req, backend, on_chunk)
-                        .map_err(AgentError::Tool)
+                    execute_single_shot_wizard_tool_with_progress(
+                        cwd, req, backend, on_chunk, on_event,
+                    )
+                    .map_err(AgentError::Tool)
                 }
                 ToolBackendKind::MultiShotWizard => {
-                    execute_multi_shot_wizard_tool_with_backend(cwd, req, backend, on_chunk)
-                        .map_err(AgentError::Tool)
+                    execute_multi_shot_wizard_tool_with_progress(
+                        cwd, req, backend, on_chunk, on_event,
+                    )
+                    .map_err(AgentError::Tool)
                 }
                 ToolBackendKind::Rust => {
                     unreachable!("Rust-backed tool must not be dispatched to WizardExecutor")
@@ -1285,14 +1295,16 @@ impl WizardExecutor for AgentWizardExecutor {
             })
             .map_err(agent_err_to_tool_err);
 
-        match &res {
-            Ok(out) => eprintln!(
-                "[{label}] completed '{}' (exit_code={})",
+        let end_msg = match &res {
+            Ok(out) => format!(
+                "completed '{}' (exit_code={})",
                 req.descriptor.name,
                 out.get("exit_code").and_then(Value::as_i64).unwrap_or(0)
             ),
-            Err(err) => eprintln!("[{label}] failed '{}': {}", req.descriptor.name, err.message),
-        }
+            Err(err) => format!("failed '{}': {}", req.descriptor.name, err.message),
+        };
+        eprintln!("[{label}] {end_msg}");
+        on_event(WizardProgressEvent::Log(end_msg));
         res
     }
 }

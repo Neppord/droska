@@ -8,11 +8,12 @@ use droska_protocol::{
     Ticket, ToolBackendKind, ToolCall, ToolError, ToolErrorCode, ToolOutput,
 };
 use droska_store::ticket;
-use droska_tools::{DEFAULT_BASH_TIMEOUT_MS, ToolRegistry, WizardToolRequest};
+use droska_tools::{DEFAULT_BASH_TIMEOUT_MS, ToolRegistry, WizardProgressEvent, WizardToolRequest};
 
 use crate::backend::{
     AgentWizardExecutor, BackendProvider, ChatBackend, RemoteQwen4ChatBackend, ToolResultMessage,
-    log_tool_result, log_tool_text_result, tool_descriptor_to_schema, truncate_with_marker,
+    format_tool_result_for_log, log_tool_result, log_tool_text_result, tool_descriptor_to_schema,
+    truncate_with_marker,
 };
 use crate::error::AgentError;
 use crate::openai::{OpenAiChatBackend, OpenAiClient, OpenAiConfig};
@@ -155,12 +156,33 @@ fn generate_single_bash_command(
     Ok(command)
 }
 
+fn format_wizard_subtool_call_log(tool_name: &str, args: &serde_json::Value) -> String {
+    if tool_name == "bash"
+        && let Some(cmd) = args.get("command").and_then(serde_json::Value::as_str)
+    {
+        return format!("-> bash: {}", truncate_with_marker(cmd.trim().to_owned(), 400));
+    }
+    let compact = serde_json::to_string(args).unwrap_or_else(|_| "{}".to_owned());
+    format!("-> {tool_name} {}", truncate_with_marker(compact, 240))
+}
+
 /// Execute a registered single-shot Wizard tool via a single `bash` call, enforcing allowed_tools.
 pub fn execute_single_shot_wizard_tool_with_backend(
     root: &Path,
     req: &WizardToolRequest<'_>,
     backend: &mut dyn ChatBackend,
     on_chunk: &mut dyn FnMut(&str),
+) -> Result<serde_json::Value, ToolError> {
+    execute_single_shot_wizard_tool_with_progress(root, req, backend, on_chunk, &mut |_| {})
+}
+
+/// Execute a single-shot Wizard tool while reporting live progress and log events to `on_event`.
+pub fn execute_single_shot_wizard_tool_with_progress(
+    root: &Path,
+    req: &WizardToolRequest<'_>,
+    backend: &mut dyn ChatBackend,
+    on_chunk: &mut dyn FnMut(&str),
+    on_event: &mut dyn FnMut(WizardProgressEvent),
 ) -> Result<serde_json::Value, ToolError> {
     if !req.descriptor.allowed_tools.iter().any(|t| t == "bash") {
         return Err(ToolError {
@@ -174,10 +196,30 @@ pub fn execute_single_shot_wizard_tool_with_backend(
 
     let root_str = root.to_string_lossy().into_owned();
     let user_prompt = build_wizard_tool_user_prompt(&root_str, req);
-    let command =
-        generate_single_bash_command(SINGLE_SHOT_WIZARD_SYSTEM_PROMPT, &user_prompt, backend, on_chunk)
-            .map_err(agent_err_to_tool_err)?;
+    on_event(WizardProgressEvent::TurnStart {
+        starts_in_thinking: backend.starts_in_thinking(),
+    });
+    on_event(WizardProgressEvent::Phase(
+        "Generating command…".to_owned(),
+    ));
+    let mut forward_chunk = |chunk: &str| {
+        on_chunk(chunk);
+        on_event(WizardProgressEvent::Chunk(chunk.to_owned()));
+    };
+    let command = generate_single_bash_command(
+        SINGLE_SHOT_WIZARD_SYSTEM_PROMPT,
+        &user_prompt,
+        backend,
+        &mut forward_chunk,
+    )
+    .map_err(agent_err_to_tool_err)?;
+    drop(forward_chunk);
 
+    on_event(WizardProgressEvent::Phase("Running `bash`…".to_owned()));
+    on_event(WizardProgressEvent::Log(format!(
+        "-> bash: {}",
+        truncate_with_marker(command.clone(), 400)
+    )));
     let bash_out = match droska_tools::invoke(
         Role::ToolExecutor,
         &ToolCall::Bash(BashArgs {
@@ -197,6 +239,17 @@ pub fn execute_single_shot_wizard_tool_with_backend(
     if let Some(obj) = value.as_object_mut() {
         obj.insert("command".to_owned(), serde_json::Value::String(command));
     }
+    let formatted = format_tool_result_for_log(
+        "single-shot-wizard",
+        "bash",
+        &serde_json::json!({ "status": "ok", "output": &value }),
+    );
+    on_event(WizardProgressEvent::Log(
+        formatted
+            .strip_prefix("[single-shot-wizard] ")
+            .unwrap_or(&formatted)
+            .to_owned(),
+    ));
     Ok(value)
 }
 
@@ -276,13 +329,40 @@ pub fn execute_multi_shot_wizard_tool_with_backend(
     backend: &mut dyn ChatBackend,
     on_chunk: &mut dyn FnMut(&str),
 ) -> Result<serde_json::Value, ToolError> {
+    execute_multi_shot_wizard_tool_with_progress(root, req, backend, on_chunk, &mut |_| {})
+}
+
+/// Execute a multi-shot Wizard tool while streaming live progress and tool logs to `on_event`.
+pub fn execute_multi_shot_wizard_tool_with_progress(
+    root: &Path,
+    req: &WizardToolRequest<'_>,
+    backend: &mut dyn ChatBackend,
+    on_chunk: &mut dyn FnMut(&str),
+    on_event: &mut dyn FnMut(WizardProgressEvent),
+) -> Result<serde_json::Value, ToolError> {
     let tools = multi_shot_wizard_tool_schemas(req)?;
     let root_str = root.to_string_lossy().into_owned();
     let user_prompt = build_wizard_tool_user_prompt(&root_str, req);
 
+    on_event(WizardProgressEvent::TurnStart {
+        starts_in_thinking: backend.starts_in_thinking(),
+    });
+    on_event(WizardProgressEvent::Phase(format!(
+        "Turn 1/{DEFAULT_MULTI_SHOT_WIZARD_MAX_TURNS} — Thinking…"
+    )));
+    let mut forward_chunk = |c: &str| {
+        on_chunk(c);
+        on_event(WizardProgressEvent::Chunk(c.to_owned()));
+    };
     let mut parsed = backend
-        .start_turn(MULTI_SHOT_WIZARD_SYSTEM_PROMPT, &user_prompt, &tools, on_chunk)
+        .start_turn(
+            MULTI_SHOT_WIZARD_SYSTEM_PROMPT,
+            &user_prompt,
+            &tools,
+            &mut forward_chunk,
+        )
         .map_err(agent_err_to_tool_err)?;
+    drop(forward_chunk);
     let mut steps = Vec::new();
 
     for turn in 1..=DEFAULT_MULTI_SHOT_WIZARD_MAX_TURNS {
@@ -322,7 +402,15 @@ pub fn execute_multi_shot_wizard_tool_with_backend(
                         "Tool budget exhausted (turn {turn}/{DEFAULT_MULTI_SHOT_WIZARD_MAX_TURNS}). Do NOT call any more tools; reply now with a concise objective summary."
                     ),
                 );
-                log_tool_result("multi-shot-wizard", &call.name, &payload);
+                let formatted =
+                    format_tool_result_for_log("multi-shot-wizard", &call.name, &payload);
+                eprintln!("{formatted}");
+                on_event(WizardProgressEvent::Log(
+                    formatted
+                        .strip_prefix("[multi-shot-wizard] ")
+                        .unwrap_or(&formatted)
+                        .to_owned(),
+                ));
                 let content = serde_json::to_string_pretty(&payload).map_err(|err| ToolError {
                     code: ToolErrorCode::IoError,
                     message: format!("failed to serialize multi-shot wizard tool result: {err}"),
@@ -336,6 +424,14 @@ pub fn execute_multi_shot_wizard_tool_with_backend(
             for call in &parsed.tool_calls {
                 let norm_args =
                     normalize_multi_shot_wizard_subtool_args(&call.name, &call.arguments, &root_str);
+                on_event(WizardProgressEvent::Phase(format!(
+                    "Turn {turn}/{DEFAULT_MULTI_SHOT_WIZARD_MAX_TURNS} — Running `{}`…",
+                    call.name
+                )));
+                on_event(WizardProgressEvent::Log(format_wizard_subtool_call_log(
+                    &call.name,
+                    &norm_args,
+                )));
                 let mut step = serde_json::Map::new();
                 step.insert("tool".to_owned(), serde_json::Value::String(call.name.clone()));
                 step.insert("args".to_owned(), norm_args.clone());
@@ -381,7 +477,15 @@ pub fn execute_multi_shot_wizard_tool_with_backend(
                     );
                 }
 
-                log_tool_result("multi-shot-wizard", &call.name, &payload);
+                let formatted =
+                    format_tool_result_for_log("multi-shot-wizard", &call.name, &payload);
+                eprintln!("{formatted}");
+                on_event(WizardProgressEvent::Log(
+                    formatted
+                        .strip_prefix("[multi-shot-wizard] ")
+                        .unwrap_or(&formatted)
+                        .to_owned(),
+                ));
                 let raw_json = serde_json::to_string_pretty(&payload).map_err(|err| ToolError {
                     code: ToolErrorCode::IoError,
                     message: format!("failed to serialize multi-shot wizard tool result: {err}"),
@@ -394,8 +498,19 @@ pub fn execute_multi_shot_wizard_tool_with_backend(
             }
         }
 
+        on_event(WizardProgressEvent::TurnStart {
+            starts_in_thinking: backend.starts_in_thinking(),
+        });
+        on_event(WizardProgressEvent::Phase(format!(
+            "Turn {}/{DEFAULT_MULTI_SHOT_WIZARD_MAX_TURNS} — Thinking…",
+            turn + 1
+        )));
+        let mut forward_chunk = |c: &str| {
+            on_chunk(c);
+            on_event(WizardProgressEvent::Chunk(c.to_owned()));
+        };
         parsed = backend
-            .continue_with_tool_results(&results, on_chunk)
+            .continue_with_tool_results(&results, &mut forward_chunk)
             .map_err(agent_err_to_tool_err)?;
     }
 
@@ -2804,6 +2919,134 @@ mod tests {
         assert!(guard.seen_tool_results[MULTI_SHOT_WIZARD_MAX_TOOL_TURNS][0]
             .content
             .contains("turn_budget_exhausted"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_shot_wizard_emits_progress_and_tool_logs() {
+        use std::sync::Arc;
+        use droska_infer_proto::tokenizer::ToolCall as InferToolCall;
+
+        struct ChunkingBackend {
+            step: usize,
+            file_path: String,
+        }
+
+        impl ChatBackend for ChunkingBackend {
+            fn start_turn(
+                &mut self,
+                _system_prompt: &str,
+                _user_prompt: &str,
+                _tools: &[serde_json::Value],
+                on_chunk: &mut dyn FnMut(&str),
+            ) -> Result<ParsedAssistantResponse, AgentError> {
+                self.step = 1;
+                on_chunk("<think>inspecting</think>");
+                Ok(ParsedAssistantResponse {
+                    reasoning_content: Some("inspecting".to_owned()),
+                    content: None,
+                    tool_calls: vec![InferToolCall {
+                        id: Some("c1".to_owned()),
+                        name: "read_file".to_owned(),
+                        arguments: serde_json::json!({ "path": self.file_path }),
+                    }],
+                })
+            }
+
+            fn continue_with_tool_results(
+                &mut self,
+                _results: &[ToolResultMessage],
+                on_chunk: &mut dyn FnMut(&str),
+            ) -> Result<ParsedAssistantResponse, AgentError> {
+                self.step += 1;
+                on_chunk("All done.");
+                Ok(ParsedAssistantResponse {
+                    reasoning_content: None,
+                    content: Some("All done.".to_owned()),
+                    tool_calls: Vec::new(),
+                })
+            }
+
+            fn continue_with_user_message(
+                &mut self,
+                _message: &str,
+                _on_chunk: &mut dyn FnMut(&str),
+            ) -> Result<ParsedAssistantResponse, AgentError> {
+                unreachable!()
+            }
+
+            fn starts_in_thinking(&self) -> bool {
+                false
+            }
+        }
+
+        struct ProgressExec {
+            file_path: String,
+        }
+
+        impl WizardExecutor for ProgressExec {
+            fn execute_wizard_tool(
+                &self,
+                _req: &WizardToolRequest<'_>,
+            ) -> Result<serde_json::Value, ToolError> {
+                unreachable!("progress path should be invoked")
+            }
+
+            fn execute_wizard_tool_with_progress(
+                &self,
+                req: &WizardToolRequest<'_>,
+                on_event: &mut dyn FnMut(WizardProgressEvent),
+            ) -> Result<serde_json::Value, ToolError> {
+                let cwd = req.cwd.expect("multi-shot wizard must receive cwd");
+                let mut backend = ChunkingBackend {
+                    step: 0,
+                    file_path: self.file_path.clone(),
+                };
+                execute_multi_shot_wizard_tool_with_progress(
+                    cwd,
+                    req,
+                    &mut backend,
+                    &mut |_| {},
+                    on_event,
+                )
+            }
+        }
+
+        let (dir, _, _) = init_repo("multishot-progress");
+        let file = dir.join("note.txt");
+        fs::write(&file, "hello progress\n").unwrap();
+
+        let exec = Arc::new(ProgressExec {
+            file_path: file.to_string_lossy().into_owned(),
+        });
+        let mut reg = ToolRegistry::with_builtin_tools(Some(exec));
+        reg.register_multi_shot_wizard(
+            "progress_wiz",
+            "Test progress events.",
+            serde_json::json!({ "type": "object" }),
+            vec!["read_file".to_owned()],
+            "Read note.txt then summarize.",
+        )
+        .unwrap();
+
+        let mut events = Vec::new();
+        let out = reg
+            .invoke_json_in_with_progress(
+                Role::Requester,
+                "progress_wiz",
+                serde_json::json!({}),
+                Some(&dir),
+                &mut |ev| events.push(ev),
+            )
+            .unwrap();
+        assert_eq!(out["summary"], "All done.");
+        assert!(events.iter().any(|e| matches!(e, WizardProgressEvent::TurnStart { .. })));
+        assert!(events.iter().any(|e| matches!(e, WizardProgressEvent::Phase(p) if p.contains("read_file"))));
+        assert!(events.iter().any(|e| matches!(e, WizardProgressEvent::Chunk(c) if c.contains("inspecting"))));
+        assert!(events.iter().any(|e| matches!(e, WizardProgressEvent::Chunk(c) if c.contains("All done."))));
+        assert!(events.iter().any(|e| matches!(e, WizardProgressEvent::Log(l) if l.starts_with("-> read_file"))));
+        assert!(events.iter().any(|e| matches!(e, WizardProgressEvent::Log(l) if l.starts_with("<- read_file (ok)"))));
 
         let _ = fs::remove_dir_all(&dir);
     }

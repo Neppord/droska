@@ -23,13 +23,13 @@ use droska_protocol::{
     ChatMessageRole, ChatToolTrace, ChatTurn, MikadoAction, MikadoOutput, Role, TicketAction,
     TicketOutput, ToolCatalog,
 };
-use droska_tools::ToolRegistry;
+use droska_tools::{ToolRegistry, WizardProgressEvent};
 use droska_ui_proto::{
     AppContext, ChatJobState, ChatJobStatus, ChatRequest, CursorActionsJobState,
     CursorActionsJobStatus, CursorActionsRequest, CursorInterviewJobState,
     CursorInterviewJobStatus, CursorInterviewRequest, CursorToolSuggestion, MikadoExecutionStatus,
     MikadoRequest, MikadoResponse, MikadoResult, TicketExecutionStatus, TicketRequest,
-    TicketResponse, TicketResult,
+    TicketResponse, TicketResult, ToolJobRequest, ToolJobState, ToolJobStatus,
 };
 use serde::Deserialize;
 use tower_http::services::{ServeDir, ServeFile};
@@ -39,10 +39,12 @@ const MAX_INTERVIEW_SESSIONS: usize = 16;
 const MAX_CPU_BUSY_PCT_FOR_CURSOR_ACTIONS: f32 = 55.0;
 const CPU_SAMPLE_INTERVAL: Duration = Duration::from_millis(150);
 const MAX_CURSOR_FILE_READ_BYTES: usize = 512 * 1024;
+const MAX_TOOL_JOB_LOG_ENTRIES: usize = 200;
 static NEXT_CHAT_JOB_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_CURSOR_ACTIONS_JOB_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_CURSOR_INTERVIEW_JOB_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_CURSOR_INTERVIEW_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_TOOL_JOB_ID: AtomicU64 = AtomicU64::new(1);
 
 struct ChatJob {
     started_at: Instant,
@@ -377,6 +379,21 @@ impl CursorInterviewJob {
 
 type CursorInterviewJobStore = Arc<Mutex<HashMap<String, Arc<CursorInterviewJob>>>>;
 
+struct ToolJob {
+    started_at: Instant,
+    status: Mutex<ToolJobStatus>,
+}
+
+impl ToolJob {
+    fn snapshot(&self) -> ToolJobStatus {
+        let mut status = self.status.lock().expect("tool job lock poisoned").clone();
+        status.elapsed_ms = self.started_at.elapsed().as_millis() as u64;
+        status
+    }
+}
+
+type ToolJobStore = Arc<Mutex<HashMap<String, Arc<ToolJob>>>>;
+
 #[derive(Clone)]
 struct CursorInterviewSession {
     suggestion: CursorToolSuggestion,
@@ -481,6 +498,7 @@ struct AppState {
     cursor_actions_jobs: CursorActionsJobStore,
     cursor_interview_jobs: CursorInterviewJobStore,
     cursor_interview_sessions: Arc<Mutex<CursorInterviewSessionStore>>,
+    tool_jobs: ToolJobStore,
 }
 
 fn is_droska_busy(state: &AppState) -> bool {
@@ -502,7 +520,7 @@ fn is_droska_busy(state: &AppState) -> bool {
     if chat_running {
         return true;
     }
-    state
+    let interview_running = state
         .cursor_interview_jobs
         .lock()
         .expect("cursor interview jobs lock poisoned")
@@ -513,6 +531,21 @@ fn is_droska_busy(state: &AppState) -> bool {
                 .expect("cursor interview job lock poisoned")
                 .state
                 == CursorInterviewJobState::Running
+        });
+    if interview_running {
+        return true;
+    }
+    state
+        .tool_jobs
+        .lock()
+        .expect("tool jobs lock poisoned")
+        .values()
+        .any(|job| {
+            job.status
+                .lock()
+                .expect("tool job lock poisoned")
+                .state
+                == ToolJobState::Running
         })
 }
 
@@ -590,6 +623,7 @@ pub fn router_with_registry(
         cursor_actions_jobs: Arc::new(Mutex::new(HashMap::new())),
         cursor_interview_jobs: Arc::new(Mutex::new(HashMap::new())),
         cursor_interview_sessions: Arc::new(Mutex::new(CursorInterviewSessionStore::default())),
+        tool_jobs: Arc::new(Mutex::new(HashMap::new())),
     };
     build_router(dist_dir, state)
 }
@@ -642,6 +676,7 @@ pub fn router_with_event_loop_and_chat(
         cursor_actions_jobs: Arc::new(Mutex::new(HashMap::new())),
         cursor_interview_jobs: Arc::new(Mutex::new(HashMap::new())),
         cursor_interview_sessions: Arc::new(Mutex::new(CursorInterviewSessionStore::default())),
+        tool_jobs: Arc::new(Mutex::new(HashMap::new())),
     };
     (build_router(dist_dir, state), handle)
 }
@@ -780,6 +815,8 @@ fn build_router(dist_dir: PathBuf, state: AppState) -> Router {
         )
         .route("/api/tools", get(list_tools))
         .route("/api/tools/invoke", post(invoke_tool))
+        .route("/api/tools/jobs", post(start_tool_job))
+        .route("/api/tools/jobs/{id}", get(get_tool_job_status))
         .route("/api/ticket", post(handle_ticket))
         .route("/api/ticket/executions/{id}", get(get_ticket_execution))
         .route("/api/mikado", post(handle_mikado))
@@ -1630,6 +1667,127 @@ async fn invoke_tool(
         "role": role,
         "result": result,
     }))
+}
+
+async fn start_tool_job(
+    State(state): State<AppState>,
+    Json(req): Json<ToolJobRequest>,
+) -> Json<ToolJobStatus> {
+    let job_id = format!("tool-{}", NEXT_TOOL_JOB_ID.fetch_add(1, Ordering::Relaxed));
+    let initial_status = ToolJobStatus {
+        id: job_id.clone(),
+        tool: req.tool.clone(),
+        state: ToolJobState::Running,
+        phase: format!("Running `{}`…", req.tool),
+        elapsed_ms: 0,
+        thinking_preview: String::new(),
+        stream_preview: String::new(),
+        logs: Vec::new(),
+        result: None,
+        error: None,
+    };
+    let job = Arc::new(ToolJob {
+        started_at: Instant::now(),
+        status: Mutex::new(initial_status.clone()),
+    });
+    state
+        .tool_jobs
+        .lock()
+        .expect("tool jobs lock poisoned")
+        .insert(job_id, Arc::clone(&job));
+
+    let role = req.role;
+    let tool = req.tool;
+    let args = req.args;
+    let registry = Arc::clone(&state.registry);
+    let cwd = state.event_loop.watched_root();
+    let job_for_task = Arc::clone(&job);
+
+    tokio::task::spawn_blocking(move || {
+        let is_write = registry
+            .descriptors()
+            .into_iter()
+            .find(|d| d.name == tool)
+            .is_some_and(|d| d.is_write());
+        let _lock = if is_write {
+            droska_store::repo_lock::try_lock_repo_if_git(&cwd)
+        } else {
+            None
+        };
+
+        let mut preview = ChatPreviewAccumulator::default();
+        let mut on_event = |event: WizardProgressEvent| {
+            let mut status = job_for_task.status.lock().expect("tool job lock poisoned");
+            if status.state != ToolJobState::Running {
+                return;
+            }
+            match event {
+                WizardProgressEvent::Phase(phase) => status.phase = phase,
+                WizardProgressEvent::TurnStart { starts_in_thinking } => {
+                    preview.reset(starts_in_thinking);
+                    status.thinking_preview.clear();
+                    status.stream_preview.clear();
+                }
+                WizardProgressEvent::Chunk(chunk) => {
+                    let status = &mut *status;
+                    preview.push_chunk(
+                        &chunk,
+                        &mut status.thinking_preview,
+                        &mut status.stream_preview,
+                    );
+                }
+                WizardProgressEvent::Log(line) => {
+                    if status.logs.len() >= MAX_TOOL_JOB_LOG_ENTRIES {
+                        status.logs.remove(0);
+                    }
+                    status.logs.push(line);
+                }
+            }
+        };
+
+        let outcome =
+            registry.invoke_json_in_with_progress(role, &tool, args, Some(&cwd), &mut on_event);
+
+        let mut status = job_for_task.status.lock().expect("tool job lock poisoned");
+        status.thinking_preview.clear();
+        status.stream_preview.clear();
+        match outcome {
+            Ok(value) => {
+                status.state = ToolJobState::Done;
+                status.phase = "Done".to_owned();
+                status.result = Some(value);
+            }
+            Err(err) => {
+                status.state = ToolJobState::Error;
+                status.phase = "Error".to_owned();
+                status.error = Some(err.message);
+            }
+        }
+    });
+
+    Json(initial_status)
+}
+
+async fn get_tool_job_status(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<ToolJobStatus>, StatusCode> {
+    let job = state
+        .tool_jobs
+        .lock()
+        .expect("tool jobs lock poisoned")
+        .get(&id)
+        .cloned()
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let snapshot = job.snapshot();
+    if snapshot.state != ToolJobState::Running {
+        state
+            .tool_jobs
+            .lock()
+            .expect("tool jobs lock poisoned")
+            .remove(&id);
+    }
+    Ok(Json(snapshot))
 }
 
 async fn get_ticket_execution(
@@ -5930,6 +6088,7 @@ mod tests {
             cursor_actions_jobs: Arc::new(Mutex::new(HashMap::new())),
             cursor_interview_jobs: Arc::new(Mutex::new(HashMap::new())),
             cursor_interview_sessions: Arc::new(Mutex::new(CursorInterviewSessionStore::default())),
+            tool_jobs: Arc::new(Mutex::new(HashMap::new())),
         };
         let app = build_router(dist_dir, state);
 
@@ -6003,5 +6162,120 @@ mod tests {
             serde_json::from_slice(&busy_resp.into_body().collect().await.unwrap().to_bytes())
                 .unwrap();
         assert_eq!(busy_status.state, CursorActionsJobState::DeferredBusy);
+    }
+
+    #[tokio::test]
+    async fn tool_jobs_endpoint_streams_wizard_progress_and_logs() {
+        struct ProgressWizard;
+        impl WizardExecutor for ProgressWizard {
+            fn execute_wizard_tool(
+                &self,
+                _req: &WizardToolRequest<'_>,
+            ) -> Result<serde_json::Value, droska_protocol::ToolError> {
+                unreachable!("progress path should be used")
+            }
+
+            fn execute_wizard_tool_with_progress(
+                &self,
+                _req: &WizardToolRequest<'_>,
+                on_event: &mut dyn FnMut(WizardProgressEvent),
+            ) -> Result<serde_json::Value, droska_protocol::ToolError> {
+                on_event(WizardProgressEvent::TurnStart {
+                    starts_in_thinking: false,
+                });
+                on_event(WizardProgressEvent::Phase(
+                    "Turn 1/12 — Running `bash`…".to_owned(),
+                ));
+                on_event(WizardProgressEvent::Chunk(
+                    "<think>checking scope</think>done".to_owned(),
+                ));
+                on_event(WizardProgressEvent::Log(
+                    "-> bash: python3 -B check.py".to_owned(),
+                ));
+                on_event(WizardProgressEvent::Log(
+                    "<- bash (ok) exit_code=0".to_owned(),
+                ));
+                Ok(serde_json::json!({
+                    "summary": "Renamed fh to file_handle"
+                }))
+            }
+        }
+
+        let dir = TempDir::new("tool-jobs-progress");
+        let dist_dir = dir.path.join("dist");
+        fs::create_dir_all(&dist_dir).unwrap();
+        fs::write(dist_dir.join("index.html"), "<html></html>").unwrap();
+
+        let registry = Arc::new(ToolRegistry::with_builtin_tools(Some(Arc::new(
+            ProgressWizard,
+        ))));
+        let app = router_with_registry(dist_dir, dir.path.clone(), None, registry);
+
+        let body = serde_json::to_vec(&ToolJobRequest {
+            role: Role::Human,
+            tool: "python__rename_identifier".to_owned(),
+            args: serde_json::json!({
+                "root": dir.path.to_string_lossy(),
+                "file": "app.py",
+                "line": 1,
+                "col": 1,
+                "new_name": "file_handle"
+            }),
+        })
+        .unwrap();
+        let start_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tools/jobs")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(start_resp.status(), StatusCode::OK);
+        let initial: ToolJobStatus = serde_json::from_slice(
+            &start_resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert!(initial.id.starts_with("tool-"));
+
+        let mut final_status = initial.clone();
+        for _ in 0..50 {
+            let poll_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri(format!("/api/tools/jobs/{}", initial.id))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(poll_resp.status(), StatusCode::OK);
+            final_status = serde_json::from_slice(
+                &poll_resp.into_body().collect().await.unwrap().to_bytes(),
+            )
+            .unwrap();
+            if final_status.state != ToolJobState::Running {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(final_status.state, ToolJobState::Done);
+        assert_eq!(
+            final_status.logs,
+            vec![
+                "-> bash: python3 -B check.py".to_owned(),
+                "<- bash (ok) exit_code=0".to_owned(),
+            ]
+        );
+        assert_eq!(
+            final_status.result,
+            Some(serde_json::json!({ "summary": "Renamed fh to file_handle" }))
+        );
     }
 }

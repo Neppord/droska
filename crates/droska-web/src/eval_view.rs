@@ -607,7 +607,10 @@ pub fn EvalView(on_open_raw_file: Callback<String>) -> impl IntoView {
                                         }}
                                     </span>
                                 </div>
-                                <div class="eval-target eval-mono">
+                                <div
+                                    class="eval-target eval-mono"
+                                    title=move || summary_memo.with(|s| s.as_ref().map(|x| x.target.clone()).unwrap_or_default())
+                                >
                                     {move || summary_memo.with(|s| s.as_ref().map(|x| x.target.clone()).unwrap_or_default())}
                                 </div>
                             </div>
@@ -655,7 +658,7 @@ pub fn EvalView(on_open_raw_file: Callback<String>) -> impl IntoView {
                                 </div>
                             </div>
                             <div class="eval-kpi-card">
-                                <div class="eval-kpi-label">"Avg / challenge"</div>
+                                <div class="eval-kpi-label">"Avg"</div>
                                 <div class="eval-kpi-value">
                                     {move || {
                                         summary_memo.with(|s| {
@@ -681,7 +684,7 @@ pub fn EvalView(on_open_raw_file: Callback<String>) -> impl IntoView {
                                 </div>
                             </div>
                             <div class="eval-kpi-card">
-                                <div class="eval-kpi-label">"Remaining ETA"</div>
+                                <div class="eval-kpi-label">"ETA"</div>
                                 <div class="eval-kpi-value">
                                     {move || {
                                         summary_memo.with(|s| {
@@ -703,7 +706,7 @@ pub fn EvalView(on_open_raw_file: Callback<String>) -> impl IntoView {
                                 </div>
                             </div>
                             <div class="eval-kpi-card">
-                                <div class="eval-kpi-label">"PP speed"</div>
+                                <div class="eval-kpi-label">"PP"</div>
                                 <div class="eval-kpi-value">
                                     {move || {
                                         summary_memo.with(|s| {
@@ -716,7 +719,7 @@ pub fn EvalView(on_open_raw_file: Callback<String>) -> impl IntoView {
                                 </div>
                             </div>
                             <div class="eval-kpi-card">
-                                <div class="eval-kpi-label">"TG speed"</div>
+                                <div class="eval-kpi-label">"TG"</div>
                                 <div class="eval-kpi-value">
                                     {move || {
                                         summary_memo.with(|s| {
@@ -729,7 +732,7 @@ pub fn EvalView(on_open_raw_file: Callback<String>) -> impl IntoView {
                                 </div>
                             </div>
                             <div class="eval-kpi-card">
-                                <div class="eval-kpi-label">"PLD accept"</div>
+                                <div class="eval-kpi-label">"PLD"</div>
                                 <div class="eval-kpi-value">
                                     {move || {
                                         summary_memo.with(|s| {
@@ -923,7 +926,10 @@ pub fn EvalView(on_open_raw_file: Callback<String>) -> impl IntoView {
                                                         ></div>
                                                     </div>
                                                     <Show when=move || row_data.with(|r| r.as_ref().and_then(|c| c.error.as_ref()).is_some())>
-                                                        <div class="eval-challenge-error eval-mono">
+                                                        <div
+                                                            class="eval-challenge-error eval-mono"
+                                                            title=move || row_data.with(|r| r.as_ref().and_then(|c| c.error.clone()).unwrap_or_default())
+                                                        >
                                                             {move || row_data.with(|r| r.as_ref().and_then(|c| c.error.clone()).unwrap_or_default())}
                                                         </div>
                                                     </Show>

@@ -6,7 +6,8 @@ use droska_ui_proto::{
     AppContext, ChatJobStatus, ChatRequest, CursorActionsJobStatus, CursorActionsRequest,
     CursorInterviewJobStatus, CursorInterviewRequest, EvalChallengeLog, EvalRunDetail,
     EvalRunsList, MikadoExecutionStatus, MikadoRequest, MikadoResponse, MikadoResult,
-    TicketExecutionStatus, TicketRequest, TicketResponse, TicketResult,
+    TicketExecutionStatus, TicketRequest, TicketResponse, TicketResult, ToolJobRequest,
+    ToolJobStatus,
 };
 use gloo_net::http::Request;
 
@@ -266,36 +267,33 @@ pub async fn clear_chat_session(session_id: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub async fn invoke_tool_raw(tool: &str, args: serde_json::Value) -> Result<serde_json::Value, String> {
-    let payload = serde_json::json!({
-        "role": Role::Human,
-        "call": {
-            "tool": tool,
-            "args": args,
-        }
-    });
-    let resp = send_post_json(Request::post("/api/tools/invoke").json(&payload), "tool").await?;
-    let parsed = resp
-        .json::<serde_json::Value>()
+pub async fn start_tool_job(
+    tool: &str,
+    args: serde_json::Value,
+) -> Result<ToolJobStatus, String> {
+    let req = ToolJobRequest {
+        role: Role::Human,
+        tool: tool.to_owned(),
+        args,
+    };
+    let resp = send_post_json(Request::post("/api/tools/jobs").json(&req), "tool job").await?;
+    resp.json::<ToolJobStatus>()
         .await
-        .map_err(|err| format!("invalid tool response: {err}"))?;
-    let result = parsed
-        .get("result")
-        .ok_or_else(|| "missing result field in tool response".to_owned())?;
-    match result.get("status").and_then(serde_json::Value::as_str) {
-        Some("ok") => Ok(result
-            .get("output")
-            .and_then(|o| o.get("result"))
-            .cloned()
-            .unwrap_or(serde_json::Value::Null)),
-        Some("err") => Err(result
-            .get("error")
-            .and_then(|e| e.get("message"))
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("tool invocation failed")
-            .to_owned()),
-        _ => Err("unexpected tool response status".to_owned()),
+        .map_err(|err| format!("invalid tool job payload: {err}"))
+}
+
+pub async fn fetch_tool_job_status(id: &str) -> Result<ToolJobStatus, String> {
+    let url = format!("/api/tools/jobs/{}", encode_path_segment(id));
+    let resp = Request::get(&url)
+        .send()
+        .await
+        .map_err(|err| format!("failed to fetch tool job status: {err}"))?;
+    if !resp.ok() {
+        return Err(format!("HTTP {} {}", resp.status(), resp.status_text()));
     }
+    resp.json::<ToolJobStatus>()
+        .await
+        .map_err(|err| format!("invalid tool job status payload: {err}"))
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]

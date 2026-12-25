@@ -3,7 +3,7 @@ use droska_protocol::{ReadFileArgs, ReadFileOutput, ToolCall, ToolOutput, WriteF
 use droska_ui_proto::CursorActionsRequest;
 use droska_ui_proto::{
     CursorActionsJobState, CursorActionsJobStatus, CursorInterviewJobState,
-    CursorInterviewRequest, CursorToolSuggestion,
+    CursorInterviewRequest, CursorToolSuggestion, ToolJobState,
 };
 use leptos::html::{Div, Textarea};
 use leptos::prelude::*;
@@ -43,18 +43,37 @@ pub struct ToolJumpLocation {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ActionExecState {
-    Running(String),
+    Running {
+        tool: String,
+        phase: String,
+        elapsed_ms: u64,
+        thinking_preview: String,
+        stream_preview: String,
+        logs: Vec<String>,
+    },
     Succeeded {
         tool: String,
         is_write: bool,
+        elapsed_ms: u64,
         summary: String,
+        logs: Vec<String>,
         raw_json: String,
         jumps: Vec<ToolJumpLocation>,
     },
     Failed {
         tool: String,
+        elapsed_ms: u64,
         error: String,
+        logs: Vec<String>,
     },
+}
+
+fn format_elapsed(ms: u64) -> String {
+    if ms < 1000 {
+        format!("{ms}ms")
+    } else {
+        format!("{:.1}s", ms as f64 / 1000.0)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -526,36 +545,133 @@ fn fire_cursor_actions_request(
 
 #[derive(Clone)]
 struct ToolExecCtx {
+    tool_exec_seq: RwSignal<u64>,
     action_exec_state: RwSignal<Option<ActionExecState>>,
     on_file_saved: Callback<String>,
     file_path: String,
     trigger_reload: Callback<()>,
 }
 
-fn spawn_tool_execution(tool: String, args: serde_json::Value, is_write: bool, ctx: ToolExecCtx) {
-    ctx.action_exec_state
-        .set(Some(ActionExecState::Running(tool.clone())));
-    spawn_local(async move {
-        match api::invoke_tool_raw(&tool, args).await {
-            Ok(val) => {
-                let summary = summarize_tool_output(&tool, &val);
-                let jumps = extract_jump_locations(&tool, &val);
-                let raw_json = truncate_json_preview(&val);
-                ctx.action_exec_state.set(Some(ActionExecState::Succeeded {
-                    tool,
-                    is_write,
-                    summary,
-                    raw_json,
-                    jumps,
-                }));
-                if is_write {
-                    ctx.on_file_saved.run(ctx.file_path);
-                    ctx.trigger_reload.run(());
-                }
+fn apply_tool_job_status(
+    status: droska_ui_proto::ToolJobStatus,
+    is_write: bool,
+    seq: u64,
+    ctx: ToolExecCtx,
+) {
+    if ctx.tool_exec_seq.get_untracked() != seq {
+        return;
+    }
+    match status.state {
+        ToolJobState::Running => {
+            let job_id = status.id;
+            ctx.action_exec_state.set(Some(ActionExecState::Running {
+                tool: status.tool,
+                phase: status.phase,
+                elapsed_ms: status.elapsed_ms,
+                thinking_preview: status.thinking_preview,
+                stream_preview: status.stream_preview,
+                logs: status.logs,
+            }));
+            set_timeout(
+                move || {
+                    poll_tool_job(job_id, is_write, seq, ctx);
+                },
+                std::time::Duration::from_millis(CURSOR_POLL_MS),
+            );
+        }
+        ToolJobState::Done => {
+            let val = status.result.unwrap_or(serde_json::Value::Null);
+            let summary = summarize_tool_output(&status.tool, &val);
+            let jumps = extract_jump_locations(&status.tool, &val);
+            let raw_json = truncate_json_preview(&val);
+            ctx.action_exec_state.set(Some(ActionExecState::Succeeded {
+                tool: status.tool,
+                is_write,
+                elapsed_ms: status.elapsed_ms,
+                summary,
+                logs: status.logs,
+                raw_json,
+                jumps,
+            }));
+            if is_write {
+                ctx.on_file_saved.run(ctx.file_path);
+                ctx.trigger_reload.run(());
             }
+        }
+        ToolJobState::Error => {
+            let error = status
+                .error
+                .unwrap_or_else(|| "tool execution failed".to_owned());
+            ctx.action_exec_state.set(Some(ActionExecState::Failed {
+                tool: status.tool,
+                elapsed_ms: status.elapsed_ms,
+                error,
+                logs: status.logs,
+            }));
+        }
+    }
+}
+
+fn poll_tool_job(job_id: String, is_write: bool, seq: u64, ctx: ToolExecCtx) {
+    if ctx.tool_exec_seq.get_untracked() != seq {
+        return;
+    }
+    spawn_local(async move {
+        let res = api::fetch_tool_job_status(&job_id).await;
+        if ctx.tool_exec_seq.get_untracked() != seq {
+            return;
+        }
+        match res {
+            Ok(status) => apply_tool_job_status(status, is_write, seq, ctx),
             Err(error) => {
-                ctx.action_exec_state
-                    .set(Some(ActionExecState::Failed { tool, error }));
+                ctx.action_exec_state.update(|opt| {
+                    let (tool, elapsed_ms, logs) = match opt.take() {
+                        Some(ActionExecState::Running {
+                            tool,
+                            elapsed_ms,
+                            logs,
+                            ..
+                        }) => (tool, elapsed_ms, logs),
+                        _ => ("tool".to_owned(), 0, Vec::new()),
+                    };
+                    *opt = Some(ActionExecState::Failed {
+                        tool,
+                        elapsed_ms,
+                        error,
+                        logs,
+                    });
+                });
+            }
+        }
+    });
+}
+
+fn spawn_tool_execution(tool: String, args: serde_json::Value, is_write: bool, ctx: ToolExecCtx) {
+    let seq = ctx.tool_exec_seq.get_untracked().wrapping_add(1);
+    ctx.tool_exec_seq.set(seq);
+    let phase = format!("Running `{tool}`…");
+    ctx.action_exec_state.set(Some(ActionExecState::Running {
+        tool: tool.clone(),
+        phase,
+        elapsed_ms: 0,
+        thinking_preview: String::new(),
+        stream_preview: String::new(),
+        logs: Vec::new(),
+    }));
+    spawn_local(async move {
+        let res = api::start_tool_job(&tool, args).await;
+        if ctx.tool_exec_seq.get_untracked() != seq {
+            return;
+        }
+        match res {
+            Ok(status) => apply_tool_job_status(status, is_write, seq, ctx),
+            Err(error) => {
+                ctx.action_exec_state.set(Some(ActionExecState::Failed {
+                    tool,
+                    elapsed_ms: 0,
+                    error,
+                    logs: Vec::new(),
+                }));
             }
         }
     });
@@ -1222,6 +1338,7 @@ pub fn FileView(
         initial_save_status: SaveStatus::Idle,
         initial_cursor_status: None,
         initial_interview: None,
+        initial_exec: None,
     })
 }
 
@@ -1236,6 +1353,7 @@ fn FileViewInner(
     initial_save_status: SaveStatus,
     initial_cursor_status: Option<CursorActionsJobStatus>,
     initial_interview: Option<InterviewSessionView>,
+    initial_exec: Option<ActionExecState>,
 ) -> impl IntoView {
     // Hard invariant: all signals and NodeRefs are created once at the top level of this
     // permanently mounted component, never inside event handlers or dynamic `{move || ...}` arms.
@@ -1255,7 +1373,8 @@ fn FileViewInner(
     let cursor_actions_seq = RwSignal::new(0u64);
     let cursor_actions_job_id = RwSignal::new(None::<String>);
     let cursor_actions_status = RwSignal::new(initial_cursor_status);
-    let action_exec_state = RwSignal::new(None::<ActionExecState>);
+    let tool_exec_seq = RwSignal::new(0u64);
+    let action_exec_state = RwSignal::new(initial_exec);
     let interview_session = RwSignal::new(initial_interview);
     let interview_reply_draft = RwSignal::new(String::new());
     let interview_req_seq = RwSignal::new(0u64);
@@ -1281,6 +1400,7 @@ fn FileViewInner(
     let start_load_request = move |req: OpenFileRequest| {
         cancel_cursor_actions_job(cursor_actions_seq, cursor_actions_job_id);
         cancel_interview_session(interview_req_seq, interview_session);
+        tool_exec_seq.set(tool_exec_seq.get_untracked().wrapping_add(1));
         cursor_pos.set(None);
         cursor_actions_status.set(None);
         action_exec_state.set(None);
@@ -1632,6 +1752,7 @@ fn FileViewInner(
             args,
             is_write,
             ToolExecCtx {
+                tool_exec_seq,
                 action_exec_state,
                 on_file_saved,
                 file_path: meta.path,
@@ -1646,6 +1767,7 @@ fn FileViewInner(
         };
         cancel_cursor_actions_job(cursor_actions_seq, cursor_actions_job_id);
         cancel_interview_session(interview_req_seq, interview_session);
+        tool_exec_seq.set(tool_exec_seq.get_untracked().wrapping_add(1));
         action_exec_state.set(None);
         interview_reply_draft.set(String::new());
         panel_dismissed.set(false);
@@ -2212,6 +2334,10 @@ fn FileViewInner(
                                 let phase_label = sess.phase.clone();
                                 let has_thinking = !sess.thinking_preview.trim().is_empty();
                                 let has_stream = !sess.stream_preview.trim().is_empty();
+                                let is_exec_running = matches!(
+                                    maybe_exec,
+                                    Some(ActionExecState::Running { .. })
+                                );
 
                                 return Some(
                                     view! {
@@ -2231,6 +2357,7 @@ fn FileViewInner(
                                                         on:mousedown=|ev| ev.prevent_default()
                                                         on:click=move |_| {
                                                             cancel_interview_session(interview_req_seq, interview_session);
+                                                            tool_exec_seq.set(tool_exec_seq.get_untracked().wrapping_add(1));
                                                             interview_session.set(None);
                                                             action_exec_state.set(None);
                                                         }
@@ -2243,6 +2370,7 @@ fn FileViewInner(
                                                         on:mousedown=|ev| ev.prevent_default()
                                                         on:click=move |_| {
                                                             cancel_interview_session(interview_req_seq, interview_session);
+                                                            tool_exec_seq.set(tool_exec_seq.get_untracked().wrapping_add(1));
                                                             interview_session.set(None);
                                                             panel_dismissed.set(true);
                                                         }
@@ -2281,6 +2409,7 @@ fn FileViewInner(
                                                 {sess.error.map(|err| view! {
                                                     <div class="cursor-action-error" role="alert">{err}</div>
                                                 })}
+                                                {maybe_exec.map(|exec| render_inline_interview_tool_exec(exec, open_request, last_open_seq))}
                                             </div>
                                             {if let Some(args) = prepared_for_rerun {
                                                 view! {
@@ -2288,6 +2417,7 @@ fn FileViewInner(
                                                         <button
                                                             type="button"
                                                             class="nav-btn go-btn pager-btn"
+                                                            disabled=is_exec_running
                                                             on:mousedown=|ev| ev.prevent_default()
                                                             on:click=move |_| {
                                                                 run_tool_now.run((
@@ -2297,7 +2427,7 @@ fn FileViewInner(
                                                                 ));
                                                             }
                                                         >
-                                                            "Re-run"
+                                                            {if is_exec_running { "Running…" } else { "Re-run" }}
                                                         </button>
                                                     </div>
                                                 }
@@ -2333,7 +2463,6 @@ fn FileViewInner(
                                                 }
                                                 .into_any()
                                             }}
-                                            {maybe_exec.map(|exec| render_action_exec_result(exec, open_request, last_open_seq))}
                                         </div>
                                     }
                                     .into_any(),
@@ -2450,68 +2579,241 @@ fn FileViewInner(
     }
 }
 
+fn render_jump_list(
+    jumps: Vec<ToolJumpLocation>,
+    open_request: RwSignal<Option<OpenFileRequest>>,
+    last_open_seq: RwSignal<u64>,
+) -> AnyView {
+    view! {
+        <div class="cursor-jump-list">
+            {jumps.into_iter().map(|j| {
+                let file = j.file;
+                let line = j.line;
+                view! {
+                    <button
+                        type="button"
+                        class="cursor-jump-row"
+                        on:mousedown=|ev| ev.prevent_default()
+                        on:click=move |_| {
+                            let next_seq = last_open_seq.get_untracked().wrapping_add(1);
+                            open_request.set(Some(OpenFileRequest {
+                                seq: next_seq,
+                                path: file.clone(),
+                                target_line: Some(line),
+                                page: None,
+                            }));
+                        }
+                    >
+                        {j.label}
+                    </button>
+                }
+            }).collect_view()}
+        </div>
+    }
+    .into_any()
+}
+
+fn render_inline_interview_tool_exec(
+    exec: ActionExecState,
+    open_request: RwSignal<Option<OpenFileRequest>>,
+    last_open_seq: RwSignal<u64>,
+) -> AnyView {
+    match exec {
+        ActionExecState::Running {
+            tool,
+            phase,
+            elapsed_ms,
+            thinking_preview,
+            stream_preview,
+            logs,
+        } => {
+            let has_logs = !logs.is_empty();
+            let has_thinking = !thinking_preview.trim().is_empty();
+            let has_stream = !stream_preview.trim().is_empty();
+            let log_text = logs.join("\n");
+            let header = format!(
+                "Tool · {tool} · {phase} · {}",
+                format_elapsed(elapsed_ms)
+            );
+            view! {
+                <div class="cursor-interview-msg tool running">
+                    <span class="cursor-interview-role live">
+                        <span class="chat-spinner" aria-hidden="true" />
+                        {header}
+                    </span>
+                    {has_logs.then(|| view! {
+                        <pre class="cursor-tool-log">{log_text}</pre>
+                    })}
+                    {has_thinking.then(|| view! {
+                        <pre class="chat-thinking-body">{thinking_preview}</pre>
+                    })}
+                    {has_stream.then(|| view! {
+                        <pre class="chat-stream-preview">{stream_preview}</pre>
+                    })}
+                </div>
+            }
+            .into_any()
+        }
+        ActionExecState::Succeeded {
+            tool,
+            is_write: _,
+            elapsed_ms,
+            summary,
+            logs,
+            raw_json,
+            jumps,
+        } => {
+            let has_jumps = !jumps.is_empty();
+            let has_logs = !logs.is_empty();
+            let log_count = logs.len();
+            let log_text = logs.join("\n");
+            let header = format!("Tool · {tool} · Done ({})", format_elapsed(elapsed_ms));
+            view! {
+                <div class="cursor-interview-msg tool succeeded">
+                    <span class="cursor-interview-role ok">{header}</span>
+                    <span class="cursor-interview-text">{summary}</span>
+                    {has_jumps.then(|| render_jump_list(jumps, open_request, last_open_seq))}
+                    {if has_logs {
+                        view! {
+                            <details class="cursor-tool-log-details">
+                                <summary>{format!("Tool log ({log_count} entries)")}</summary>
+                                <pre class="cursor-tool-log">{log_text}</pre>
+                            </details>
+                        }
+                        .into_any()
+                    } else if !has_jumps {
+                        view! {
+                            <details class="cursor-tool-log-details">
+                                <summary>"Raw output"</summary>
+                                <pre class="cursor-action-raw">{raw_json}</pre>
+                            </details>
+                        }
+                        .into_any()
+                    } else {
+                        ().into_any()
+                    }}
+                </div>
+            }
+            .into_any()
+        }
+        ActionExecState::Failed {
+            tool,
+            elapsed_ms,
+            error,
+            logs,
+        } => {
+            let has_logs = !logs.is_empty();
+            let log_text = logs.join("\n");
+            let header = format!("Tool · {tool} · Failed ({})", format_elapsed(elapsed_ms));
+            view! {
+                <div class="cursor-interview-msg tool failed">
+                    <span class="cursor-interview-role err">{header}</span>
+                    <div class="cursor-action-error" role="alert">{error}</div>
+                    {has_logs.then(|| view! {
+                        <pre class="cursor-tool-log">{log_text}</pre>
+                    })}
+                </div>
+            }
+            .into_any()
+        }
+    }
+}
+
 fn render_action_exec_result(
     exec: ActionExecState,
     open_request: RwSignal<Option<OpenFileRequest>>,
     last_open_seq: RwSignal<u64>,
 ) -> AnyView {
     match exec {
-        ActionExecState::Running(tool) => view! {
-            <div class="cursor-action-result running">{format!("Running {tool}…")}</div>
+        ActionExecState::Running {
+            tool,
+            phase,
+            elapsed_ms,
+            thinking_preview,
+            stream_preview,
+            logs,
+        } => {
+            let has_logs = !logs.is_empty();
+            let has_thinking = !thinking_preview.trim().is_empty();
+            let has_stream = !stream_preview.trim().is_empty();
+            let log_text = logs.join("\n");
+            view! {
+                <div class="cursor-action-result running">
+                    <div class="cursor-action-result-summary">
+                        {format!("Running {tool} · {phase} · {}", format_elapsed(elapsed_ms))}
+                    </div>
+                    {has_logs.then(|| view! {
+                        <pre class="cursor-tool-log">{log_text}</pre>
+                    })}
+                    {has_thinking.then(|| view! {
+                        <pre class="chat-thinking-body">{thinking_preview}</pre>
+                    })}
+                    {has_stream.then(|| view! {
+                        <pre class="chat-stream-preview">{stream_preview}</pre>
+                    })}
+                </div>
+            }
+            .into_any()
         }
-        .into_any(),
-        ActionExecState::Failed { tool, error } => view! {
-            <div class="cursor-action-result failed" role="alert">
-                <div class="cursor-action-result-summary">{format!("{tool} failed: {error}")}</div>
-            </div>
+        ActionExecState::Failed {
+            tool,
+            elapsed_ms,
+            error,
+            logs,
+        } => {
+            let has_logs = !logs.is_empty();
+            let log_text = logs.join("\n");
+            view! {
+                <div class="cursor-action-result failed" role="alert">
+                    <div class="cursor-action-result-summary">
+                        {format!("{tool} failed ({}): {error}", format_elapsed(elapsed_ms))}
+                    </div>
+                    {has_logs.then(|| view! {
+                        <pre class="cursor-tool-log">{log_text}</pre>
+                    })}
+                </div>
+            }
+            .into_any()
         }
-        .into_any(),
         ActionExecState::Succeeded {
             tool,
             is_write: _,
+            elapsed_ms,
             summary,
+            logs,
             raw_json,
             jumps,
-        } => view! {
-            <div class="cursor-action-result succeeded">
-                <div class="cursor-action-result-summary">{format!("{tool}: {summary}")}</div>
-                {if !jumps.is_empty() {
-                    view! {
-                        <div class="cursor-jump-list">
-                            {jumps.into_iter().map(|j| {
-                                let file = j.file;
-                                let line = j.line;
-                                view! {
-                                    <button
-                                        type="button"
-                                        class="cursor-jump-row"
-                                        on:mousedown=|ev| ev.prevent_default()
-                                        on:click=move |_| {
-                                            let next_seq = last_open_seq.get_untracked().wrapping_add(1);
-                                            open_request.set(Some(OpenFileRequest {
-                                                seq: next_seq,
-                                                path: file.clone(),
-                                                target_line: Some(line),
-                                                page: None,
-                                            }));
-                                        }
-                                    >
-                                        {j.label}
-                                    </button>
-                                }
-                            }).collect_view()}
-                        </div>
-                    }
-                    .into_any()
-                } else {
-                    view! {
-                        <pre class="cursor-action-raw">{raw_json}</pre>
-                    }
-                    .into_any()
-                }}
-            </div>
+        } => {
+            let has_jumps = !jumps.is_empty();
+            let has_logs = !logs.is_empty();
+            let log_count = logs.len();
+            let log_text = logs.join("\n");
+            view! {
+                <div class="cursor-action-result succeeded">
+                    <div class="cursor-action-result-summary">
+                        {format!("{tool} ({}): {summary}", format_elapsed(elapsed_ms))}
+                    </div>
+                    {has_jumps.then(|| render_jump_list(jumps, open_request, last_open_seq))}
+                    {if has_logs {
+                        view! {
+                            <details class="cursor-tool-log-details">
+                                <summary>{format!("Tool log ({log_count} entries)")}</summary>
+                                <pre class="cursor-tool-log">{log_text}</pre>
+                            </details>
+                        }
+                        .into_any()
+                    } else if !has_jumps {
+                        view! {
+                            <pre class="cursor-action-raw">{raw_json}</pre>
+                        }
+                        .into_any()
+                    } else {
+                        ().into_any()
+                    }}
+                </div>
+            }
+            .into_any()
         }
-        .into_any(),
     }
 }
 
@@ -2557,6 +2859,7 @@ mod tests {
         initial_save_status: SaveStatus,
         initial_cursor_status: Option<CursorActionsJobStatus>,
         initial_interview: Option<InterviewSessionView>,
+        initial_exec: Option<ActionExecState>,
     ) -> String {
         let _ = Executor::init_custom_executor(NoopExecutor);
         let owner = Owner::new();
@@ -2573,6 +2876,7 @@ mod tests {
                         initial_save_status=initial_save_status
                         initial_cursor_status=initial_cursor_status
                         initial_interview=initial_interview
+                        initial_exec=initial_exec
                     />
                 }
                 .to_html()
@@ -2591,6 +2895,7 @@ mod tests {
             initial_baseline,
             initial_draft,
             initial_save_status,
+            None,
             None,
             None,
         )
@@ -2878,6 +3183,7 @@ mod tests {
             SaveStatus::Idle,
             Some(status),
             None,
+            None,
         );
         assert!(list_html.contains("cursor-actions-panel"));
         assert!(list_html.contains(">run<"));
@@ -2906,16 +3212,71 @@ mod tests {
             error: None,
         };
         let int_html = render_file_view_full(
-            FileViewState::Editable(meta),
-            base,
+            FileViewState::Editable(meta.clone()),
+            base.clone(),
             content,
             SaveStatus::Idle,
             None,
-            Some(interview),
+            Some(interview.clone()),
+            None,
         );
         assert!(int_html.contains("cursor-interview-panel"));
         assert!(int_html.contains("What should `foo` be renamed to?"));
         assert!(int_html.contains("cursor-interview-composer"));
         assert!(int_html.contains(">Send<"));
+
+        let running_exec = ActionExecState::Running {
+            tool: "python__rename_identifier".to_owned(),
+            phase: "Turn 2/12 — Running `bash`…".to_owned(),
+            elapsed_ms: 2300,
+            thinking_preview: "Analyzing lexical scopes".to_owned(),
+            stream_preview: String::new(),
+            logs: vec![
+                "-> bash: python3 -B -c ...".to_owned(),
+                "<- bash (ok) exit_code=0".to_owned(),
+            ],
+        };
+        let mut ready_interview = interview;
+        ready_interview.prepared_args = Some(serde_json::json!({ "new_name": "bar" }));
+        let running_html = render_file_view_full(
+            FileViewState::Editable(meta.clone()),
+            base.clone(),
+            content,
+            SaveStatus::Idle,
+            None,
+            Some(ready_interview.clone()),
+            Some(running_exec),
+        );
+        assert!(running_html.contains("cursor-interview-msg tool running"));
+        assert!(running_html.contains("cursor-tool-log"));
+        assert!(running_html.contains("Analyzing lexical scopes"));
+        assert!(running_html.contains("chat-thinking-body"));
+        assert!(running_html.contains("Turn 2/12"));
+        assert!(running_html.contains("2.3s"));
+        assert!(running_html.contains("Running…"));
+
+        let done_exec = ActionExecState::Succeeded {
+            tool: "python__rename_identifier".to_owned(),
+            is_write: true,
+            elapsed_ms: 4100,
+            summary: "Renamed fh to file_handle".to_owned(),
+            logs: vec!["-> bash: python3 -B ...".to_owned()],
+            raw_json: "{}".to_owned(),
+            jumps: Vec::new(),
+        };
+        let done_html = render_file_view_full(
+            FileViewState::Editable(meta),
+            base,
+            content,
+            SaveStatus::Idle,
+            None,
+            Some(ready_interview),
+            Some(done_exec),
+        );
+        assert!(done_html.contains("cursor-interview-msg tool succeeded"));
+        assert!(done_html.contains("Renamed fh to file_handle"));
+        assert!(done_html.contains("Tool log (1 entries)"));
+        assert!(done_html.contains("cursor-tool-log"));
+        assert!(done_html.contains("Re-run"));
     }
 }

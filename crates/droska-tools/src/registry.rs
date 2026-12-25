@@ -38,9 +38,26 @@ pub struct WizardToolRequest<'a> {
     pub registry: &'a ToolRegistry,
 }
 
+/// Incremental progress event emitted while executing a Wizard-backed tool.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WizardProgressEvent {
+    Phase(String),
+    TurnStart { starts_in_thinking: bool },
+    Chunk(String),
+    Log(String),
+}
+
 /// Runtime backend capable of executing a Wizard-backed tool.
 pub trait WizardExecutor: Send + Sync {
     fn execute_wizard_tool(&self, req: &WizardToolRequest<'_>) -> Result<serde_json::Value, ToolError>;
+
+    fn execute_wizard_tool_with_progress(
+        &self,
+        req: &WizardToolRequest<'_>,
+        _on_event: &mut dyn FnMut(WizardProgressEvent),
+    ) -> Result<serde_json::Value, ToolError> {
+        self.execute_wizard_tool(req)
+    }
 }
 
 /// Invocation context delivered to a native Rust tool handler.
@@ -573,7 +590,19 @@ impl ToolRegistry {
         args: serde_json::Value,
         cwd: Option<&Path>,
     ) -> Result<serde_json::Value, ToolError> {
-        self.invoke_json_with_effective_role(role, false, tool_name, args, cwd)
+        self.invoke_json_with_effective_role(role, false, tool_name, args, cwd, None)
+    }
+
+    /// Invoke a registered tool by name while streaming wizard progress events to `on_event`.
+    pub fn invoke_json_in_with_progress(
+        &self,
+        role: Role,
+        tool_name: &str,
+        args: serde_json::Value,
+        cwd: Option<&Path>,
+        on_event: &mut dyn FnMut(WizardProgressEvent),
+    ) -> Result<serde_json::Value, ToolError> {
+        self.invoke_json_with_effective_role(role, false, tool_name, args, cwd, Some(on_event))
     }
 
     fn invoke_json_with_effective_role(
@@ -583,6 +612,7 @@ impl ToolRegistry {
         tool_name: &str,
         args: serde_json::Value,
         cwd: Option<&Path>,
+        on_event: Option<&mut dyn FnMut(WizardProgressEvent)>,
     ) -> Result<serde_json::Value, ToolError> {
         let registered = {
             let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
@@ -638,14 +668,18 @@ impl ToolRegistry {
                         ),
                     )
                 });
-                let result = executor.execute_wizard_tool(&WizardToolRequest {
+                let req = WizardToolRequest {
                     descriptor: &registered.descriptor,
                     instructions: &spec.instructions,
                     args: &args,
                     role: effective_role,
                     cwd,
                     registry: self,
-                });
+                };
+                let result = match on_event {
+                    Some(cb) => executor.execute_wizard_tool_with_progress(&req, cb),
+                    None => executor.execute_wizard_tool(&req),
+                };
                 if let (Some(root), Some((started_at, started_instant, pre_snapshot))) =
                     (storage_root.as_deref(), capture)
                 {
@@ -718,7 +752,14 @@ impl ToolRegistry {
                 });
             }
         }
-        self.invoke_json_with_effective_role(Role::ToolExecutor, true, subtool_name, args, cwd)
+        self.invoke_json_with_effective_role(
+            Role::ToolExecutor,
+            true,
+            subtool_name,
+            args,
+            cwd,
+            None,
+        )
     }
 
     /// Invoke a strongly-typed [`ToolCall`] through the canonical registry path.

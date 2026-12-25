@@ -30,7 +30,7 @@ pub use grep::{
 pub use read_file::{DEFAULT_MAX_LINES, MAX_OUTPUT_BYTES};
 pub use registry::{
     RustToolContext, RustToolHandler, ToolImplementation, ToolRegistry, WizardExecutor,
-    WizardToolRequest, WizardToolSpec,
+    WizardProgressEvent, WizardToolRequest, WizardToolSpec,
 };
 
 fn builtin_registry() -> &'static ToolRegistry {

@@ -457,6 +457,44 @@ pub struct CursorInterviewJobStatus {
     pub error: Option<String>,
 }
 
+/// Request payload for `POST /api/tools/jobs` to start an asynchronous tool invocation with live progress.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolJobRequest {
+    pub role: Role,
+    pub tool: String,
+    #[serde(default)]
+    pub args: serde_json::Value,
+}
+
+/// Lifecycle state of an asynchronous tool invocation job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolJobState {
+    Running,
+    Done,
+    Error,
+}
+
+/// Live snapshot returned by `POST /api/tools/jobs` and `GET /api/tools/jobs/{id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolJobStatus {
+    pub id: String,
+    pub tool: String,
+    pub state: ToolJobState,
+    pub phase: String,
+    pub elapsed_ms: u64,
+    #[serde(default)]
+    pub thinking_preview: String,
+    #[serde(default)]
+    pub stream_preview: String,
+    #[serde(default)]
+    pub logs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1066,6 +1104,83 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<CursorInterviewJobStatus>(int_status_val).unwrap(),
             int_status
+        );
+    }
+
+    #[test]
+    fn tool_job_request_and_status_roundtrip() {
+        let req = ToolJobRequest {
+            role: Role::Human,
+            tool: "python__rename_identifier".to_owned(),
+            args: serde_json::json!({
+                "root": "/repo",
+                "file": "app.py",
+                "line": 10,
+                "col": 5,
+                "new_name": "file_handle"
+            }),
+        };
+        let req_val = serde_json::to_value(&req).unwrap();
+        assert_eq!(
+            serde_json::from_value::<ToolJobRequest>(req_val).unwrap(),
+            req
+        );
+
+        let running = ToolJobStatus {
+            id: "tool-1".to_owned(),
+            tool: "python__rename_identifier".to_owned(),
+            state: ToolJobState::Running,
+            phase: "Turn 1/12 — Running `bash`…".to_owned(),
+            elapsed_ms: 420,
+            thinking_preview: "Checking scope".to_owned(),
+            stream_preview: String::new(),
+            logs: vec!["-> bash: python3 -B ...".to_owned()],
+            result: None,
+            error: None,
+        };
+        let running_val = serde_json::to_value(&running).unwrap();
+        assert_eq!(running_val["state"], "running");
+        assert_eq!(
+            serde_json::from_value::<ToolJobStatus>(running_val).unwrap(),
+            running
+        );
+
+        let done = ToolJobStatus {
+            id: "tool-2".to_owned(),
+            tool: "python__rename_identifier".to_owned(),
+            state: ToolJobState::Done,
+            phase: "Done".to_owned(),
+            elapsed_ms: 1500,
+            thinking_preview: String::new(),
+            stream_preview: String::new(),
+            logs: vec!["<- bash (ok) exit_code=0".to_owned()],
+            result: Some(serde_json::json!({ "summary": "Renamed fh to file_handle" })),
+            error: None,
+        };
+        let done_val = serde_json::to_value(&done).unwrap();
+        assert_eq!(done_val["state"], "done");
+        assert_eq!(
+            serde_json::from_value::<ToolJobStatus>(done_val).unwrap(),
+            done
+        );
+
+        let err = ToolJobStatus {
+            id: "tool-3".to_owned(),
+            tool: "python__rename_identifier".to_owned(),
+            state: ToolJobState::Error,
+            phase: "Error".to_owned(),
+            elapsed_ms: 200,
+            thinking_preview: String::new(),
+            stream_preview: String::new(),
+            logs: vec!["failed: collision".to_owned()],
+            result: None,
+            error: Some("collision".to_owned()),
+        };
+        let err_val = serde_json::to_value(&err).unwrap();
+        assert_eq!(err_val["state"], "error");
+        assert_eq!(
+            serde_json::from_value::<ToolJobStatus>(err_val).unwrap(),
+            err
         );
     }
 }
