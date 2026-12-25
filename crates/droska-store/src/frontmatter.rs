@@ -2,7 +2,7 @@ use std::path::Path;
 
 use droska_protocol::{ToolError, ToolErrorCode};
 
-pub(crate) fn serialize_yaml_frontmatter<T: serde::Serialize>(
+pub fn serialize_yaml_frontmatter<T: serde::Serialize>(
     value: &T,
     label: &str,
 ) -> Result<String, ToolError> {
@@ -27,7 +27,7 @@ pub(crate) fn serialize_yaml_frontmatter<T: serde::Serialize>(
     Ok(yaml.trim_end_matches(['\r', '\n']).to_owned())
 }
 
-pub(crate) fn split_frontmatter<'a>(
+pub fn split_frontmatter<'a>(
     file_path: &Path,
     raw: &'a str,
 ) -> Result<(String, Vec<&'a str>), ToolError> {

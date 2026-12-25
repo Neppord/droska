@@ -2,11 +2,13 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
 use droska_protocol::{
-    MikadoAction, MikadoAddPrerequisitesArgs, MikadoCreateGoalArgs, MikadoExecutionStatus,
-    MikadoGetArgs, MikadoGoalGraph, MikadoListArgs, MikadoListOutput, MikadoLoopState, MikadoNode,
-    MikadoNodeStatus, MikadoOutput, MikadoPrerequisiteSpec, MikadoSelectNodeArgs,
-    MikadoStartExperimentArgs, MikadoWorkPhase, Role, TicketAction, TicketExecutionStatus, TicketGetArgs,
-    TicketOutput, Ticket, TicketToolCall, TicketWorkPhase, ToolBackendKind, ToolDescriptor,
+    MikadoAction, MikadoAddPrerequisitesArgs, MikadoCreateGoalArgs, MikadoGetArgs, MikadoGoalGraph,
+    MikadoListArgs, MikadoListOutput, MikadoLoopState, MikadoNode, MikadoNodeStatus, MikadoOutput,
+    MikadoPrerequisiteSpec, MikadoSelectNodeArgs, MikadoStartExperimentArgs, Role, Ticket,
+    TicketAction, TicketGetArgs, TicketOutput, TicketToolCall, ToolBackendKind, ToolDescriptor,
+};
+use droska_ui_proto::{
+    MikadoExecutionStatus, MikadoWorkPhase, TicketExecutionStatus, TicketWorkPhase,
 };
 use leptos::prelude::*;
 use leptos::task::spawn_local;

@@ -2,29 +2,22 @@ mod bash;
 mod create_wizard_tool;
 mod file_edit;
 mod find_files;
-mod frontmatter;
 mod git_read;
 mod grep;
 mod list_dir;
-pub mod mikado;
 mod python_doctest;
 mod read_file;
 mod registry;
-mod repo_config;
-pub mod repo_lock;
-pub mod rollout;
 pub mod rust_lsp;
-pub mod ticket;
-mod ticket_git;
-pub mod transcript;
 
 use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use droska_protocol::{Role, ToolCall, ToolError, ToolErrorCode, ToolOutput};
+pub(crate) use droska_store::{map_io_error, resolve_non_empty_path};
 
 pub use bash::{DEFAULT_BASH_TIMEOUT_MS, MAX_BASH_STREAM_BYTES};
 pub use create_wizard_tool::{
@@ -38,10 +31,6 @@ pub use read_file::{DEFAULT_MAX_LINES, MAX_OUTPUT_BYTES};
 pub use registry::{
     RustToolContext, RustToolHandler, ToolImplementation, ToolRegistry, WizardExecutor,
     WizardToolRequest, WizardToolSpec,
-};
-pub use repo_config::{
-    BUILTIN_NAMESPACES, DEFAULT_MAX_GATE_REVISIONS, DROSKA_CONFIG_FILE_NAME, DroskaRepoConfig,
-    ReviewGateConfig, load_repo_config,
 };
 
 fn builtin_registry() -> &'static ToolRegistry {
@@ -57,29 +46,6 @@ pub fn invoke(role: Role, call: &ToolCall) -> Result<ToolOutput, ToolError> {
 /// Dispatches a canonical tool call with an optional working directory override.
 pub fn invoke_in(role: Role, call: &ToolCall, cwd: Option<&Path>) -> Result<ToolOutput, ToolError> {
     builtin_registry().invoke_in(role, call, cwd)
-}
-
-pub(crate) fn expand_tilde(path: &str) -> PathBuf {
-    if path == "~" {
-        if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home);
-        }
-    } else if let Some(rest) = path.strip_prefix("~/")
-        && let Some(home) = std::env::var_os("HOME")
-    {
-        return PathBuf::from(home).join(rest);
-    }
-    PathBuf::from(path)
-}
-
-pub(crate) fn resolve_non_empty_path(path: &str) -> Result<PathBuf, ToolError> {
-    if path.trim().is_empty() {
-        return Err(ToolError {
-            code: ToolErrorCode::InvalidInput,
-            message: "path must not be empty".to_owned(),
-        });
-    }
-    Ok(expand_tilde(path))
 }
 
 pub(crate) fn resolve_path_in_cwd(raw: &str, cwd: Option<&Path>) -> Result<PathBuf, ToolError> {
@@ -218,20 +184,6 @@ pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), ToolEr
     Ok(())
 }
 
-pub(crate) fn map_io_error(err: std::io::Error, path: &Path) -> ToolError {
-    let code = match err.kind() {
-        ErrorKind::NotFound => ToolErrorCode::NotFound,
-        ErrorKind::PermissionDenied => ToolErrorCode::PermissionDenied,
-        ErrorKind::NotADirectory => ToolErrorCode::NotADirectory,
-        ErrorKind::IsADirectory => ToolErrorCode::NotAFile,
-        _ => ToolErrorCode::IoError,
-    };
-    ToolError {
-        code,
-        message: format!("{}: {err}", path.display()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use droska_protocol::{
@@ -239,6 +191,7 @@ mod tests {
         TicketListArgs, TicketMarkExecutedArgs, TicketMarkRevertedArgs, TicketOpenArgs, TicketOutput,
         TicketRequestRevertArgs, TicketStatus,
     };
+    use droska_store::ticket;
 
     use super::*;
 

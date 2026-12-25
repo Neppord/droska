@@ -1,9 +1,11 @@
 use droska_protocol::{
-    AppContext, ChatJobStatus, ChatRequest, ChatTurn, EvalChallengeLog, EvalRunDetail,
-    EvalRunsList, MikadoAction, MikadoExecutionStatus, MikadoOutput, MikadoRequest, MikadoResponse,
-    MikadoResult, Role, TicketAction, TicketExecutionStatus, TicketOutput, TicketRequest,
-    TicketResponse, TicketResult, ToolCall, ToolCatalog, ToolOutput, ToolRequest, ToolResponse,
-    ToolResult,
+    ChatTurn, MikadoAction, MikadoOutput, Role, TicketAction, TicketOutput, ToolCall, ToolCatalog,
+    ToolOutput, ToolRequest, ToolResponse, ToolResult,
+};
+use droska_ui_proto::{
+    AppContext, ChatJobStatus, ChatRequest, EvalChallengeLog, EvalRunDetail, EvalRunsList,
+    MikadoExecutionStatus, MikadoRequest, MikadoResponse, MikadoResult, TicketExecutionStatus,
+    TicketRequest, TicketResponse, TicketResult,
 };
 use gloo_net::http::Request;
 

@@ -1,0 +1,12 @@
+[package]
+name = "droska-eval"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+droska-graph = { workspace = true }
+droska-protocol = { workspace = true }
+droska-store = { workspace = true }
+droska-ui-proto = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

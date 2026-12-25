@@ -5,7 +5,9 @@ use droska_protocol::{
     GitDiffArgs, GitDiffOutput, GitLogArgs, GitLogEntry, GitLogOutput, ToolError, ToolErrorCode,
 };
 
-use crate::{resolve_non_empty_path, ticket_git};
+use droska_store::ticket_git;
+
+use crate::resolve_non_empty_path;
 
 pub const DEFAULT_GIT_LOG_MAX_COUNT: usize = 20;
 pub const DEFAULT_GIT_DIFF_MAX_BYTES: usize = 64 * 1024;

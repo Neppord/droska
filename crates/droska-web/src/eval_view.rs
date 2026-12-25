@@ -1,7 +1,7 @@
 #[cfg(target_arch = "wasm32")]
 use std::time::Duration;
 
-use droska_protocol::{
+use droska_ui_proto::{
     EvalChallengeLog, EvalChallengeProgress, EvalRunDetail, EvalRunSummary, EvalRunsList,
     EvalTaskStatus,
 };

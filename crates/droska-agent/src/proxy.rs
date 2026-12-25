@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
-use droska_infer::serve::{ClientRequest, ServerEvent, TurnStats};
+use droska_infer_proto::serve::{ClientRequest, ServerEvent, TurnStats};
 
 use crate::backend::{ChatBackend, ToolResultMessage};
 use crate::error::AgentError;
@@ -428,7 +428,7 @@ pub fn run_backend_proxy(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use droska_infer::tokenizer::{ParsedAssistantResponse, ReasoningEffort, ToolCall};
+    use droska_infer_proto::tokenizer::{ParsedAssistantResponse, ReasoningEffort, ToolCall};
     use serde_json::{Value, json};
 
     #[cfg(unix)]

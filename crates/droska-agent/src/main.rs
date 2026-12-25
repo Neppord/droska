@@ -7,9 +7,9 @@ use droska_agent::error::AgentError;
 use droska_agent::openai::{OpenAiCliFlags, OpenAiConfig};
 use droska_agent::verifier::{VerifierConfig, VerificationOutcome, run_verifier};
 use droska_agent::executor::{ExecutorConfig, ExecutionOutcome, run_executor};
-use droska_infer::tokenizer::ReasoningEffort;
+use droska_infer_proto::tokenizer::ReasoningEffort;
 
-const DEFAULT_MAX_TOKENS: usize = 4096;
+const DEFAULT_MAX_TOKENS: usize = 16384;
 
 struct CliArgs {
     root: PathBuf,

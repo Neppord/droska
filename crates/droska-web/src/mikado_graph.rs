@@ -1,6 +1,7 @@
-use droska_protocol::{
-    ActivityMikadoNode, ActivityNodeItem, ActivityTicketEdge, ActivityStepStatus,
-    ActivityTranscriptStep, MikadoActivityGraph, MikadoNodeStatus, TicketStatus,
+use droska_protocol::{MikadoNodeStatus, TicketStatus};
+use droska_ui_proto::{
+    ActivityMikadoNode, ActivityNodeItem, ActivityStepStatus, ActivityTicketEdge,
+    ActivityTranscriptStep, MikadoActivityGraph,
 };
 use leptos::prelude::*;
 

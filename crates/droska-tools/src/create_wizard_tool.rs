@@ -1,13 +1,13 @@
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use droska_protocol::{
     CreateWizardToolArgs, CreateWizardToolOutput, ToolBackendKind, ToolError, ToolErrorCode,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::frontmatter::{serialize_yaml_frontmatter, split_frontmatter};
+use droska_store::frontmatter::{serialize_yaml_frontmatter, split_frontmatter};
 use crate::{RustToolContext, ToolRegistry, map_io_error};
 
 /// Repository directory storing Markdown + YAML frontmatter Wizard tool definitions.
@@ -53,10 +53,6 @@ fn invalid_data(file_path: &Path, message: impl std::fmt::Display) -> ToolError 
         code: ToolErrorCode::InvalidData,
         message: format!("{}: {message}", file_path.display()),
     }
-}
-
-pub(crate) fn resolve_wizards_root(root: &Path) -> PathBuf {
-    crate::ticket::resolve_git_root(root).unwrap_or_else(|_| root.to_path_buf())
 }
 
 fn validate_wizard_name_syntax(raw_name: &str) -> Result<String, ToolError> {
@@ -335,7 +331,7 @@ fn create_generated_tool(
             message: format!("failed to resolve current directory: {err}"),
         })?,
     };
-    let repo_root = resolve_wizards_root(&base_dir);
+    let repo_root = droska_store::resolve_repo_root(&base_dir);
     let wizards_dir = repo_root.join(WIZARDS_DIR_NAME);
     let tool_path = wizards_dir.join(format!("{}.md", validated.name));
 

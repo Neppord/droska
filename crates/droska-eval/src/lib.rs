@@ -1,18 +1,35 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use axum::http::StatusCode;
-use droska_protocol::{
+use droska_store::ticket;
+use droska_ui_proto::{
     EvalChallengeLog, EvalChallengeProgress, EvalRunDetail, EvalRunSummary, EvalRunsList,
     EvalTaskStatus,
 };
-use droska_tools::ticket;
 use serde::Deserialize;
 
 const LOG_TAIL_MAX_BYTES: u64 = 24 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EvalError {
+    BadRequest(String),
+    NotFound(String),
+    Internal(String),
+}
+
+impl fmt::Display for EvalError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BadRequest(msg) | Self::NotFound(msg) | Self::Internal(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for EvalError {}
 
 #[derive(Debug, Deserialize)]
 struct ManifestTask {
@@ -83,14 +100,13 @@ fn is_safe_segment(seg: &str) -> bool {
         && !seg.contains('\0')
 }
 
-fn validate_segment(seg: &str, label: &str) -> Result<(), (StatusCode, String)> {
+fn validate_segment(seg: &str, label: &str) -> Result<(), EvalError> {
     if is_safe_segment(seg) {
         Ok(())
     } else {
-        Err((
-            StatusCode::BAD_REQUEST,
-            format!("invalid {label} path segment: {seg:?}"),
-        ))
+        Err(EvalError::BadRequest(format!(
+            "invalid {label} path segment: {seg:?}"
+        )))
     }
 }
 
@@ -402,7 +418,10 @@ fn load_results(run_dir: &Path) -> BTreeMap<String, ResultRecord> {
     out
 }
 
-fn load_active(run_dir: &Path, completed: &BTreeMap<String, ResultRecord>) -> BTreeMap<String, ActiveRecord> {
+fn load_active(
+    run_dir: &Path,
+    completed: &BTreeMap<String, ResultRecord>,
+) -> BTreeMap<String, ActiveRecord> {
     let mut out = BTreeMap::new();
     let Ok(entries) = fs::read_dir(run_dir.join("active")) else {
         return out;
@@ -489,7 +508,7 @@ pub fn load_eval_run_detail(
     initial_dir: &Path,
     benchmark: &str,
     run_name: &str,
-) -> Result<EvalRunDetail, (StatusCode, String)> {
+) -> Result<EvalRunDetail, EvalError> {
     validate_segment(benchmark, "benchmark")?;
     validate_segment(run_name, "run_name")?;
 
@@ -498,10 +517,9 @@ pub fn load_eval_run_detail(
         .join("runs")
         .join(run_name);
     if !run_dir.is_dir() {
-        return Err((
-            StatusCode::NOT_FOUND,
-            format!("eval run not found: {benchmark}/{run_name}"),
-        ));
+        return Err(EvalError::NotFound(format!(
+            "eval run not found: {benchmark}/{run_name}"
+        )));
     }
 
     let now_unix = now_unix_sec();
@@ -597,7 +615,8 @@ pub fn load_eval_run_detail(
         }
     }
     let completed_tasks = passed_tasks + failed_tasks;
-    let avg_duration_sec = (completed_tasks > 0).then_some(sum_completed_dur / (completed_tasks as f64));
+    let avg_duration_sec =
+        (completed_tasks > 0).then_some(sum_completed_dur / (completed_tasks as f64));
 
     let mut running_tasks = 0usize;
     let mut pending_tasks = 0usize;
@@ -685,7 +704,8 @@ pub fn load_eval_run_detail(
             total_speed.add(speed);
             let repo_dir = run_dir.join("repos").join(&slug);
             let tickets = count_files_with_ext(&repo_dir.join(".droska/tickets"), "md");
-            let transcripts = count_files_with_ext(&repo_dir.join(".droska").join("transcripts"), "json");
+            let transcripts =
+                count_files_with_ext(&repo_dir.join(".droska").join("transcripts"), "json");
             total_tickets += tickets;
             total_transcripts += transcripts;
             let (progress_pct, eta_sec) = match avg_duration_sec {
@@ -833,7 +853,7 @@ pub fn load_eval_challenge_log(
     benchmark: &str,
     run_name: &str,
     slug: &str,
-) -> Result<EvalChallengeLog, (StatusCode, String)> {
+) -> Result<EvalChallengeLog, EvalError> {
     validate_segment(benchmark, "benchmark")?;
     validate_segment(run_name, "run_name")?;
     validate_segment(slug, "slug")?;
@@ -844,23 +864,18 @@ pub fn load_eval_challenge_log(
         .join(run_name);
     let log_file = run_dir.join("logs").join(format!("{slug}.droska.log"));
     if !log_file.is_file() {
-        return Err((
-            StatusCode::NOT_FOUND,
-            format!("eval log not found: {benchmark}/{run_name}/{slug}"),
-        ));
+        return Err(EvalError::NotFound(format!(
+            "eval log not found: {benchmark}/{run_name}/{slug}"
+        )));
     }
-    let log_tail = read_log_tail(&log_file, LOG_TAIL_MAX_BYTES).map_err(|err| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("failed reading eval log: {err}"),
-        )
-    })?;
+    let log_tail = read_log_tail(&log_file, LOG_TAIL_MAX_BYTES)
+        .map_err(|err| EvalError::Internal(format!("failed reading eval log: {err}")))?;
 
     let repo_dir = run_dir.join("repos").join(slug);
     let graph = if repo_dir.is_dir() {
-        let built = crate::graph::build_activity_graph(
+        let built = droska_graph::build_activity_graph(
             &repo_dir,
-            crate::graph::ActivityGraphFilter::All,
+            droska_graph::ActivityGraphFilter::All,
             None,
             None,
         );
@@ -917,10 +932,20 @@ mod tests {
     #[test]
     fn loads_manifest_completed_active_and_pending_with_eta_and_phase() {
         let repo = temp_dir("manifest");
-        let run_dir = repo.join("benchmarks").join("humaneval").join("runs").join("demo");
+        let run_dir = repo
+            .join("benchmarks")
+            .join("humaneval")
+            .join("runs")
+            .join("demo");
         fs::create_dir_all(run_dir.join("active")).unwrap();
         fs::create_dir_all(run_dir.join("logs")).unwrap();
-        fs::create_dir_all(run_dir.join("repos").join("HumanEval_1").join(".droska/tickets")).unwrap();
+        fs::create_dir_all(
+            run_dir
+                .join("repos")
+                .join("HumanEval_1")
+                .join(".droska/tickets"),
+        )
+        .unwrap();
         fs::create_dir_all(
             run_dir
                 .join("repos")
@@ -983,7 +1008,11 @@ mod tests {
         )
         .unwrap();
         fs::write(
-            run_dir.join("repos").join("HumanEval_1").join(".droska/tickets").join("t1.md"),
+            run_dir
+                .join("repos")
+                .join("HumanEval_1")
+                .join(".droska/tickets")
+                .join("t1.md"),
             "ticket",
         )
         .unwrap();
@@ -1010,7 +1039,9 @@ mod tests {
         assert_eq!(detail.challenges[0].progress_pct, 100.0);
         assert_eq!(detail.challenges[1].status, EvalTaskStatus::Running);
         assert_eq!(detail.challenges[1].phase.as_deref(), Some("Verifier"));
-        assert!(detail.challenges[1].progress_pct >= 20.0 && detail.challenges[1].progress_pct <= 40.0);
+        assert!(
+            detail.challenges[1].progress_pct >= 20.0 && detail.challenges[1].progress_pct <= 40.0
+        );
         assert!(detail.challenges[1].eta_sec.unwrap() > 40.0);
         assert_eq!(detail.challenges[1].tickets, 1);
         assert_eq!(detail.challenges[1].transcripts, 1);
@@ -1028,7 +1059,11 @@ mod tests {
     #[test]
     fn supports_legacy_runs_and_rejects_path_traversal() {
         let repo = temp_dir("legacy");
-        let run_dir = repo.join("benchmarks").join("humaneval").join("runs").join("old");
+        let run_dir = repo
+            .join("benchmarks")
+            .join("humaneval")
+            .join("runs")
+            .join("old");
         fs::create_dir_all(run_dir.join("repos").join("HumanEval_10")).unwrap();
         fs::write(
             run_dir.join("results.jsonl"),
@@ -1053,18 +1088,18 @@ mod tests {
         assert_eq!(detail.challenges[1].task_id, "HumanEval/10");
         assert_eq!(detail.challenges[1].status, EvalTaskStatus::Pending);
 
-        assert_eq!(
-            load_eval_run_detail(&repo, "..", "old").unwrap_err().0,
-            StatusCode::BAD_REQUEST
-        );
-        assert_eq!(
-            load_eval_run_detail(&repo, "humaneval", "a/b").unwrap_err().0,
-            StatusCode::BAD_REQUEST
-        );
-        assert_eq!(
-            load_eval_challenge_log(&repo, "humaneval", "old", "../x").unwrap_err().0,
-            StatusCode::BAD_REQUEST
-        );
+        assert!(matches!(
+            load_eval_run_detail(&repo, "..", "old").unwrap_err(),
+            EvalError::BadRequest(_)
+        ));
+        assert!(matches!(
+            load_eval_run_detail(&repo, "humaneval", "a/b").unwrap_err(),
+            EvalError::BadRequest(_)
+        ));
+        assert!(matches!(
+            load_eval_challenge_log(&repo, "humaneval", "old", "../x").unwrap_err(),
+            EvalError::BadRequest(_)
+        ));
 
         let _ = fs::remove_dir_all(&repo);
     }
@@ -1123,15 +1158,22 @@ mod tests {
     #[test]
     fn eval_challenge_log_includes_nested_mikado_activity_graph_and_live_phase() {
         use std::process::Command;
+
         use droska_protocol::{
-            ActivityNodeItem, MikadoAction, MikadoAddPrerequisitesArgs, MikadoCreateGoalArgs,
-            MikadoOutput, MikadoPrerequisiteSpec, MikadoStartExperimentArgs, Role, TicketAction,
+            MikadoAction, MikadoAddPrerequisitesArgs, MikadoCreateGoalArgs, MikadoOutput,
+            MikadoPrerequisiteSpec, MikadoStartExperimentArgs, Role, TicketAction,
             TicketMarkExecutedArgs, TicketMarkRevertedArgs, TicketRequestRevertArgs, TicketStatus,
+            TicketToolCall,
         };
-        use droska_tools::mikado;
+        use droska_store::mikado;
+        use droska_ui_proto::ActivityNodeItem;
 
         let repo = temp_dir("graph-log");
-        let run_dir = repo.join("benchmarks").join("humaneval").join("runs").join("live");
+        let run_dir = repo
+            .join("benchmarks")
+            .join("humaneval")
+            .join("runs")
+            .join("live");
         let task_repo = run_dir.join("repos").join("HumanEval_0");
         fs::create_dir_all(run_dir.join("logs")).unwrap();
         fs::create_dir_all(run_dir.join("active")).unwrap();
@@ -1177,7 +1219,7 @@ mod tests {
                 subject: "Naive edit".to_owned(),
                 rationale: "Try direct edit".to_owned(),
                 predicted_outcome: "Passes".to_owned(),
-                tool_call: Some(droska_protocol::TicketToolCall {
+                tool_call: Some(TicketToolCall {
                     tool: "edit_file".to_owned(),
                     args: serde_json::json!({}),
                 }),
@@ -1251,7 +1293,7 @@ mod tests {
                 subject: "Create helper".to_owned(),
                 rationale: "Need helper".to_owned(),
                 predicted_outcome: "Helper works".to_owned(),
-                tool_call: Some(droska_protocol::TicketToolCall {
+                tool_call: Some(TicketToolCall {
                     tool: "edit_file".to_owned(),
                     args: serde_json::json!({}),
                 }),
@@ -1293,7 +1335,8 @@ mod tests {
         assert_eq!(ticket_edge.tool.as_deref(), Some("edit_file"));
         assert_eq!(ticket_edge.discovered_nodes.len(), 1);
         assert_eq!(ticket_edge.discovered_nodes[0].id, child_id);
-        let ActivityNodeItem::Ticket(child_ticket) = &ticket_edge.discovered_nodes[0].items[0] else {
+        let ActivityNodeItem::Ticket(child_ticket) = &ticket_edge.discovered_nodes[0].items[0]
+        else {
             panic!("expected child ticket edge");
         };
         assert_eq!(child_ticket.id, exp2.ticket.id);
@@ -1305,7 +1348,11 @@ mod tests {
     #[test]
     fn parse_qwen4_speed_stats_aggregates_turns_and_weighted_summary() {
         let repo = temp_dir("speed-stats");
-        let run_dir = repo.join("benchmarks").join("humaneval").join("runs").join("spd");
+        let run_dir = repo
+            .join("benchmarks")
+            .join("humaneval")
+            .join("runs")
+            .join("spd");
         fs::create_dir_all(run_dir.join("logs")).unwrap();
         fs::create_dir_all(run_dir.join("active")).unwrap();
         fs::write(
@@ -1409,7 +1456,11 @@ mod tests {
     #[test]
     fn loads_isolated_stats_dir_in_preference_to_legacy_stats_file() {
         let repo = temp_dir("stats_dir");
-        let run_dir = repo.join("benchmarks").join("humaneval").join("runs").join("iso");
+        let run_dir = repo
+            .join("benchmarks")
+            .join("humaneval")
+            .join("runs")
+            .join("iso");
         fs::create_dir_all(run_dir.join("active").join("HumanEval_0.stats.d")).unwrap();
         fs::write(
             run_dir.join("active").join("HumanEval_0.stats.json"),
@@ -1417,7 +1468,10 @@ mod tests {
         )
         .unwrap();
         fs::write(
-            run_dir.join("active").join("HumanEval_0.stats.d").join("stats.json"),
+            run_dir
+                .join("active")
+                .join("HumanEval_0.stats.d")
+                .join("stats.json"),
             r#"{"pp_tokens":200,"pp_ms":1000.0,"tg_tokens":40,"tg_ms":2000.0}"#,
         )
         .unwrap();

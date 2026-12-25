@@ -1,6 +1,7 @@
 use std::fmt;
 
-use droska_infer::error::InferError;
+use droska_infer_proto::error::InferError;
+use droska_openai::OpenAiError;
 use droska_protocol::ToolError;
 
 /// Errors produced by `droska-agent` while driving tools, snapshots, or inference.
@@ -55,6 +56,17 @@ impl From<serde_json::Error> for AgentError {
 impl From<InferError> for AgentError {
     fn from(err: InferError) -> Self {
         Self::Infer(err)
+    }
+}
+
+impl From<OpenAiError> for AgentError {
+    fn from(err: OpenAiError) -> Self {
+        match err {
+            OpenAiError::InvalidArgs(msg) => Self::InvalidArgs(msg),
+            OpenAiError::Http(msg) => Self::Http(msg),
+            OpenAiError::Json(err) => Self::Json(err),
+            OpenAiError::Protocol(msg) => Self::ContractViolation(msg),
+        }
     }
 }
 

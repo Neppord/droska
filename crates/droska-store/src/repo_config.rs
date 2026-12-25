@@ -5,8 +5,7 @@ use std::path::Path;
 use droska_protocol::{TicketToolCall, ToolError, ToolErrorCode};
 use serde::Deserialize;
 
-use crate::create_wizard_tool::resolve_wizards_root;
-use crate::map_io_error;
+use crate::{map_io_error, resolve_repo_root};
 
 /// Optional per-repository configuration file controlling visible tool names, namespaces, and review gate.
 pub const DROSKA_CONFIG_FILE_NAME: &str = ".droska.yml";
@@ -64,7 +63,7 @@ fn is_valid_tool_or_namespace_ident(entry: &str) -> bool {
 
 /// Load and validate `<repo_root>/.droska.yml`, returning `Ok(None)` when absent.
 pub fn load_repo_config(root: &Path) -> Result<Option<DroskaRepoConfig>, ToolError> {
-    let config_path = resolve_wizards_root(root).join(DROSKA_CONFIG_FILE_NAME);
+    let config_path = resolve_repo_root(root).join(DROSKA_CONFIG_FILE_NAME);
     let raw = match fs::read_to_string(&config_path) {
         Ok(content) => content,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),

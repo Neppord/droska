@@ -1,16 +1,17 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use droska_infer::tokenizer::{ParsedAssistantResponse, ReasoningEffort};
+use droska_infer_proto::tokenizer::{ParsedAssistantResponse, ReasoningEffort};
 use droska_protocol::{
     BashArgs, BashOutput, Role, TicketAction, TicketGetArgs, TicketListArgs, TicketMarkExecutedArgs,
     TicketMarkGateFailedArgs, TicketMarkRevertedArgs, TicketOutput, TicketRequestRevertArgs, TicketStatus,
     Ticket, ToolBackendKind, ToolCall, ToolError, ToolErrorCode, ToolOutput,
 };
-use droska_tools::{DEFAULT_BASH_TIMEOUT_MS, ToolRegistry, WizardToolRequest, ticket};
+use droska_store::ticket;
+use droska_tools::{DEFAULT_BASH_TIMEOUT_MS, ToolRegistry, WizardToolRequest};
 
 use crate::backend::{
-    AgentWizardExecutor, BackendProvider, ChatBackend, Qwen4ChatBackend, ToolResultMessage,
+    AgentWizardExecutor, BackendProvider, ChatBackend, RemoteQwen4ChatBackend, ToolResultMessage,
     log_tool_result, log_tool_text_result, tool_descriptor_to_schema, truncate_with_marker,
 };
 use crate::error::AgentError;
@@ -552,7 +553,7 @@ fn execute_ticket_tool_call_with_stat(
     })?;
 
     let repo_root = ticket::resolve_git_root(root)?;
-    let _lock = droska_tools::repo_lock::lock_repo(&repo_root)?;
+    let _lock = droska_store::repo_lock::lock_repo(&repo_root)?;
     require_clean_before_action(&repo_root)?;
     let pre_action_head = ticket::head_sha(&repo_root)?;
     let tool_backend = registry.descriptor(&ticket_tc.tool).map(|d| d.backend);
@@ -936,7 +937,7 @@ pub fn finalize_revert(
     root_str: &str,
     ticket_id: &str,
 ) -> Result<(Ticket, String), AgentError> {
-    let _lock = droska_tools::repo_lock::lock_repo(repo_root)?;
+    let _lock = droska_store::repo_lock::lock_repo(repo_root)?;
     let revert_summary = compute_revert_summary(repo_root, ticket_id)?;
     let updated = match ticket::dispatch(
         Role::ToolExecutor,
@@ -972,7 +973,7 @@ fn execute_bash_prompt_and_mark_executed(
     backend: &mut dyn ChatBackend,
     on_chunk: &mut dyn FnMut(&str),
 ) -> Result<ExecutionOutcome, AgentError> {
-    let _lock = droska_tools::repo_lock::lock_repo(repo_root)?;
+    let _lock = droska_store::repo_lock::lock_repo(repo_root)?;
     require_clean_before_action(repo_root)?;
     let mut recorder = TranscriptRecorder::new(Role::ToolExecutor, "execute_wizard")
         .with_ticket(Some(ticket.id.clone()))
@@ -984,7 +985,7 @@ fn execute_bash_prompt_and_mark_executed(
             recorder.push_assistant_parsed(&ParsedAssistantResponse {
                 reasoning_content: None,
                 content: None,
-                tool_calls: vec![droska_infer::tokenizer::ToolCall {
+                tool_calls: vec![droska_infer_proto::tokenizer::ToolCall {
                     id: None,
                     name: "bash".to_owned(),
                     arguments: serde_json::json!({ "command": cmd }),
@@ -1308,10 +1309,9 @@ pub fn run_executor(
                     max_tokens,
                     temperature,
                 } => {
-                    let (tokenizer, loaded_model) = model.get_or_load()?;
-                    let mut backend = Qwen4ChatBackend::new(
-                        loaded_model,
-                        tokenizer,
+                    let addr = model.get_or_start()?;
+                    let mut backend = RemoteQwen4ChatBackend::new(
+                        addr.to_owned(),
                         *reasoning_effort,
                         *max_tokens,
                         *temperature,
@@ -1468,7 +1468,7 @@ mod tests {
         ParsedAssistantResponse {
             reasoning_content: Some("edit directly".to_owned()),
             content: None,
-            tool_calls: vec![droska_infer::tokenizer::ToolCall {
+            tool_calls: vec![droska_infer_proto::tokenizer::ToolCall {
                 id: None,
                 name: "bash".to_owned(),
                 arguments: serde_json::json!({ "command": cmd }),
@@ -1648,12 +1648,12 @@ mod tests {
             reasoning_content: None,
             content: None,
             tool_calls: vec![
-                droska_infer::tokenizer::ToolCall {
+                droska_infer_proto::tokenizer::ToolCall {
                     id: None,
                     name: "bash".to_owned(),
                     arguments: serde_json::json!({ "command": "touch never1" }),
                 },
-                droska_infer::tokenizer::ToolCall {
+                droska_infer_proto::tokenizer::ToolCall {
                     id: None,
                     name: "bash".to_owned(),
                     arguments: serde_json::json!({ "command": "touch never2" }),
@@ -1676,7 +1676,7 @@ mod tests {
         let mut b_wrong = ScriptedBackend::new(ParsedAssistantResponse {
             reasoning_content: None,
             content: None,
-            tool_calls: vec![droska_infer::tokenizer::ToolCall {
+            tool_calls: vec![droska_infer_proto::tokenizer::ToolCall {
                 id: None,
                 name: "read_file".to_owned(),
                 arguments: serde_json::json!({ "path": "hello.txt" }),
@@ -2261,7 +2261,7 @@ mod tests {
     #[test]
     fn multi_shot_wizard_executes_multi_turn_allowed_tools_and_keeps_ticket_blind() {
         use std::sync::Arc;
-        use droska_infer::tokenizer::ToolCall as InferToolCall;
+        use droska_infer_proto::tokenizer::ToolCall as InferToolCall;
 
         struct ScriptedMultiShotExecutor {
             backend: Mutex<ScriptedReviewBackend>,
@@ -2406,7 +2406,7 @@ mod tests {
     #[test]
     fn multi_shot_wizard_enforces_strict_allowlist_and_lets_model_self_correct() {
         use std::sync::Arc;
-        use droska_infer::tokenizer::ToolCall as InferToolCall;
+        use droska_infer_proto::tokenizer::ToolCall as InferToolCall;
 
         struct ScriptedStrictExecutor {
             backend: Mutex<ScriptedReviewBackend>,
@@ -2490,7 +2490,7 @@ mod tests {
     #[test]
     fn multi_shot_wizard_enforces_tool_budget_and_finishes_with_summary() {
         use std::sync::Arc;
-        use droska_infer::tokenizer::ToolCall as InferToolCall;
+        use droska_infer_proto::tokenizer::ToolCall as InferToolCall;
 
         struct ScriptedWarnExecutor {
             backend: Mutex<ScriptedReviewBackend>,

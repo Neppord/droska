@@ -3,17 +3,13 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use droska_infer::error::InferError;
-use droska_infer::generate::{ChatSession, SamplingConfig, TurnOutput};
-use droska_infer::model::Qwen4Model;
-use droska_infer::serve::{ClientRequest, ServerEvent, TurnErrorKind, TurnStats};
-use droska_infer::tokenizer::{
-    ChatMessage, ParsedAssistantResponse, Qwen4Tokenizer, ReasoningEffort,
-};
+use droska_infer_proto::serve::{ClientRequest, ServerEvent, TurnErrorKind, TurnStats};
+use droska_infer_proto::tokenizer::{ParsedAssistantResponse, ReasoningEffort};
 use droska_protocol::{
     MikadoStartExperimentOutput, ToolBackendKind, ToolDescriptor, ToolError,
 };
-use droska_tools::{ToolRegistry, WizardExecutor, WizardToolRequest, ticket};
+use droska_store::ticket;
+use droska_tools::{ToolRegistry, WizardExecutor, WizardToolRequest};
 use serde_json::{Map, Value};
 
 use crate::error::AgentError;
@@ -463,56 +459,6 @@ pub(crate) fn unknown_tool_hint(tool_name: &str, schemas: &[Value]) -> String {
     msg
 }
 
-fn finish_turn_with_retry<S, G, A, P>(
-    state: &mut S,
-    tools: &[Value],
-    mut generate: G,
-    mut append_correction: A,
-    mut parse: P,
-) -> Result<ParsedAssistantResponse, AgentError>
-where
-    G: FnMut(&mut S) -> Result<TurnOutput, InferError>,
-    A: FnMut(&mut S, &str) -> Result<(), InferError>,
-    P: FnMut(&[u32]) -> Result<ParsedAssistantResponse, InferError>,
-{
-    for attempt in 0..=MAX_PARSE_RETRIES {
-        let turn = generate(state)?;
-        if turn.aborted_loop {
-            if attempt < MAX_PARSE_RETRIES {
-                eprintln!(
-                    "\n[qwen4] aborted repetition loop after {} tokens; requesting retry {}/{MAX_PARSE_RETRIES}",
-                    turn.generated_ids.len(),
-                    attempt + 1
-                );
-                let msg = format_repetition_loop_retry_message(tools);
-                append_correction(state, &msg)?;
-                continue;
-            }
-            return Err(AgentError::ContractViolation(
-                "local Qwen4 entered a repetition loop".to_owned(),
-            ));
-        }
-        if turn.stop_token.is_none() {
-            return Err(AgentError::ContractViolation(
-                "local Qwen4 response hit max_tokens before stop token".to_owned(),
-            ));
-        }
-        match parse(&turn.generated_ids) {
-            Ok(parsed) => return Ok(parsed),
-            Err(InferError::Tokenizer(err)) if attempt < MAX_PARSE_RETRIES => {
-                eprintln!(
-                    "\n[qwen4] malformed response ({err}); requesting retry {}/{MAX_PARSE_RETRIES}",
-                    attempt + 1
-                );
-                let msg = format_malformed_xml_retry_message(&err, tools);
-                append_correction(state, &msg)?;
-            }
-            Err(err) => return Err(err.into()),
-        }
-    }
-    unreachable!("loop returns on final attempt")
-}
-
 /// One serialized tool execution result paired back to its optional model call ID.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolResultMessage {
@@ -599,230 +545,6 @@ impl LiveStatsWriter {
         if let Some(path) = &self.path {
             let _ = std::fs::remove_file(path);
         }
-    }
-}
-
-/// Local Qwen4 backend preserving KV/GDN/PLE state across turns via [`ChatSession`].
-pub struct Qwen4ChatBackend<'a> {
-    model: &'a Qwen4Model,
-    tokenizer: &'a Qwen4Tokenizer,
-    session: Option<ChatSession<'a>>,
-    effort: ReasoningEffort,
-    max_tokens: usize,
-    sampling: SamplingConfig,
-    tools: Vec<Value>,
-    live_stats: LiveStatsWriter,
-}
-
-impl Drop for Qwen4ChatBackend<'_> {
-    fn drop(&mut self) {
-        self.live_stats.clear();
-    }
-}
-
-impl<'a> Qwen4ChatBackend<'a> {
-    pub fn new(
-        model: &'a Qwen4Model,
-        tokenizer: &'a Qwen4Tokenizer,
-        effort: ReasoningEffort,
-        max_tokens: usize,
-        temperature: Option<f32>,
-    ) -> Self {
-        let sampling = SamplingConfig::qwen4_with_temperature(effort, temperature);
-        Self {
-            model,
-            tokenizer,
-            session: None,
-            effort,
-            max_tokens,
-            sampling,
-            tools: Vec::new(),
-            live_stats: LiveStatsWriter::from_env(),
-        }
-    }
-
-    fn finish_turn(
-        &self,
-        session: &mut ChatSession<'a>,
-        pp_tokens: &mut usize,
-        pp_elapsed_ms: &mut f64,
-        on_chunk: &mut dyn FnMut(&str),
-    ) -> Result<ParsedAssistantResponse, AgentError> {
-        let mut state = (session, pp_tokens, pp_elapsed_ms);
-        finish_turn_with_retry(
-            &mut state,
-            &self.tools,
-            |(s, pending_toks, pending_ms)| {
-                let pp_toks = **pending_toks;
-                let pp_ms = **pending_ms;
-                let turn = s.generate_turn_with_progress(
-                    self.max_tokens,
-                    &self.sampling,
-                    &mut *on_chunk,
-                    |p| {
-                        self.live_stats.write(
-                            pp_toks,
-                            pp_ms,
-                            p.tg_tokens,
-                            p.tg_ms,
-                            0.0,
-                            p.draft_steps,
-                            p.draft_proposed,
-                            p.draft_accepted,
-                        );
-                    },
-                )?;
-                **pending_toks = 0;
-                **pending_ms = 0.0;
-                let pp_tps = if pp_ms > 0.0 {
-                    (pp_toks as f64) * 1000.0 / pp_ms
-                } else {
-                    0.0
-                };
-                let tg_toks = turn.generated_ids.len() + usize::from(turn.stop_token.is_some());
-                let tg_tps = if turn.decode_ms > 0.0 {
-                    (tg_toks as f64) * 1000.0 / turn.decode_ms
-                } else {
-                    0.0
-                };
-                let pld_suffix = if turn.draft_proposed > 0 {
-                    let mean_accept = if turn.draft_steps > 0 {
-                        (turn.draft_accepted as f64) / (turn.draft_steps as f64)
-                    } else {
-                        0.0
-                    };
-                    format!(
-                        " | pld={}/{} ({} hits, avg {:.2})",
-                        turn.draft_accepted, turn.draft_proposed, turn.draft_steps, mean_accept
-                    )
-                } else {
-                    String::new()
-                };
-                eprintln!(
-                    "\n[qwen4] pp={pp_toks} tok ({pp_tps:.1} tok/s, {pp_ms:.0}ms) | tg={tg_toks} tok ({tg_tps:.1} tok/s, {:.0}ms){pld_suffix}",
-                    turn.decode_ms
-                );
-                self.live_stats.clear();
-                Ok(turn)
-            },
-            |(s, pending_toks, pending_ms), msg| {
-                let suffix = self.tokenizer.encode_user_turn_suffix(msg, self.effort)?;
-                let prior_toks = **pending_toks;
-                let prior_ms = **pending_ms;
-                let ms = s.append_tokens_with_progress(&suffix, |p| {
-                    self.live_stats.write(
-                        prior_toks + p.pp_tokens,
-                        prior_ms + p.pp_ms,
-                        0,
-                        0.0,
-                        0.0,
-                        0,
-                        0,
-                        0,
-                    );
-                })?;
-                **pending_toks += suffix.len();
-                **pending_ms += ms;
-                self.live_stats
-                    .write(**pending_toks, **pending_ms, 0, 0.0, 0.0, 0, 0, 0);
-                Ok(())
-            },
-            |ids| {
-                self.tokenizer
-                    .parse_generated_turn_with_tools(ids, self.effort, &self.tools)
-            },
-        )
-    }
-}
-
-impl ChatBackend for Qwen4ChatBackend<'_> {
-    fn start_turn(
-        &mut self,
-        system_prompt: &str,
-        user_prompt: &str,
-        tools: &[Value],
-        on_chunk: &mut dyn FnMut(&str),
-    ) -> Result<ParsedAssistantResponse, AgentError> {
-        self.tools = tools.to_vec();
-        let mut session = ChatSession::new(self.model, self.tokenizer, None)?;
-        let msgs = [
-            ChatMessage::system(system_prompt),
-            ChatMessage::user(user_prompt),
-        ];
-        let prompt_ids = self
-            .tokenizer
-            .encode_chat(&msgs, tools, true, self.effort, true)?;
-        let mut pp_tokens = prompt_ids.len();
-        let mut pp_ms = session.append_tokens_with_progress(&prompt_ids, |p| {
-            self.live_stats
-                .write(p.pp_tokens, p.pp_ms, 0, 0.0, 0.0, 0, 0, 0);
-        })?;
-        self.live_stats
-            .write(pp_tokens, pp_ms, 0, 0.0, 0.0, 0, 0, 0);
-        let parsed = self.finish_turn(&mut session, &mut pp_tokens, &mut pp_ms, on_chunk)?;
-        self.session = Some(session);
-        Ok(parsed)
-    }
-
-    fn continue_with_tool_results(
-        &mut self,
-        results: &[ToolResultMessage],
-        on_chunk: &mut dyn FnMut(&str),
-    ) -> Result<ParsedAssistantResponse, AgentError> {
-        let mut session = self.session.take().ok_or_else(|| {
-            AgentError::ContractViolation(
-                "continue_with_tool_results called before start_turn".to_owned(),
-            )
-        })?;
-        let outputs: Vec<&str> = results.iter().map(|r| r.content.as_str()).collect();
-        let res = self
-            .tokenizer
-            .encode_tool_turns_suffix(&outputs, self.effort)
-            .map_err(AgentError::from)
-            .and_then(|suffix_ids| {
-                let ms = session.append_tokens_with_progress(&suffix_ids, |p| {
-                    self.live_stats
-                        .write(p.pp_tokens, p.pp_ms, 0, 0.0, 0.0, 0, 0, 0);
-                })?;
-                self.live_stats
-                    .write(suffix_ids.len(), ms, 0, 0.0, 0.0, 0, 0, 0);
-                Ok((suffix_ids.len(), ms))
-            })
-            .and_then(|(mut pp_tokens, mut pp_ms)| {
-                self.finish_turn(&mut session, &mut pp_tokens, &mut pp_ms, on_chunk)
-            });
-        self.session = Some(session);
-        res
-    }
-
-    fn continue_with_user_message(
-        &mut self,
-        message: &str,
-        on_chunk: &mut dyn FnMut(&str),
-    ) -> Result<ParsedAssistantResponse, AgentError> {
-        let mut session = self.session.take().ok_or_else(|| {
-            AgentError::ContractViolation(
-                "continue_with_user_message called before start_turn".to_owned(),
-            )
-        })?;
-        let res = self
-            .tokenizer
-            .encode_user_turn_suffix(message, self.effort)
-            .map_err(AgentError::from)
-            .and_then(|suffix_ids| {
-                let ms = session.append_tokens_with_progress(&suffix_ids, |p| {
-                    self.live_stats
-                        .write(p.pp_tokens, p.pp_ms, 0, 0.0, 0.0, 0, 0, 0);
-                })?;
-                self.live_stats
-                    .write(suffix_ids.len(), ms, 0, 0.0, 0.0, 0, 0, 0);
-                Ok((suffix_ids.len(), ms))
-            })
-            .and_then(|(mut pp_tokens, mut pp_ms)| {
-                self.finish_turn(&mut session, &mut pp_tokens, &mut pp_ms, on_chunk)
-            });
-        self.session = Some(session);
-        res
     }
 }
 
@@ -1232,10 +954,9 @@ impl BackendProvider {
                 max_tokens,
                 temperature,
             } => {
-                let (tokenizer, loaded_model) = model.get_or_load()?;
-                let mut backend = Qwen4ChatBackend::new(
-                    loaded_model,
-                    tokenizer,
+                let addr = model.get_or_start()?;
+                let mut backend = RemoteQwen4ChatBackend::new(
+                    addr.to_owned(),
                     *reasoning_effort,
                     *max_tokens,
                     *temperature,
@@ -1708,25 +1429,57 @@ pub(crate) fn require_non_blank_str(
 mod tests {
     use super::*;
 
-    fn ok_turn(ids: Vec<u32>) -> TurnOutput {
-        TurnOutput {
-            generated_ids: ids,
-            generated_logprobs: Vec::new(),
-            stop_token: Some(248046),
-            aborted_loop: false,
-            text: String::new(),
-            decode_ms: 0.0,
-            draft_steps: 0,
-            draft_proposed: 0,
-            draft_accepted: 0,
-        }
+    #[cfg(unix)]
+    fn spawn_mock_infer_server(
+        events_per_turn: Vec<Vec<ServerEvent>>,
+    ) -> (
+        PathBuf,
+        Arc<std::sync::Mutex<Vec<ClientRequest>>>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let sock_path = std::env::temp_dir().join(format!(
+            "droska-remote-backend-test-{}-{}.sock",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded_srv = Arc::clone(&recorded);
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            let mut turns = events_per_turn.into_iter();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap() == 0 {
+                    break;
+                }
+                let req: ClientRequest = serde_json::from_str(line.trim()).unwrap();
+                let is_close = matches!(req, ClientRequest::Close);
+                recorded_srv.lock().unwrap().push(req);
+                if is_close {
+                    break;
+                }
+                for event in turns.next().expect("unexpected request turn") {
+                    let encoded = serde_json::to_string(&event).unwrap();
+                    stream.write_all(encoded.as_bytes()).unwrap();
+                    stream.write_all(b"\n").unwrap();
+                }
+                stream.flush().unwrap();
+            }
+        });
+        (sock_path, recorded, handle)
     }
 
+    #[cfg(unix)]
     #[test]
-    fn finish_turn_retries_malformed_xml_and_succeeds() {
-        let mut calls = 0usize;
-        let mut corrections = Vec::new();
-        let mut state = 0usize;
+    fn remote_backend_retries_malformed_xml_and_succeeds() {
         let tools = vec![
             serde_json::json!({
                 "type": "function",
@@ -1766,40 +1519,43 @@ mod tests {
                 }
             }),
         ];
-        let resp = finish_turn_with_retry(
-            &mut state,
-            &tools,
-            |s| {
-                let id = *s as u32;
-                *s += 1;
-                calls += 1;
-                Ok(ok_turn(vec![id]))
-            },
-            |_, msg| {
-                corrections.push(msg.to_owned());
-                Ok(())
-            },
-            |ids| {
-                if ids == [0] {
-                    Err(InferError::Tokenizer("bad xml".to_owned()))
-                } else {
-                    Ok(ParsedAssistantResponse {
-                        reasoning_content: None,
-                        content: Some("ok".to_owned()),
-                        tool_calls: Vec::new(),
-                    })
-                }
-            },
-        )
-        .unwrap();
-        assert_eq!(calls, 2);
-        assert_eq!(corrections.len(), 1);
-        assert!(corrections[0].contains("STOP — INVALID TOOL CALL XML"));
-        assert!(corrections[0].contains("bad xml"));
-        assert!(corrections[0].contains("ticket__edit_file"));
-        assert!(!corrections[0].contains("<tool_call>"));
-        assert!(!corrections[0].contains("</tool_call>"));
-        assert!(corrections[0].contains("<function=ticket__edit_file>"));
+        let (sock_path, recorded, handle) = spawn_mock_infer_server(vec![
+            vec![ServerEvent::TurnError {
+                kind: TurnErrorKind::Malformed,
+                message: "bad xml".to_owned(),
+                stats: TurnStats::default(),
+            }],
+            vec![ServerEvent::Done {
+                parsed: ParsedAssistantResponse {
+                    reasoning_content: None,
+                    content: Some("ok".to_owned()),
+                    tool_calls: Vec::new(),
+                },
+                stats: TurnStats::default(),
+            }],
+        ]);
+        let mut backend = RemoteQwen4ChatBackend::new(
+            format!("unix:{}", sock_path.display()),
+            ReasoningEffort::High,
+            512,
+            None,
+        );
+        let resp = backend.start_turn("sys", "usr", &tools, &mut |_| {}).unwrap();
+        drop(backend);
+        handle.join().unwrap();
+        let _ = std::fs::remove_file(&sock_path);
+
+        let reqs = recorded.lock().unwrap();
+        assert_eq!(reqs.len(), 3);
+        let ClientRequest::ContinueUser { message } = &reqs[1] else {
+            panic!("expected ContinueUser retry, got {:?}", reqs[1]);
+        };
+        assert!(message.contains("STOP — INVALID TOOL CALL XML"));
+        assert!(message.contains("bad xml"));
+        assert!(message.contains("ticket__edit_file"));
+        assert!(!message.contains("<tool_call>"));
+        assert!(!message.contains("</tool_call>"));
+        assert!(message.contains("<function=ticket__edit_file>"));
         for param in [
             "ticket_subject",
             "ticket_rationale",
@@ -1809,9 +1565,8 @@ mod tests {
             "new_text",
         ] {
             assert!(
-                corrections[0].contains(&format!("<parameter={param}>...</parameter>")),
-                "missing parameter tag {param} in:\n{}",
-                corrections[0]
+                message.contains(&format!("<parameter={param}>...</parameter>")),
+                "missing parameter tag {param} in:\n{message}"
             );
         }
         assert_eq!(resp.content.as_deref(), Some("ok"));
@@ -1993,69 +1748,64 @@ mod tests {
         assert_eq!(missing_tool_prefix_diagnostic("run_tests", &tools), None);
     }
 
+    #[cfg(unix)]
     #[test]
-    fn finish_turn_fails_after_exhausting_parse_retries() {
-        let mut calls = 0usize;
-        let mut corrections = Vec::new();
-        let mut state = ();
-        let err = finish_turn_with_retry(
-            &mut state,
-            &[],
-            |_| {
-                calls += 1;
-                Ok(ok_turn(vec![calls as u32]))
-            },
-            |_, msg| {
-                corrections.push(msg.to_owned());
-                Ok(())
-            },
-            |_| Err(InferError::Tokenizer("still bad".to_owned())),
-        )
-        .unwrap_err();
-        assert_eq!(calls, MAX_PARSE_RETRIES + 1);
-        assert_eq!(corrections.len(), MAX_PARSE_RETRIES);
-        assert!(matches!(err, AgentError::Infer(InferError::Tokenizer(_))));
+    fn remote_backend_fails_after_exhausting_parse_retries() {
+        let events = (0..=MAX_PARSE_RETRIES)
+            .map(|_| {
+                vec![ServerEvent::TurnError {
+                    kind: TurnErrorKind::Malformed,
+                    message: "still bad".to_owned(),
+                    stats: TurnStats::default(),
+                }]
+            })
+            .collect();
+        let (sock_path, recorded, handle) = spawn_mock_infer_server(events);
+        let mut backend = RemoteQwen4ChatBackend::new(
+            format!("unix:{}", sock_path.display()),
+            ReasoningEffort::High,
+            512,
+            None,
+        );
+        let err = backend.start_turn("sys", "usr", &[], &mut |_| {}).unwrap_err();
+        drop(backend);
+        handle.join().unwrap();
+        let _ = std::fs::remove_file(&sock_path);
+
+        let reqs = recorded.lock().unwrap();
+        assert_eq!(reqs.len(), MAX_PARSE_RETRIES + 2);
+        assert!(matches!(err, AgentError::ContractViolation(msg) if msg == "still bad"));
     }
 
+    #[cfg(unix)]
     #[test]
-    fn finish_turn_does_not_retry_max_tokens_cutoff() {
-        let mut calls = 0usize;
-        let mut corrections = 0usize;
-        let mut state = ();
-        let err = finish_turn_with_retry(
-            &mut state,
-            &[],
-            |_| {
-                calls += 1;
-                Ok(TurnOutput {
-                    generated_ids: vec![1],
-                    generated_logprobs: Vec::new(),
-                    stop_token: None,
-                    aborted_loop: false,
-                    text: String::new(),
-                    decode_ms: 0.0,
-                    draft_steps: 0,
-                    draft_proposed: 0,
-                    draft_accepted: 0,
-                })
+    fn remote_backend_does_not_retry_max_tokens_cutoff() {
+        let (sock_path, recorded, handle) = spawn_mock_infer_server(vec![vec![
+            ServerEvent::TurnError {
+                kind: TurnErrorKind::MaxTokens,
+                message: "hit max_tokens".to_owned(),
+                stats: TurnStats::default(),
             },
-            |_, _| {
-                corrections += 1;
-                Ok(())
-            },
-            |_| unreachable!("parser must not run when stop_token is None"),
-        )
-        .unwrap_err();
-        assert_eq!(calls, 1);
-        assert_eq!(corrections, 0);
-        assert!(matches!(err, AgentError::ContractViolation(_)));
+        ]]);
+        let mut backend = RemoteQwen4ChatBackend::new(
+            format!("unix:{}", sock_path.display()),
+            ReasoningEffort::High,
+            512,
+            None,
+        );
+        let err = backend.start_turn("sys", "usr", &[], &mut |_| {}).unwrap_err();
+        drop(backend);
+        handle.join().unwrap();
+        let _ = std::fs::remove_file(&sock_path);
+
+        let reqs = recorded.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert!(matches!(err, AgentError::ContractViolation(msg) if msg == "hit max_tokens"));
     }
 
+    #[cfg(unix)]
     #[test]
-    fn finish_turn_retries_aborted_repetition_loop_and_succeeds() {
-        let mut calls = 0usize;
-        let mut corrections = Vec::new();
-        let mut state = 0usize;
+    fn remote_backend_retries_aborted_repetition_loop_and_succeeds() {
         let tools = vec![serde_json::json!({
             "type": "function",
             "function": {
@@ -2070,50 +1820,43 @@ mod tests {
                 }
             }
         })];
-        let resp = finish_turn_with_retry(
-            &mut state,
-            &tools,
-            |s| {
-                let idx = *s;
-                *s += 1;
-                calls += 1;
-                if idx == 0 {
-                    Ok(TurnOutput {
-                        generated_ids: vec![42; 128],
-                        generated_logprobs: Vec::new(),
-                        stop_token: None,
-                        aborted_loop: true,
-                        text: String::new(),
-                        decode_ms: 0.0,
-                        draft_steps: 0,
-                        draft_proposed: 0,
-                        draft_accepted: 0,
-                    })
-                } else {
-                    Ok(ok_turn(vec![1]))
-                }
-            },
-            |_, msg| {
-                corrections.push(msg.to_owned());
-                Ok(())
-            },
-            |_| {
-                Ok(ParsedAssistantResponse {
+        let (sock_path, recorded, handle) = spawn_mock_infer_server(vec![
+            vec![ServerEvent::TurnError {
+                kind: TurnErrorKind::AbortedLoop,
+                message: "looped".to_owned(),
+                stats: TurnStats::default(),
+            }],
+            vec![ServerEvent::Done {
+                parsed: ParsedAssistantResponse {
                     reasoning_content: None,
                     content: Some("recovered".to_owned()),
                     tool_calls: Vec::new(),
-                })
-            },
-        )
-        .unwrap();
-        assert_eq!(calls, 2);
-        assert_eq!(corrections.len(), 1);
-        assert!(corrections[0].contains("STOP — REPETITION LOOP ABORTED"));
-        assert!(corrections[0].contains("repetition loop"));
-        assert!(corrections[0].contains("ticket__edit_file"));
-        assert!(!corrections[0].contains("<tool_call>"));
-        assert!(!corrections[0].contains("</tool_call>"));
-        assert!(corrections[0].contains("<function=ticket__edit_file>"));
+                },
+                stats: TurnStats::default(),
+            }],
+        ]);
+        let mut backend = RemoteQwen4ChatBackend::new(
+            format!("unix:{}", sock_path.display()),
+            ReasoningEffort::High,
+            512,
+            None,
+        );
+        let resp = backend.start_turn("sys", "usr", &tools, &mut |_| {}).unwrap();
+        drop(backend);
+        handle.join().unwrap();
+        let _ = std::fs::remove_file(&sock_path);
+
+        let reqs = recorded.lock().unwrap();
+        assert_eq!(reqs.len(), 3);
+        let ClientRequest::ContinueUser { message } = &reqs[1] else {
+            panic!("expected ContinueUser retry, got {:?}", reqs[1]);
+        };
+        assert!(message.contains("STOP — REPETITION LOOP ABORTED"));
+        assert!(message.contains("repetition loop"));
+        assert!(message.contains("ticket__edit_file"));
+        assert!(!message.contains("<tool_call>"));
+        assert!(!message.contains("</tool_call>"));
+        assert!(message.contains("<function=ticket__edit_file>"));
         assert_eq!(resp.content.as_deref(), Some("recovered"));
     }
 

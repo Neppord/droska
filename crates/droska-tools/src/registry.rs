@@ -12,12 +12,14 @@ use droska_protocol::{
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+use droska_store::{repo_config, resolve_repo_root, transcript};
+
 use crate::create_wizard_tool::{
-    LoadedWizardTool, WIZARDS_DIR_NAME, load_wizard_tools_from_dir, resolve_wizards_root,
+    LoadedWizardTool, WIZARDS_DIR_NAME, load_wizard_tools_from_dir,
 };
 use crate::{
     bash, create_wizard_tool, file_edit, find_files, git_read, grep, list_dir, python_doctest,
-    read_file, repo_config, resolve_path_in_cwd, rust_lsp, transcript,
+    read_file, resolve_path_in_cwd, rust_lsp,
 };
 
 fn resolve_arg_in_cwd(raw: &str, cwd: Option<&Path>) -> Result<String, ToolError> {
@@ -344,7 +346,7 @@ impl ToolRegistry {
 
     /// Atomically reload `.wizards/*.md` definitions under `root`, replacing previously reloaded wizard tools.
     pub fn reload_wizards(&self, root: &Path) -> Result<usize, ToolError> {
-        let wizards_dir = resolve_wizards_root(root).join(WIZARDS_DIR_NAME);
+        let wizards_dir = resolve_repo_root(root).join(WIZARDS_DIR_NAME);
         let loaded = load_wizard_tools_from_dir(&wizards_dir)?;
         let loaded_count = loaded.len();
 
@@ -1824,5 +1826,228 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_transcripts_filters_and_runs_via_registry() {
+        use std::fs;
+        use std::process::Command;
+        use droska_protocol::{
+            ConversationTranscript, TranscriptMessage, TranscriptMessageRole, TranscriptOutcome,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "droska-transcript-search-{}-{}",
+            std::process::id(),
+            transcript::generate_transcript_id().unwrap()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("hello.txt"), "initial\n").unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.name", "Droska Test"],
+            vec!["config", "user.email", "test@droska.local"],
+            vec!["add", "hello.txt"],
+            vec!["commit", "-q", "-m", "init"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(&dir)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let root = dir.to_string_lossy().into_owned();
+
+        let sample_transcript = |id: &str, ticket_id: Option<&str>| ConversationTranscript {
+            id: id.to_owned(),
+            role: Role::ToolExecutor,
+            phase: "execute_wizard".to_owned(),
+            mikado_goal_id: Some("goal-1".to_owned()),
+            mikado_node_id: Some("node-1".to_owned()),
+            ticket_id: ticket_id.map(str::to_owned),
+            model: Some("Qwen/Qwen4-35B-A3B".to_owned()),
+            temperature: serde_json::Number::from_f64(0.0),
+            max_tokens: Some(512),
+            seed: Some(42),
+            started_at: "2026-12-18T20:00:00Z".to_owned(),
+            finished_at: "2026-12-18T20:00:05Z".to_owned(),
+            outcome: TranscriptOutcome::Succeeded,
+            error: None,
+            tools: Vec::new(),
+            messages: vec![
+                TranscriptMessage {
+                    role: TranscriptMessageRole::System,
+                    content: Some("You are a wizard.".to_owned()),
+                    reasoning: None,
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                    tool_name: None,
+                    exit_code: None,
+                    prompt_tokens: None,
+                    generated_tokens: None,
+                },
+                TranscriptMessage {
+                    role: TranscriptMessageRole::Assistant,
+                    content: Some("Running edit.".to_owned()),
+                    reasoning: Some("Need to update hello.txt".to_owned()),
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                    tool_name: None,
+                    exit_code: None,
+                    prompt_tokens: Some(42),
+                    generated_tokens: Some(12),
+                },
+            ],
+        };
+
+        let t1 = sample_transcript("20261218T200001Z-111111", Some("ticket-1"));
+        let mut t2 = sample_transcript("20261218T200002Z-222222", Some("ticket-2"));
+        t2.role = Role::Verifier;
+        t2.outcome = TranscriptOutcome::Failed;
+        t2.error = Some("compilation failed on borrow checker".to_owned());
+        t2.mikado_goal_id = Some("goal-2".to_owned());
+
+        transcript::record_transcript(&dir, &t1).unwrap();
+        transcript::record_transcript(&dir, &t2).unwrap();
+
+        let reg = ToolRegistry::with_builtin_tools(None);
+        let out = match reg
+            .invoke(
+                Role::Requester,
+                &ToolCall::SearchTranscripts(SearchTranscriptsArgs {
+                    root: root.clone(),
+                    query: Some("borrow checker".to_owned()),
+                    mikado_goal_id: None,
+                    mikado_node_id: None,
+                    ticket_id: None,
+                    role: None,
+                    outcome: Some(TranscriptOutcome::Failed),
+                    max_results: Some(10),
+                }),
+            )
+            .unwrap()
+        {
+            ToolOutput::SearchTranscripts(out) => out,
+            other => panic!("unexpected output: {other:?}"),
+        };
+
+        assert_eq!(out.total_transcripts, 2);
+        assert_eq!(out.total_hits, 1);
+        assert!(!out.truncated);
+        assert_eq!(out.hits[0].transcript_id, t2.id);
+        assert!(out.hits[0].snippet.contains("borrow checker"));
+
+        // Truncation check with max_results=1 and no query
+        let page = transcript::search_transcripts(&SearchTranscriptsArgs {
+            root,
+            query: None,
+            mikado_goal_id: None,
+            mikado_node_id: None,
+            ticket_id: None,
+            role: None,
+            outcome: None,
+            max_results: Some(1),
+        })
+        .unwrap();
+        assert_eq!(page.total_hits, 2);
+        assert_eq!(page.hits.len(), 1);
+        assert!(page.truncated);
+
+        // Fetch full transcript via get_transcript with pagination
+        let fetched = match reg
+            .invoke(
+                Role::Requester,
+                &ToolCall::GetTranscript(GetTranscriptArgs {
+                    root: dir.to_string_lossy().into_owned(),
+                    transcript_id: t2.id.clone(),
+                    message_start: Some(1),
+                    max_messages: Some(1),
+                }),
+            )
+            .unwrap()
+        {
+            ToolOutput::GetTranscript(out) => out,
+            other => panic!("unexpected output: {other:?}"),
+        };
+        assert_eq!(fetched.total_messages, 2);
+        assert_eq!(fetched.transcript.messages.len(), 1);
+        assert!(!fetched.truncated);
+
+        // Write & edit tools: denied for Requester, allowed for ToolExecutor
+        let note_path = dir.join("sub/note.txt").to_string_lossy().into_owned();
+        let write_call = ToolCall::WriteFile(WriteFileArgs {
+            path: note_path.clone(),
+            content: "alpha beta\n".to_owned(),
+        });
+        assert!(reg.invoke(Role::Requester, &write_call).is_err());
+        reg.invoke(Role::ToolExecutor, &write_call).unwrap();
+
+        let edit_call = ToolCall::EditFile(EditFileArgs {
+            path: note_path.clone(),
+            old_text: "beta".to_owned(),
+            new_text: "gamma".to_owned(),
+            replace_all: false,
+        });
+        assert!(reg.invoke(Role::Requester, &edit_call).is_err());
+        reg.invoke(Role::ToolExecutor, &edit_call).unwrap();
+        assert_eq!(fs::read_to_string(&note_path).unwrap(), "alpha gamma\n");
+
+        // find_files, git_log, git_diff: allowed for Requester
+        let found = match reg
+            .invoke(
+                Role::Requester,
+                &ToolCall::FindFiles(FindFilesArgs {
+                    path: dir.to_string_lossy().into_owned(),
+                    pattern: Some("note".to_owned()),
+                    max_results: None,
+                }),
+            )
+            .unwrap()
+        {
+            ToolOutput::FindFiles(out) => out,
+            other => panic!("unexpected output: {other:?}"),
+        };
+        assert_eq!(found.files, vec!["sub/note.txt"]);
+
+        let log_out = match reg
+            .invoke(
+                Role::Requester,
+                &ToolCall::GitLog(GitLogArgs {
+                    root: dir.to_string_lossy().into_owned(),
+                    max_count: Some(5),
+                    path: None,
+                }),
+            )
+            .unwrap()
+        {
+            ToolOutput::GitLog(out) => out,
+            other => panic!("unexpected output: {other:?}"),
+        };
+        assert!(log_out.commits.len() >= 3);
+
+        let diff_out = match reg
+            .invoke(
+                Role::Requester,
+                &ToolCall::GitDiff(GitDiffArgs {
+                    root: dir.to_string_lossy().into_owned(),
+                    from_ref: None,
+                    to_ref: None,
+                    path: None,
+                    max_bytes: None,
+                }),
+            )
+            .unwrap()
+        {
+            ToolOutput::GitDiff(out) => out,
+            other => panic!("unexpected output: {other:?}"),
+        };
+        assert!(!diff_out.truncated);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

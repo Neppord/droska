@@ -1,19 +1,37 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/droska-infer-proto",
     "crates/droska-protocol",
-    "crates/droska-tools",
-    "crates/droska-server",
-    "crates/droska-web",
+    "crates/droska-ui-proto",
     "crates/droska-infer",
+    "crates/droska-store",
+    "crates/droska-tools",
+    "crates/droska-openai",
+    "crates/droska-eval",
+    "crates/droska-graph",
     "crates/droska-agent",
+    "crates/droska-loop",
+    "crates/droska-mcp",
+    "crates/droska-server",
+    "crates/droska-cli",
+    "crates/droska-web",
 ]
 default-members = [
+    "crates/droska-infer-proto",
     "crates/droska-protocol",
-    "crates/droska-tools",
-    "crates/droska-server",
+    "crates/droska-ui-proto",
     "crates/droska-infer",
+    "crates/droska-store",
+    "crates/droska-tools",
+    "crates/droska-openai",
+    "crates/droska-eval",
+    "crates/droska-graph",
     "crates/droska-agent",
+    "crates/droska-loop",
+    "crates/droska-mcp",
+    "crates/droska-server",
+    "crates/droska-cli",
 ]
 
 [workspace.package]
@@ -22,16 +40,23 @@ version = "0.1.0"
 
 [workspace.dependencies]
 droska-agent = { path = "crates/droska-agent" }
-droska-infer = { path = "crates/droska-infer" }
+droska-eval = { path = "crates/droska-eval" }
+droska-graph = { path = "crates/droska-graph" }
+droska-infer-proto = { path = "crates/droska-infer-proto" }
+droska-loop = { path = "crates/droska-loop" }
+droska-openai = { path = "crates/droska-openai" }
 droska-protocol = { path = "crates/droska-protocol" }
+droska-server = { path = "crates/droska-server" }
+droska-store = { path = "crates/droska-store" }
 droska-tools = { path = "crates/droska-tools" }
+droska-ui-proto = { path = "crates/droska-ui-proto" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde-saphyr = "3"
-jiff = "1"
+jiff = { version = "1", default-features = false, features = ["std"] }
 getrandom = "0.4"
 axum = "0.8"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+tokio = { version = "1" }
 tower-http = { version = "0.7", features = ["fs"] }
 leptos = { version = "0.8", features = ["csr"] }
 gloo-net = { version = "0.8", features = ["http", "json"] }
@@ -47,3 +72,12 @@ ureq = "3"
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+[profile.release-fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+
+[profile.dev]
+split-debuginfo = "unpacked"

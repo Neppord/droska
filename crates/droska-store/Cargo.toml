@@ -1,0 +1,12 @@
+[package]
+name = "droska-store"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+droska-protocol = { workspace = true }
+getrandom = { workspace = true }
+jiff = { workspace = true }
+serde = { workspace = true }
+serde-saphyr = { workspace = true }
+serde_json = { workspace = true }

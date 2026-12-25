@@ -4,22 +4,26 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use droska_agent::error;
+use droska_agent::executor::{execute_ticket_tool_call, finalize_revert};
 use droska_agent::requester::MikadoRequester;
 use droska_agent::verifier::TicketVerifier;
-use droska_agent::executor::{execute_ticket_tool_call, finalize_revert};
 use droska_protocol::{
-    MikadoAction, MikadoExecutionStatus, MikadoListArgs, MikadoLoopState, MikadoOutput,
-    MikadoWorkPhase, Role, TicketAction, TicketExecutionStatus, TicketListArgs, TicketOutput, TicketStatus,
-    Ticket, TicketWorkPhase, ToolBackendKind,
+    MikadoAction, MikadoListArgs, MikadoLoopState, MikadoOutput, Role, Ticket, TicketAction,
+    TicketListArgs, TicketOutput, TicketStatus, ToolBackendKind,
 };
-use droska_tools::{ToolRegistry, ticket};
+use droska_store::{mikado, repo_lock, ticket};
+use droska_tools::ToolRegistry;
+use droska_ui_proto::{
+    MikadoExecutionStatus, MikadoWorkPhase, TicketExecutionStatus, TicketWorkPhase,
+};
 use tokio::sync::Notify;
 
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_TRANSIENT_RETRIES: u8 = 3;
 
 fn is_transient_error(error: &str) -> bool {
-    droska_agent::error::is_transient_error_message(error)
+    error::is_transient_error_message(error)
 }
 
 /// Result of a single polling iteration in [`DroskaEventLoop`].
@@ -179,7 +183,7 @@ impl DroskaEventLoop {
     }
 
     fn deferred_revert_ticket_id(&self, root_str: &str) -> Option<String> {
-        let Ok(MikadoOutput::List(mikado_list)) = droska_tools::mikado::dispatch(
+        let Ok(MikadoOutput::List(mikado_list)) = mikado::dispatch(
             Role::Requester,
             &MikadoAction::List(MikadoListArgs {
                 root: root_str.to_owned(),
@@ -357,7 +361,7 @@ impl DroskaEventLoop {
         let root_str = root_candidate_str(&repo_root);
         let gen_before = self.mutation_gen.load(Ordering::Acquire);
 
-        match droska_tools::mikado::sync_active_experiment(&repo_root) {
+        match mikado::sync_active_experiment(&repo_root) {
             Ok(Some(outcome)) => {
                 self.failed_mikado_keys
                     .lock()
@@ -384,7 +388,7 @@ impl DroskaEventLoop {
 
         // Hold only the L2 state lock for the ticket + Mikado metadata snapshot and drop it before executing any phase (never invert L2 -> L1).
         let next_work = {
-            let _state_lock = droska_tools::repo_lock::try_lock_state_if_git(&repo_root);
+            let _state_lock = repo_lock::try_lock_state_if_git(&repo_root);
             let list_out = match ticket::dispatch(
                 Role::Human,
                 &TicketAction::List(TicketListArgs {
@@ -427,7 +431,7 @@ impl DroskaEventLoop {
                 );
 
             let result: Result<(), String> = {
-                let _lock = droska_tools::repo_lock::try_lock_repo_if_git(&repo_root);
+                let _lock = repo_lock::try_lock_repo_if_git(&repo_root);
                 match phase {
                     TicketWorkPhase::Reverting => finalize_revert(&repo_root, &root_str, &ticket.id)
                         .map(|_| ())
@@ -522,7 +526,7 @@ impl DroskaEventLoop {
         }
 
         if let Some(requester) = &self.requester {
-            let mikado_list = match droska_tools::mikado::dispatch(
+            let mikado_list = match mikado::dispatch(
                 Role::Requester,
                 &MikadoAction::List(MikadoListArgs { root: root_str }),
             ) {
@@ -548,7 +552,7 @@ impl DroskaEventLoop {
                         },
                         gen_before,
                         || {
-                            let _lock = droska_tools::repo_lock::try_lock_repo_if_git(&repo_root);
+                            let _lock = repo_lock::try_lock_repo_if_git(&repo_root);
                             let out = requester
                                 .create_experiment_ticket(&repo_root, &goal_id, &node_id)
                                 .map_err(|e| e.to_string())?;
@@ -584,7 +588,7 @@ impl DroskaEventLoop {
                         },
                         gen_before,
                         || {
-                            let _lock = droska_tools::repo_lock::try_lock_repo_if_git(&repo_root);
+                            let _lock = repo_lock::try_lock_repo_if_git(&repo_root);
                             let out = requester
                                 .discover_prerequisites(
                                     &repo_root,
@@ -731,7 +735,7 @@ impl DroskaEventLoop {
 
 fn check_repo_done(repo_root: &Path) -> Result<(), String> {
     let root_str = root_candidate_str(repo_root);
-    let mikado_list = match droska_tools::mikado::dispatch(
+    let mikado_list = match mikado::dispatch(
         Role::Human,
         &MikadoAction::List(MikadoListArgs {
             root: root_str.clone(),
@@ -978,7 +982,7 @@ mod tests {
         }
 
         let root = dir.to_string_lossy().into_owned();
-        let goal = match droska_tools::mikado::dispatch(
+        let goal = match mikado::dispatch(
             Role::Human,
             &MikadoAction::CreateGoal(MikadoCreateGoalArgs {
                 root,
@@ -1098,7 +1102,7 @@ mod tests {
         }
 
         let root = dir.to_string_lossy().into_owned();
-        let goal = match droska_tools::mikado::dispatch(
+        let goal = match mikado::dispatch(
             Role::Human,
             &MikadoAction::CreateGoal(MikadoCreateGoalArgs {
                 root: root.clone(),
@@ -1111,7 +1115,7 @@ mod tests {
             other => panic!("expected CreateGoal, got {other:?}"),
         };
 
-        let exp = match droska_tools::mikado::dispatch(
+        let exp = match mikado::dispatch(
             Role::Requester,
             &MikadoAction::StartExperiment(MikadoStartExperimentArgs {
                 root: root.clone(),
@@ -1226,7 +1230,6 @@ mod tests {
             MikadoCreateGoalArgs, MikadoGetArgs, MikadoStartExperimentArgs,
             MikadoStartExperimentOutput, TicketKeepArgs,
         };
-        use droska_tools::mikado;
 
         struct HeadlessRequester {
             created: AtomicBool,
@@ -1396,7 +1399,6 @@ mod tests {
             MikadoStartExperimentArgs, MikadoStartExperimentOutput, ToolError, ToolErrorCode,
             ToolTag,
         };
-        use droska_tools::mikado;
 
         struct PanicVerifier;
         impl TicketVerifier for PanicVerifier {
@@ -1605,7 +1607,6 @@ mod tests {
             MikadoCreateGoalArgs, MikadoGetArgs, MikadoStartExperimentArgs,
             MikadoStartExperimentOutput, TicketKeepArgs, ToolTag,
         };
-        use droska_tools::mikado;
 
         struct OneShotRequester {
             created: AtomicBool,
@@ -1760,7 +1761,6 @@ mod tests {
         use droska_agent::error::AgentError;
         use droska_agent::requester::PrerequisiteDiscoveryOutput;
         use droska_protocol::{MikadoCreateGoalArgs, MikadoStartExperimentOutput};
-        use droska_tools::mikado;
 
         struct AlwaysFailRequester;
         impl MikadoRequester for AlwaysFailRequester {
@@ -1842,7 +1842,6 @@ mod tests {
             MikadoCreateGoalArgs, MikadoStartExperimentArgs, MikadoStartExperimentOutput,
             ToolTag,
         };
-        use droska_tools::mikado;
 
         struct OneShotRequester;
         impl MikadoRequester for OneShotRequester {
@@ -1957,7 +1956,6 @@ mod tests {
             MikadoCreateGoalArgs, MikadoGetArgs, MikadoLoopState, MikadoStartExperimentArgs,
             MikadoStartExperimentOutput, TicketKeepArgs,
         };
-        use droska_tools::mikado;
 
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(

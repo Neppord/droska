@@ -1,6 +1,7 @@
-pub mod eval;
-pub mod event_loop;
-pub mod graph;
+pub use droska_loop::{
+    AgentRuntime, DroskaEventLoop, LoopTick, build_agent_runtime, build_local_qwen4_runtime,
+    build_pi_agent_runtime, build_remote_qwen4_runtime,
+};
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -14,25 +15,20 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use droska_agent::backend::{
-    AgentRequesterRunner, AgentVerifierRunner, AgentWizardExecutor, BackendProvider,
-};
-use droska_agent::openai::{OpenAiClient, OpenAiConfig};
+use droska_agent::backend::BackendProvider;
 use droska_agent::requester::MikadoRequester;
 use droska_agent::verifier::TicketVerifier;
-use droska_agent::shared_model::SharedQwen4;
-use droska_infer::tokenizer::ReasoningEffort;
 use droska_protocol::{
-    AppContext, ChatJobState, ChatJobStatus, ChatRequest, ChatToolTrace, MikadoAction,
-    MikadoExecutionStatus, MikadoOutput, MikadoRequest, MikadoResponse, MikadoResult, Role,
-    TicketAction, TicketExecutionStatus, TicketOutput, TicketRequest, TicketResponse, TicketResult,
-    ToolCatalog,
+    ChatToolTrace, MikadoAction, MikadoOutput, Role, TicketAction, TicketOutput, ToolCatalog,
 };
 use droska_tools::ToolRegistry;
+use droska_ui_proto::{
+    AppContext, ChatJobState, ChatJobStatus, ChatRequest, MikadoExecutionStatus, MikadoRequest,
+    MikadoResponse, MikadoResult, TicketExecutionStatus, TicketRequest, TicketResponse,
+    TicketResult,
+};
 use serde::Deserialize;
 use tower_http::services::{ServeDir, ServeFile};
-
-use crate::event_loop::DroskaEventLoop;
 
 const CHAT_PREVIEW_MAX_BYTES: usize = 6000;
 static NEXT_CHAT_JOB_ID: AtomicU64 = AtomicU64::new(1);
@@ -63,108 +59,6 @@ struct AppState {
     chat_jobs: ChatJobStore,
 }
 
-/// Shared tool registry, verifier, requester, and backend provider runtime.
-pub struct AgentRuntime {
-    pub registry: Arc<ToolRegistry>,
-    pub verifier: Arc<dyn TicketVerifier>,
-    pub requester: Arc<dyn MikadoRequester>,
-    pub provider: BackendProvider,
-}
-
-fn load_repo_wizards(registry: &ToolRegistry, root: &std::path::Path) {
-    if let Err(err) = registry.reload_wizards(root) {
-        eprintln!(
-            "[droska] failed loading .wizards from {}: {}",
-            root.display(),
-            err.message
-        );
-    }
-    if let Err(err) = registry.reload_repo_config(root) {
-        eprintln!(
-            "[droska] failed loading .droska.yml from {}: {}",
-            root.display(),
-            err.message
-        );
-    }
-}
-
-fn build_agent_runtime_with_provider(
-    initial_dir: PathBuf,
-    provider: BackendProvider,
-) -> AgentRuntime {
-    let wizard = Arc::new(AgentWizardExecutor::new(
-        initial_dir.clone(),
-        provider.clone(),
-    ));
-    let registry = Arc::new(ToolRegistry::with_builtin_tools(Some(wizard)));
-    load_repo_wizards(&registry, &initial_dir);
-    let verifier: Arc<dyn TicketVerifier> =
-        Arc::new(AgentVerifierRunner::new(provider.clone(), Arc::clone(&registry)));
-    let requester: Arc<dyn MikadoRequester> =
-        Arc::new(AgentRequesterRunner::new(provider.clone(), Arc::clone(&registry)));
-    AgentRuntime {
-        registry,
-        verifier,
-        requester,
-        provider,
-    }
-}
-
-/// Build an [`AgentRuntime`] backed by the `pi` CLI (`PiBackend`).
-pub fn build_pi_agent_runtime(
-    initial_dir: PathBuf,
-    pi_cfg: droska_agent::pi_backend::PiConfig,
-) -> AgentRuntime {
-    build_agent_runtime_with_provider(initial_dir, BackendProvider::Pi(pi_cfg))
-}
-
-/// Build an [`AgentRuntime`] backed by a local Qwen4 model directory (or the default HF snapshot).
-const DEFAULT_QWEN4_REASONING_EFFORT: ReasoningEffort = ReasoningEffort::High;
-const DEFAULT_QWEN4_MAX_TOKENS: usize = 4096;
-
-pub fn build_local_qwen4_runtime(
-    initial_dir: PathBuf,
-    model_dir: Option<PathBuf>,
-) -> AgentRuntime {
-    build_agent_runtime_with_provider(
-        initial_dir,
-        BackendProvider::Qwen4 {
-            model: Arc::new(SharedQwen4::new(model_dir)),
-            reasoning_effort: DEFAULT_QWEN4_REASONING_EFFORT,
-            max_tokens: DEFAULT_QWEN4_MAX_TOKENS,
-            temperature: None,
-        },
-    )
-}
-
-/// Build the shared runtime backed by a remote `droska-infer serve` TCP instance.
-pub fn build_remote_qwen4_runtime(initial_dir: PathBuf, addr: String) -> AgentRuntime {
-    build_agent_runtime_with_provider(
-        initial_dir,
-        BackendProvider::Qwen4Remote {
-            addr,
-            reasoning_effort: DEFAULT_QWEN4_REASONING_EFFORT,
-            max_tokens: DEFAULT_QWEN4_MAX_TOKENS,
-            temperature: None,
-        },
-    )
-}
-
-/// Build the shared runtime using an OpenAI endpoint when configured, or local Qwen4 otherwise.
-pub fn build_agent_runtime(initial_dir: PathBuf, openai: Option<OpenAiConfig>) -> AgentRuntime {
-    match openai {
-        Some(cfg) => build_agent_runtime_with_provider(
-            initial_dir,
-            BackendProvider::OpenAi {
-                client: Arc::new(OpenAiClient::new(cfg)),
-                max_tokens: None,
-                temperature: None,
-            },
-        ),
-        None => build_local_qwen4_runtime(initial_dir, None),
-    }
-}
-
 /// Bind `127.0.0.1` starting at `start_port`, advancing past ports already in use.
 pub async fn bind_loopback_from(
     start_port: u16,
@@ -193,7 +87,7 @@ pub async fn bind_loopback_from(
 /// Builds the Axum router with built-in Rust tools serving the API and compiled WASM frontend.
 pub fn router(dist_dir: PathBuf, initial_dir: PathBuf, home_dir: Option<PathBuf>) -> Router {
     let registry = Arc::new(ToolRegistry::with_builtin_tools(None));
-    load_repo_wizards(&registry, &initial_dir);
+    droska_loop::load_repo_wizards(&registry, &initial_dir);
     router_with_registry(dist_dir, initial_dir, home_dir, registry)
 }
 
@@ -566,27 +460,40 @@ async fn get_context(State(state): State<AppState>) -> Json<AppContext> {
     })
 }
 
+fn eval_error_to_http(err: droska_eval::EvalError) -> (StatusCode, String) {
+    let status = match &err {
+        droska_eval::EvalError::BadRequest(_) => StatusCode::BAD_REQUEST,
+        droska_eval::EvalError::NotFound(_) => StatusCode::NOT_FOUND,
+        droska_eval::EvalError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (status, err.to_string())
+}
+
 async fn list_eval_runs_handler(
     State(state): State<AppState>,
-) -> Json<droska_protocol::EvalRunsList> {
+) -> Json<droska_ui_proto::EvalRunsList> {
     let root = state.event_loop.watched_root();
-    Json(eval::list_eval_runs(&root))
+    Json(droska_eval::list_eval_runs(&root))
 }
 
 async fn get_eval_run_handler(
     State(state): State<AppState>,
     AxumPath((benchmark, run_name)): AxumPath<(String, String)>,
-) -> Result<Json<droska_protocol::EvalRunDetail>, (StatusCode, String)> {
+) -> Result<Json<droska_ui_proto::EvalRunDetail>, (StatusCode, String)> {
     let root = state.event_loop.watched_root();
-    eval::load_eval_run_detail(&root, &benchmark, &run_name).map(Json)
+    droska_eval::load_eval_run_detail(&root, &benchmark, &run_name)
+        .map(Json)
+        .map_err(eval_error_to_http)
 }
 
 async fn get_eval_log_handler(
     State(state): State<AppState>,
     AxumPath((benchmark, run_name, slug)): AxumPath<(String, String, String)>,
-) -> Result<Json<droska_protocol::EvalChallengeLog>, (StatusCode, String)> {
+) -> Result<Json<droska_ui_proto::EvalChallengeLog>, (StatusCode, String)> {
     let root = state.event_loop.watched_root();
-    eval::load_eval_challenge_log(&root, &benchmark, &run_name, &slug).map(Json)
+    droska_eval::load_eval_challenge_log(&root, &benchmark, &run_name, &slug)
+        .map(Json)
+        .map_err(eval_error_to_http)
 }
 
 #[derive(Deserialize)]
@@ -619,7 +526,7 @@ async fn invoke_tool(
             .find(|d| d.name == tool)
             .is_some_and(|d| d.is_write());
         let _lock = if is_write {
-            droska_tools::repo_lock::try_lock_repo_if_git(&cwd)
+            droska_store::repo_lock::try_lock_repo_if_git(&cwd)
         } else {
             None
         };
@@ -681,7 +588,7 @@ async fn handle_ticket(State(state): State<AppState>, Json(req): Json<TicketRequ
     let action = req.action;
     let event_loop = Arc::clone(&state.event_loop);
     let outcome = tokio::task::spawn_blocking(move || {
-        let out = droska_tools::ticket::dispatch(role, &action);
+        let out = droska_store::ticket::dispatch(role, &action);
         if let Ok(ref ok_out) = out {
             let mutated_id = match ok_out {
                 TicketOutput::Open(t)
@@ -743,7 +650,7 @@ async fn handle_mikado(
     let action = req.action;
     let event_loop = Arc::clone(&state.event_loop);
     let outcome = tokio::task::spawn_blocking(move || {
-        let out = droska_tools::mikado::dispatch(role, &action);
+        let out = droska_store::mikado::dispatch(role, &action);
         if let Ok(ref ok_out) = out {
             let (mutated_goal_id, mutated_ticket_id) = match ok_out {
                 MikadoOutput::CreateGoal(g)
@@ -788,10 +695,11 @@ mod tests {
     use droska_protocol::{
         Actor, BashArgs, GrepArgs, ListDirArgs, ReadFileArgs, Role, TicketAction, TicketGetArgs,
         TicketKeepArgs, TicketListArgs, TicketMarkExecutedArgs, TicketMarkRevertedArgs, TicketOpenArgs,
-        TicketOutput, TicketRequestRevertArgs, TicketStatus, TicketWorkPhase, ToolBackendKind, ToolCall,
+        TicketOutput, TicketRequestRevertArgs, TicketStatus, ToolBackendKind, ToolCall,
         ToolErrorCode, ToolOutput, ToolRequest, ToolResponse, ToolResult, ToolTag,
     };
     use droska_tools::{WizardExecutor, WizardToolRequest};
+    use droska_ui_proto::TicketWorkPhase;
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
@@ -1971,7 +1879,7 @@ mod tests {
     async fn ticket_open_with_wizard_tool_auto_executes_via_registry_executor() {
         use droska_agent::backend::{ChatBackend, ToolResultMessage};
         use droska_agent::executor::execute_single_shot_wizard_tool_with_backend;
-        use droska_infer::tokenizer::{ParsedAssistantResponse, ToolCall as InferToolCall};
+        use droska_infer_proto::tokenizer::{ParsedAssistantResponse, ToolCall as InferToolCall};
 
         struct ScriptedBash(String);
         impl ChatBackend for ScriptedBash {
@@ -2178,7 +2086,7 @@ mod tests {
         use droska_agent::verifier::VerificationOutcome;
         use droska_agent::backend::{ChatBackend, ToolResultMessage};
         use droska_agent::executor::execute_single_shot_wizard_tool_with_backend;
-        use droska_infer::tokenizer::{ParsedAssistantResponse, ToolCall as InferToolCall};
+        use droska_infer_proto::tokenizer::{ParsedAssistantResponse, ToolCall as InferToolCall};
 
         struct ScriptedBash(String);
         impl ChatBackend for ScriptedBash {
@@ -2241,7 +2149,7 @@ mod tests {
                 root: &std::path::Path,
                 ticket_id: &str,
             ) -> Result<VerificationOutcome, droska_agent::error::AgentError> {
-                let ticket = match droska_tools::ticket::dispatch(
+                let ticket = match droska_store::ticket::dispatch(
                     Role::Verifier,
                     &TicketAction::Keep(TicketKeepArgs {
                         root: root.to_string_lossy().into_owned(),
@@ -2354,7 +2262,7 @@ mod tests {
                 root: &std::path::Path,
                 ticket_id: &str,
             ) -> Result<VerificationOutcome, droska_agent::error::AgentError> {
-                let ticket = match droska_tools::ticket::dispatch(
+                let ticket = match droska_store::ticket::dispatch(
                     Role::Verifier,
                     &TicketAction::Keep(TicketKeepArgs {
                         root: root.to_string_lossy().into_owned(),
@@ -2371,7 +2279,7 @@ mod tests {
 
         let dir = TempDir::new_git("loop-preexisting");
         let root = dir.path.to_string_lossy().into_owned();
-        let opened = match droska_tools::ticket::dispatch(
+        let opened = match droska_store::ticket::dispatch(
             Role::Human,
             &TicketAction::Open(TicketOpenArgs {
                 root: root.clone(),
@@ -2537,14 +2445,14 @@ mod tests {
 
     #[test]
     fn ticket_event_loop_executes_and_reverts_create_wizard_tool() {
-        use crate::event_loop::LoopTick;
+        use droska_loop::LoopTick;
 
         let dir = TempDir::new_git("wizard-create-revert");
         let root = dir.path.to_string_lossy().into_owned();
         let reg = Arc::new(ToolRegistry::with_builtin_tools(None));
         let loop_ctl = DroskaEventLoop::new(dir.path.clone(), Arc::clone(&reg), None, None);
 
-        let opened = match droska_tools::ticket::dispatch(
+        let opened = match droska_store::ticket::dispatch(
             Role::Human,
             &TicketAction::Open(TicketOpenArgs {
                 root: root.clone(),
@@ -2598,7 +2506,7 @@ mod tests {
             "wizard tool must be auto-reloaded after creation"
         );
 
-        let awaiting = match droska_tools::ticket::dispatch(
+        let awaiting = match droska_store::ticket::dispatch(
             Role::Human,
             &TicketAction::Get(TicketGetArgs {
                 root: root.clone(),
@@ -2611,9 +2519,9 @@ mod tests {
             other => panic!("expected Get, got {other:?}"),
         };
         assert_eq!(awaiting.status, TicketStatus::AwaitingVerification);
-        assert_eq!(droska_tools::ticket::worktree_status(&dir.path).unwrap(), "");
+        assert_eq!(droska_store::ticket::worktree_status(&dir.path).unwrap(), "");
 
-        droska_tools::ticket::dispatch(
+        droska_store::ticket::dispatch(
             Role::Human,
             &TicketAction::RequestRevert(TicketRequestRevertArgs {
                 root: root.clone(),
@@ -2638,7 +2546,7 @@ mod tests {
             "reverted wizard tool must be unloaded from registry"
         );
 
-        let reverted = match droska_tools::ticket::dispatch(
+        let reverted = match droska_store::ticket::dispatch(
             Role::Human,
             &TicketAction::Get(TicketGetArgs {
                 root,
@@ -2656,7 +2564,7 @@ mod tests {
     #[test]
     fn ticket_event_loop_creates_reloads_and_executes_markdown_wizard_tool() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use crate::event_loop::LoopTick;
+        use droska_loop::LoopTick;
 
         struct MarkerWizardExecutor {
             invocations: AtomicUsize,
@@ -2692,7 +2600,7 @@ mod tests {
         let loop_ctl = DroskaEventLoop::new(dir.path.clone(), Arc::clone(&reg), None, None);
 
         // Ticket 1 creates .wizards/add_marker.md in pure Rust without calling WizardExecutor.
-        let t1 = match droska_tools::ticket::dispatch(
+        let t1 = match droska_store::ticket::dispatch(
             Role::Human,
             &TicketAction::Open(TicketOpenArgs {
                 root: root.clone(),
@@ -2735,7 +2643,7 @@ mod tests {
         let desc = reg.descriptor("add_marker").unwrap();
         assert_eq!(desc.backend, droska_protocol::ToolBackendKind::MultiShotWizard);
 
-        droska_tools::ticket::dispatch(
+        droska_store::ticket::dispatch(
             Role::Human,
             &TicketAction::Keep(TicketKeepArgs {
                 root: root.clone(),
@@ -2746,7 +2654,7 @@ mod tests {
         .unwrap();
 
         // Ticket 2 invokes `add_marker` immediately on the same running DroskaEventLoop & ToolRegistry.
-        let t2 = match droska_tools::ticket::dispatch(
+        let t2 = match droska_store::ticket::dispatch(
             Role::Human,
             &TicketAction::Open(TicketOpenArgs {
                 root,
@@ -2824,7 +2732,7 @@ mod tests {
                 output: MikadoOutput::Get(graph),
             } = resp.result
                 && pred(&graph.loop_state)
-                && droska_tools::ticket::worktree_status(std::path::Path::new(root))
+                && droska_store::ticket::worktree_status(std::path::Path::new(root))
                     .is_ok_and(|s| s.is_empty())
             {
                 return graph;
@@ -2857,7 +2765,7 @@ mod tests {
                 let n = self.calls.fetch_add(1, Ordering::Relaxed);
                 let root_str = root.to_string_lossy().into_owned();
                 if n == 0 {
-                    let ticket = match droska_tools::ticket::dispatch(
+                    let ticket = match droska_store::ticket::dispatch(
                         Role::Verifier,
                         &TicketAction::RequestRevert(TicketRequestRevertArgs {
                             root: root_str,
@@ -2875,7 +2783,7 @@ mod tests {
                         turns: 1,
                     })
                 } else {
-                    let ticket = match droska_tools::ticket::dispatch(
+                    let ticket = match droska_store::ticket::dispatch(
                         Role::Verifier,
                         &TicketAction::Keep(TicketKeepArgs {
                             root: root_str,
@@ -3136,7 +3044,7 @@ mod tests {
         use droska_agent::backend::{ChatBackend, ToolResultMessage};
         use droska_agent::verifier::VerificationOutcome;
         use droska_agent::executor::execute_single_shot_wizard_tool_with_backend;
-        use droska_infer::tokenizer::{ParsedAssistantResponse, ToolCall as InferToolCall};
+        use droska_infer_proto::tokenizer::{ParsedAssistantResponse, ToolCall as InferToolCall};
         use droska_protocol::{
             MikadoCreateGoalArgs, MikadoLoopState, MikadoNodeStatus, MikadoStartExperimentOutput,
         };
@@ -3282,7 +3190,7 @@ mod tests {
                 root: &std::path::Path,
                 ticket_id: &str,
             ) -> Result<VerificationOutcome, droska_agent::error::AgentError> {
-                let ticket = match droska_tools::ticket::dispatch(
+                let ticket = match droska_store::ticket::dispatch(
                     Role::Verifier,
                     &TicketAction::Keep(TicketKeepArgs {
                         root: root.to_string_lossy().into_owned(),
@@ -3361,7 +3269,7 @@ mod tests {
         use droska_agent::backend::{ChatBackend, ToolResultMessage};
         use droska_agent::verifier::VerificationOutcome;
         use droska_agent::executor::execute_single_shot_wizard_tool_with_backend;
-        use droska_infer::tokenizer::{ParsedAssistantResponse, ToolCall as InferToolCall};
+        use droska_infer_proto::tokenizer::{ParsedAssistantResponse, ToolCall as InferToolCall};
         use droska_protocol::{
             MikadoCreateGoalArgs, MikadoGetArgs, MikadoLoopState, MikadoNodeStatus,
             MikadoStartExperimentOutput, TicketGetArgs,
@@ -3431,7 +3339,7 @@ mod tests {
                 goal_id: &str,
                 node_id: &str,
             ) -> Result<MikadoStartExperimentOutput, AgentError> {
-                let graph = match droska_tools::mikado::dispatch(
+                let graph = match droska_store::mikado::dispatch(
                     Role::Requester,
                     &MikadoAction::Get(MikadoGetArgs {
                         root: root.to_string_lossy().into_owned(),
@@ -3586,7 +3494,7 @@ mod tests {
                 ticket_id: &str,
             ) -> Result<VerificationOutcome, AgentError> {
                 let root_str = root.to_string_lossy().into_owned();
-                let ticket = match droska_tools::ticket::dispatch(
+                let ticket = match droska_store::ticket::dispatch(
                     Role::Verifier,
                     &TicketAction::Get(TicketGetArgs {
                         root: root_str.clone(),
@@ -3605,7 +3513,7 @@ mod tests {
                     root.join("prereq1.txt").exists() && root.join("prereq2.txt").exists();
 
                 if target_path == "goal.txt" && !prereqs_ready {
-                    let ticket = match droska_tools::ticket::dispatch(
+                    let ticket = match droska_store::ticket::dispatch(
                         Role::Verifier,
                         &TicketAction::RequestRevert(TicketRequestRevertArgs {
                             root: root_str,
@@ -3627,7 +3535,7 @@ mod tests {
                 }
 
                 assert!(root.join(target_path).exists());
-                let ticket = match droska_tools::ticket::dispatch(
+                let ticket = match droska_store::ticket::dispatch(
                     Role::Verifier,
                     &TicketAction::Keep(TicketKeepArgs {
                         root: root_str,
@@ -3706,7 +3614,7 @@ mod tests {
         assert!(dir.path.join("prereq1.txt").exists());
         assert!(dir.path.join("prereq2.txt").exists());
         assert!(dir.path.join("goal.txt").exists());
-        assert_eq!(droska_tools::ticket::worktree_status(&dir.path).unwrap(), "");
+        assert_eq!(droska_store::ticket::worktree_status(&dir.path).unwrap(), "");
     }
 
     #[tokio::test]
@@ -3790,7 +3698,7 @@ mod tests {
 
         let runtime = build_agent_runtime(
             dir.path.clone(),
-            Some(OpenAiConfig {
+            Some(droska_openai::OpenAiConfig {
                 api_base: format!("http://{addr}/v1"),
                 model: "mock-openai".to_owned(),
                 api_key: None,
@@ -3839,7 +3747,7 @@ mod tests {
         assert_eq!(completed.nodes[0].status, MikadoNodeStatus::Done);
         assert_eq!(completed.nodes[0].tickets.len(), 1);
         assert_eq!(fs::read_to_string(dir.path.join("AGENTS.md")).unwrap(), "");
-        assert_eq!(droska_tools::ticket::worktree_status(&dir.path).unwrap(), "");
+        assert_eq!(droska_store::ticket::worktree_status(&dir.path).unwrap(), "");
     }
 
     #[tokio::test]
@@ -3853,7 +3761,7 @@ mod tests {
             MikadoRequester, PrerequisiteDiscoveryOutput, run_requester_with_backend,
         };
         use droska_agent::verifier::VerificationOutcome;
-        use droska_infer::tokenizer::{ParsedAssistantResponse, ToolCall as InferToolCall};
+        use droska_infer_proto::tokenizer::{ParsedAssistantResponse, ToolCall as InferToolCall};
         use droska_protocol::{
             MikadoCreateGoalArgs, MikadoLoopState, MikadoNodeStatus, MikadoStartExperimentOutput,
         };
@@ -3990,7 +3898,7 @@ mod tests {
                 root: &std::path::Path,
                 ticket_id: &str,
             ) -> Result<VerificationOutcome, AgentError> {
-                let ticket = match droska_tools::ticket::dispatch(
+                let ticket = match droska_store::ticket::dispatch(
                     Role::Verifier,
                     &TicketAction::Keep(TicketKeepArgs {
                         root: root.to_string_lossy().into_owned(),
@@ -4092,7 +4000,7 @@ mod tests {
 
             assert_eq!(completed.nodes[0].status, MikadoNodeStatus::Done);
             assert!(dir.path.join("target.txt").exists());
-            assert_eq!(droska_tools::ticket::worktree_status(&dir.path).unwrap(), "");
+            assert_eq!(droska_store::ticket::worktree_status(&dir.path).unwrap(), "");
         }
     }
 
@@ -4308,7 +4216,7 @@ mod tests {
             .await
             .unwrap()
             .to_bytes();
-        let list_json: droska_protocol::EvalRunsList =
+        let list_json: droska_ui_proto::EvalRunsList =
             serde_json::from_slice(&list_bytes).unwrap();
         assert_eq!(list_json.runs.len(), 1);
         assert_eq!(list_json.runs[0].run_name, "smoke");
@@ -4327,7 +4235,7 @@ mod tests {
             .await
             .unwrap()
             .to_bytes();
-        let detail_json: droska_protocol::EvalRunDetail =
+        let detail_json: droska_ui_proto::EvalRunDetail =
             serde_json::from_slice(&detail_bytes).unwrap();
         assert_eq!(detail_json.challenges.len(), 1);
         assert_eq!(detail_json.challenges[0].task_id, "HumanEval/0");

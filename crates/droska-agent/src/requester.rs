@@ -7,7 +7,8 @@ use droska_protocol::{
     TicketAction, TicketEscalateGateFailureArgs, TicketGetArgs, TicketOutput, TicketReviseArgs, TicketStatus,
     Ticket, TicketToolCall, ToolDescriptor, ToolErrorCode, TranscriptOutcome,
 };
-use droska_tools::{ToolRegistry, mikado, ticket};
+use droska_store::{mikado, ticket};
+use droska_tools::ToolRegistry;
 
 use crate::backend::{
     ChatBackend, ToolResultMessage, format_missing_param_prefix_lines,
@@ -420,7 +421,7 @@ fn parse_and_validate_prerequisite(
 }
 
 fn parse_and_validate_prerequisite_calls(
-    calls: &[&droska_infer::tokenizer::ToolCall],
+    calls: &[&droska_infer_proto::tokenizer::ToolCall],
 ) -> Result<Vec<MikadoPrerequisiteSpec>, String> {
     let mut specs = Vec::with_capacity(calls.len());
     for (idx, call) in calls.iter().enumerate() {
@@ -447,7 +448,7 @@ fn schema_allows_null(prop: Option<&serde_json::Value>) -> bool {
 }
 
 fn parse_and_validate_ticket_proposal(
-    call: &droska_infer::tokenizer::ToolCall,
+    call: &droska_infer_proto::tokenizer::ToolCall,
     write_tools: &[ToolDescriptor],
     registry: &ToolRegistry,
 ) -> Result<TicketProposal, String> {
@@ -540,7 +541,7 @@ fn invoke_requester_read_tool(
     repo_root: &Path,
     allowed_tools: &[String],
     schemas: &[serde_json::Value],
-    call: &droska_infer::tokenizer::ToolCall,
+    call: &droska_infer_proto::tokenizer::ToolCall,
 ) -> serde_json::Value {
     if !allowed_tools.iter().any(|t| t == &call.name) {
         let message = match missing_tool_prefix_diagnostic(&call.name, schemas) {
@@ -631,7 +632,7 @@ fn run_terminal_requester_turns<T>(
     registry: &ToolRegistry,
     repo_root: &Path,
     spec: &RequesterTurnSpec<'_>,
-    validate: impl Fn(&[&droska_infer::tokenizer::ToolCall]) -> Result<T, TerminalValidationError>,
+    validate: impl Fn(&[&droska_infer_proto::tokenizer::ToolCall]) -> Result<T, TerminalValidationError>,
     backend: &mut dyn ChatBackend,
     recorder: &mut TranscriptRecorder,
     on_chunk: &mut dyn FnMut(&str),
@@ -848,7 +849,7 @@ pub fn run_requester_with_backend(
     on_chunk: &mut dyn FnMut(&str),
 ) -> Result<MikadoStartExperimentOutput, AgentError> {
     let repo_root = ticket::resolve_git_root(root)?;
-    let _lock = droska_tools::repo_lock::lock_repo(&repo_root)?;
+    let _lock = droska_store::repo_lock::lock_repo(&repo_root)?;
     let root_str = require_clean_requester_root(&repo_root)?;
     let graph = load_requester_goal_and_node(&root_str, goal_id)?;
 
@@ -967,7 +968,7 @@ pub fn run_prerequisite_discovery_with_backend(
     on_chunk: &mut dyn FnMut(&str),
 ) -> Result<PrerequisiteDiscoveryOutput, AgentError> {
     let repo_root = ticket::resolve_git_root(root)?;
-    let _lock = droska_tools::repo_lock::lock_repo(&repo_root)?;
+    let _lock = droska_store::repo_lock::lock_repo(&repo_root)?;
     let root_str = require_clean_requester_root(&repo_root)?;
     let graph = load_requester_goal_and_node(&root_str, goal_id)?;
 
@@ -1098,7 +1099,7 @@ pub fn run_gate_revision_with_backend(
     on_chunk: &mut dyn FnMut(&str),
 ) -> Result<GateRevisionOutcome, AgentError> {
     let repo_root = ticket::resolve_git_root(root)?;
-    let _lock = droska_tools::repo_lock::lock_repo(&repo_root)?;
+    let _lock = droska_store::repo_lock::lock_repo(&repo_root)?;
     let root_str = require_clean_requester_root(&repo_root)?;
 
     let ticket = match ticket::dispatch(
@@ -1367,7 +1368,7 @@ mod tests {
     use std::process::Command;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use droska_infer::tokenizer::{ParsedAssistantResponse, ToolCall as InferToolCall};
+    use droska_infer_proto::tokenizer::{ParsedAssistantResponse, ToolCall as InferToolCall};
     use droska_protocol::{
         MikadoCreateGoalArgs, TicketMarkExecutedArgs, TicketMarkRevertedArgs, TicketRequestRevertArgs,
         TicketStatus,

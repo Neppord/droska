@@ -8,9 +8,11 @@ use std::path::{Path, PathBuf};
 use std::process;
 
 use droska_protocol::{
-    MikadoAction, MikadoCreateGoalArgs, MikadoListArgs, Role, TicketAction, TicketListArgs, TicketOpenArgs,
+    MikadoAction, MikadoCreateGoalArgs, MikadoListArgs, Role, TicketAction, TicketListArgs,
+    TicketOpenArgs,
 };
-use droska_tools::{ToolRegistry, mikado, ticket};
+use droska_store::{mikado, ticket};
+use droska_tools::ToolRegistry;
 use serde_json::{Value, json};
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";

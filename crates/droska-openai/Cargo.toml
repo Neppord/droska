@@ -1,0 +1,9 @@
+[package]
+name = "droska-openai"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+droska-infer-proto = { workspace = true }
+serde_json = { workspace = true }
+ureq = { workspace = true }

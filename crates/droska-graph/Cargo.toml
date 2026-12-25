@@ -1,0 +1,10 @@
+[package]
+name = "droska-graph"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+droska-protocol = { workspace = true }
+droska-ui-proto = { workspace = true }
+droska-store = { workspace = true }
+droska-tools = { workspace = true }

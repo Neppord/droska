@@ -1,0 +1,14 @@
+[package]
+name = "droska-mcp"
+edition.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "droska_mcp"
+path = "src/main.rs"
+
+[dependencies]
+droska-protocol = { workspace = true }
+droska-store = { workspace = true }
+droska-tools = { workspace = true }
+serde_json = { workspace = true }

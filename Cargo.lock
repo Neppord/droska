@@ -513,12 +513,53 @@ checksum = "669a445ee724c5c69b1b06fe0b63e70a1c84bc9bb7d9696cd4f4e3ec45050408"
 name = "droska-agent"
 version = "0.1.0"
 dependencies = [
- "droska-infer",
+ "droska-infer-proto",
+ "droska-openai",
  "droska-protocol",
+ "droska-store",
  "droska-tools",
  "jiff",
  "serde_json",
- "ureq",
+]
+
+[[package]]
+name = "droska-cli"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "droska-agent",
+ "droska-graph",
+ "droska-loop",
+ "droska-openai",
+ "droska-protocol",
+ "droska-server",
+ "droska-store",
+ "droska-tools",
+ "droska-ui-proto",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "droska-eval"
+version = "0.1.0"
+dependencies = [
+ "droska-graph",
+ "droska-protocol",
+ "droska-store",
+ "droska-ui-proto",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "droska-graph"
+version = "0.1.0"
+dependencies = [
+ "droska-protocol",
+ "droska-store",
+ "droska-tools",
+ "droska-ui-proto",
 ]
 
 [[package]]
@@ -527,12 +568,55 @@ version = "0.1.0"
 dependencies = [
  "ash",
  "base64 0.23.1",
+ "droska-infer-proto",
  "fancy-regex",
  "getrandom 0.4.4",
  "memmap2",
  "rayon",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "droska-infer-proto"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "droska-loop"
+version = "0.1.0"
+dependencies = [
+ "droska-agent",
+ "droska-infer-proto",
+ "droska-openai",
+ "droska-protocol",
+ "droska-store",
+ "droska-tools",
+ "droska-ui-proto",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "droska-mcp"
+version = "0.1.0"
+dependencies = [
+ "droska-protocol",
+ "droska-store",
+ "droska-tools",
+ "serde_json",
+]
+
+[[package]]
+name = "droska-openai"
+version = "0.1.0"
+dependencies = [
+ "droska-infer-proto",
+ "serde_json",
+ "ureq",
 ]
 
 [[package]]
@@ -549,9 +633,14 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "droska-agent",
- "droska-infer",
+ "droska-eval",
+ "droska-infer-proto",
+ "droska-loop",
+ "droska-openai",
  "droska-protocol",
+ "droska-store",
  "droska-tools",
+ "droska-ui-proto",
  "http-body-util",
  "serde",
  "serde_json",
@@ -561,16 +650,36 @@ dependencies = [
 ]
 
 [[package]]
-name = "droska-tools"
+name = "droska-store"
 version = "0.1.0"
 dependencies = [
  "droska-protocol",
  "getrandom 0.4.4",
- "ignore",
  "jiff",
+ "serde",
+ "serde-saphyr",
+ "serde_json",
+]
+
+[[package]]
+name = "droska-tools"
+version = "0.1.0"
+dependencies = [
+ "droska-protocol",
+ "droska-store",
+ "ignore",
  "regex",
  "serde",
  "serde-saphyr",
+ "serde_json",
+]
+
+[[package]]
+name = "droska-ui-proto"
+version = "0.1.0"
+dependencies = [
+ "droska-protocol",
+ "serde",
  "serde_json",
 ]
 
@@ -581,6 +690,7 @@ dependencies = [
  "any_spawner",
  "console_error_panic_hook",
  "droska-protocol",
+ "droska-ui-proto",
  "gloo-net 0.8.0",
  "leptos",
  "serde_json",
@@ -1199,12 +1309,10 @@ checksum = "9d5393684dfd5427b4d4082e58d89fcbf1d7ed781ccb099fa4abd2274a77c2ec"
 dependencies = [
  "jiff-core",
  "jiff-static",
- "jiff-tzdb-platform",
  "log",
  "portable-atomic",
  "portable-atomic-util",
  "serde_core",
- "windows-link",
 ]
 
 [[package]]
@@ -1226,21 +1334,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
-]
-
-[[package]]
-name = "jiff-tzdb"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "12e71a1b68a875a44a33bb7a1dd84392cb77145a3367a552a3cfe6a4f5cf3afc"
-
-[[package]]
-name = "jiff-tzdb-platform"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc65b284afcfa8f6cf189c7274c805505314a7ab975c60e1f548bff56525420e"
-dependencies = [
- "jiff-tzdb",
 ]
 
 [[package]]

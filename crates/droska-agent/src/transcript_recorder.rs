@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use droska_infer::tokenizer::ParsedAssistantResponse;
+use droska_infer_proto::tokenizer::ParsedAssistantResponse;
 use droska_protocol::{
     ConversationTranscript, Role, TranscriptMessage, TranscriptMessageRole, TranscriptOutcome,
     TranscriptToolCall,
@@ -143,7 +143,7 @@ impl TranscriptRecorder {
         outcome: TranscriptOutcome,
         error: Option<String>,
     ) {
-        let id = match droska_tools::transcript::generate_transcript_id() {
+        let id = match droska_store::transcript::generate_transcript_id() {
             Ok(id) => id,
             Err(err) => {
                 eprintln!("[transcript] failed to generate transcript id: {}", err.message);
@@ -170,7 +170,7 @@ impl TranscriptRecorder {
             tools: self.tools,
             messages: self.messages,
         };
-        if let Err(err) = droska_tools::transcript::record_transcript(repo_root, &transcript) {
+        if let Err(err) = droska_store::transcript::record_transcript(repo_root, &transcript) {
             eprintln!(
                 "[transcript] failed to commit transcript in {}: {}",
                 repo_root.display(),

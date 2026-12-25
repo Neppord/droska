@@ -10,7 +10,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::Duration;
 
-use droska_infer::tokenizer::{ParsedAssistantResponse, ToolCall};
+use droska_infer_proto::tokenizer::{ParsedAssistantResponse, ToolCall};
 use serde_json::Value;
 
 use crate::backend::{ChatBackend, ToolResultMessage};

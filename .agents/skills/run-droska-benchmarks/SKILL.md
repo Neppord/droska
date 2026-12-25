@@ -18,8 +18,9 @@ All HumanEval solving (`droska goal` + `droska run`) and grading run inside hard
 
 - Build release binaries once (keep `droska-infer` next to `droska` for local Qwen4 runs):
   ```bash
-  cargo build --release --bin droska --bin droska-infer --bin droska-server
+  cargo build --release --bin droska --bin droska-infer
   ```
+  For fast iteration on non-inference binaries, you can build `droska` with `--profile release-fast` while keeping `--release` for `droska-infer` (`droska` resolves `../release/droska-infer` automatically; `eval_humaneval.py --model-dir` still expects `droska-infer` beside `--droska-bin`).
 - Ensure `docker` works without `sudo`. On first run, `eval_humaneval.py`:
   - Downloads `benchmarks/humaneval/HumanEval.jsonl.gz` if absent.
   - Builds `droska-humaneval:latest` from [docker/humaneval/Dockerfile](../../../docker/humaneval/Dockerfile) (`python:3.12-slim` + `git`).
@@ -70,7 +71,7 @@ You may also pass `--api-key`; prefer `OPENAI_API_KEY` so the key stays out of p
 
 Start the web dashboard against the repository root:
 ```bash
-./target/release/droska-server --no-loop
+./target/release/droska serve --no-loop
 ```
 Open `http://127.0.0.1:3000` and switch to the **Eval** tab to view per-challenge progress bars, ETAs, live `pp`/`tg`/`queue`/`pld` stats (from `active/<slug>.stats.d/stats.json`), trailing logs, and the interactive Mikado/ticket graph.
 

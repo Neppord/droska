@@ -4,15 +4,15 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::Arc;
 
-use droska_agent::openai::{OpenAiCliFlags, OpenAiClient, OpenAiConfig};
 use droska_agent::pi_backend::PiConfig;
 use droska_agent::proxy::{ProxyBackend, run_backend_proxy};
+use droska_loop::DroskaEventLoop;
+use droska_openai::{OpenAiCliFlags, OpenAiClient, OpenAiConfig};
 use droska_protocol::{
     MikadoAction, MikadoCreateGoalArgs, MikadoGetArgs, MikadoGoalGraph, MikadoListArgs,
     MikadoLoopState, MikadoOutput, Role, TicketAction, TicketListArgs, TicketOutput,
 };
-use droska_server::event_loop::DroskaEventLoop;
-use droska_tools::{mikado, ticket, transcript};
+use droska_store::{mikado, ticket, transcript};
 
 const DEFAULT_PROXY_LISTEN_ADDR: &str = "127.0.0.1:8090";
 const DEFAULT_PROXY_MAX_SLOTS: usize = 4;
@@ -21,9 +21,11 @@ const DEFAULT_WEB_PORT: u16 = 3000;
 const USAGE: &str = "\
 usage: droska [command] [options]
 
-Running `droska` with no command starts the web server in the current directory.
+Running `droska` with no command runs `droska serve` in the current directory.
 
 Commands:
+  serve [--no-loop] [--api-base URL --model NAME [--api-key KEY]]
+                                                                          Start the web server and API (with optional dashboard-only or OpenAI mode)
   goal  [--root PATH] [--] <DESCRIPTION...>                               Add a Mikado goal
   run   [--root PATH] [--until-done] [--max-ticks N] [--model-dir PATH | --infer-addr HOST:PORT|unix:PATH | --pi [--pi-model MODEL] | --api-base URL --model NAME [--api-key KEY]]
                                                                           Run the headless loop (until Ctrl-C, or until done)
@@ -32,7 +34,7 @@ Commands:
   log   [--root PATH] [--graph] [--oneline] [-n N] [-w|--width COLS] [--ids] [--only mikado|ticket|transcript] [--goal ID]
                                                                           Show unified Mikado, ticket, and trajectory log
 
-Environment fallbacks for `droska run` / `droska proxy`:
+Environment fallbacks for `droska serve` / `droska run` / `droska proxy`:
   OPENAI_BASE_URL, OPENAI_MODEL, OPENAI_API_KEY";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,7 +60,10 @@ struct LogOptions {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DroskaCommand {
     Help,
-    Serve,
+    Serve {
+        no_loop: bool,
+        openai_flags: OpenAiCliFlags,
+    },
     Goal {
         root: Option<PathBuf>,
         description: String,
@@ -97,7 +102,10 @@ fn parse_root_flag(
 
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<DroskaCommand, String> {
     let Some(subcmd) = args.next() else {
-        return Ok(DroskaCommand::Serve);
+        return Ok(DroskaCommand::Serve {
+            no_loop: false,
+            openai_flags: OpenAiCliFlags::default(),
+        });
     };
 
     match subcmd.as_str() {
@@ -106,6 +114,37 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<DroskaCommand, S
                 return Err(format!("unexpected argument '{extra}'\n\n{USAGE}"));
             }
             Ok(DroskaCommand::Help)
+        }
+        "serve" => {
+            let mut no_loop = false;
+            let mut openai_flags = OpenAiCliFlags::default();
+            while let Some(arg) = args.next() {
+                if arg == "-h" || arg == "--help" {
+                    return Ok(DroskaCommand::Help);
+                }
+                if arg == "--no-loop" {
+                    no_loop = true;
+                    continue;
+                }
+                if openai_flags.try_consume(&arg, &mut args)? {
+                    continue;
+                }
+                return Err(format!(
+                    "unexpected argument '{arg}' for droska serve\n\n{USAGE}"
+                ));
+            }
+            let has_openai = openai_flags.api_base.is_some()
+                || openai_flags.model.is_some()
+                || openai_flags.api_key.is_some();
+            if no_loop && has_openai {
+                return Err(format!(
+                    "--no-loop cannot be combined with --api-base/--model/--api-key\n\n{USAGE}"
+                ));
+            }
+            Ok(DroskaCommand::Serve {
+                no_loop,
+                openai_flags,
+            })
         }
         "goal" => {
             let mut root = None;
@@ -400,7 +439,7 @@ struct UnifiedLogEntry {
 }
 
 fn mikado_state_label(state: &MikadoLoopState) -> &'static str {
-    droska_server::graph::mikado_state_label(state)
+    droska_graph::mikado_state_label(state)
 }
 
 fn id_segment(id: &str, show_ids: bool) -> String {
@@ -681,16 +720,16 @@ fn format_log_entries(
     out
 }
 
-fn step_status_icon(status: droska_protocol::ActivityStepStatus) -> &'static str {
+fn step_status_icon(status: droska_ui_proto::ActivityStepStatus) -> &'static str {
     match status {
-        droska_protocol::ActivityStepStatus::Succeeded => "✅",
-        droska_protocol::ActivityStepStatus::Reverted => "↩️",
-        droska_protocol::ActivityStepStatus::Failed => "❌",
+        droska_ui_proto::ActivityStepStatus::Succeeded => "✅",
+        droska_ui_proto::ActivityStepStatus::Reverted => "↩️",
+        droska_ui_proto::ActivityStepStatus::Failed => "❌",
     }
 }
 
 fn format_transcript_step(
-    step: &droska_protocol::ActivityTranscriptStep,
+    step: &droska_ui_proto::ActivityTranscriptStep,
     show_ids: bool,
 ) -> String {
     format!(
@@ -708,7 +747,7 @@ fn format_transcript_body(
     tool_registry: Option<&droska_tools::ToolRegistry>,
     show_ids: bool,
 ) -> String {
-    let step = droska_server::graph::build_transcript_step(tr, linked_ticket, tool_registry);
+    let step = droska_graph::build_transcript_step(tr, linked_ticket, tool_registry);
     format_transcript_step(&step, show_ids)
 }
 
@@ -737,7 +776,7 @@ fn format_ticket_status(status: droska_protocol::TicketStatus) -> String {
     }
 }
 
-fn format_ticket_edge_body(edge: &droska_protocol::ActivityTicketEdge, show_ids: bool) -> String {
+fn format_ticket_edge_body(edge: &droska_ui_proto::ActivityTicketEdge, show_ids: bool) -> String {
     format!(
         "[ticket]{} {} {}",
         id_segment(&edge.id, show_ids),
@@ -746,19 +785,19 @@ fn format_ticket_edge_body(edge: &droska_protocol::ActivityTicketEdge, show_ids:
     )
 }
 
-fn node_has_branch_children(node: &droska_protocol::ActivityMikadoNode) -> bool {
+fn node_has_branch_children(node: &droska_ui_proto::ActivityMikadoNode) -> bool {
     node.items.iter().any(|it| {
         matches!(
             it,
-            droska_protocol::ActivityNodeItem::Ticket(_)
-                | droska_protocol::ActivityNodeItem::ChildNode(_)
+            droska_ui_proto::ActivityNodeItem::Ticket(_)
+                | droska_ui_proto::ActivityNodeItem::ChildNode(_)
         )
     })
 }
 
 fn render_mikado_child_node(
     out: &mut String,
-    node: &droska_protocol::ActivityMikadoNode,
+    node: &droska_ui_proto::ActivityMikadoNode,
     parent_prefix: &str,
     is_last: bool,
     width: Option<usize>,
@@ -783,12 +822,12 @@ fn render_mikado_child_node(
 
 fn render_mikado_node_items(
     out: &mut String,
-    items: &[droska_protocol::ActivityNodeItem],
+    items: &[droska_ui_proto::ActivityNodeItem],
     prefix: &str,
     width: Option<usize>,
     show_ids: bool,
 ) {
-    use droska_protocol::ActivityNodeItem;
+    use droska_ui_proto::ActivityNodeItem;
 
     for (idx, item) in items.iter().enumerate() {
         let has_later_branch = items[idx + 1..]
@@ -846,12 +885,12 @@ fn format_graph_log(
     show_ids: bool,
 ) -> String {
     let filter = match only {
-        LogKindFilter::All => droska_server::graph::ActivityGraphFilter::All,
-        LogKindFilter::Mikado => droska_server::graph::ActivityGraphFilter::Mikado,
-        LogKindFilter::Ticket => droska_server::graph::ActivityGraphFilter::Ticket,
-        LogKindFilter::Transcript => droska_server::graph::ActivityGraphFilter::Transcript,
+        LogKindFilter::All => droska_graph::ActivityGraphFilter::All,
+        LogKindFilter::Mikado => droska_graph::ActivityGraphFilter::Mikado,
+        LogKindFilter::Ticket => droska_graph::ActivityGraphFilter::Ticket,
+        LogKindFilter::Transcript => droska_graph::ActivityGraphFilter::Transcript,
     };
-    let graph = droska_server::graph::build_activity_graph(root_path, filter, goal_filter, limit);
+    let graph = droska_graph::build_activity_graph(root_path, filter, goal_filter, limit);
     let mut out = String::new();
 
     for goal in &graph.goals {
@@ -1035,31 +1074,60 @@ fn resolve_default_model_dir(cwd: &Path, home_dir: Option<&Path>) -> Result<Path
     select_model_from_candidates(&candidates, &mut reader, &mut stderr)
 }
 
-async fn run_web_server() -> Result<(), String> {
+async fn run_web_server(no_loop: bool, openai: Option<OpenAiConfig>) -> Result<(), String> {
     let initial_dir =
         env::current_dir().map_err(|err| format!("failed to get current directory: {err}"))?;
     let home_dir = env::var_os("HOME").map(PathBuf::from);
-    let model_dir = resolve_default_model_dir(&initial_dir, home_dir.as_deref())?;
     let dist_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../droska-web/dist");
 
-    let runtime = droska_server::build_local_qwen4_runtime(initial_dir.clone(), Some(model_dir.clone()));
-    let (app, loop_handle) = droska_server::router_with_event_loop_and_chat(
-        dist_dir,
-        initial_dir,
-        home_dir,
-        runtime.registry,
-        Some(runtime.verifier),
-        Some(runtime.requester),
-        Some(runtime.provider),
-    );
+    let (app, loop_handle, backend_desc) = if no_loop {
+        (
+            droska_server::router(dist_dir, initial_dir, home_dir),
+            None,
+            "dashboard-only; event loop disabled".to_owned(),
+        )
+    } else if let Some(cfg) = openai {
+        let desc = format!("OpenAI endpoint {} (model: {})", cfg.api_base, cfg.model);
+        let runtime = droska_loop::build_agent_runtime(initial_dir.clone(), Some(cfg));
+        let (router, handle) = droska_server::router_with_event_loop_and_chat(
+            dist_dir,
+            initial_dir,
+            home_dir,
+            runtime.registry,
+            Some(runtime.verifier),
+            Some(runtime.requester),
+            Some(runtime.provider),
+        );
+        (router, Some(handle), desc)
+    } else {
+        let candidates = find_model_candidates(&initial_dir, home_dir.as_deref());
+        let (model_dir, desc) = if candidates.is_empty() {
+            (None, "local Qwen4".to_owned())
+        } else {
+            let stdin = io::stdin();
+            let mut reader = stdin.lock();
+            let mut stderr = io::stderr();
+            let dir = select_model_from_candidates(&candidates, &mut reader, &mut stderr)?;
+            let desc = format!("model: {}", dir.display());
+            (Some(dir), desc)
+        };
+        let runtime = droska_loop::build_local_qwen4_runtime(initial_dir.clone(), model_dir);
+        let (router, handle) = droska_server::router_with_event_loop_and_chat(
+            dist_dir,
+            initial_dir,
+            home_dir,
+            runtime.registry,
+            Some(runtime.verifier),
+            Some(runtime.requester),
+            Some(runtime.provider),
+        );
+        (router, Some(handle), desc)
+    };
     let (listener, addr) = droska_server::bind_loopback_from(DEFAULT_WEB_PORT)
         .await
         .map_err(|err| format!("failed to bind loopback port: {err}"))?;
 
-    println!(
-        "droska listening on http://{addr} (model: {})",
-        model_dir.display()
-    );
+    println!("droska listening on http://{addr} ({backend_desc})");
 
     axum::serve(listener, app)
         .with_graceful_shutdown(async {
@@ -1067,7 +1135,9 @@ async fn run_web_server() -> Result<(), String> {
         })
         .await
         .map_err(|err| format!("HTTP server error: {err}"))?;
-    loop_handle.abort();
+    if let Some(handle) = loop_handle {
+        handle.abort();
+    }
     Ok(())
 }
 
@@ -1089,7 +1159,7 @@ async fn run_headless(
         );
         (
             desc,
-            droska_server::build_pi_agent_runtime(repo_root.clone(), pi),
+            droska_loop::build_pi_agent_runtime(repo_root.clone(), pi),
         )
     } else if let Some(cfg) = openai {
         let desc = format!(
@@ -1098,13 +1168,13 @@ async fn run_headless(
         );
         (
             desc,
-            droska_server::build_agent_runtime(repo_root.clone(), Some(cfg)),
+            droska_loop::build_agent_runtime(repo_root.clone(), Some(cfg)),
         )
     } else if let Some(addr) = infer_addr {
         let desc = format!("using remote inference server ({addr})");
         (
             desc,
-            droska_server::build_remote_qwen4_runtime(repo_root.clone(), addr),
+            droska_loop::build_remote_qwen4_runtime(repo_root.clone(), addr),
         )
     } else {
         let resolved_model_dir = match model_dir {
@@ -1117,7 +1187,7 @@ async fn run_headless(
         let desc = format!("using local Qwen4 ({})", resolved_model_dir.display());
         (
             desc,
-            droska_server::build_local_qwen4_runtime(repo_root.clone(), Some(resolved_model_dir)),
+            droska_loop::build_local_qwen4_runtime(repo_root.clone(), Some(resolved_model_dir)),
         )
     };
     let event_loop = Arc::new(DroskaEventLoop::new(
@@ -1163,7 +1233,19 @@ async fn main() {
             println!("{USAGE}");
             Ok(())
         }
-        DroskaCommand::Serve => run_web_server().await,
+        DroskaCommand::Serve {
+            no_loop,
+            openai_flags,
+        } => {
+            if no_loop {
+                run_web_server(true, None).await
+            } else {
+                match openai_flags.resolve() {
+                    Ok(openai) => run_web_server(false, openai).await,
+                    Err(err) => Err(err.to_string()),
+                }
+            }
+        }
         DroskaCommand::Goal { root, description } => run_goal(root, description).map(|_| ()),
         DroskaCommand::Run {
             root,
@@ -1491,7 +1573,52 @@ mod tests {
         assert!(parse_vec(&["run", "--model"]).is_err());
         assert!(parse_vec(&["run", "--api-key"]).is_err());
         assert!(parse_vec(&["run", "extra"]).is_err());
-        assert_eq!(parse_vec(&[]).unwrap(), DroskaCommand::Serve);
+        assert_eq!(
+            parse_vec(&[]).unwrap(),
+            DroskaCommand::Serve {
+                no_loop: false,
+                openai_flags: OpenAiCliFlags::default(),
+            }
+        );
+        assert_eq!(
+            parse_vec(&["serve"]).unwrap(),
+            DroskaCommand::Serve {
+                no_loop: false,
+                openai_flags: OpenAiCliFlags::default(),
+            }
+        );
+        assert_eq!(parse_vec(&["serve", "--help"]).unwrap(), DroskaCommand::Help);
+        assert_eq!(parse_vec(&["serve", "-h"]).unwrap(), DroskaCommand::Help);
+        assert_eq!(
+            parse_vec(&["serve", "--no-loop"]).unwrap(),
+            DroskaCommand::Serve {
+                no_loop: true,
+                openai_flags: OpenAiCliFlags::default(),
+            }
+        );
+        assert_eq!(
+            parse_vec(&[
+                "serve",
+                "--api-base",
+                "http://127.0.0.1:8080/v1",
+                "--model",
+                "qwen3",
+                "--api-key",
+                "tok",
+            ])
+            .unwrap(),
+            DroskaCommand::Serve {
+                no_loop: false,
+                openai_flags: OpenAiCliFlags {
+                    api_base: Some("http://127.0.0.1:8080/v1".to_owned()),
+                    model: Some("qwen3".to_owned()),
+                    api_key: Some("tok".to_owned()),
+                },
+            }
+        );
+        assert!(parse_vec(&["serve", "--no-loop", "--api-base", "http://127.0.0.1:8080/v1"]).is_err());
+        assert!(parse_vec(&["serve", "--bogus"]).is_err());
+        assert!(parse_vec(&["serve", "--api-base"]).is_err());
         assert!(parse_vec(&["bogus"]).is_err());
 
         assert_eq!(

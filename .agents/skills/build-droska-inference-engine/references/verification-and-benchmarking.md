@@ -75,7 +75,7 @@ Profiler commands:
 **Keep-or-revert discipline:** benchmark every wave one hypothesis at a time. Revert experiments that regress or sit inside run-to-run noise (`< ~2%`). Re-sweep thread/tile counts after major microkernel changes (changing register pressure can flip optimal SMT/tile settings).
 
 ## Tier 5 — End-to-End HumanEval Smoke Test
-Build release binaries (`cargo build --release --bin droska --bin droska-infer --bin droska-server`) and run a 3-task smoke test:
+Build release binaries (`cargo build --release --bin droska --bin droska-infer`) and run a 3-task smoke test:
 
 ```bash
 PYTHONDONTWRITEBYTECODE=1 python3 scripts/eval_humaneval.py \
@@ -87,4 +87,4 @@ PYTHONDONTWRITEBYTECODE=1 python3 scripts/eval_humaneval.py \
   --task-timeout 1200
 ```
 
-Confirm clean tool-call XML parsing, zero `turn_error` loops from cache desync, accurate `[qwen4] pp=... | tg=... | q=...ms | pld=...` log lines, and live progress updates in the Eval dashboard (`droska-server --no-loop`).
+Confirm clean tool-call XML parsing, zero `turn_error` loops from cache desync, accurate `[qwen4] pp=... | tg=... | q=...ms | pld=...` log lines, and live progress updates in the Eval dashboard (`droska serve --no-loop`).

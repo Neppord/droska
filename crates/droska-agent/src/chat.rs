@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use droska_protocol::{ChatMessageRole, ChatResponse, ChatToolTrace, ChatTurn, Role};
+use droska_protocol::{ChatMessageRole, ChatToolTrace, ChatTurn, Role};
 use droska_tools::ToolRegistry;
 use serde_json::Value;
 
@@ -8,6 +8,13 @@ use crate::backend::{
     BackendProvider, ChatBackend, ToolResultMessage, tool_descriptor_to_schema, truncate_with_marker,
 };
 use crate::error::AgentError;
+
+/// Successful response payload for an ephemeral read-only chat turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatResponse {
+    pub reply: String,
+    pub tool_calls: Vec<ChatToolTrace>,
+}
 
 const MAX_TOOL_TURNS: usize = 12;
 const MAX_TOOL_RESULT_BYTES: usize = 24_000;
@@ -178,7 +185,7 @@ pub fn run_ephemeral_chat_with_progress(
 mod tests {
     use std::collections::VecDeque;
 
-    use droska_infer::tokenizer::{ParsedAssistantResponse, ToolCall};
+    use droska_infer_proto::tokenizer::{ParsedAssistantResponse, ToolCall};
     use serde_json::json;
 
     use super::*;

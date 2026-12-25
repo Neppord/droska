@@ -2,11 +2,11 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use droska_protocol::{
-    Actor, Role, TicketAction, TicketExecutionStatus, TicketGetArgs, TicketKeepArgs, TicketListArgs,
+    Actor, Role, Ticket, TicketAction, TicketGetArgs, TicketKeepArgs, TicketListArgs,
     TicketListOutput, TicketMarkExecutedArgs, TicketMarkRevertedArgs, TicketOpenArgs, TicketOutput,
-    TicketRequestRevertArgs, TicketStatus, Ticket, TicketToolCall, TicketWorkPhase, ToolBackendKind,
-    ToolDescriptor,
+    TicketRequestRevertArgs, TicketStatus, TicketToolCall, ToolBackendKind, ToolDescriptor,
 };
+use droska_ui_proto::{TicketExecutionStatus, TicketWorkPhase};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 

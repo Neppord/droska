@@ -2,12 +2,16 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use droska_protocol::{
-    ActivityMikadoNode, ActivityNodeItem, ActivityTicketEdge, ActivityStepStatus,
-    ActivityTranscriptStep, ConversationTranscript, MikadoAction, MikadoActivityGraph,
-    MikadoGetArgs, MikadoListArgs, MikadoLoopState, MikadoNode, MikadoOutput, Role, TicketAction,
-    TicketListArgs, TicketOutput, TicketStatus, Ticket, ToolBackendKind, TranscriptOutcome,
+    ConversationTranscript, MikadoAction, MikadoGetArgs, MikadoListArgs, MikadoLoopState,
+    MikadoNode, MikadoNodeStatus, MikadoOutput, Role, Ticket, TicketAction, TicketListArgs,
+    TicketOutput, TicketStatus, ToolBackendKind, TranscriptOutcome,
 };
-use droska_tools::{ToolRegistry, mikado, ticket, transcript};
+use droska_store::{mikado, ticket, transcript};
+use droska_tools::ToolRegistry;
+use droska_ui_proto::{
+    ActivityMikadoNode, ActivityNodeItem, ActivityStepStatus, ActivityTicketEdge,
+    ActivityTranscriptStep, MikadoActivityGraph,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActivityGraphFilter {
@@ -139,7 +143,7 @@ fn build_child_node(ctx: &mut GraphBuildCtx<'_>, node_id: &str) -> ActivityMikad
         is_goal: false,
         status: node.status,
         loop_state_label: None,
-        completed: node.status == droska_protocol::MikadoNodeStatus::Done,
+        completed: node.status == MikadoNodeStatus::Done,
         description: first_line(&node.description),
         items: build_node_items(ctx, node_id),
     }

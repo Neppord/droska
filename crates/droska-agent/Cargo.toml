@@ -11,9 +11,10 @@ name = "droska-agent"
 path = "src/main.rs"
 
 [dependencies]
-droska-infer = { workspace = true }
+droska-infer-proto = { workspace = true }
+droska-openai = { workspace = true }
 droska-protocol = { workspace = true }
+droska-store = { workspace = true }
 droska-tools = { workspace = true }
 jiff = { workspace = true }
 serde_json = { workspace = true }
-ureq = { workspace = true }

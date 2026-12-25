@@ -1,18 +1,18 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use droska_infer::tokenizer::ReasoningEffort;
+use droska_infer_proto::tokenizer::ReasoningEffort;
 use droska_protocol::{
     Actor, MikadoAction, MikadoGetArgs, MikadoListArgs, MikadoLoopState, MikadoOutput, Role,
     TicketAction, TicketGetArgs, TicketKeepArgs, TicketListArgs, TicketOutput, TicketRequestRevertArgs, TicketStatus,
     Ticket, ToolErrorCode, TranscriptOutcome,
 };
-use droska_tools::mikado;
-use droska_tools::ticket::{self, ActionDiff};
+use droska_store::mikado;
+use droska_store::ticket::{self, ActionDiff};
 use droska_tools::{DEFAULT_BASH_TIMEOUT_MS, ToolRegistry};
 
 use crate::backend::{
-    AgentWizardExecutor, BackendProvider, ChatBackend, Qwen4ChatBackend, ToolResultMessage,
+    AgentWizardExecutor, BackendProvider, ChatBackend, RemoteQwen4ChatBackend, ToolResultMessage,
     format_missing_param_prefix_lines, format_tool_schema_correction_hint, log_tool_result,
     missing_tool_prefix_diagnostic, require_non_blank_str, schema_tool_names,
     tool_descriptor_to_schema, truncate_utf8, truncate_with_marker, unknown_tool_hint,
@@ -347,7 +347,7 @@ enum Verdict {
     },
 }
 
-fn parse_verdict_call(call: &droska_infer::tokenizer::ToolCall) -> Result<Option<Verdict>, AgentError> {
+fn parse_verdict_call(call: &droska_infer_proto::tokenizer::ToolCall) -> Result<Option<Verdict>, AgentError> {
     match call.name.as_str() {
         "keep" => {
             let obj = call.arguments.as_object().ok_or_else(|| {
@@ -468,7 +468,7 @@ fn invoke_review_tool(
     root_str: &str,
     allowed_tools: &[String],
     schemas: &[serde_json::Value],
-    call: &droska_infer::tokenizer::ToolCall,
+    call: &droska_infer_proto::tokenizer::ToolCall,
 ) -> serde_json::Value {
     let mut args = call.arguments.clone();
     if call.name == "bash"
@@ -938,7 +938,7 @@ fn run_verifier_with_backend_opts(
     auto_finalize_revert: bool,
 ) -> Result<VerificationOutcome, AgentError> {
     let repo_root = ticket::resolve_git_root(root)?;
-    let _lock = droska_tools::repo_lock::lock_repo(&repo_root)?;
+    let _lock = droska_store::repo_lock::lock_repo(&repo_root)?;
     let prepared = prepare_review_inputs(&repo_root, ticket_id)?;
     let outcome = drive_review_with_prepared(
         registry,
@@ -967,7 +967,7 @@ pub fn run_verifier(
     on_chunk: &mut dyn FnMut(&str),
 ) -> Result<VerificationOutcome, AgentError> {
     let repo_root = ticket::resolve_git_root(&cfg.root)?;
-    let _lock = droska_tools::repo_lock::lock_repo(&repo_root)?;
+    let _lock = droska_store::repo_lock::lock_repo(&repo_root)?;
     let prepared = prepare_review_inputs(&repo_root, cfg.ticket_id.as_deref())?;
     let provider = match &cfg.openai {
         Some(oa_cfg) => BackendProvider::OpenAi {
@@ -1006,10 +1006,9 @@ pub fn run_verifier(
             max_tokens,
             temperature,
         } => {
-            let (tokenizer, loaded_model) = model.get_or_load()?;
-            let mut backend = Qwen4ChatBackend::new(
-                loaded_model,
-                tokenizer,
+            let addr = model.get_or_start()?;
+            let mut backend = RemoteQwen4ChatBackend::new(
+                addr.to_owned(),
                 *reasoning_effort,
                 *max_tokens,
                 *temperature,
@@ -1030,7 +1029,7 @@ mod tests {
     use std::process::Command;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use droska_infer::tokenizer::{ParsedAssistantResponse, ToolCall as InferToolCall};
+    use droska_infer_proto::tokenizer::{ParsedAssistantResponse, ToolCall as InferToolCall};
     use droska_protocol::{TicketOpenArgs, TicketToolCall};
 
     use super::*;
@@ -1801,7 +1800,7 @@ mod tests {
         assert!(backend.seen_user.contains(goal_desc));
         assert!(dir.join("legacy.txt").exists());
 
-        let transcripts = droska_tools::transcript::list_transcripts(&dir).unwrap();
+        let transcripts = droska_store::transcript::list_transcripts(&dir).unwrap();
         let verifier_tr = transcripts
             .iter()
             .find(|t| t.role == Role::Verifier && t.phase == "verify")
@@ -1928,7 +1927,7 @@ mod tests {
         assert!(backend.seen_user.contains(&format!("Active Mikado Node Objective ({child_id}):")));
         assert!(backend.seen_user.contains(prereq_desc));
 
-        let transcripts = droska_tools::transcript::list_transcripts(&dir).unwrap();
+        let transcripts = droska_store::transcript::list_transcripts(&dir).unwrap();
         let verifier_tr = transcripts
             .iter()
             .find(|t| t.role == Role::Verifier && t.phase == "verify")
@@ -1979,7 +1978,7 @@ mod tests {
 
         let schemas = verifier_tool_schemas(&reg);
         let allowed = schema_tool_names(&schemas);
-        let hidden_call = droska_infer::tokenizer::ToolCall {
+        let hidden_call = droska_infer_proto::tokenizer::ToolCall {
             id: None,
             name: "rust__diagnostics".to_owned(),
             arguments: serde_json::json!({ "root": dir.to_string_lossy() }),
@@ -1991,7 +1990,7 @@ mod tests {
         assert!(blocked["hint"].as_str().unwrap().contains("bash"));
 
         let missing_dir = dir.join("does_not_exist");
-        let missing_call = droska_infer::tokenizer::ToolCall {
+        let missing_call = droska_infer_proto::tokenizer::ToolCall {
             id: None,
             name: "list_dir".to_owned(),
             arguments: serde_json::json!({ "path": missing_dir.to_string_lossy() }),

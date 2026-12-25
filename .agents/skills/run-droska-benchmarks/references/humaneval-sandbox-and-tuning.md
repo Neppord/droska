@@ -53,4 +53,4 @@ Under `benchmarks/humaneval/runs/<run_name>/`:
 - **`Expected droska-infer binary next to ...`:** Pass `--droska-bin` pointing at a directory built with both `--bin droska` and `--bin droska-infer`.
 - **Docker permission errors:** Verify your user belongs to the `docker` group or rootless Docker is configured (`docker info`).
 - **Stuck container after abrupt kill (`SIGKILL`):** Run `docker ps -a --filter name=droska-he` and remove leftovers with `docker rm -f`.
-- **Dashboard shows stale run:** Ensure `droska-server --no-loop` was launched from inside the `droska` repo so it discovers `<repo>/benchmarks/`.
+- **Dashboard shows stale run:** Ensure `droska serve --no-loop` was launched from inside the `droska` repo so it discovers `<repo>/benchmarks/`.

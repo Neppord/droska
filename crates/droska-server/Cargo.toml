@@ -2,19 +2,24 @@
 name = "droska-server"
 edition.workspace = true
 version.workspace = true
-default-run = "droska-server"
 
 [dependencies]
 axum = { workspace = true }
 droska-agent = { workspace = true }
-droska-infer = { workspace = true }
+droska-eval = { workspace = true }
+droska-loop = { workspace = true }
 droska-protocol = { workspace = true }
+droska-store = { workspace = true }
 droska-tools = { workspace = true }
+droska-ui-proto = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["net", "rt"] }
 tower-http = { workspace = true }
 
 [dev-dependencies]
+droska-infer-proto = { workspace = true }
+droska-openai = { workspace = true }
 http-body-util = "0.1"
+tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "time"] }
 tower = { version = "0.5", features = ["util"] }

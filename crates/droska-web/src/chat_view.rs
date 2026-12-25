@@ -1,6 +1,7 @@
 use std::time::Duration;
 
-use droska_protocol::{ChatJobState, ChatJobStatus, ChatMessageRole, ChatToolTrace, ChatTurn};
+use droska_protocol::{ChatMessageRole, ChatToolTrace, ChatTurn};
+use droska_ui_proto::{ChatJobState, ChatJobStatus};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 

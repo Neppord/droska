@@ -10,14 +10,25 @@ Running human actions and agent actions through a single shared tool boundary ma
 
 ## Workspace Architecture
 
-`droska` is an all-Rust Cargo workspace (edition 2024):
+`droska` is an all-Rust Cargo workspace (edition 2024) organized as a 15-crate DAG:
 
-| Crate | Purpose |
-| --- | --- |
-| `crates/droska-protocol` | Cross-target wire types (`Actor`, `ToolCall`, `ToolRequest`, `ToolOutput`, `ToolResponse`, `ToolError`, `AppContext`, and ticket types) shared by native crates and WASM. |
-| `crates/droska-tools` | Canonical Rust tool implementations (`droska_tools::invoke(actor, call)`): directory listing, bounded streaming file reading, and `.tickets/*.md` ticket DAG storage. |
-| `crates/droska-server` | Axum HTTP server (`127.0.0.1:3000`) exposing `GET /api/context`, `POST /api/tools/invoke`, and serving the compiled WASM frontend. |
-| `crates/droska-web` | Leptos 0.8 CSR frontend compiled to `wasm32-unknown-unknown` via Trunk (`Files` browser/reader + `Tickets` workbench). |
+| Layer | Crate | Purpose |
+| --- | --- | --- |
+| 0 | `crates/droska-infer-proto` | Pure serde wire DTOs for `droska-infer serve` (`ClientRequest`, `ServerEvent`, `ReasoningEffort`, `ToolCall`, `ParsedAssistantResponse`, `InferError`). |
+| 0 | `crates/droska-protocol` | Cross-target wire types (`Actor`, `ToolCall`, `ToolRequest`, `ToolOutput`, `ToolResponse`, `ToolError`, `AppContext`, and ticket/Mikado/transcript schema) shared by native crates and WASM. |
+| 0 | `crates/droska-ui-proto` | HTTP/UI DTOs shared by `droska-server`, `droska-loop`, `droska-graph`, `droska-eval`, and `droska-web` (eval, activity graph, chat job, and execution status types). |
+| 1 | `crates/droska-infer` | Standalone local Qwen4-MoE inference engine and `droska-infer serve` binary (built with `--release` for full optimization). |
+| 1 | `crates/droska-store` | Git-committable `.tickets/` / Mikado / transcript storage, frontmatter parsing, and repository locking. |
+| 1 | `crates/droska-tools` | Canonical Rust tool implementations (`ToolRegistry`: filesystem, search, git, LSP/doctest, and wizard tools) backed by `droska-store`. |
+| 1 | `crates/droska-openai` | OpenAI-compatible HTTP client and session wrapper (`ureq`). |
+| 1 | `crates/droska-graph` | Read-only Mikado, ticket, and transcript activity graph builder. |
+| 1 | `crates/droska-eval` | Eval run discovery, detail, and challenge log loader with typed `EvalError`. |
+| 2 | `crates/droska-agent` | Multi-role agent backends (remote Qwen4 over Unix socket, `pi`, OpenAI), requester/verifier/executor, proxy, chat, and lazy `droska-infer serve` supervisor (`SharedQwen4`). |
+| 2 | `crates/droska-loop` | Async `DroskaEventLoop` and runtime builders (`build_agent_runtime`, `build_local_qwen4_runtime`, `build_remote_qwen4_runtime`, `build_pi_agent_runtime`). |
+| 3 | `crates/droska-mcp` | Standalone `droska_mcp` MCP server binary over `droska-protocol`, `droska-store`, and `droska-tools`. |
+| 3 | `crates/droska-server` | Axum HTTP router and REST API library (`127.0.0.1:3000`) serving the compiled WASM frontend. |
+| 3 | `crates/droska-cli` | `droska` CLI binary (`serve`, `goal`, `log`, `proxy`, `run`; bare `droska` runs `droska serve`). |
+| 3 | `crates/droska-web` | Leptos 0.8 CSR frontend compiled to `wasm32-unknown-unknown` via Trunk (`Files` browser/reader + `Tickets` workbench). |
 
 ---
 
@@ -54,7 +65,7 @@ Inspired by Google DeepMind / Google Cloud AI's *Self-Improvement Memory* work, 
 Ensure `~/.cargo/bin` (with `wasm32-unknown-unknown` target and `trunk`) is on `PATH`:
 
 ```bash
-# Run native unit & integration tests (droska-protocol, droska-tools, droska-server)
+# Run native unit & integration tests (all 14 default-members crates; excludes droska-web)
 cargo test
 
 # Run droska-web UI unit tests (renders Leptos views via native tachys/ssr dev-dep)
@@ -65,11 +76,17 @@ cargo clippy --all-targets -- -D warnings
 cargo clippy -p droska-web --target wasm32-unknown-unknown --all-targets -- -D warnings
 
 # Build the Leptos WASM bundle into crates/droska-web/dist
-(cd crates/droska-web && trunk build)
+(cd crates/droska-web && trunk build --release)
 
-# Start the server on http://127.0.0.1:3000
-cargo run -p droska-server
+# Build droska-infer with full optimizations (lto = "thin", codegen-units = 1, target-cpu=native)
+cargo build --release -p droska-infer --bin droska-infer
+
+# Build and run droska / app binaries with fast incremental rebuilds
+# (lto = false, codegen-units = 16, incremental = true)
+cargo run --profile release-fast -p droska-cli --bin droska -- serve
 ```
+
+`droska` does not link `droska-infer` directly. For local Qwen4 inference it lazily spawns `droska-infer serve` over a Unix socket, resolving the binary from `exe_dir/droska-infer`, `exe_dir/../release/droska-infer`, `exe_dir/../../release/droska-infer`, or `PATH`. Running `./install.sh` builds `crates/droska-web/dist` (`trunk build --release`), installs `droska-infer` with full release optimizations, and installs `droska` with `--profile release-fast` into `~/.cargo/bin`.
 
 ---
 

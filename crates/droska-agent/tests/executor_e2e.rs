@@ -4,11 +4,11 @@ use std::process::Command;
 
 use droska_agent::verifier::{VerifierConfig, VerificationOutcome, run_verifier};
 use droska_agent::executor::{ExecutorConfig, ExecutionOutcome, run_executor};
-use droska_infer::tokenizer::ReasoningEffort;
+use droska_infer_proto::tokenizer::ReasoningEffort;
 use droska_protocol::{
     Role, TicketAction, TicketOpenArgs, TicketOutput, TicketRequestRevertArgs, TicketStatus, TicketToolCall,
 };
-use droska_tools::ticket;
+use droska_store::ticket;
 
 #[test]
 #[ignore]

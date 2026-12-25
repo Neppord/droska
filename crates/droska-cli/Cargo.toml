@@ -1,0 +1,24 @@
+[package]
+name = "droska-cli"
+edition.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "droska"
+path = "src/main.rs"
+
+[dependencies]
+axum = { workspace = true }
+droska-agent = { workspace = true }
+droska-graph = { workspace = true }
+droska-loop = { workspace = true }
+droska-openai = { workspace = true }
+droska-protocol = { workspace = true }
+droska-server = { workspace = true }
+droska-store = { workspace = true }
+droska-ui-proto = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal"] }
+
+[dev-dependencies]
+droska-tools = { workspace = true }
+serde_json = { workspace = true }
