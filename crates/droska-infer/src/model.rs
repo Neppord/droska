@@ -10,6 +10,7 @@ use crate::pool;
 
 thread_local! {
     static QSA_SCORES_TLS: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+    static QSA_IDX_SCORES_TLS: RefCell<Vec<(f32, usize)>> = const { RefCell::new(Vec::new()) };
     #[cfg(target_arch = "x86_64")]
     static GDN_QK_PACK_TLS: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
 }
@@ -115,10 +116,13 @@ use crate::ops::silu_f32x16_avx512;
 use crate::ops::{
     apply_partial_rope_in_place, axpy_and_rmsnorm_one_centered_in_place, axpy_bf16_f32,
     axpy_f16_f32, axpy_f16_f32_8q, axpy_f32, compute_rope_cos_sin, compute_rope_inv_freq,
-    decode_bf16_slice, dot_bf16_f32, dot_f16_f32, dot_f16_f32_8q, f32_slice_to_f16, f32_to_f16,
-    indexer_score_4q, l2norm_in_place, matvec_bf16, mul_sigmoid_in_place, qsa_dot_8q_block,
-    qsa_v_accum_8q_block, rmsnorm_gated_in_place, rmsnorm_one_centered, sigmoid, silu,
-    silu_slice_in_place, softmax_in_place, softplus, swiglu_in_place, swiglu_slice,
+    decode_bf16_slice, dot_bf16_f32, dot_f16_f32, dot_f16_f32_8q, f32_slice_to_f16,
+    indexer_score_4q, indexer_score_4q_batch, indexer_score_4q_batch_ptr, l2norm_in_place,
+    matvec_bf16, mul_sigmoid_in_place, qsa_dot_8q_block, qsa_dot_8q_block_masked,
+    qsa_merge_split_kv_head, qsa_v_accum_8q_block_ptr, rmsnorm_gated_in_place,
+    rmsnorm_one_centered, sigmoid, silu, silu_slice_in_place, softmax_in_place,
+    softmax_masked_in_place, softmax_unnorm_in_place, softmax_unnorm_masked_in_place, softplus,
+    swiglu_in_place, swiglu_slice,
 };
 use crate::quant::{
     ExpertWeight, FWHT_REG_D4_SUPER_BLOCK, FWHT_W4_GROUP, FwhtRegD4Codebook, LinearWeight,
@@ -138,6 +142,20 @@ struct SendMutPtr(*mut f32);
 // SAFETY: Callers partition output buffers into strictly disjoint index ranges across worker tasks.
 unsafe impl Send for SendMutPtr {}
 unsafe impl Sync for SendMutPtr {}
+
+#[derive(Clone, Copy)]
+struct SendU16MutPtr(*mut u16);
+
+// SAFETY: Callers partition F16 KV cache buffers into strictly disjoint per-token slices.
+unsafe impl Send for SendU16MutPtr {}
+unsafe impl Sync for SendU16MutPtr {}
+
+#[derive(Clone, Copy)]
+struct SendScorePairMutPtr(*mut (f32, usize));
+
+// SAFETY: Callers partition indexer score buffers into strictly disjoint `(token, group)` ranges.
+unsafe impl Send for SendScorePairMutPtr {}
+unsafe impl Sync for SendScorePairMutPtr {}
 
 pub(crate) struct HyperConnectionWeights {
     pub(crate) hc_norm: Vec<f32>,
@@ -336,6 +354,9 @@ struct Scratch {
     qsa_attn_scores_buf: Vec<f32>,
     qsa_attn_out_buf: Vec<f32>,
     qsa_out_rot_buf: Vec<f32>,
+    qsa_split_m: Vec<f32>,
+    qsa_split_l: Vec<f32>,
+    qsa_split_acc: Vec<f32>,
     moe_router_buf: Vec<f32>,
     moe_topk_buf: Vec<(usize, f32)>,
     moe_sh_gate_buf: Vec<f32>,
@@ -1820,6 +1841,9 @@ impl Qwen4Model {
                 qsa_attn_scores_buf: Vec::new(),
                 qsa_attn_out_buf: vec![0.0; cfg.num_attention_heads * cfg.head_dim],
                 qsa_out_rot_buf: vec![0.0; cfg.num_attention_heads * cfg.head_dim],
+                qsa_split_m: Vec::new(),
+                qsa_split_l: Vec::new(),
+                qsa_split_acc: Vec::new(),
                 moe_router_buf: vec![0.0; cfg.max_experts()],
                 moe_topk_buf: Vec::with_capacity(cfg.num_experts_per_tok),
                 moe_sh_gate_buf: vec![0.0; cfg.shared_expert_intermediate_size],
@@ -4060,6 +4084,402 @@ fn step_gdn_multi(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Select the exact top-`group_budget` indexer blocks via `O(G)` `select_nth_unstable_by`
+/// (with identical tie-breaking `score desc, group_id asc`), sort the selected block IDs
+/// ascending for sequential KV cache access, and expand to KV token positions + causal tail.
+#[inline]
+fn select_top_qsa_groups(
+    scores_buf: &mut [(f32, usize)],
+    group_budget: usize,
+    complete_groups: usize,
+    compress_ratio: usize,
+    kv_len: usize,
+    sel: &mut Vec<usize>,
+) {
+    sel.clear();
+    if group_budget > 0 {
+        let cmp =
+            |a: &(f32, usize), b: &(f32, usize)| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1));
+        scores_buf.select_nth_unstable_by(group_budget - 1, cmp);
+        let top = &mut scores_buf[..group_budget];
+        top.sort_unstable_by_key(|&(_, g)| g);
+        for &(_, g) in top.iter() {
+            let base = g * compress_ratio;
+            sel.extend(base..base + compress_ratio);
+        }
+    }
+    sel.extend(complete_groups * compress_ratio..kv_len);
+}
+
+/// Merge `m_q <= 8` strictly sorted KV position lists into sorted `union_pos` with an 8-bit
+/// query presence bitmask `union_masks[i]` (bit `m` is 1 iff `union_pos[i]` is in `sels[m]`).
+fn build_sorted_union_kv(
+    sels: &[Vec<usize>],
+    union_pos: &mut Vec<usize>,
+    union_masks: &mut Vec<u8>,
+) {
+    let m_q = sels.len();
+    debug_assert!((2..=8).contains(&m_q));
+    let mut cur_idx = [0usize; 8];
+    let mut cur_val = [usize::MAX; 8];
+    for m in 0..m_q {
+        if let Some(&v) = sels[m].first() {
+            cur_val[m] = v;
+        }
+    }
+    union_pos.clear();
+    union_masks.clear();
+    loop {
+        let mut mv = usize::MAX;
+        for &v in &cur_val[..m_q] {
+            if v < mv {
+                mv = v;
+            }
+        }
+        if mv == usize::MAX {
+            break;
+        }
+        let mut mask = 0u8;
+        for m in 0..m_q {
+            if cur_val[m] == mv {
+                mask |= 1u8 << m;
+                cur_idx[m] += 1;
+                cur_val[m] = sels[m].get(cur_idx[m]).copied().unwrap_or(usize::MAX);
+            }
+        }
+        union_pos.push(mv);
+        union_masks.push(mask);
+    }
+}
+
+/// Score `m_q` consecutive 8-head GQA queries (`kv_groups == 8`) against `sel` F16 key rows
+/// (optionally masked via `masks` for Sparse Union-KV Batching), using the register-tiled
+/// AVX-512 block kernel when `hd == 256` and `dot_f16_f32_8q` for general `hd`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn qsa_dot_8q_part(
+    q_base: &[f32],
+    q_stride: usize,
+    m_q: usize,
+    hd: usize,
+    k_cache: &[u16],
+    kv_out: usize,
+    kvh: usize,
+    sel: &[usize],
+    masks: Option<&[u8]>,
+    scale: f32,
+    scores: &mut [f32],
+    score_stride: usize,
+) {
+    if hd == 256 {
+        if let Some(ms) = masks {
+            qsa_dot_8q_block_masked(
+                q_base,
+                q_stride,
+                m_q,
+                k_cache,
+                kv_out,
+                kvh,
+                sel,
+                ms,
+                scale,
+                scores,
+                score_stride,
+            );
+        } else {
+            qsa_dot_8q_block(
+                q_base,
+                q_stride,
+                m_q,
+                k_cache,
+                kv_out,
+                kvh,
+                sel,
+                scale,
+                scores,
+                score_stride,
+            );
+        }
+        return;
+    }
+    let mut dots = [0.0_f32; 8];
+    for (idx, &kt) in sel.iter().enumerate() {
+        let msk = masks.map_or(u8::MAX, |ms| ms[idx]);
+        if msk == 0 {
+            continue;
+        }
+        let k_vec = &k_cache[kt * kv_out + kvh * hd..kt * kv_out + (kvh + 1) * hd];
+        for m in 0..m_q {
+            if (msk & (1u8 << m)) == 0 {
+                continue;
+            }
+            let q_grp = &q_base[m * q_stride..m * q_stride + 8 * hd];
+            dot_f16_f32_8q(q_grp, hd, k_vec, &mut dots);
+            for (g, &d) in dots.iter().enumerate() {
+                scores[(m * 8 + g) * score_stride + idx] = d * scale;
+            }
+        }
+    }
+}
+
+/// Raw-pointer 8-head GQA value accumulation (`kv_groups == 8`) over `m_q` query tokens and `sel`
+/// F16 V rows without constructing strided `&mut [f32]` slices across concurrent KV heads.
+///
+/// # Safety
+/// For every `m in 0..m_q`, `out_base.add(m * out_stride .. m * out_stride + 8 * hd)` must be
+/// valid, exclusively owned for writes, and non-overlapping with any other thread's writes.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+unsafe fn qsa_v_accum_8q_part_ptr(
+    out_base: *mut f32,
+    out_stride: usize,
+    m_q: usize,
+    hd: usize,
+    scores: &[f32],
+    score_stride: usize,
+    v_cache: &[u16],
+    kv_out: usize,
+    kvh: usize,
+    sel: &[usize],
+) {
+    if hd == 256 {
+        // SAFETY: Caller guarantees each `m`'s `8 * 256` output slice is exclusively owned.
+        unsafe {
+            qsa_v_accum_8q_block_ptr(
+                out_base,
+                out_stride,
+                m_q,
+                scores,
+                score_stride,
+                v_cache,
+                kv_out,
+                kvh,
+                sel,
+            );
+        }
+        return;
+    }
+    for m in 0..m_q {
+        // SAFETY: Caller guarantees each `m`'s `8 * hd` range is valid and exclusively owned.
+        unsafe { std::ptr::write_bytes(out_base.add(m * out_stride), 0, 8 * hd) };
+    }
+    let mut ws = [0.0_f32; 8];
+    for (idx, &kt) in sel.iter().enumerate() {
+        let v_vec = &v_cache[kt * kv_out + kvh * hd..kt * kv_out + (kvh + 1) * hd];
+        for m in 0..m_q {
+            let mut any_nz = false;
+            for (g, slot) in ws.iter_mut().enumerate() {
+                let w = scores[(m * 8 + g) * score_stride + idx];
+                *slot = w;
+                any_nz |= w.to_bits() != 0;
+            }
+            if any_nz {
+                // SAFETY: Each `m`'s `8 * hd` range is strictly disjoint across concurrent `kvh` workers.
+                let out_m =
+                    unsafe { std::slice::from_raw_parts_mut(out_base.add(m * out_stride), 8 * hd) };
+                axpy_f16_f32_8q(out_m, hd, &ws, v_vec);
+            }
+        }
+    }
+}
+
+/// Accumulate `m_q` consecutive 8-head GQA outputs (`kv_groups == 8`) over `sel` F16 V rows.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn qsa_v_accum_8q_part(
+    out_base: &mut [f32],
+    out_stride: usize,
+    m_q: usize,
+    hd: usize,
+    scores: &[f32],
+    score_stride: usize,
+    v_cache: &[u16],
+    kv_out: usize,
+    kvh: usize,
+    sel: &[usize],
+) {
+    debug_assert!(m_q == 0 || out_base.len() >= (m_q - 1) * out_stride + 8 * hd);
+    // SAFETY: `out_base` is an exclusively borrowed mutable slice covering all `m in 0..m_q`.
+    unsafe {
+        qsa_v_accum_8q_part_ptr(
+            out_base.as_mut_ptr(),
+            out_stride,
+            m_q,
+            hd,
+            scores,
+            score_stride,
+            v_cache,
+            kv_out,
+            kvh,
+            sel,
+        );
+    }
+}
+
+/// Minimum selected KV length before engaging Split-KV FlashDecoding.
+/// Below this threshold, KV fits in L2 cache and keeping the original per-Q-head path preserves
+/// bit-exact short-context parity (`0.00000` on `check_ref`) with zero split/merge overhead.
+const QSA_SPLIT_KV_MIN_LEN: usize = 1024;
+/// Target KV positions per Split-KV partition.
+const QSA_SPLIT_KV_CHUNK: usize = 512;
+/// Maximum Split-KV partitions per KV head (`2 KV heads × 4 splits = 8 tasks` fits inside CCD0's
+/// 96 MiB 3D V-Cache on 16-core dual-CCD CPUs, avoiding cross-CCD KV traffic at `S=1`).
+const QSA_SPLIT_KV_MAX_SPLITS: usize = 4;
+
+/// Split-KV FlashDecoding GQA-8 for a single token (`B == 1`): splits `sel` across worker threads
+/// per KV head so all 8 GQA query heads share ONE K/V pass per split, then merges partial
+/// `(m, l, acc)` via exact online softmax reduction and applies the sigmoid output gate.
+#[allow(clippy::too_many_arguments)]
+fn qsa_split_kv_single_8q(
+    q_all: &[f32],
+    gate_all: &[f32],
+    k_cache: &[u16],
+    v_cache: &[u16],
+    n_kv: usize,
+    hd: usize,
+    sel: &[usize],
+    scale: f32,
+    split_m: &mut Vec<f32>,
+    split_l: &mut Vec<f32>,
+    split_acc: &mut Vec<f32>,
+    attn_out: &mut [f32],
+) {
+    let kv_out = n_kv * hd;
+    let sl = sel.len();
+    let n_threads = pool::num_threads();
+    let n_splits = if sl >= QSA_SPLIT_KV_MIN_LEN && n_kv < n_threads {
+        (n_threads / n_kv)
+            .min(sl / QSA_SPLIT_KV_CHUNK)
+            .clamp(1, QSA_SPLIT_KV_MAX_SPLITS)
+    } else {
+        1
+    };
+
+    if n_splits == 1 {
+        pool::par_chunks_mut(attn_out, 8 * hd, |kvh, out_group| {
+            QSA_SCORES_TLS.with(|cell| {
+                let mut scores_buf = cell.borrow_mut();
+                scores_buf.resize(8 * sl, 0.0);
+                let q_base = kvh * 8 * hd;
+                qsa_dot_8q_part(
+                    &q_all[q_base..q_base + 8 * hd],
+                    8 * hd,
+                    1,
+                    hd,
+                    k_cache,
+                    kv_out,
+                    kvh,
+                    sel,
+                    None,
+                    scale,
+                    &mut scores_buf,
+                    sl,
+                );
+                for g in 0..8 {
+                    softmax_in_place(&mut scores_buf[g * sl..(g + 1) * sl]);
+                }
+                qsa_v_accum_8q_part(
+                    out_group,
+                    8 * hd,
+                    1,
+                    hd,
+                    &scores_buf,
+                    sl,
+                    v_cache,
+                    kv_out,
+                    kvh,
+                    sel,
+                );
+                for g in 0..8 {
+                    mul_sigmoid_in_place(
+                        &mut out_group[g * hd..(g + 1) * hd],
+                        &gate_all[q_base + g * hd..q_base + (g + 1) * hd],
+                    );
+                }
+            });
+        });
+        return;
+    }
+
+    split_m.resize(n_kv * 8 * n_splits, f32::NEG_INFINITY);
+    split_l.resize(n_kv * 8 * n_splits, 0.0);
+    split_acc.resize(n_kv * n_splits * 8 * hd, 0.0);
+    let m_ptr = SendMutPtr(split_m.as_mut_ptr());
+    let l_ptr = SendMutPtr(split_l.as_mut_ptr());
+    let acc_ptr = SendMutPtr(split_acc.as_mut_ptr());
+    let total_tasks = n_kv * n_splits;
+    pool::parallel_for_dynamic(total_tasks, |ti| {
+        let kvh = ti / n_splits;
+        let sp = ti % n_splits;
+        let c0 = sp * sl / n_splits;
+        let c1 = (sp + 1) * sl / n_splits;
+        let sel_chunk = &sel[c0..c1];
+        let cl = sel_chunk.len();
+        let q_base = kvh * 8 * hd;
+        QSA_SCORES_TLS.with(|cell| {
+            let mut scores_buf = cell.borrow_mut();
+            scores_buf.resize(8 * cl, 0.0);
+            qsa_dot_8q_part(
+                &q_all[q_base..q_base + 8 * hd],
+                8 * hd,
+                1,
+                hd,
+                k_cache,
+                kv_out,
+                kvh,
+                sel_chunk,
+                None,
+                scale,
+                &mut scores_buf,
+                cl,
+            );
+            for g in 0..8 {
+                let (mv, lv) = softmax_unnorm_in_place(&mut scores_buf[g * cl..(g + 1) * cl]);
+                let ml_idx = (kvh * 8 + g) * n_splits + sp;
+                // SAFETY: `(kvh, sp)` is unique across `0..total_tasks`.
+                unsafe {
+                    *{ m_ptr }.0.add(ml_idx) = mv;
+                    *{ l_ptr }.0.add(ml_idx) = lv;
+                }
+            }
+            // SAFETY: `(kvh, sp)` owns a strictly disjoint `8 * hd` partial accumulator slice.
+            let acc_slice = unsafe {
+                std::slice::from_raw_parts_mut({ acc_ptr }.0.add(ti * 8 * hd), 8 * hd)
+            };
+            qsa_v_accum_8q_part(
+                acc_slice,
+                8 * hd,
+                1,
+                hd,
+                &scores_buf,
+                cl,
+                v_cache,
+                kv_out,
+                kvh,
+                sel_chunk,
+            );
+        });
+    });
+
+    for kvh in 0..n_kv {
+        let acc_kvh_base = kvh * n_splits * 8 * hd;
+        for g in 0..8 {
+            let qh = kvh * 8 + g;
+            let ml_off = qh * n_splits;
+            let out_h = &mut attn_out[qh * hd..(qh + 1) * hd];
+            qsa_merge_split_kv_head(
+                &split_m[ml_off..ml_off + n_splits],
+                &split_l[ml_off..ml_off + n_splits],
+                &split_acc[acc_kvh_base + g * hd..],
+                8 * hd,
+                out_h,
+            );
+            mul_sigmoid_in_place(out_h, &gate_all[qh * hd..(qh + 1) * hd]);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn step_qsa_multi(
     cfg: &Qwen4Config,
     rope_inv_freq: &[f32],
@@ -4078,6 +4498,7 @@ fn step_qsa_multi(
     let kv_out = n_kv * hd;
     let i_nq = cfg.indexer_n_heads;
     let i_hd = cfg.indexer_head_dim;
+    let iq_dim = i_nq * i_hd;
     let i_qk_out = (i_nq + cfg.indexer_kv_heads) * i_hd;
     let eps = cfg.rms_norm_eps;
     let rope_half = rope_inv_freq.len();
@@ -4086,6 +4507,7 @@ fn step_qsa_multi(
     let kv_groups = n_q / n_kv;
     let group_budget = cfg.indexer_budget / compress_ratio;
     let inv_sqrt_ihd = (i_hd as f32).sqrt().recip();
+    let n_threads = pool::num_threads();
 
     let x_all = &b.mixed_all[..t_total * h];
     let need_rot = qsa.q_proj.is_fwht() || qsa.k_proj.is_fwht() || qsa.v_proj.is_fwht();
@@ -4121,19 +4543,35 @@ fn step_qsa_multi(
         t_total,
     );
 
-    // Phase A: per-slot Q/K/V/indexer norm + RoPE + KV cache append + selection (parallel across slots).
+    // Phase A: Q/K/V/index_q norm + RoPE + F16 KV cache append + `compressed_k` + top-K selection.
+    // When `slots.len() >= n_threads` (e.g. `S=16..48` multi-slot TG), slots already saturate all
+    // cores so run a single-barrier per-slot pass (zero extra barriers or metadata allocs).
+    // Otherwise (e.g. `S=1` PP / PLD verify / small-batch TG), parallelize across tokens and batch
+    // up to `M_IDX=8` queries per FP32 `compressed_k` load.
     let qg_ro = &*qg_all;
     let k_ro = &*k_all;
     let v_ro = &*v_all;
     let iqk_ro = &*iqk_all;
     let cos_ro = &b.cos_all[..t_total * rope_half];
     let sin_ro = &b.sin_all[..t_total * rope_half];
-    {
+
+    if slots.len() >= n_threads {
+        type QsaSlotJob<'a> = (
+            usize,
+            usize,
+            usize,
+            &'a mut AttnState,
+            &'a mut Scratch,
+            &'a mut [f32],
+            &'a mut [f32],
+            &'a mut [Vec<usize>],
+            &'a mut [bool],
+        );
         let mut q_rest = &mut b.qsa_q_all[..t_total * o_in];
         let mut gate_rest = &mut b.qsa_gate_all[..t_total * o_in];
         let mut sel_rest = &mut b.qsa_sel_all[..t_total];
         let mut sel_dense_rest = &mut b.qsa_sel_dense[..t_total];
-        let mut slot_jobs = Vec::with_capacity(slots.len());
+        let mut slot_jobs: Vec<Option<QsaSlotJob<'_>>> = Vec::with_capacity(slots.len());
         for (slot, &(start, end)) in slots.iter_mut().zip(ranges.iter()) {
             let len = end - start;
             let (q_slot, qr) = q_rest.split_at_mut(len * o_in);
@@ -4147,7 +4585,7 @@ fn step_qsa_multi(
             let base_pos = slot.cache.pos;
             let attn_state = &mut slot.cache.attn_states[layer_idx];
             let s = &mut slot.cache.scratch;
-            slot_jobs.push((
+            slot_jobs.push(Some((
                 start,
                 end,
                 base_pos,
@@ -4157,22 +4595,11 @@ fn step_qsa_multi(
                 gate_slot,
                 sel_slot,
                 sel_dense_slot,
-            ));
+            )));
         }
-
-        type QsaSlotJob<'a> = (
-            usize,
-            usize,
-            usize,
-            &'a mut AttnState,
-            &'a mut Scratch,
-            &'a mut [f32],
-            &'a mut [f32],
-            &'a mut [Vec<usize>],
-            &'a mut [bool],
-        );
-        let prep_slot =
-            |(start, end, base_pos, attn_state, s, q_slot, gate_slot, sel_slot, sel_dense_slot): QsaSlotJob<'_>| {
+        pool::par_chunks_mut(&mut slot_jobs, 1, |_, item| {
+            let (start, end, base_pos, attn_state, s, q_slot, gate_slot, sel_slot, sel_dense_slot) =
+                item[0].take().unwrap();
             let AttnState::Full {
                 k_cache,
                 v_cache,
@@ -4184,7 +4611,13 @@ fn step_qsa_multi(
             else {
                 unreachable!("layer type mismatch between model and cache");
             };
+            let len = end - start;
+            let k_base = k_cache.len();
+            k_cache.resize(k_base + len * kv_out, 0);
+            let v_base = v_cache.len();
+            v_cache.resize(v_base + len * kv_out, 0);
             let mut k_tmp = [0.0_f32; 512];
+            let inv_r = 1.0 / (compress_ratio as f32);
             for (local_t, t) in (start..end).enumerate() {
                 let pos = base_pos + local_t;
                 let cos = &cos_ro[t * rope_half..(t + 1) * rope_half];
@@ -4199,21 +4632,18 @@ fn step_qsa_multi(
                         .copy_from_slice(&qg_t[qg_off + hd..qg_off + hd * 2]);
                 }
 
-                let k_write_start = k_cache.len();
-                k_cache.resize(k_write_start + kv_out, 0);
                 let k_t = &k_ro[t * kv_out..(t + 1) * kv_out];
+                let k_dst_all = &mut k_cache[k_base + local_t * kv_out..k_base + (local_t + 1) * kv_out];
                 for kh in 0..n_kv {
                     let k_dst_f32 = &mut k_tmp[..hd];
                     rmsnorm_one_centered(&k_t[kh * hd..(kh + 1) * hd], &qsa.k_norm, None, eps, k_dst_f32);
                     apply_partial_rope_in_place(k_dst_f32, cos, sin);
-                    f32_slice_to_f16(
-                        k_dst_f32,
-                        &mut k_cache[k_write_start + kh * hd..k_write_start + (kh + 1) * hd],
-                    );
+                    f32_slice_to_f16(k_dst_f32, &mut k_dst_all[kh * hd..(kh + 1) * hd]);
                 }
-                let v_write_start = v_cache.len();
-                v_cache.resize(v_write_start + kv_out, 0);
-                f32_slice_to_f16(&v_ro[t * kv_out..(t + 1) * kv_out], &mut v_cache[v_write_start..]);
+                f32_slice_to_f16(
+                    &v_ro[t * kv_out..(t + 1) * kv_out],
+                    &mut v_cache[v_base + local_t * kv_out..v_base + (local_t + 1) * kv_out],
+                );
 
                 let iqk_t = &iqk_ro[t * i_qk_out..(t + 1) * i_qk_out];
                 for iq_h in 0..i_nq {
@@ -4227,13 +4657,12 @@ fn step_qsa_multi(
                     );
                     apply_partial_rope_in_place(iq_dst, cos, sin);
                 }
-                let ik = &iqk_t[i_nq * i_hd..(i_nq + 1) * i_hd];
+                let ik = &iqk_t[iq_dim..iq_dim + i_hd];
                 if *tail_len == 0 {
                     *tail_start_pos = pos;
                 }
                 tail_k[*tail_len * i_hd..(*tail_len + 1) * i_hd].copy_from_slice(ik);
                 *tail_len += 1;
-
                 if *tail_len == compress_ratio {
                     s.qsa_k_mean_buf.fill(0.0);
                     for r in 0..compress_ratio {
@@ -4242,7 +4671,6 @@ fn step_qsa_multi(
                             s.qsa_k_mean_buf[d] += src[d];
                         }
                     }
-                    let inv_r = 1.0 / (compress_ratio as f32);
                     for v in s.qsa_k_mean_buf.iter_mut().take(i_hd) {
                         *v *= inv_r;
                     }
@@ -4267,18 +4695,29 @@ fn step_qsa_multi(
                 let kv_len = pos + 1;
                 let complete_groups = kv_len / compress_ratio;
                 let sel = &mut sel_slot[local_t];
-                sel.clear();
                 let is_dense = complete_groups <= group_budget;
                 sel_dense_slot[local_t] = is_dense;
                 if is_dense {
+                    sel.clear();
                     sel.extend(0..kv_len);
                 } else {
-                    s.qsa_scores_buf.clear();
-                    for g in 0..complete_groups {
-                        let gk = &compressed_k[g * i_hd..(g + 1) * i_hd];
-                        let sum = if i_nq == 4 {
-                            indexer_score_4q(&s.qsa_iq_buf[..4 * i_hd], i_hd, gk)
-                        } else {
+                    s.qsa_scores_buf.resize(complete_groups, (0.0, 0));
+                    if i_nq == 4 {
+                        indexer_score_4q_batch(
+                            &s.qsa_iq_buf[..4 * i_hd],
+                            4 * i_hd,
+                            1,
+                            compressed_k,
+                            i_hd,
+                            0,
+                            complete_groups,
+                            inv_sqrt_ihd,
+                            &mut s.qsa_scores_buf,
+                            complete_groups,
+                        );
+                    } else {
+                        for (g, dst) in s.qsa_scores_buf.iter_mut().enumerate() {
+                            let gk = &compressed_k[g * i_hd..(g + 1) * i_hd];
                             let mut acc = 0.0_f32;
                             for iq_h in 0..i_nq {
                                 let iq_vec = &s.qsa_iq_buf[iq_h * i_hd..(iq_h + 1) * i_hd];
@@ -4286,34 +4725,516 @@ fn step_qsa_multi(
                                     iq_vec.iter().zip(gk).map(|(&qv, &kv)| qv * kv).sum();
                                 acc += dot.max(0.0);
                             }
-                            acc
-                        };
-                        s.qsa_scores_buf.push((sum * inv_sqrt_ihd, g));
+                            *dst = (acc * inv_sqrt_ihd, g);
+                        }
                     }
-                    s.qsa_scores_buf
-                        .sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-                    for &(_, g) in s.qsa_scores_buf.iter().take(group_budget) {
-                        let base = g * compress_ratio;
-                        sel.extend(base..base + compress_ratio);
-                    }
-                    sel.extend(complete_groups * compress_ratio..kv_len);
+                    select_top_qsa_groups(
+                        &mut s.qsa_scores_buf,
+                        group_budget,
+                        complete_groups,
+                        compress_ratio,
+                        kv_len,
+                        sel,
+                    );
                 }
             }
+        });
+    } else {
+    b.qsa_tok_meta.clear();
+    let mut slot_kv_ptrs: Vec<(SendU16MutPtr, SendU16MutPtr)> = Vec::with_capacity(slots.len());
+    let mut slot_base_pos: Vec<usize> = Vec::with_capacity(slots.len());
+    for (si, (slot, &(start, end))) in slots.iter_mut().zip(ranges.iter()).enumerate() {
+        let len = end - start;
+        slot_base_pos.push(slot.cache.pos);
+        let AttnState::Full {
+            k_cache, v_cache, ..
+        } = &mut slot.cache.attn_states[layer_idx]
+        else {
+            unreachable!("layer type mismatch between model and cache");
         };
+        let k_base = k_cache.len();
+        k_cache.resize(k_base + len * kv_out, 0);
+        let v_base = v_cache.len();
+        v_cache.resize(v_base + len * kv_out, 0);
+        // SAFETY: `k_base` / `v_base` are valid offsets into the resized `k_cache` / `v_cache`.
+        let k_ptr = SendU16MutPtr(unsafe { k_cache.as_mut_ptr().add(k_base) });
+        let v_ptr = SendU16MutPtr(unsafe { v_cache.as_mut_ptr().add(v_base) });
+        slot_kv_ptrs.push((k_ptr, v_ptr));
+        for local_t in 0..len {
+            b.qsa_tok_meta.push((si, local_t));
+        }
+    }
 
-        if slot_jobs.len() >= 2 {
-            let mut slot_jobs_opt: Vec<Option<_>> = slot_jobs.into_iter().map(Some).collect();
-            pool::par_chunks_mut(&mut slot_jobs_opt, 1, |_, item| {
-                prep_slot(item[0].take().unwrap());
-            });
+    {
+        let tok_meta_ro = b.qsa_tok_meta.as_slice();
+        let slot_kv_ro = slot_kv_ptrs.as_slice();
+        let q_ptr = SendMutPtr(b.qsa_q_all.as_mut_ptr());
+        let gate_ptr = SendMutPtr(b.qsa_gate_all.as_mut_ptr());
+        let iq_ptr = SendMutPtr(b.qsa_iq_all.as_mut_ptr());
+        let prep_tok = |t: usize| {
+            let (si, local_t) = tok_meta_ro[t];
+            let (k_base_ptr, v_base_ptr) = slot_kv_ro[si];
+            let cos = &cos_ro[t * rope_half..(t + 1) * rope_half];
+            let sin = &sin_ro[t * rope_half..(t + 1) * rope_half];
+            let qg_t = &qg_ro[t * o_in * 2..(t + 1) * o_in * 2];
+            // SAFETY: Each `t in 0..t_total` owns disjoint slices of `q_all`, `gate_all`, `iq_all`,
+            // and `(si, local_t)` slices of pre-resized `k_cache` / `v_cache`.
+            let q_t = unsafe { std::slice::from_raw_parts_mut({ q_ptr }.0.add(t * o_in), o_in) };
+            let gate_t =
+                unsafe { std::slice::from_raw_parts_mut({ gate_ptr }.0.add(t * o_in), o_in) };
+            for qh in 0..n_q {
+                let qg_off = qh * hd * 2;
+                let q_dst = &mut q_t[qh * hd..(qh + 1) * hd];
+                rmsnorm_one_centered(&qg_t[qg_off..qg_off + hd], &qsa.q_norm, None, eps, q_dst);
+                apply_partial_rope_in_place(q_dst, cos, sin);
+                gate_t[qh * hd..(qh + 1) * hd]
+                    .copy_from_slice(&qg_t[qg_off + hd..qg_off + hd * 2]);
+            }
+
+            let mut k_tmp = [0.0_f32; 512];
+            let k_t = &k_ro[t * kv_out..(t + 1) * kv_out];
+            let k_dst_all = unsafe {
+                std::slice::from_raw_parts_mut(k_base_ptr.0.add(local_t * kv_out), kv_out)
+            };
+            for kh in 0..n_kv {
+                let k_dst_f32 = &mut k_tmp[..hd];
+                rmsnorm_one_centered(
+                    &k_t[kh * hd..(kh + 1) * hd],
+                    &qsa.k_norm,
+                    None,
+                    eps,
+                    k_dst_f32,
+                );
+                apply_partial_rope_in_place(k_dst_f32, cos, sin);
+                f32_slice_to_f16(k_dst_f32, &mut k_dst_all[kh * hd..(kh + 1) * hd]);
+            }
+            let v_dst_all = unsafe {
+                std::slice::from_raw_parts_mut(v_base_ptr.0.add(local_t * kv_out), kv_out)
+            };
+            f32_slice_to_f16(&v_ro[t * kv_out..(t + 1) * kv_out], v_dst_all);
+
+            let iqk_t = &iqk_ro[t * i_qk_out..(t + 1) * i_qk_out];
+            let iq_t =
+                unsafe { std::slice::from_raw_parts_mut({ iq_ptr }.0.add(t * iq_dim), iq_dim) };
+            for iq_h in 0..i_nq {
+                let iq_dst = &mut iq_t[iq_h * i_hd..(iq_h + 1) * i_hd];
+                rmsnorm_one_centered(
+                    &iqk_t[iq_h * i_hd..(iq_h + 1) * i_hd],
+                    &qsa.index_q_norm,
+                    None,
+                    eps,
+                    iq_dst,
+                );
+                apply_partial_rope_in_place(iq_dst, cos, sin);
+            }
+        };
+        if t_total >= 4 {
+            pool::parallel_for_dynamic(t_total, prep_tok);
         } else {
-            for job in slot_jobs {
-                prep_slot(job);
+            for t in 0..t_total {
+                prep_tok(t);
             }
         }
     }
 
-    // Phase B: ONE Rayon dispatch across all slots/tokens/heads with GQA KV reuse when saturated.
+    // Phase A.2: Fold per-slot `tail_k -> compressed_k` (1 mean+norm+RoPE per `compress_ratio` tokens).
+    {
+        let update_comp = |(slot, &(start, end)): (&mut SlotForwardItem<'_>, &(usize, usize))| {
+            let base_pos = slot.cache.pos;
+            let s = &mut slot.cache.scratch;
+            let AttnState::Full {
+                compressed_k,
+                tail_k,
+                tail_len,
+                tail_start_pos,
+                ..
+            } = &mut slot.cache.attn_states[layer_idx]
+            else {
+                unreachable!("layer type mismatch between model and cache");
+            };
+            let inv_r = 1.0 / (compress_ratio as f32);
+            for (local_t, t) in (start..end).enumerate() {
+                let pos = base_pos + local_t;
+                let ik = &iqk_ro[t * i_qk_out + iq_dim..t * i_qk_out + iq_dim + i_hd];
+                if *tail_len == 0 {
+                    *tail_start_pos = pos;
+                }
+                tail_k[*tail_len * i_hd..(*tail_len + 1) * i_hd].copy_from_slice(ik);
+                *tail_len += 1;
+                if *tail_len == compress_ratio {
+                    s.qsa_k_mean_buf.fill(0.0);
+                    for r in 0..compress_ratio {
+                        let src = &tail_k[r * i_hd..(r + 1) * i_hd];
+                        for d in 0..i_hd {
+                            s.qsa_k_mean_buf[d] += src[d];
+                        }
+                    }
+                    for v in s.qsa_k_mean_buf.iter_mut().take(i_hd) {
+                        *v *= inv_r;
+                    }
+                    rmsnorm_one_centered(
+                        &s.qsa_k_mean_buf,
+                        &qsa.index_k_norm,
+                        None,
+                        eps,
+                        &mut s.qsa_k_comp_buf,
+                    );
+                    compute_rope_cos_sin(
+                        *tail_start_pos,
+                        rope_inv_freq,
+                        &mut s.cos_g_buf,
+                        &mut s.sin_g_buf,
+                    );
+                    apply_partial_rope_in_place(&mut s.qsa_k_comp_buf, &s.cos_g_buf, &s.sin_g_buf);
+                    compressed_k.extend_from_slice(&s.qsa_k_comp_buf);
+                    *tail_len = 0;
+                }
+            }
+        };
+        if slots.len() >= 4 && t_total >= 256 {
+            let mut pairs: Vec<Option<(&mut SlotForwardItem<'_>, &(usize, usize))>> =
+                slots.iter_mut().zip(ranges.iter()).map(Some).collect();
+            pool::par_chunks_mut(&mut pairs, 1, |_, item| {
+                update_comp(item[0].take().unwrap());
+            });
+        } else {
+            for pair in slots.iter_mut().zip(ranges.iter()) {
+                update_comp(pair);
+            }
+        }
+    }
+
+    // Phase A.3: Parallel batched indexer scoring (`m_q <= 8` queries sharing one FP32 `compressed_k`
+    // pass) + `select_nth_unstable_by` + ascending block sort.
+    let comp_k_refs: Vec<&[f32]> = slots
+        .iter()
+        .map(|slot| match &slot.cache.attn_states[layer_idx] {
+            AttnState::Full { compressed_k, .. } => compressed_k.as_slice(),
+            _ => unreachable!("layer type mismatch between model and cache"),
+        })
+        .collect();
+    {
+        const M_IDX: usize = 8;
+        let iq_ro = &b.qsa_iq_all[..t_total * iq_dim];
+        let mut dense_total_elems = 0usize;
+        // (si, t0, t1, base_pos_t0)
+        let mut sparse_chunks: Vec<(usize, usize, usize, usize)> = Vec::new();
+        for (si, &(start, end)) in ranges.iter().enumerate() {
+            let base_pos = slot_base_pos[si];
+            let mut t = start;
+            while t < end {
+                let pos = base_pos + (t - start);
+                let kv_len = pos + 1;
+                let cg = kv_len / compress_ratio;
+                if cg <= group_budget {
+                    b.qsa_sel_dense[t] = true;
+                    dense_total_elems += kv_len;
+                    t += 1;
+                } else {
+                    let t0 = t;
+                    let mut t1 = t0;
+                    while t1 < end && (t1 - t0) < M_IDX {
+                        let p = base_pos + (t1 - start);
+                        if (p + 1) / compress_ratio <= group_budget {
+                            break;
+                        }
+                        b.qsa_sel_dense[t1] = false;
+                        t1 += 1;
+                    }
+                    sparse_chunks.push((si, t0, t1, base_pos + (t0 - start)));
+                    t = t1;
+                }
+            }
+        }
+
+        if dense_total_elems > 0 {
+            let tok_meta_ro = b.qsa_tok_meta.as_slice();
+            let base_pos_ro = slot_base_pos.as_slice();
+            let sel_dense_ro = &b.qsa_sel_dense[..t_total];
+            if dense_total_elems >= 32_768 {
+                pool::par_chunks_mut(&mut b.qsa_sel_all[..t_total], 1, |t, sel_one| {
+                    if sel_dense_ro[t] {
+                        let (si, local_t) = tok_meta_ro[t];
+                        let kv_len = base_pos_ro[si] + local_t + 1;
+                        sel_one[0].clear();
+                        sel_one[0].extend(0..kv_len);
+                    }
+                });
+            } else {
+                for (t, sel) in b.qsa_sel_all[..t_total].iter_mut().enumerate() {
+                    if sel_dense_ro[t] {
+                        let (si, local_t) = tok_meta_ro[t];
+                        let kv_len = base_pos_ro[si] + local_t + 1;
+                        sel.clear();
+                        sel.extend(0..kv_len);
+                    }
+                }
+            }
+        }
+
+        if !sparse_chunks.is_empty() {
+            let max_cg = sparse_chunks
+                .iter()
+                .map(|&(_, t0, t1, bp0)| (bp0 + (t1 - t0)) / compress_ratio)
+                .max()
+                .unwrap_or(0);
+            let use_split_g = sparse_chunks.len() * 2 < n_threads && max_cg >= 2048;
+
+            if !use_split_g {
+                // Split `b.qsa_sel_all` into strictly disjoint `&mut [Vec<usize>]` per sparse chunk.
+                type SparseChunkJob<'a> = (usize, usize, usize, usize, &'a mut [Vec<usize>]);
+                let mut sel_rest = &mut b.qsa_sel_all[..t_total];
+                let mut cursor = 0usize;
+                let mut jobs: Vec<Option<SparseChunkJob<'_>>> =
+                    Vec::with_capacity(sparse_chunks.len());
+                for &(si, t0, t1, bp0) in &sparse_chunks {
+                    let (_, after_skip) = sel_rest.split_at_mut(t0 - cursor);
+                    let (chunk_sel, rem) = after_skip.split_at_mut(t1 - t0);
+                    sel_rest = rem;
+                    cursor = t1;
+                    jobs.push(Some((si, t0, t1, bp0, chunk_sel)));
+                }
+                let run_chunk = |(si, t0, t1, bp0, sel_slice): (
+                    usize,
+                    usize,
+                    usize,
+                    usize,
+                    &mut [Vec<usize>],
+                )| {
+                    let m_q = t1 - t0;
+                    let comp_k = comp_k_refs[si];
+                    let cg_min = (bp0 + 1) / compress_ratio;
+                    let cg_max = (bp0 + m_q) / compress_ratio;
+                    QSA_IDX_SCORES_TLS.with(|cell| {
+                        let mut scores = cell.borrow_mut();
+                        scores.resize(m_q * cg_max, (0.0, 0));
+                        if i_nq == 4 {
+                            indexer_score_4q_batch(
+                                &iq_ro[t0 * iq_dim..],
+                                iq_dim,
+                                m_q,
+                                comp_k,
+                                i_hd,
+                                0,
+                                cg_min,
+                                inv_sqrt_ihd,
+                                &mut scores,
+                                cg_max,
+                            );
+                            for g in cg_min..cg_max {
+                                let gk = &comp_k[g * i_hd..(g + 1) * i_hd];
+                                for m in 0..m_q {
+                                    let cg_m = (bp0 + m + 1) / compress_ratio;
+                                    if g < cg_m {
+                                        let q_m = &iq_ro[(t0 + m) * iq_dim..(t0 + m + 1) * iq_dim];
+                                        scores[m * cg_max + g] =
+                                            (indexer_score_4q(q_m, i_hd, gk) * inv_sqrt_ihd, g);
+                                    }
+                                }
+                            }
+                        } else {
+                            for m in 0..m_q {
+                                let cg_m = (bp0 + m + 1) / compress_ratio;
+                                let q_m = &iq_ro[(t0 + m) * iq_dim..(t0 + m + 1) * iq_dim];
+                                for g in 0..cg_m {
+                                    let gk = &comp_k[g * i_hd..(g + 1) * i_hd];
+                                    let mut acc = 0.0_f32;
+                                    for iq_h in 0..i_nq {
+                                        let iq_vec = &q_m[iq_h * i_hd..(iq_h + 1) * i_hd];
+                                        let dot: f32 =
+                                            iq_vec.iter().zip(gk).map(|(&qv, &kv)| qv * kv).sum();
+                                        acc += dot.max(0.0);
+                                    }
+                                    scores[m * cg_max + g] = (acc * inv_sqrt_ihd, g);
+                                }
+                            }
+                        }
+                        for (m, sel) in sel_slice.iter_mut().enumerate() {
+                            let kv_len_m = bp0 + m + 1;
+                            let cg_m = kv_len_m / compress_ratio;
+                            select_top_qsa_groups(
+                                &mut scores[m * cg_max..m * cg_max + cg_m],
+                                group_budget,
+                                cg_m,
+                                compress_ratio,
+                                kv_len_m,
+                                sel,
+                            );
+                        }
+                    });
+                };
+                if jobs.len() >= 2 {
+                    pool::par_chunks_mut(&mut jobs, 1, |_, item| {
+                        run_chunk(item[0].take().unwrap());
+                    });
+                } else {
+                    for job in jobs {
+                        run_chunk(job.unwrap());
+                    }
+                }
+            } else {
+                // Few sparse chunks with large `complete_groups`: split `0..cg_min` across threads
+                // while still batching `m_q` queries per `compressed_k` load via raw pointers (no
+                // overlapping `&mut` slices across `g_splits`).
+                let mut chunk_offs: Vec<(usize, usize, usize)> =
+                    Vec::with_capacity(sparse_chunks.len());
+                let mut total_score_elems = 0usize;
+                for &(_, t0, t1, bp0) in &sparse_chunks {
+                    let m_q = t1 - t0;
+                    let cg_min = (bp0 + 1) / compress_ratio;
+                    let cg_max = (bp0 + m_q) / compress_ratio;
+                    chunk_offs.push((total_score_elems, cg_min, cg_max));
+                    total_score_elems += m_q * cg_max;
+                }
+                b.qsa_idx_scores_shared.resize(total_score_elems, (0.0, 0));
+
+                let n_sc = sparse_chunks.len();
+                let mut g_tasks: Vec<(usize, usize, usize, bool)> = Vec::new();
+                for (ci, &(_, _, _, _)) in sparse_chunks.iter().enumerate() {
+                    let (_, cg_min, _) = chunk_offs[ci];
+                    let g_splits = (n_threads / n_sc).clamp(1, (cg_min / 256).max(1));
+                    for sp in 0..g_splits {
+                        let g0 = sp * cg_min / g_splits;
+                        let g1 = (sp + 1) * cg_min / g_splits;
+                        g_tasks.push((ci, g0, g1, sp + 1 == g_splits));
+                    }
+                }
+                let sc_ptr = SendScorePairMutPtr(b.qsa_idx_scores_shared.as_mut_ptr());
+                let chunks_ro = sparse_chunks.as_slice();
+                let offs_ro = chunk_offs.as_slice();
+                let tasks_ro = g_tasks.as_slice();
+                pool::parallel_for_dynamic(tasks_ro.len(), |ti| {
+                    let (ci, g0, g1, is_last) = tasks_ro[ti];
+                    let (si, t0, t1, bp0) = chunks_ro[ci];
+                    let (off, cg_min, cg_max) = offs_ro[ci];
+                    let m_q = t1 - t0;
+                    let comp_k = comp_k_refs[si];
+                    let n_g = g1 - g0;
+                    if n_g > 0 {
+                        if i_nq == 4 {
+                            // SAFETY: `(ci, g0..g1)` writes strictly disjoint columns `[g0..g1)` of
+                            // each row `m in 0..m_q` within `off..off + m_q * cg_max`.
+                            unsafe {
+                                indexer_score_4q_batch_ptr(
+                                    &iq_ro[t0 * iq_dim..],
+                                    iq_dim,
+                                    m_q,
+                                    comp_k,
+                                    i_hd,
+                                    g0,
+                                    n_g,
+                                    inv_sqrt_ihd,
+                                    { sc_ptr }.0.add(off + g0),
+                                    cg_max,
+                                );
+                            }
+                        } else {
+                            for m in 0..m_q {
+                                let q_m = &iq_ro[(t0 + m) * iq_dim..(t0 + m + 1) * iq_dim];
+                                for g_rel in 0..n_g {
+                                    let g = g0 + g_rel;
+                                    let gk = &comp_k[g * i_hd..(g + 1) * i_hd];
+                                    let mut acc = 0.0_f32;
+                                    for iq_h in 0..i_nq {
+                                        let iq_vec = &q_m[iq_h * i_hd..(iq_h + 1) * i_hd];
+                                        let dot: f32 =
+                                            iq_vec.iter().zip(gk).map(|(&qv, &kv)| qv * kv).sum();
+                                        acc += dot.max(0.0);
+                                    }
+                                    // SAFETY: `(ci, m, g)` is exclusively owned by this `(ci, g0..g1)` task.
+                                    unsafe {
+                                        *{ sc_ptr }.0.add(off + m * cg_max + g) =
+                                            (acc * inv_sqrt_ihd, g);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if is_last && cg_min < cg_max {
+                        for g in cg_min..cg_max {
+                            let gk = &comp_k[g * i_hd..(g + 1) * i_hd];
+                            for m in 0..m_q {
+                                let cg_m = (bp0 + m + 1) / compress_ratio;
+                                if g < cg_m {
+                                    let q_m = &iq_ro[(t0 + m) * iq_dim..(t0 + m + 1) * iq_dim];
+                                    let s_val = if i_nq == 4 {
+                                        indexer_score_4q(q_m, i_hd, gk) * inv_sqrt_ihd
+                                    } else {
+                                        let mut acc = 0.0_f32;
+                                        for iq_h in 0..i_nq {
+                                            let iq_vec = &q_m[iq_h * i_hd..(iq_h + 1) * i_hd];
+                                            let dot: f32 = iq_vec
+                                                .iter()
+                                                .zip(gk)
+                                                .map(|(&qv, &kv)| qv * kv)
+                                                .sum();
+                                            acc += dot.max(0.0);
+                                        }
+                                        acc * inv_sqrt_ihd
+                                    };
+                                    // SAFETY: `g in cg_min..cg_max` is exclusively written by `is_last`.
+                                    unsafe { *{ sc_ptr }.0.add(off + m * cg_max + g) = (s_val, g) };
+                                }
+                            }
+                        }
+                    }
+                });
+
+                // Select top-`group_budget` per sparse token.
+                type SelTopJob<'a> = (usize, usize, &'a mut [(f32, usize)], &'a mut Vec<usize>);
+                let mut sel_rest = &mut b.qsa_sel_all[..t_total];
+                let mut cursor = 0usize;
+                let mut scores_rest = &mut b.qsa_idx_scores_shared[..total_score_elems];
+                let mut sel_jobs: Vec<Option<SelTopJob<'_>>> = Vec::new();
+                for (ci, &(_, t0, t1, bp0)) in sparse_chunks.iter().enumerate() {
+                    let m_q = t1 - t0;
+                    let (_, _, cg_max) = chunk_offs[ci];
+                    let (_, after_skip) = sel_rest.split_at_mut(t0 - cursor);
+                    let (chunk_sel, rem_sel) = after_skip.split_at_mut(m_q);
+                    sel_rest = rem_sel;
+                    cursor = t1;
+                    let (chunk_scores, rem_scores) = scores_rest.split_at_mut(m_q * cg_max);
+                    scores_rest = rem_scores;
+                    let mut row_scores_rest = chunk_scores;
+                    for (m, sel_m) in chunk_sel.iter_mut().enumerate() {
+                        let (row_s, next_s) = row_scores_rest.split_at_mut(cg_max);
+                        row_scores_rest = next_s;
+                        let kv_len_m = bp0 + m + 1;
+                        let cg_m = kv_len_m / compress_ratio;
+                        sel_jobs.push(Some((kv_len_m, cg_m, &mut row_s[..cg_m], sel_m)));
+                    }
+                }
+                if sel_jobs.len() >= 4 {
+                    pool::par_chunks_mut(&mut sel_jobs, 1, |_, item| {
+                        let (kv_len_m, cg_m, row_s, sel_m) = item[0].take().unwrap();
+                        select_top_qsa_groups(
+                            row_s,
+                            group_budget,
+                            cg_m,
+                            compress_ratio,
+                            kv_len_m,
+                            sel_m,
+                        );
+                    });
+                } else {
+                    for job in sel_jobs {
+                        let (kv_len_m, cg_m, row_s, sel_m) = job.unwrap();
+                        select_top_qsa_groups(
+                            row_s,
+                            group_budget,
+                            cg_m,
+                            compress_ratio,
+                            kv_len_m,
+                            sel_m,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    }
+
+    // Phase B: Unified GQA-8 Split-KV FlashDecoding + Dense/Sparse Union-KV Multi-Query Batching.
     let kv_refs: Vec<(&[u16], &[u16])> = slots
         .iter()
         .map(|slot| match &slot.cache.attn_states[layer_idx] {
@@ -4328,134 +5249,320 @@ fn step_qsa_multi(
     let sel_ro = &b.qsa_sel_all[..t_total];
     let sel_dense_ro = &b.qsa_sel_dense[..t_total];
     let attn_out_all = &mut b.qsa_attn_out_all[..t_total * o_in];
-    let n_threads = pool::num_threads();
 
-    if kv_groups == 8 && hd == 256 && t_total * n_kv >= n_threads {
+    let max_sel_len = sel_ro.iter().map(Vec::len).max().unwrap_or(0);
+    if kv_groups == 8 && (t_total * n_kv >= n_threads || max_sel_len >= QSA_SPLIT_KV_MIN_LEN) {
         const M_MAX: usize = 8;
-        let mut jobs: Vec<(usize, usize, usize, usize, usize)> = Vec::new();
+
+        // 1. Group tokens per slot into chunks of at most `M_MAX = 8`.
+        // (si, t0, t1, all_dense, union_idx_opt)
+        let mut qchunks: Vec<(usize, usize, usize, bool, Option<usize>)> = Vec::new();
+        let mut union_specs: Vec<(usize, usize)> = Vec::new();
         for (si, &(s, e)) in ranges.iter().enumerate() {
             let mut t0 = s;
             while t0 < e {
                 let t1 = (t0 + M_MAX).min(e);
-                let work = sel_ro[t1 - 1].len() * (t1 - t0);
-                for kvh in 0..n_kv {
-                    jobs.push((si, t0, t1, kvh, work));
-                }
+                let all_dense = sel_dense_ro[t0..t1].iter().all(|&d| d);
+                let union_idx = if !all_dense && (t1 - t0) >= 2 {
+                    let ui = union_specs.len();
+                    union_specs.push((t0, t1));
+                    Some(ui)
+                } else {
+                    None
+                };
+                qchunks.push((si, t0, t1, all_dense, union_idx));
                 t0 = t1;
             }
         }
-        jobs.sort_unstable_by_key(|a| std::cmp::Reverse(a.4));
+
+        // 2. Build sorted Union-KV `(union_pos, union_masks)` once per sparse multi-query chunk.
+        let n_unions = union_specs.len();
+        if n_unions > 0 {
+            if b.qsa_union_pos.len() < n_unions {
+                b.qsa_union_pos.resize_with(n_unions, Vec::new);
+                b.qsa_union_masks.resize_with(n_unions, Vec::new);
+            }
+            if n_unions >= 4 {
+                let mut pairs: Vec<Option<(&mut Vec<usize>, &mut Vec<u8>)>> = b.qsa_union_pos
+                    [..n_unions]
+                    .iter_mut()
+                    .zip(b.qsa_union_masks[..n_unions].iter_mut())
+                    .map(Some)
+                    .collect();
+                let specs_ro = union_specs.as_slice();
+                pool::par_chunks_mut(&mut pairs, 1, |ui, item| {
+                    let (upos, umasks) = item[0].take().unwrap();
+                    let (t0, t1) = specs_ro[ui];
+                    build_sorted_union_kv(&sel_ro[t0..t1], upos, umasks);
+                });
+            } else {
+                for (ui, &(t0, t1)) in union_specs.iter().enumerate() {
+                    build_sorted_union_kv(
+                        &sel_ro[t0..t1],
+                        &mut b.qsa_union_pos[ui],
+                        &mut b.qsa_union_masks[ui],
+                    );
+                }
+            }
+        }
+
+        // 3. Plan `(chunk, kvh)` head-jobs and Split-KV partitions when `n_head_jobs < n_threads`.
+        let n_head_jobs = qchunks.len() * n_kv;
+        // HeadJob: (ci, kvh, n_splits, part_ml_base, part_acc_base)
+        let mut head_jobs: Vec<(usize, usize, usize, usize, usize)> =
+            Vec::with_capacity(n_head_jobs);
+        // Task: (hj_idx, sp, work)
+        let mut tasks: Vec<(usize, usize, usize)> = Vec::with_capacity(n_head_jobs);
+        let mut total_split_ml = 0usize;
+        let mut total_split_acc = 0usize;
+        let mut total_merge_heads = 0usize;
+
+        for (ci, &(_, t0, t1, all_dense, union_idx)) in qchunks.iter().enumerate() {
+            let m_q = t1 - t0;
+            let kv_len_job = if all_dense {
+                sel_ro[t1 - 1].len()
+            } else if let Some(ui) = union_idx {
+                b.qsa_union_pos[ui].len()
+            } else {
+                sel_ro[t0].len()
+            };
+            let n_splits = if n_head_jobs < n_threads && kv_len_job >= QSA_SPLIT_KV_MIN_LEN {
+                n_threads
+                    .div_ceil(n_head_jobs)
+                    .min(kv_len_job / QSA_SPLIT_KV_CHUNK)
+                    .clamp(1, QSA_SPLIT_KV_MAX_SPLITS)
+            } else {
+                1
+            };
+            for kvh in 0..n_kv {
+                let hj_idx = head_jobs.len();
+                let (ml_base, acc_base) = if n_splits > 1 {
+                    let mb = total_split_ml;
+                    let ab = total_split_acc;
+                    total_split_ml += m_q * 8 * n_splits;
+                    total_split_acc += n_splits * m_q * 8 * hd;
+                    total_merge_heads += m_q * 8;
+                    (mb, ab)
+                } else {
+                    (0, 0)
+                };
+                head_jobs.push((ci, kvh, n_splits, ml_base, acc_base));
+                let per_sp_work = kv_len_job.div_ceil(n_splits) * m_q;
+                for sp in 0..n_splits {
+                    tasks.push((hj_idx, sp, per_sp_work));
+                }
+            }
+        }
+        tasks.sort_unstable_by_key(|a| std::cmp::Reverse(a.2));
+
+        if total_split_ml > 0 {
+            b.qsa_split_m.resize(total_split_ml, f32::NEG_INFINITY);
+            b.qsa_split_l.resize(total_split_ml, 0.0);
+            b.qsa_split_acc.resize(total_split_acc, 0.0);
+        }
+
         let out_ptr = SendMutPtr(attn_out_all.as_mut_ptr());
-        let jobs_ro = jobs.as_slice();
-        pool::parallel_for_dynamic(jobs_ro.len(), |ji| {
-            let (si, t0, t1, kvh, _) = jobs_ro[ji];
+        let split_m_ptr = SendMutPtr(b.qsa_split_m.as_mut_ptr());
+        let split_l_ptr = SendMutPtr(b.qsa_split_l.as_mut_ptr());
+        let split_acc_ptr = SendMutPtr(b.qsa_split_acc.as_mut_ptr());
+        let qchunks_ro = qchunks.as_slice();
+        let head_jobs_ro = head_jobs.as_slice();
+        let tasks_ro = tasks.as_slice();
+        let union_pos_ro = &b.qsa_union_pos[..n_unions];
+        let union_masks_ro = &b.qsa_union_masks[..n_unions];
+
+        // 4. Execute all attention (and Split-KV partial) tasks in ONE parallel dispatch.
+        pool::parallel_for_dynamic(tasks_ro.len(), |ti| {
+            let (hj_idx, sp, _) = tasks_ro[ti];
+            let (ci, kvh, n_splits, ml_base, acc_base) = head_jobs_ro[hj_idx];
+            let (si, t0, t1, all_dense, union_idx) = qchunks_ro[ci];
             let (k_cache, v_cache) = kv_refs[si];
             let m_q = t1 - t0;
-            let all_dense = sel_dense_ro[t0..t1].iter().all(|&d| d);
+            let q_start = t0 * o_in + kvh * 8 * hd;
+            let q_slice = &q_ro[q_start..];
+
+            let (full_sel, full_masks): (&[usize], Option<&[u8]>) = if all_dense {
+                (&sel_ro[t1 - 1], None)
+            } else if let Some(ui) = union_idx {
+                (&union_pos_ro[ui], Some(&union_masks_ro[ui]))
+            } else {
+                (&sel_ro[t0], None)
+            };
+            let full_len = full_sel.len();
+            let c0 = sp * full_len / n_splits;
+            let c1 = (sp + 1) * full_len / n_splits;
+            let sel_chunk = &full_sel[c0..c1];
+            let masks_chunk = full_masks.map(|ms| &ms[c0..c1]);
+            let cl = sel_chunk.len();
+
             QSA_SCORES_TLS.with(|cell| {
                 let mut scores_buf = cell.borrow_mut();
-                if all_dense {
-                    let last_sel = &sel_ro[t1 - 1];
-                    let sl = last_sel.len();
-                    scores_buf.resize(m_q * 8 * sl, 0.0);
-                    let q_start = t0 * o_in + kvh * 8 * hd;
-                    qsa_dot_8q_block(
-                        &q_ro[q_start..],
-                        o_in,
-                        m_q,
-                        k_cache,
-                        kv_out,
-                        kvh,
-                        last_sel,
-                        scale,
-                        &mut scores_buf,
-                        sl,
-                    );
-                    for m in 0..m_q {
-                        let cl = sel_ro[t0 + m].len();
+                scores_buf.resize(m_q * 8 * cl, 0.0);
+                qsa_dot_8q_part(
+                    q_slice,
+                    o_in,
+                    m_q,
+                    hd,
+                    k_cache,
+                    kv_out,
+                    kvh,
+                    sel_chunk,
+                    masks_chunk,
+                    scale,
+                    &mut scores_buf,
+                    cl,
+                );
+
+                if n_splits == 1 {
+                    if let Some(ms) = masks_chunk {
+                        for m in 0..m_q {
+                            let bit = 1u8 << m;
+                            for g in 0..8 {
+                                softmax_masked_in_place(
+                                    &mut scores_buf[(m * 8 + g) * cl..(m * 8 + g + 1) * cl],
+                                    ms,
+                                    bit,
+                                );
+                            }
+                        }
+                    } else if all_dense {
+                        for m in 0..m_q {
+                            let valid = sel_ro[t0 + m].len();
+                            for g in 0..8 {
+                                let row = &mut scores_buf[(m * 8 + g) * cl..(m * 8 + g + 1) * cl];
+                                softmax_in_place(&mut row[..valid]);
+                                row[valid..].fill(0.0);
+                            }
+                        }
+                    } else {
                         for g in 0..8 {
-                            let row = &mut scores_buf[(m * 8 + g) * sl..(m * 8 + g + 1) * sl];
-                            softmax_in_place(&mut row[..cl]);
-                            row[cl..].fill(0.0);
+                            softmax_in_place(&mut scores_buf[g * cl..(g + 1) * cl]);
                         }
                     }
-                    // SAFETY: Every job `(si, t0..t1, kvh)` owns strictly disjoint `(t, kvh)` 8-head slices.
-                    let out_slice = unsafe {
-                        std::slice::from_raw_parts_mut(
-                            { out_ptr }.0.add(t0 * o_in + kvh * 8 * hd),
-                            (m_q - 1) * o_in + 8 * hd,
-                        )
-                    };
-                    qsa_v_accum_8q_block(
-                        out_slice,
-                        o_in,
-                        m_q,
-                        &scores_buf,
-                        sl,
-                        v_cache,
-                        kv_out,
-                        kvh,
-                        last_sel,
-                    );
+
+                    // SAFETY: Every unsplit head-job owns strictly disjoint `(t0 + m, kvh)`
+                    // `8 * hd` ranges; pass raw `*mut f32` (never a strided `&mut [f32]` spanning
+                    // other `kvh` heads) and form disjoint per-head slices for `mul_sigmoid_in_place`.
+                    unsafe {
+                        qsa_v_accum_8q_part_ptr(
+                            { out_ptr }.0.add(q_start),
+                            o_in,
+                            m_q,
+                            hd,
+                            &scores_buf,
+                            cl,
+                            v_cache,
+                            kv_out,
+                            kvh,
+                            sel_chunk,
+                        );
+                    }
                     for m in 0..m_q {
                         let t = t0 + m;
                         let g_base = t * o_in + kvh * 8 * hd;
-                        let o_off = m * o_in;
                         for g in 0..8 {
+                            // SAFETY: Disjoint `(t, kvh, g)` head slice of length `hd`.
+                            let out_h = unsafe {
+                                std::slice::from_raw_parts_mut({ out_ptr }.0.add(g_base + g * hd), hd)
+                            };
                             mul_sigmoid_in_place(
-                                &mut out_slice[o_off + g * hd..o_off + (g + 1) * hd],
+                                out_h,
                                 &gate_ro[g_base + g * hd..g_base + (g + 1) * hd],
                             );
                         }
                     }
                 } else {
-                    for (t, sel) in sel_ro.iter().enumerate().take(t1).skip(t0) {
-                        let sl = sel.len();
-                        scores_buf.resize(8 * sl, 0.0);
-                        let q_base = t * o_in + kvh * 8 * hd;
-                        qsa_dot_8q_block(
-                            &q_ro[q_base..],
-                            o_in,
-                            1,
-                            k_cache,
-                            kv_out,
-                            kvh,
-                            sel,
-                            scale,
-                            &mut scores_buf,
-                            sl,
-                        );
+                    for m in 0..m_q {
                         for g in 0..8 {
-                            softmax_in_place(&mut scores_buf[g * sl..(g + 1) * sl]);
-                        }
-                        // SAFETY: Every job `(si, t0..t1, kvh)` owns strictly disjoint `(t, kvh)` 8-head slices.
-                        let out_group = unsafe {
-                            std::slice::from_raw_parts_mut(
-                                { out_ptr }.0.add(q_base),
-                                8 * hd,
-                            )
-                        };
-                        qsa_v_accum_8q_block(
-                            out_group,
-                            o_in,
-                            1,
-                            &scores_buf,
-                            sl,
-                            v_cache,
-                            kv_out,
-                            kvh,
-                            sel,
-                        );
-                        for g in 0..8 {
-                            mul_sigmoid_in_place(
-                                &mut out_group[g * hd..(g + 1) * hd],
-                                &gate_ro[q_base + g * hd..q_base + (g + 1) * hd],
-                            );
+                            let row = &mut scores_buf[(m * 8 + g) * cl..(m * 8 + g + 1) * cl];
+                            let (mv, lv) = if let Some(ms) = masks_chunk {
+                                softmax_unnorm_masked_in_place(row, ms, 1u8 << m)
+                            } else if all_dense {
+                                let valid = sel_ro[t0 + m].len().saturating_sub(c0).min(cl);
+                                if valid == 0 {
+                                    row.fill(0.0);
+                                    (f32::NEG_INFINITY, 0.0)
+                                } else {
+                                    let res = softmax_unnorm_in_place(&mut row[..valid]);
+                                    row[valid..].fill(0.0);
+                                    res
+                                }
+                            } else {
+                                softmax_unnorm_in_place(row)
+                            };
+                            let ml_idx = ml_base + (m * 8 + g) * n_splits + sp;
+                            // SAFETY: `(hj_idx, sp)` owns a strictly disjoint partial slot.
+                            unsafe {
+                                *{ split_m_ptr }.0.add(ml_idx) = mv;
+                                *{ split_l_ptr }.0.add(ml_idx) = lv;
+                            }
                         }
                     }
+                    // SAFETY: `(hj_idx, sp)` owns strictly disjoint `m_q * 8 * hd` accumulator floats.
+                    let acc_slice = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            { split_acc_ptr }.0.add(acc_base + sp * m_q * 8 * hd),
+                            m_q * 8 * hd,
+                        )
+                    };
+                    qsa_v_accum_8q_part(
+                        acc_slice,
+                        8 * hd,
+                        m_q,
+                        hd,
+                        &scores_buf,
+                        cl,
+                        v_cache,
+                        kv_out,
+                        kvh,
+                        sel_chunk,
+                    );
                 }
             });
         });
+
+        // 5. Merge Split-KV partials via online softmax reduction + sigmoid output gate.
+        if total_merge_heads > 0 {
+            let split_m_ro = &b.qsa_split_m[..total_split_ml];
+            let split_l_ro = &b.qsa_split_l[..total_split_ml];
+            let split_acc_ro = &b.qsa_split_acc[..total_split_acc];
+            let merge_hj = |hj_idx: usize| {
+                let (ci, kvh, n_splits, ml_base, acc_base) = head_jobs_ro[hj_idx];
+                if n_splits <= 1 {
+                    return;
+                }
+                let (_, t0, t1, _, _) = qchunks_ro[ci];
+                let m_q = t1 - t0;
+                let part_acc_stride = m_q * 8 * hd;
+                for m in 0..m_q {
+                    let t = t0 + m;
+                    let base = t * o_in + kvh * 8 * hd;
+                    for g in 0..8 {
+                        let hg = m * 8 + g;
+                        let ml_off = ml_base + hg * n_splits;
+                        // SAFETY: Each `(t, kvh, g)` is owned by strictly one head-job `hj_idx`.
+                        let out_h = unsafe {
+                            std::slice::from_raw_parts_mut({ out_ptr }.0.add(base + g * hd), hd)
+                        };
+                        qsa_merge_split_kv_head(
+                            &split_m_ro[ml_off..ml_off + n_splits],
+                            &split_l_ro[ml_off..ml_off + n_splits],
+                            &split_acc_ro[acc_base + hg * hd..],
+                            part_acc_stride,
+                            out_h,
+                        );
+                        mul_sigmoid_in_place(out_h, &gate_ro[base + g * hd..base + (g + 1) * hd]);
+                    }
+                }
+            };
+            if total_merge_heads >= 32 && head_jobs_ro.len() >= 2 {
+                pool::parallel_for_dynamic(head_jobs_ro.len(), merge_hj);
+            } else {
+                for hj_idx in 0..head_jobs_ro.len() {
+                    merge_hj(hj_idx);
+                }
+            }
+        }
     } else if t_total * n_kv >= n_threads {
         pool::par_chunks_mut(attn_out_all, kv_groups * hd, |tk, out_group| {
             QSA_SCORES_TLS.with(|cell| {
@@ -4589,6 +5696,14 @@ struct BatchScratch {
     qsa_k_all: Vec<f32>,
     qsa_v_all: Vec<f32>,
     qsa_iqk_all: Vec<f32>,
+    qsa_iq_all: Vec<f32>,
+    qsa_tok_meta: Vec<(usize, usize)>,
+    qsa_idx_scores_shared: Vec<(f32, usize)>,
+    qsa_union_pos: Vec<Vec<usize>>,
+    qsa_union_masks: Vec<Vec<u8>>,
+    qsa_split_m: Vec<f32>,
+    qsa_split_l: Vec<f32>,
+    qsa_split_acc: Vec<f32>,
     qsa_attn_out_all: Vec<f32>,
     qsa_out_rot_all: Vec<f32>,
     moe_router_all: Vec<f32>,
@@ -4650,6 +5765,14 @@ impl BatchScratch {
             qsa_k_all: vec![0.0; max_t * kv_out],
             qsa_v_all: vec![0.0; max_t * kv_out],
             qsa_iqk_all: vec![0.0; max_t * i_qk_out],
+            qsa_iq_all: vec![0.0; max_t * cfg.indexer_n_heads * cfg.indexer_head_dim],
+            qsa_tok_meta: Vec::with_capacity(max_t),
+            qsa_idx_scores_shared: Vec::new(),
+            qsa_union_pos: Vec::new(),
+            qsa_union_masks: Vec::new(),
+            qsa_split_m: Vec::new(),
+            qsa_split_l: Vec::new(),
+            qsa_split_acc: Vec::new(),
             qsa_attn_out_all: vec![0.0; max_t * o_in],
             qsa_out_rot_all: vec![0.0; max_t * o_in],
             moe_router_all: vec![0.0; max_t * max_exp],
@@ -5523,16 +6646,14 @@ fn step_qsa(
         let k_dst_f32 = &mut k_tmp[..hd];
         rmsnorm_one_centered(&s.qsa_k_buf[kh * hd..(kh + 1) * hd], &qsa.k_norm, None, eps, k_dst_f32);
         apply_partial_rope_in_place(k_dst_f32, &s.cos_buf, &s.sin_buf);
-        let k_dst = &mut k_cache[k_write_start + kh * hd..k_write_start + (kh + 1) * hd];
-        for (dst, &src) in k_dst.iter_mut().zip(k_dst_f32.iter()) {
-            *dst = f32_to_f16(src);
-        }
+        f32_slice_to_f16(
+            k_dst_f32,
+            &mut k_cache[k_write_start + kh * hd..k_write_start + (kh + 1) * hd],
+        );
     }
     let v_write_start = v_cache.len();
     v_cache.resize(v_write_start + k_stride, 0);
-    for (dst, &src) in v_cache[v_write_start..].iter_mut().zip(s.qsa_v_buf.iter()) {
-        *dst = f32_to_f16(src);
-    }
+    f32_slice_to_f16(&s.qsa_v_buf, &mut v_cache[v_write_start..]);
 
     let kv_len = pos + 1;
     let i_hd = cfg.indexer_head_dim;
@@ -5577,24 +6698,73 @@ fn step_qsa(
         s.qsa_sel_pos_buf.extend(0..kv_len);
     } else {
         let inv_sqrt_ihd = (i_hd as f32).sqrt().recip();
-        s.qsa_scores_buf.clear();
-        for g in 0..complete_groups {
-            let gk = &compressed_k[g * i_hd..(g + 1) * i_hd];
-            let mut sum = 0.0_f32;
-            for h in 0..i_nq {
-                let iq_h = &s.qsa_iq_buf[h * i_hd..(h + 1) * i_hd];
-                let dot: f32 = iq_h.iter().zip(gk).map(|(&qv, &kv)| qv * kv).sum();
-                sum += dot.max(0.0);
+        s.qsa_scores_buf.resize(complete_groups, (0.0, 0));
+        let iq_ro = &s.qsa_iq_buf[..i_nq * i_hd];
+        let comp_k_ro = compressed_k.as_slice();
+        if complete_groups >= 4096 {
+            let chunk_g = complete_groups.div_ceil(pool::num_threads() * 2).clamp(64, 512);
+            pool::par_chunks_mut(&mut s.qsa_scores_buf, chunk_g, |ci, out_chunk| {
+                let g0 = ci * chunk_g;
+                if i_nq == 4 {
+                    indexer_score_4q_batch(
+                        iq_ro,
+                        4 * i_hd,
+                        1,
+                        comp_k_ro,
+                        i_hd,
+                        g0,
+                        out_chunk.len(),
+                        inv_sqrt_ihd,
+                        out_chunk,
+                        out_chunk.len(),
+                    );
+                } else {
+                    for (rel, dst) in out_chunk.iter_mut().enumerate() {
+                        let g = g0 + rel;
+                        let gk = &comp_k_ro[g * i_hd..(g + 1) * i_hd];
+                        let mut sum = 0.0_f32;
+                        for h in 0..i_nq {
+                            let iq_h = &iq_ro[h * i_hd..(h + 1) * i_hd];
+                            let dot: f32 = iq_h.iter().zip(gk).map(|(&qv, &kv)| qv * kv).sum();
+                            sum += dot.max(0.0);
+                        }
+                        *dst = (sum * inv_sqrt_ihd, g);
+                    }
+                }
+            });
+        } else if i_nq == 4 {
+            indexer_score_4q_batch(
+                iq_ro,
+                4 * i_hd,
+                1,
+                comp_k_ro,
+                i_hd,
+                0,
+                complete_groups,
+                inv_sqrt_ihd,
+                &mut s.qsa_scores_buf,
+                complete_groups,
+            );
+        } else {
+            for (g, dst) in s.qsa_scores_buf.iter_mut().enumerate() {
+                let gk = &comp_k_ro[g * i_hd..(g + 1) * i_hd];
+                let mut sum = 0.0_f32;
+                for h in 0..i_nq {
+                    let iq_h = &iq_ro[h * i_hd..(h + 1) * i_hd];
+                    let dot: f32 = iq_h.iter().zip(gk).map(|(&qv, &kv)| qv * kv).sum();
+                    sum += dot.max(0.0);
+                }
+                *dst = (sum * inv_sqrt_ihd, g);
             }
-            s.qsa_scores_buf.push((sum * inv_sqrt_ihd, g));
         }
-        s.qsa_scores_buf
-            .sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        for &(_, g) in s.qsa_scores_buf.iter().take(group_budget) {
-            let base = g * compress_ratio;
-            s.qsa_sel_pos_buf.extend(base..base + compress_ratio);
-        }
-        s.qsa_sel_pos_buf.extend(complete_groups * compress_ratio..kv_len);
+        select_top_qsa_groups(
+            &mut s.qsa_scores_buf,
+            group_budget,
+            complete_groups,
+            compress_ratio,
+            kv_len,
+            &mut s.qsa_sel_pos_buf,
+        );
     }
 
     let scale = (hd as f32).sqrt().recip();
@@ -5603,7 +6773,22 @@ fn step_qsa(
     let q_all = &s.qsa_q_buf;
     let g_all = &s.qsa_gate_buf;
 
-    if sel.len() >= 16 && n_q >= 4 {
+    if kv_groups == 8 && sel.len() >= QSA_SPLIT_KV_MIN_LEN {
+        qsa_split_kv_single_8q(
+            q_all,
+            g_all,
+            k_cache,
+            v_cache,
+            n_kv,
+            hd,
+            sel,
+            scale,
+            &mut s.qsa_split_m,
+            &mut s.qsa_split_l,
+            &mut s.qsa_split_acc,
+            &mut s.qsa_attn_out_buf,
+        );
+    } else if sel.len() >= 16 && n_q >= 4 {
         pool::par_chunks_mut(&mut s.qsa_attn_out_buf, hd, |qh, out_h| {
             QSA_SCORES_TLS.with(|cell| {
                 let mut scores = cell.borrow_mut();
@@ -6223,6 +7408,9 @@ mod tests {
             qsa_attn_scores_buf: Vec::new(),
             qsa_attn_out_buf: vec![0.0; 16],
             qsa_out_rot_buf: vec![0.0; 16],
+            qsa_split_m: Vec::new(),
+            qsa_split_l: Vec::new(),
+            qsa_split_acc: Vec::new(),
             moe_router_buf: vec![0.0; cfg.max_experts()],
             moe_topk_buf: Vec::with_capacity(cfg.num_experts_per_tok),
             moe_sh_gate_buf: vec![0.0; cfg.shared_expert_intermediate_size],
@@ -6675,5 +7863,504 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn qsa_select_nth_union_kv_and_split_kv_single_match_scalar() {
+        use crate::ops::{f16_to_f32, f32_to_f16};
+
+        // 1. Verify `select_top_qsa_groups` selects the exact same group set as full sort
+        //    (including exact ties on score!) and emits strictly sorted ascending positions.
+        let complete_groups = 650usize;
+        let compress_ratio = 4usize;
+        let kv_len = complete_groups * compress_ratio + 3;
+        let group_budget = 512usize;
+        let mut raw_scores: Vec<(f32, usize)> = (0..complete_groups)
+            .map(|g| {
+                // Deliberately include ties every 17 groups to verify tie-breaking `g asc`.
+                let s = (((g * 37 + 11) % 53) as f32) * 0.25;
+                (s, g)
+            })
+            .collect();
+        let mut full_sorted = raw_scores.clone();
+        full_sorted.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let mut exp_sel: Vec<usize> = Vec::new();
+        let mut exp_groups: Vec<usize> = full_sorted[..group_budget].iter().map(|&(_, g)| g).collect();
+        exp_groups.sort_unstable();
+        for g in exp_groups {
+            exp_sel.extend(g * compress_ratio..(g + 1) * compress_ratio);
+        }
+        exp_sel.extend(complete_groups * compress_ratio..kv_len);
+
+        let mut got_sel = Vec::new();
+        select_top_qsa_groups(
+            &mut raw_scores,
+            group_budget,
+            complete_groups,
+            compress_ratio,
+            kv_len,
+            &mut got_sel,
+        );
+        assert_eq!(got_sel, exp_sel);
+        assert!(got_sel.windows(2).all(|w| w[0] < w[1]));
+
+        // 2. Verify `build_sorted_union_kv` merges 8 sparse + boundary lists cleanly.
+        let mut sels = Vec::new();
+        for m in 0..8usize {
+            let mut v = Vec::new();
+            for x in 0..64usize {
+                if (x + m * 3) % (m + 2) == 0 {
+                    v.push(x * 4);
+                    v.push(x * 4 + 1);
+                }
+            }
+            sels.push(v);
+        }
+        let mut upos = Vec::new();
+        let mut umasks = Vec::new();
+        build_sorted_union_kv(&sels, &mut upos, &mut umasks);
+        assert_eq!(upos.len(), umasks.len());
+        assert!(upos.windows(2).all(|w| w[0] < w[1]));
+        for (m, sel_m) in sels.iter().enumerate() {
+            let reconstructed: Vec<usize> = upos
+                .iter()
+                .zip(&umasks)
+                .filter_map(|(&p, &msk)| ((msk & (1u8 << m)) != 0).then_some(p))
+                .collect();
+            assert_eq!(&reconstructed, sel_m);
+        }
+
+        // 3. Verify `qsa_split_kv_single_8q` matches naive scalar GQA-8 attention across `pos > 2048`.
+        const N_KV: usize = 2;
+        const N_Q: usize = N_KV * 8;
+        const HD: usize = 256;
+        const KV_OUT: usize = N_KV * HD;
+        const KV_LEN: usize = 2500;
+        let mut seed = 0xfeed_face_cafe_babe_u64;
+        let mut next = || -> f32 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 40) as f32) * (1.0 / ((1u64 << 24) as f32)) * 2.0 - 1.0
+        };
+        let q_all: Vec<f32> = (0..N_Q * HD).map(|_| next() * 0.4).collect();
+        let gate_all: Vec<f32> = (0..N_Q * HD).map(|_| next() * 1.5).collect();
+        let k_cache: Vec<u16> = (0..KV_LEN * KV_OUT).map(|_| f32_to_f16(next() * 0.4)).collect();
+        let v_cache: Vec<u16> = (0..KV_LEN * KV_OUT).map(|_| f32_to_f16(next() * 0.4)).collect();
+        let scale = (HD as f32).sqrt().recip();
+
+        let mut split_m = Vec::new();
+        let mut split_l = Vec::new();
+        let mut split_acc = Vec::new();
+        for &sel_len in &[16usize, 257, 1025, 2051] {
+            let sel: Vec<usize> = (0..sel_len).map(|i| (i * 2500) / sel_len).collect();
+            let mut got = vec![0.0_f32; N_Q * HD];
+            qsa_split_kv_single_8q(
+                &q_all,
+                &gate_all,
+                &k_cache,
+                &v_cache,
+                N_KV,
+                HD,
+                &sel,
+                scale,
+                &mut split_m,
+                &mut split_l,
+                &mut split_acc,
+                &mut got,
+            );
+            let mut expected = vec![0.0_f32; N_Q * HD];
+            for qh in 0..N_Q {
+                let kvh = qh / 8;
+                let qv = &q_all[qh * HD..(qh + 1) * HD];
+                let gv = &gate_all[qh * HD..(qh + 1) * HD];
+                let mut sc = vec![0.0_f32; sel.len()];
+                for (i, &kt) in sel.iter().enumerate() {
+                    let kv = &k_cache[kt * KV_OUT + kvh * HD..][..HD];
+                    sc[i] = qv.iter().zip(kv).map(|(&a, &b)| a * f16_to_f32(b)).sum::<f32>() * scale;
+                }
+                let mx = sc.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let mut sm = 0.0_f32;
+                for v in &mut sc {
+                    *v = (*v - mx).exp();
+                    sm += *v;
+                }
+                let out_h = &mut expected[qh * HD..(qh + 1) * HD];
+                for (&w, &kt) in sc.iter().zip(&sel) {
+                    let wn = w / sm;
+                    let vv = &v_cache[kt * KV_OUT + kvh * HD..][..HD];
+                    for (o, &vb) in out_h.iter_mut().zip(vv) {
+                        *o += wn * f16_to_f32(vb);
+                    }
+                }
+                for (o, &g) in out_h.iter_mut().zip(gv) {
+                    *o *= sigmoid(g);
+                }
+            }
+            let max_d = expected
+                .iter()
+                .zip(&got)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(max_d < 1e-5, "qsa_split_kv_single_8q sel_len={sel_len}: max_diff={max_d}");
+        }
+    }
+
+    #[test]
+    fn step_qsa_multi_and_step_qsa_match_across_budget_2048() {
+        use crate::config::GateActivation;
+        use crate::ops::{f16_to_f32, f32_to_bf16, f32_to_f16};
+        use crate::safetensors::Bf16Tensor;
+
+        // Realistic Qwen4 GQA-8 QSA geometry (`n_q=16, n_kv=2, hd=256, i_nq=4, i_hd=128,
+        // budget=2048, compress_ratio=4`) with small `hidden_size=64` so prefilling past 2500
+        // tokens exercises EVERY Commit 2 path in < 0.2s:
+        // - Parallel Phase A (`slots.len() == 1`)
+        // - Batched FP32 indexer (`hd=128`, `m_q=8` & split-g `m_q=5`)
+        // - `select_nth_unstable_by` + ascending block sort
+        // - Sparse Multi-Query Union-KV Batching (`pos > 2048`, `m_q=8`)
+        // - Split-KV FlashDecoding GQA-8 (`B=1` in `step_qsa`, `B=1` & `B=5` in `step_qsa_multi`)!
+        let cfg = Qwen4Config {
+            vocab_size: 64,
+            lm_head_vocab_size: 64,
+            hidden_size: 64,
+            num_hidden_layers: 1,
+            layer_types: vec![LayerType::FullAttention],
+            dropped_attn_layers: vec![],
+            rms_norm_eps: 1e-6,
+            hc_count: 1,
+            hc_lowrank: 16,
+            ple_layer_ids: vec![],
+            ple_base_snapshot: None,
+            ple_embed_dim: 16,
+            ple_conv_kernel_size: 4,
+            ngram_size: 2,
+            heads_per_ngram: 1,
+            split_ngram_parts: 1,
+            eos_token_id: 0,
+            linear_conv_kernel_dim: 4,
+            linear_key_head_dim: 16,
+            linear_value_head_dim: 16,
+            linear_num_key_heads: 2,
+            linear_num_value_heads: 2,
+            output_gate_act: GateActivation::Silu,
+            num_attention_heads: 16,
+            num_key_value_heads: 2,
+            head_dim: 256,
+            partial_rotary_factor: 0.25,
+            rope_theta: 10_000.0,
+            indexer_n_heads: 4,
+            indexer_kv_heads: 1,
+            indexer_head_dim: 128,
+            indexer_budget: 2048,
+            indexer_compress_ratio: 4,
+            num_experts: 2,
+            layer_num_experts: vec![2],
+            num_experts_per_tok: 1,
+            moe_intermediate_size: 32,
+            shared_expert_intermediate_size: 32,
+            norm_topk_prob: true,
+            codebook_scale: None,
+        };
+
+        let mut seed = 0x55aa_1122_3344_7788_u64;
+        let mut next = || -> f32 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 40) as f32) * (1.0 / ((1u64 << 24) as f32)) * 2.0 - 1.0
+        };
+        let make_lin = |rows: usize, cols: usize, next: &mut dyn FnMut() -> f32| -> LinearWeight {
+            let mut bytes = Vec::with_capacity(rows * cols * 2);
+            for _ in 0..rows * cols {
+                bytes.extend_from_slice(&f32_to_bf16(next() * 0.08).to_le_bytes());
+            }
+            LinearWeight::Bf16(Bf16Tensor::from_bytes_for_test(bytes, vec![rows, cols]))
+        };
+
+        let h = cfg.hidden_size;
+        let n_q = cfg.num_attention_heads;
+        let n_kv = cfg.num_key_value_heads;
+        let hd = cfg.head_dim;
+        let o_in = n_q * hd;
+        let kv_out = n_kv * hd;
+        let i_nq = cfg.indexer_n_heads;
+        let i_hd = cfg.indexer_head_dim;
+        let i_qk_out = (i_nq + cfg.indexer_kv_heads) * i_hd;
+
+        let qsa = QsaWeights {
+            q_proj: make_lin(o_in * 2, h, &mut next),
+            k_proj: make_lin(kv_out, h, &mut next),
+            v_proj: make_lin(kv_out, h, &mut next),
+            o_proj: make_lin(h, o_in, &mut next),
+            q_norm: (0..hd).map(|_| next() * 0.1).collect(),
+            k_norm: (0..hd).map(|_| next() * 0.1).collect(),
+            index_qk_proj: make_lin(i_qk_out, h, &mut next),
+            index_q_norm: (0..i_hd).map(|_| next() * 0.1).collect(),
+            index_k_norm: (0..i_hd).map(|_| next() * 0.1).collect(),
+        };
+
+        let rotary_dim = ((hd as f32) * cfg.partial_rotary_factor) as usize;
+        let rope_inv_freq = compute_rope_inv_freq(rotary_dim, cfg.rope_theta);
+        let rope_half = rope_inv_freq.len();
+
+        // Pre-populate KV cache & compressed_k to `base_pos = 2496` (> 2048 budget, 624 groups!)
+        // so both single-token `step_qsa` and multi-token `step_qsa_multi` immediately cross
+        // budget=2048 with real sparse Union-KV + Split-KV + Batched Indexer!
+        const BASE_POS: usize = 2496;
+        const COMP_GROUPS: usize = BASE_POS / 4;
+        let init_k: Vec<u16> = (0..BASE_POS * kv_out).map(|_| f32_to_f16(next() * 0.3)).collect();
+        let init_v: Vec<u16> = (0..BASE_POS * kv_out).map(|_| f32_to_f16(next() * 0.3)).collect();
+        let init_ck: Vec<f32> = (0..COMP_GROUPS * i_hd).map(|_| next() * 0.3).collect();
+
+        let make_cache = || -> DecodeCache {
+            DecodeCache {
+                pos: BASE_POS,
+                fed_tokens: vec![1; BASE_POS],
+                ple_states: vec![None],
+                attn_states: vec![AttnState::Full {
+                    k_cache: init_k.clone(),
+                    v_cache: init_v.clone(),
+                    compressed_k: init_ck.clone(),
+                    tail_k: vec![0.0; 4 * i_hd],
+                    tail_len: 0,
+                    tail_start_pos: 0,
+                }],
+                gdn_num_vh: cfg.linear_num_value_heads,
+                gdn_k_head_dim: cfg.linear_key_head_dim,
+                gdn_v_head_dim: cfg.linear_value_head_dim,
+                gdn_conv_dim: cfg.linear_num_key_heads * cfg.linear_key_head_dim * 2
+                    + cfg.linear_num_value_heads * cfg.linear_value_head_dim,
+                gdn_conv_state_len: cfg.linear_conv_kernel_dim.saturating_sub(1),
+                scratch: Scratch {
+                    h_buf: vec![0.0; h],
+                    hc_norm_buf: vec![0.0; h],
+                    hc_norm_rot_buf: vec![0.0; h],
+                    hc_down_buf: vec![0.0; 16],
+                    hc_down_rot_buf: vec![0.0; 16],
+                    hc_inject_buf: vec![0.0; 1],
+                    mixed_buf: vec![0.0; h],
+                    mixed_rot_buf: vec![0.0; h],
+                    sub_out_buf: vec![0.0; h],
+                    cos_buf: vec![0.0; rope_half],
+                    sin_buf: vec![0.0; rope_half],
+                    cos_g_buf: vec![0.0; rope_half],
+                    sin_g_buf: vec![0.0; rope_half],
+                    ple_emb_buf: vec![0.0; 16],
+                    ple_key_raw_buf: vec![0.0; h],
+                    ple_key_norm_buf: vec![0.0; h],
+                    ple_query_norm_buf: vec![0.0; h],
+                    ple_val_buf: vec![0.0; h],
+                    ple_gated_buf: vec![0.0; h],
+                    ple_conv_in_buf: vec![0.0; h],
+                    ple_conv_out_buf: vec![0.0; h],
+                    gdn_qkv_buf: vec![0.0; 96],
+                    gdn_z_buf: vec![0.0; 32],
+                    gdn_b_buf: vec![0.0; 2],
+                    gdn_a_buf: vec![0.0; 2],
+                    gdn_heads_out_buf: vec![0.0; 32],
+                    gdn_out_rot_buf: vec![0.0; 32],
+                    qsa_qg_buf: vec![0.0; o_in * 2],
+                    qsa_q_buf: vec![0.0; o_in],
+                    qsa_gate_buf: vec![0.0; o_in],
+                    qsa_k_buf: vec![0.0; kv_out],
+                    qsa_v_buf: vec![0.0; kv_out],
+                    qsa_iqk_buf: vec![0.0; i_qk_out],
+                    qsa_iq_buf: vec![0.0; i_nq * i_hd],
+                    qsa_k_mean_buf: vec![0.0; i_hd],
+                    qsa_k_comp_buf: vec![0.0; i_hd],
+                    qsa_scores_buf: Vec::new(),
+                    qsa_sel_pos_buf: Vec::new(),
+                    qsa_attn_scores_buf: Vec::new(),
+                    qsa_attn_out_buf: vec![0.0; o_in],
+                    qsa_out_rot_buf: vec![0.0; o_in],
+                    qsa_split_m: Vec::new(),
+                    qsa_split_l: Vec::new(),
+                    qsa_split_acc: Vec::new(),
+                    moe_router_buf: vec![0.0; 2],
+                    moe_topk_buf: Vec::new(),
+                    moe_sh_gate_buf: vec![0.0; 32],
+                    moe_sh_gate_rot_buf: vec![0.0; 32],
+                    moe_sh_up_buf: vec![0.0; 32],
+                    moe_sh_out_buf: vec![0.0; h],
+                    moe_exp_gu_buf: vec![0.0; 64],
+                    moe_exp_out_buf: vec![0.0; h],
+                    moe_x_act: QuantAct16::new(),
+                },
+                spec_scratch: None,
+            }
+        };
+
+        // Test 3 batch sizes past pos=2496:
+        // - B=1  (single-token `step_qsa_multi` Split-KV)
+        // - B=5  (PLD verify: Split-KV + Union-KV + split-g batched indexer)
+        // - B=19 (chunked prefill: 3 Union-KV chunks [8, 8, 3] + parallel Phase A + batched indexer)
+        for &n_tok in &[1usize, 5usize, 19usize] {
+            let xs: Vec<f32> = (0..n_tok * h).map(|_| next() * 0.4).collect();
+
+            // Reference: step token-by-token through SIMD `step_qsa` AND verify the first token
+            // against pure scalar attention too!
+            let mut cache_seq = make_cache();
+            let mut out_seq = Vec::with_capacity(n_tok * h);
+            for t in 0..n_tok {
+                let pos = BASE_POS + t;
+                cache_seq.scratch.mixed_buf.copy_from_slice(&xs[t * h..(t + 1) * h]);
+                compute_rope_cos_sin(
+                    pos,
+                    &rope_inv_freq,
+                    &mut cache_seq.scratch.cos_buf,
+                    &mut cache_seq.scratch.sin_buf,
+                );
+                step_qsa(
+                    &cfg,
+                    &rope_inv_freq,
+                    &qsa,
+                    pos,
+                    &mut cache_seq.attn_states[0],
+                    &mut cache_seq.scratch,
+                );
+                if t == 0 {
+                    let attn_seq_0 = &cache_seq.scratch.qsa_attn_out_buf;
+                    // Verify `step_qsa` token 0 against naive scalar attention!
+                    let AttnState::Full {
+                        k_cache, v_cache, ..
+                    } = &cache_seq.attn_states[0]
+                    else {
+                        unreachable!();
+                    };
+                    let sel = &cache_seq.scratch.qsa_sel_pos_buf;
+                    assert!(sel.len() <= cfg.indexer_budget + cfg.indexer_compress_ratio);
+                    assert!(sel.windows(2).all(|w| w[0] < w[1]));
+                    let scale = (hd as f32).sqrt().recip();
+                    let mut max_scalar_d = 0.0_f32;
+                    for qh in 0..n_q {
+                        let kvh = qh / 8;
+                        let qv = &cache_seq.scratch.qsa_q_buf[qh * hd..(qh + 1) * hd];
+                        let gv = &cache_seq.scratch.qsa_gate_buf[qh * hd..(qh + 1) * hd];
+                        let mut sc = vec![0.0_f32; sel.len()];
+                        for (i, &kt) in sel.iter().enumerate() {
+                            let kv = &k_cache[kt * kv_out + kvh * hd..][..hd];
+                            sc[i] = qv
+                                .iter()
+                                .zip(kv)
+                                .map(|(&a, &b)| a * f16_to_f32(b))
+                                .sum::<f32>()
+                                * scale;
+                        }
+                        let mx = sc.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                        let mut sm = 0.0_f32;
+                        for v in &mut sc {
+                            *v = (*v - mx).exp();
+                            sm += *v;
+                        }
+                        let mut out_ref = vec![0.0_f32; hd];
+                        for (&w, &kt) in sc.iter().zip(sel) {
+                            let wn = w / sm;
+                            let vv = &v_cache[kt * kv_out + kvh * hd..][..hd];
+                            for (o, &vb) in out_ref.iter_mut().zip(vv) {
+                                *o += wn * f16_to_f32(vb);
+                            }
+                        }
+                        for (d, (o, &g)) in out_ref.iter_mut().zip(gv).enumerate() {
+                            *o *= sigmoid(g);
+                            max_scalar_d = max_scalar_d.max((*o - attn_seq_0[qh * hd + d]).abs());
+                        }
+                    }
+                    assert!(
+                        max_scalar_d < 1e-5,
+                        "step_qsa vs scalar pos={pos} n_tok={n_tok}: diff={max_scalar_d}"
+                    );
+                }
+                out_seq.extend_from_slice(&cache_seq.scratch.sub_out_buf);
+                cache_seq.pos += 1;
+            }
+
+            // Batched `step_qsa_multi`
+            let mut cache_bat = make_cache();
+            let mut batch_scratch = BatchScratch::new(&cfg, n_tok, rope_half);
+            batch_scratch.mixed_all[..n_tok * h].copy_from_slice(&xs);
+            for t in 0..n_tok {
+                compute_rope_cos_sin(
+                    BASE_POS + t,
+                    &rope_inv_freq,
+                    &mut batch_scratch.cos_all[t * rope_half..(t + 1) * rope_half],
+                    &mut batch_scratch.sin_all[t * rope_half..(t + 1) * rope_half],
+                );
+            }
+            let dummy_toks = vec![1u32; n_tok];
+            let mut slots = [SlotForwardItem {
+                cache: &mut cache_bat,
+                tokens: &dummy_toks,
+                logits_start: 0,
+            }];
+            step_qsa_multi(
+                &cfg,
+                &rope_inv_freq,
+                &qsa,
+                0,
+                &mut slots,
+                &[(0, n_tok)],
+                n_tok,
+                &mut batch_scratch,
+            );
+
+            let max_d = out_seq
+                .iter()
+                .zip(&batch_scratch.sub_out_all[..n_tok * h])
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_d < 1e-5,
+                "step_qsa_multi vs step_qsa past 2048 (n_tok={n_tok}): max_diff={max_d}"
+            );
+        }
+
+        // Also test `slots.len() >= n_threads` single-barrier Phase A path (S=16 TG past pos=2496).
+        let n_slots = pool::num_threads().max(2);
+        let xs_ms: Vec<f32> = (0..n_slots * h).map(|_| next() * 0.4).collect();
+        let mut ref_ms = Vec::with_capacity(n_slots * h);
+        for si in 0..n_slots {
+            let mut c = make_cache();
+            c.scratch.mixed_buf.copy_from_slice(&xs_ms[si * h..(si + 1) * h]);
+            compute_rope_cos_sin(
+                BASE_POS,
+                &rope_inv_freq,
+                &mut c.scratch.cos_buf,
+                &mut c.scratch.sin_buf,
+            );
+            step_qsa(&cfg, &rope_inv_freq, &qsa, BASE_POS, &mut c.attn_states[0], &mut c.scratch);
+            ref_ms.extend_from_slice(&c.scratch.sub_out_buf);
+        }
+        let mut caches: Vec<DecodeCache> = (0..n_slots).map(|_| make_cache()).collect();
+        let mut bs = BatchScratch::new(&cfg, n_slots, rope_half);
+        bs.mixed_all[..n_slots * h].copy_from_slice(&xs_ms);
+        for si in 0..n_slots {
+            compute_rope_cos_sin(
+                BASE_POS,
+                &rope_inv_freq,
+                &mut bs.cos_all[si * rope_half..(si + 1) * rope_half],
+                &mut bs.sin_all[si * rope_half..(si + 1) * rope_half],
+            );
+        }
+        let one_tok = [1u32];
+        let mut slot_items: Vec<SlotForwardItem<'_>> = caches
+            .iter_mut()
+            .map(|cache| SlotForwardItem {
+                cache,
+                tokens: &one_tok,
+                logits_start: 0,
+            })
+            .collect();
+        let ranges: Vec<(usize, usize)> = (0..n_slots).map(|i| (i, i + 1)).collect();
+        step_qsa_multi(&cfg, &rope_inv_freq, &qsa, 0, &mut slot_items, &ranges, n_slots, &mut bs);
+        let max_ms = ref_ms
+            .iter()
+            .zip(&bs.sub_out_all[..n_slots * h])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_ms < 1e-5,
+            "step_qsa_multi S={n_slots} past 2048 vs step_qsa: max_diff={max_ms}"
+        );
     }
 }
