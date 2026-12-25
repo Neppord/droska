@@ -1,5 +1,5 @@
 use droska_protocol::{ReadFileArgs, ReadFileOutput, ToolCall, ToolOutput, WriteFileArgs};
-use leptos::html::Textarea;
+use leptos::html::{Div, Textarea};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 
@@ -8,50 +8,109 @@ use crate::format::{LINE_PAGE_SIZE, format_bytes};
 use crate::highlight::{Language, Token, detect_language, highlight_lines};
 
 const MAX_EDITABLE_BYTES: u64 = 2 * 1024 * 1024;
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+const EDITOR_LINE_HEIGHT_PX: i32 = 20;
 
-#[derive(Clone)]
-pub enum FileState {
-    Empty,
-    Loading(String),
-    Loaded(ReadFileOutput),
-    Error { path: String, message: String },
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenFileRequest {
+    pub seq: u64,
+    pub path: String,
+    pub target_line: Option<usize>,
+    pub page: Option<(usize, usize)>,
 }
 
-#[derive(Clone, Copy)]
-struct EditorSession {
-    path: StoredValue<String>,
-    lang: Language,
-    trailing_newline: StoredValue<&'static str>,
-    original: RwSignal<String>,
-    draft: RwSignal<String>,
-    saving: RwSignal<bool>,
-    saved_notice: RwSignal<bool>,
-    error: RwSignal<Option<String>>,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiskBaseline {
+    pub editor_text: String,
+    pub disk_text: String,
+    pub total_bytes: u64,
+    pub trailing_newline: &'static str,
 }
 
-impl EditorSession {
-    fn new(path: String, content: String, trailing_newline: &'static str) -> Self {
-        let lang = detect_language(&path);
+impl DiskBaseline {
+    pub fn empty() -> Self {
         Self {
-            path: StoredValue::new(path),
-            lang,
-            trailing_newline: StoredValue::new(trailing_newline),
-            original: RwSignal::new(content.clone()),
-            draft: RwSignal::new(content),
-            saving: RwSignal::new(false),
-            saved_notice: RwSignal::new(false),
-            error: RwSignal::new(None),
+            editor_text: String::new(),
+            disk_text: String::new(),
+            total_bytes: 0,
+            trailing_newline: "",
         }
     }
 
-    fn is_dirty(self) -> bool {
-        self.draft.with(|d| self.original.with(|o| d != o))
+    pub fn from_loaded(content: String, total_bytes: u64, trailing_newline: &'static str) -> Self {
+        let disk_text = reconstruct_disk_text(&content, total_bytes, trailing_newline);
+        Self {
+            editor_text: content,
+            disk_text,
+            total_bytes,
+            trailing_newline,
+        }
     }
 
-    fn is_dirty_untracked(self) -> bool {
-        self.draft
-            .with_untracked(|d| self.original.with_untracked(|o| d != o))
+    pub fn after_save(&self, saved_editor_text: String) -> (String, Self) {
+        let disk_text = apply_trailing_newline(&saved_editor_text, self.trailing_newline);
+        let total_bytes = disk_text.len() as u64;
+        let trailing_newline = if disk_text.is_empty() {
+            ""
+        } else {
+            self.trailing_newline
+        };
+        let next = Self {
+            editor_text: saved_editor_text,
+            disk_text: disk_text.clone(),
+            total_bytes,
+            trailing_newline,
+        };
+        (disk_text, next)
     }
+}
+
+pub fn disk_matches_baseline(current_on_disk: &DiskBaseline, expected: &DiskBaseline) -> bool {
+    current_on_disk.disk_text == expected.disk_text
+        && current_on_disk.total_bytes == expected.total_bytes
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EditableFileMeta {
+    pub path: String,
+    pub lang: Language,
+    pub load_seq: u64,
+    pub target_line: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SaveStatus {
+    Idle,
+    Saving,
+    Saved,
+    Conflict(String),
+    Error(String),
+}
+
+#[derive(Clone)]
+pub enum FileViewState {
+    Empty,
+    Loading(String),
+    Error {
+        path: String,
+        message: String,
+    },
+    ReadOnly {
+        file: ReadFileOutput,
+        reason: Option<String>,
+    },
+    Editable(EditableFileMeta),
+}
+
+enum LoadedFileOutcome {
+    Editable {
+        path: String,
+        baseline: DiskBaseline,
+    },
+    ReadOnly {
+        file: ReadFileOutput,
+        reason: Option<String>,
+    },
 }
 
 pub fn detect_trailing_newline(content_len: usize, total_bytes: u64) -> &'static str {
@@ -68,10 +127,20 @@ pub fn detect_trailing_newline(content_len: usize, total_bytes: u64) -> &'static
     }
 }
 
+pub fn reconstruct_disk_text(content: &str, total_bytes: u64, suffix: &str) -> String {
+    if total_bytes == 0 {
+        String::new()
+    } else if !suffix.is_empty() {
+        format!("{content}{suffix}")
+    } else {
+        content.to_owned()
+    }
+}
+
 pub fn apply_trailing_newline(draft: &str, suffix: &str) -> String {
     if draft.is_empty() {
         String::new()
-    } else if !suffix.is_empty() && !draft.ends_with('\n') {
+    } else if !suffix.is_empty() {
         format!("{draft}{suffix}")
     } else {
         draft.to_owned()
@@ -182,15 +251,15 @@ pub fn apply_tab_edit(
     (out, new_start_u16, new_end_u16)
 }
 
-pub fn confirm_discard_changes() -> bool {
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn confirm_discard_changes_with_message(msg: &str) -> bool {
     #[cfg(target_arch = "wasm32")]
     {
-        window()
-            .confirm_with_message("Discard unsaved changes?")
-            .unwrap_or(true)
+        window().confirm_with_message(msg).unwrap_or(true)
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
+        let _ = msg;
         true
     }
 }
@@ -226,427 +295,595 @@ fn render_tokens(tokens: Vec<Token>) -> AnyView {
         .into_any()
 }
 
-async fn load_full_file_for_edit(path: String) -> Result<(String, &'static str), String> {
-    let mut full = String::new();
-    let mut next_start = 1usize;
+fn readonly_reason_for_page(page: &ReadFileOutput) -> Option<String> {
+    if page.is_binary {
+        None
+    } else if page.total_bytes > MAX_EDITABLE_BYTES {
+        Some("Read-only (> 2 MB)".to_owned())
+    } else if page.truncated && page.total_lines.is_some_and(|t| page.end_line >= t) {
+        Some("Read-only (line > 256 KB)".to_owned())
+    } else {
+        None
+    }
+}
+
+async fn read_page(
+    path: String,
+    start_line: usize,
+    end_line: usize,
+) -> Result<ReadFileOutput, String> {
+    let output = api::invoke_tool(ToolCall::ReadFile(ReadFileArgs {
+        path,
+        start_line: Some(start_line),
+        end_line: Some(end_line),
+    }))
+    .await?;
+    let ToolOutput::ReadFile(page) = output else {
+        return Err("unexpected tool response while loading file".to_owned());
+    };
+    Ok(page)
+}
+
+async fn load_file_for_view(
+    path: String,
+    target_line: Option<usize>,
+    page_override: Option<(usize, usize)>,
+) -> Result<LoadedFileOutcome, String> {
+    if let Some((start, end)) = page_override {
+        let page = read_page(path, start, end).await?;
+        let reason = readonly_reason_for_page(&page);
+        return Ok(LoadedFileOutcome::ReadOnly { file: page, reason });
+    }
+
+    let first_page = read_page(path.clone(), 1, LINE_PAGE_SIZE).await?;
+    if first_page.is_binary {
+        return Ok(LoadedFileOutcome::ReadOnly {
+            file: first_page,
+            reason: None,
+        });
+    }
+    if first_page.total_bytes > MAX_EDITABLE_BYTES {
+        let display_page = match target_line {
+            Some(line) if line > LINE_PAGE_SIZE => {
+                let start = line.saturating_sub(10).max(1);
+                let end = start.saturating_add(LINE_PAGE_SIZE - 1);
+                read_page(path, start, end).await?
+            }
+            _ => first_page,
+        };
+        return Ok(LoadedFileOutcome::ReadOnly {
+            file: display_page,
+            reason: Some("Read-only (> 2 MB)".to_owned()),
+        });
+    }
+    if first_page.end_line == 0 {
+        return Ok(LoadedFileOutcome::Editable {
+            path: first_page.path,
+            baseline: DiskBaseline::empty(),
+        });
+    }
+    if !first_page.truncated {
+        let suffix = detect_trailing_newline(first_page.content.len(), first_page.total_bytes);
+        let loaded = DiskBaseline::from_loaded(first_page.content, first_page.total_bytes, suffix);
+        return Ok(LoadedFileOutcome::Editable {
+            path: first_page.path,
+            baseline: loaded,
+        });
+    }
+    if first_page
+        .total_lines
+        .is_some_and(|total| first_page.end_line >= total)
+    {
+        return Ok(LoadedFileOutcome::ReadOnly {
+            file: first_page,
+            reason: Some("Read-only (line > 256 KB)".to_owned()),
+        });
+    }
+
+    let canonical_path = first_page.path.clone();
+    let join_sep = if first_page.content.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut full = first_page.content.clone();
+    let mut next_start = first_page.end_line + 1;
 
     loop {
         let end = next_start.saturating_add(LINE_PAGE_SIZE - 1);
-        let output = api::invoke_tool(ToolCall::ReadFile(ReadFileArgs {
-            path: path.clone(),
-            start_line: Some(next_start),
-            end_line: Some(end),
-        }))
-        .await?;
-
-        let ToolOutput::ReadFile(page) = output else {
-            return Err("unexpected tool response while loading file".to_owned());
-        };
+        let page = read_page(canonical_path.clone(), next_start, end).await?;
         if page.is_binary {
-            return Err("Binary files cannot be edited as text.".to_owned());
+            return Ok(LoadedFileOutcome::ReadOnly {
+                file: page,
+                reason: None,
+            });
         }
         if page.total_bytes > MAX_EDITABLE_BYTES {
-            return Err(format!(
-                "File exceeds 2 MB browser edit limit ({}).",
-                format_bytes(page.total_bytes)
-            ));
+            return Ok(LoadedFileOutcome::ReadOnly {
+                file: first_page,
+                reason: Some("Read-only (> 2 MB)".to_owned()),
+            });
         }
         if page.end_line == 0 {
-            return Ok((String::new(), ""));
+            let suffix = detect_trailing_newline(full.len(), page.total_bytes);
+            let loaded = DiskBaseline::from_loaded(full, page.total_bytes, suffix);
+            return Ok(LoadedFileOutcome::Editable {
+                path: canonical_path,
+                baseline: loaded,
+            });
         }
         if page.truncated && page.total_lines.is_some_and(|total| page.end_line >= total) {
-            return Err("File contains a page capped at 256 KB and cannot be edited safely.".to_owned());
+            return Ok(LoadedFileOutcome::ReadOnly {
+                file: first_page,
+                reason: Some("Read-only (line > 256 KB)".to_owned()),
+            });
         }
         if page.end_line < next_start {
             return Err("Unexpected page boundary while loading file.".to_owned());
         }
 
-        if !full.is_empty() {
-            full.push('\n');
-        }
+        full.push_str(join_sep);
         full.push_str(&page.content);
 
         if !page.truncated {
             let suffix = detect_trailing_newline(full.len(), page.total_bytes);
-            return Ok((full, suffix));
+            let loaded = DiskBaseline::from_loaded(full, page.total_bytes, suffix);
+            return Ok(LoadedFileOutcome::Editable {
+                path: canonical_path,
+                baseline: loaded,
+            });
         }
         next_start = page.end_line + 1;
     }
 }
 
+async fn load_disk_snapshot(path: String) -> Result<DiskBaseline, String> {
+    let mut full = String::new();
+    let mut join_sep = "\n";
+    let mut next_start = 1usize;
+    let mut has_prev_page = false;
+
+    loop {
+        let end = next_start.saturating_add(LINE_PAGE_SIZE - 1);
+        let page = read_page(path.clone(), next_start, end).await?;
+        if page.is_binary {
+            return Err("file is now binary".to_owned());
+        }
+        if page.total_bytes > MAX_EDITABLE_BYTES {
+            return Err(format!(
+                "file exceeds 2 MB limit ({})",
+                format_bytes(page.total_bytes)
+            ));
+        }
+        if page.end_line == 0 {
+            if !has_prev_page {
+                return Ok(DiskBaseline::empty());
+            }
+            let suffix = detect_trailing_newline(full.len(), page.total_bytes);
+            return Ok(DiskBaseline::from_loaded(full, page.total_bytes, suffix));
+        }
+        if page.truncated && page.total_lines.is_some_and(|total| page.end_line >= total) {
+            return Err("file contains a line exceeding 256 KB".to_owned());
+        }
+        if page.end_line < next_start {
+            return Err("unexpected page boundary while verifying file".to_owned());
+        }
+
+        if !has_prev_page && page.content.contains("\r\n") {
+            join_sep = "\r\n";
+        }
+        if has_prev_page {
+            full.push_str(join_sep);
+        }
+        full.push_str(&page.content);
+        has_prev_page = true;
+
+        if !page.truncated {
+            let suffix = detect_trailing_newline(full.len(), page.total_bytes);
+            return Ok(DiskBaseline::from_loaded(full, page.total_bytes, suffix));
+        }
+        next_start = page.end_line + 1;
+    }
+}
+
+fn scroll_editor_to_line(viewport_ref: NodeRef<Div>, target_line: Option<usize>) {
+    #[cfg(target_arch = "wasm32")]
+    request_animation_frame(move || {
+        if let Some(el) = viewport_ref.get_untracked() {
+            let top = target_line
+                .map(|line| line.saturating_sub(6) as i32 * EDITOR_LINE_HEIGHT_PX)
+                .unwrap_or(0);
+            el.set_scroll_top(top.max(0));
+        }
+    });
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (viewport_ref, target_line);
+    }
+}
+
 #[component]
 pub fn FileView(
-    file_state: RwSignal<FileState>,
-    editor_dirty: RwSignal<bool>,
-    reset_editor_seq: RwSignal<u64>,
-    on_open_page: Callback<(String, Option<usize>, Option<usize>)>,
+    open_request: RwSignal<Option<OpenFileRequest>>,
+    selected_file_path: RwSignal<Option<String>>,
     on_file_saved: Callback<String>,
 ) -> impl IntoView {
-    let editor_session = RwSignal::new(None::<EditorSession>);
     FileViewInner(FileViewInnerProps {
-        file_state,
-        editor_dirty,
-        reset_editor_seq,
-        editor_session,
-        on_open_page,
+        open_request,
+        selected_file_path,
         on_file_saved,
+        initial_state: FileViewState::Empty,
+        initial_baseline: DiskBaseline::empty(),
+        initial_draft: String::new(),
+        initial_save_status: SaveStatus::Idle,
     })
 }
 
 #[component]
 fn FileViewInner(
-    file_state: RwSignal<FileState>,
-    editor_dirty: RwSignal<bool>,
-    reset_editor_seq: RwSignal<u64>,
-    editor_session: RwSignal<Option<EditorSession>>,
-    on_open_page: Callback<(String, Option<usize>, Option<usize>)>,
+    open_request: RwSignal<Option<OpenFileRequest>>,
+    selected_file_path: RwSignal<Option<String>>,
     on_file_saved: Callback<String>,
+    initial_state: FileViewState,
+    initial_baseline: DiskBaseline,
+    initial_draft: String,
+    initial_save_status: SaveStatus,
 ) -> impl IntoView {
-    let edit_loading = RwSignal::new(false);
-    let edit_load_error = RwSignal::new(None::<String>);
-    let edit_req_id = RwSignal::new(0u64);
-    let last_reset_seq = RwSignal::new(reset_editor_seq.get_untracked());
+    // Hard invariant: all signals and NodeRefs are created once at the top level of this
+    // permanently mounted component, never inside event handlers or dynamic `{move || ...}` arms.
+    let view_state = RwSignal::new(initial_state);
+    let baseline = RwSignal::new(initial_baseline);
+    let draft = RwSignal::new(initial_draft);
+    let save_status = RwSignal::new(initial_save_status);
+    let save_epoch = RwSignal::new(0u64);
+    let open_req_id = RwSignal::new(0u64);
+    let load_seq = RwSignal::new(0u64);
+    let pending_open = RwSignal::new(None::<OpenFileRequest>);
+    let textarea_focused = RwSignal::new(false);
+    let textarea_ref = NodeRef::<Textarea>::new();
+    let viewport_ref = NodeRef::<Div>::new();
+    let last_open_seq = RwSignal::new(0u64);
 
-    Effect::new(move || {
-        let dirty = editor_session
-            .get()
-            .is_some_and(EditorSession::is_dirty);
-        editor_dirty.set(dirty);
-    });
+    let is_dirty = move || {
+        view_state.with(|s| matches!(s, FileViewState::Editable(_)))
+            && draft.with(|d| baseline.with(|b| d != &b.editor_text))
+    };
 
-    Effect::new(move || {
-        let seq = reset_editor_seq.get();
-        if seq != last_reset_seq.get_untracked() {
-            last_reset_seq.set(seq);
-            edit_req_id.set(edit_req_id.get_untracked() + 1);
-            edit_loading.set(false);
-            edit_load_error.set(None);
-            editor_session.set(None);
-        }
-    });
+    let is_dirty_untracked = move || {
+        view_state.with_untracked(|s| matches!(s, FileViewState::Editable(_)))
+            && draft.with_untracked(|d| baseline.with_untracked(|b| d != &b.editor_text))
+    };
 
-    let begin_edit = move |file: ReadFileOutput| {
-        if file.is_binary || edit_loading.get_untracked() {
-            return;
-        }
-        edit_load_error.set(None);
-        if file.total_bytes > MAX_EDITABLE_BYTES {
-            edit_load_error.set(Some(format!(
-                "File exceeds 2 MB browser edit limit ({}).",
-                format_bytes(file.total_bytes)
-            )));
-            return;
-        }
-        if !file.truncated && file.start_line <= 1 {
-            let suffix = detect_trailing_newline(file.content.len(), file.total_bytes);
-            editor_session.set(Some(EditorSession::new(file.path, file.content, suffix)));
-            return;
-        }
+    let editable_meta_untracked = move || {
+        view_state.with_untracked(|s| match s {
+            FileViewState::Editable(meta) => Some(meta.clone()),
+            _ => None,
+        })
+    };
 
-        let req_id = edit_req_id.get_untracked() + 1;
-        edit_req_id.set(req_id);
-        edit_loading.set(true);
-        let path = file.path;
+    let start_load_request = move |req: OpenFileRequest| {
+        save_epoch.set(save_epoch.get_untracked() + 1);
+        let req_id = open_req_id.get_untracked() + 1;
+        open_req_id.set(req_id);
+        pending_open.set(None);
+        textarea_focused.set(false);
+        selected_file_path.set(Some(req.path.clone()));
+        save_status.set(SaveStatus::Idle);
+        view_state.set(FileViewState::Loading(req.path.clone()));
 
         spawn_local(async move {
-            let res = load_full_file_for_edit(path.clone()).await;
-            if edit_req_id.get_untracked() != req_id {
+            let res = load_file_for_view(req.path.clone(), req.target_line, req.page).await;
+            if open_req_id.get_untracked() != req_id {
                 return;
             }
-            edit_loading.set(false);
             match res {
-                Ok((content, suffix)) => {
-                    editor_session.set(Some(EditorSession::new(path, content, suffix)));
+                Ok(LoadedFileOutcome::Editable {
+                    path,
+                    baseline: loaded,
+                }) => {
+                    let lang = detect_language(&path);
+                    let next_load_seq = load_seq.get_untracked() + 1;
+                    load_seq.set(next_load_seq);
+                    selected_file_path.set(Some(path.clone()));
+                    draft.set(loaded.editor_text.clone());
+                    baseline.set(loaded);
+                    save_status.set(SaveStatus::Idle);
+                    view_state.set(FileViewState::Editable(EditableFileMeta {
+                        path,
+                        lang,
+                        load_seq: next_load_seq,
+                        target_line: req.target_line,
+                    }));
+                    scroll_editor_to_line(viewport_ref, req.target_line);
                 }
-                Err(msg) => {
-                    edit_load_error.set(Some(msg));
+                Ok(LoadedFileOutcome::ReadOnly { file, reason }) => {
+                    selected_file_path.set(Some(file.path.clone()));
+                    save_status.set(SaveStatus::Idle);
+                    view_state.set(FileViewState::ReadOnly { file, reason });
+                }
+                Err(message) => {
+                    save_status.set(SaveStatus::Idle);
+                    view_state.set(FileViewState::Error {
+                        path: req.path,
+                        message,
+                    });
                 }
             }
         });
     };
 
-    view! {
-        <section class="reader-pane slot-main">
-            {move || {
-                if let Some(session) = editor_session.get() {
-                    return view! {
-                        <EditorPane
-                            session=session
-                            editor_session=editor_session
-                            on_file_saved=on_file_saved
-                        />
-                    }
-                    .into_any();
-                }
-
-                match file_state.get() {
-                    FileState::Empty => view! {
-                        <div class="reader-empty">
-                            <div class="empty-title">"Select a file to read"</div>
-                            <div class="empty-subtitle">
-                                "Browse any directory on the left or open a file from Tools, Mikado, Tickets, or Eval."
-                            </div>
-                        </div>
-                    }
-                    .into_any(),
-
-                    FileState::Loading(path) => {
-                        let title = path.clone();
-                        view! {
-                            <div class="reader-header">
-                                <div class="file-path" title=title>{path}</div>
-                            </div>
-                            <div class="reader-state">"Loading file…"</div>
-                        }
-                        .into_any()
-                    }
-
-                    FileState::Error { path, message } => {
-                        let title = path.clone();
-                        view! {
-                            <div class="reader-header">
-                                <div class="file-path" title=title>{path}</div>
-                            </div>
-                            <div class="reader-error">
-                                <div class="error-title">"Cannot read file"</div>
-                                <div class="error-msg">{message}</div>
-                            </div>
-                        }
-                        .into_any()
-                    }
-
-                    FileState::Loaded(file) => {
-                        let lang = detect_language(&file.path);
-                        let size_str = format_bytes(file.total_bytes);
-                        let line_badge = line_range_badge(&file);
-                        let has_prev = file.start_line > 1;
-                        let at_known_end = file
-                            .total_lines
-                            .is_some_and(|total| file.end_line >= total);
-                        let has_next = file.truncated && !at_known_end;
-                        let show_pager = file.start_line > 1 || file.truncated;
-                        let capped_single_line = file.truncated && at_known_end;
-
-                        let prev_path = file.path.clone();
-                        let prev_start = file.start_line.saturating_sub(LINE_PAGE_SIZE).max(1);
-                        let prev_end = prev_start + LINE_PAGE_SIZE - 1;
-
-                        let next_path = file.path.clone();
-                        let next_start = file.end_line + 1;
-                        let next_end = next_start.saturating_add(LINE_PAGE_SIZE - 1);
-
-                        let edit_file = file.clone();
-                        let is_binary = file.is_binary;
-                        let end_line = file.end_line;
-                        let start_line = file.start_line;
-                        let total_lines = file.total_lines;
-                        let content = file.content;
-
-                        let file_title = file.path.clone();
-                        view! {
-                            <div class="reader-header">
-                                <div class="file-path" title=file_title>{file.path}</div>
-                                <div class="file-badges">
-                                    {(lang != Language::Plain).then(|| view! {
-                                        <span class="badge badge-lang">{lang.label()}</span>
-                                    })}
-                                    <span class="badge">{size_str.clone()}</span>
-                                    <span class="badge">{line_badge}</span>
-                                    {capped_single_line.then(|| view! {
-                                        <span class="badge badge-warn">"Capped at 256 KB"</span>
-                                    })}
-                                    {show_pager.then(|| view! {
-                                        <div class="pager">
-                                            <button
-                                                type="button"
-                                                class="nav-btn pager-btn"
-                                                disabled=!has_prev
-                                                on:click=move |_| {
-                                                    on_open_page.run((prev_path.clone(), Some(prev_start), Some(prev_end)));
-                                                }
-                                            >
-                                                "Prev"
-                                            </button>
-                                            <button
-                                                type="button"
-                                                class="nav-btn pager-btn"
-                                                disabled=!has_next
-                                                on:click=move |_| {
-                                                    on_open_page.run((next_path.clone(), Some(next_start), Some(next_end)));
-                                                }
-                                            >
-                                                "Next"
-                                            </button>
-                                        </div>
-                                    })}
-                                    {(!is_binary).then(|| view! {
-                                        <button
-                                            type="button"
-                                            class="nav-btn pager-btn"
-                                            disabled=move || edit_loading.get()
-                                            on:click=move |_| begin_edit(edit_file.clone())
-                                        >
-                                            {move || if edit_loading.get() { "Loading…" } else { "Edit" }}
-                                        </button>
-                                    })}
-                                </div>
-                            </div>
-
-                            {move || edit_load_error.get().map(|err| view! {
-                                <div class="editor-error" role="alert">{err}</div>
-                            })}
-
-                            {if is_binary {
-                                view! {
-                                    <div class="reader-state">
-                                        {format!("Binary file ({size_str}) — cannot be displayed as text.")}
-                                    </div>
-                                }
-                                .into_any()
-                            } else if end_line == 0 {
-                                view! {
-                                    <div class="reader-state">
-                                        {if total_lines == Some(0) {
-                                            "Empty file".to_owned()
-                                        } else {
-                                            "No lines in requested range".to_owned()
-                                        }}
-                                    </div>
-                                }
-                                .into_any()
-                            } else {
-                                let lines = highlight_lines(lang, &content)
-                                    .into_iter()
-                                    .enumerate()
-                                    .map(|(offset, tokens)| {
-                                        let line_no = start_line + offset;
-                                        view! {
-                                            <div class="code-line">
-                                                <span class="line-no">{line_no}</span>
-                                                <span class="line-text">{render_tokens(tokens)}</span>
-                                            </div>
-                                        }
-                                    })
-                                    .collect_view();
-
-                                view! {
-                                    <div class="code-view">
-                                        <div class="code-lines">{lines}</div>
-                                    </div>
-                                }
-                                .into_any()
-                            }}
-                        }
-                        .into_any()
-                    }
-                }
-            }}
-        </section>
-    }
-}
-
-#[component]
-fn EditorPane(
-    session: EditorSession,
-    editor_session: RwSignal<Option<EditorSession>>,
-    on_file_saved: Callback<String>,
-) -> impl IntoView {
-    let textarea_ref = NodeRef::<Textarea>::new();
-    let path_display = session.path.get_value();
-    let path_title = path_display.clone();
-    let lang = session.lang;
-
-    let trigger_save = move || {
-        if session.saving.get_untracked() || !session.is_dirty_untracked() {
+    let save_current = move |force_overwrite: bool| {
+        let Some(meta) = editable_meta_untracked() else {
+            return;
+        };
+        if matches!(save_status.get_untracked(), SaveStatus::Saving) {
             return;
         }
-        let path = session.path.get_value();
-        let draft = session.draft.get_untracked();
-        let suffix = session.trailing_newline.get_value();
-        let content = apply_trailing_newline(&draft, suffix);
-        session.saving.set(true);
-        session.error.set(None);
-        session.saved_notice.set(false);
+        if !force_overwrite
+            && (matches!(save_status.get_untracked(), SaveStatus::Conflict(_))
+                || !is_dirty_untracked())
+        {
+            return;
+        }
+
+        let epoch = save_epoch.get_untracked();
+        let path = meta.path;
+        let mut expected = baseline.get_untracked();
+        let mut draft_to_save = draft.get_untracked();
+        let mut force = force_overwrite;
+        save_status.set(SaveStatus::Saving);
 
         spawn_local(async move {
-            let res = api::invoke_tool(ToolCall::WriteFile(WriteFileArgs {
-                path: path.clone(),
-                content,
-            }))
-            .await;
-            session.saving.set(false);
-            match res {
-                Ok(ToolOutput::WriteFile(_)) => {
-                    session.original.set(draft);
-                    session.saved_notice.set(true);
-                    on_file_saved.run(path);
+            loop {
+                let (disk_content, next_baseline) = expected.after_save(draft_to_save.clone());
+                if !force {
+                    let verify = load_disk_snapshot(path.clone()).await;
+                    if save_epoch.get_untracked() != epoch {
+                        return;
+                    }
+                    match verify {
+                        Ok(disk) if disk_matches_baseline(&disk, &expected) => {}
+                        Ok(_) => {
+                            pending_open.set(None);
+                            save_status.set(SaveStatus::Conflict(
+                                "File changed on disk by another source — auto-save skipped to avoid overwriting external changes.".to_owned(),
+                            ));
+                            return;
+                        }
+                        Err(err) => {
+                            pending_open.set(None);
+                            save_status.set(SaveStatus::Conflict(format!(
+                                "File changed or could not be verified on disk ({err}) — auto-save skipped."
+                            )));
+                            return;
+                        }
+                    }
                 }
-                Ok(_) => {
-                    session
-                        .error
-                        .set(Some("Unexpected tool response while saving file.".to_owned()));
+
+                let write_res = api::invoke_tool(ToolCall::WriteFile(WriteFileArgs {
+                    path: path.clone(),
+                    content: disk_content,
+                }))
+                .await;
+                if save_epoch.get_untracked() != epoch {
+                    return;
                 }
-                Err(msg) => {
-                    session.error.set(Some(msg));
+                match write_res {
+                    Ok(ToolOutput::WriteFile(_)) => {
+                        baseline.set(next_baseline.clone());
+                        on_file_saved.run(path.clone());
+                        let current_draft = draft.get_untracked();
+                        if current_draft != draft_to_save {
+                            if !textarea_focused.get_untracked() {
+                                draft_to_save = current_draft;
+                                expected = next_baseline;
+                                force = false;
+                                continue;
+                            }
+                            save_status.set(SaveStatus::Idle);
+                            return;
+                        }
+                        save_status.set(SaveStatus::Saved);
+                        if let Some(next_req) = pending_open.with_untracked(Clone::clone) {
+                            pending_open.set(None);
+                            start_load_request(next_req);
+                        }
+                        return;
+                    }
+                    Ok(_) => {
+                        pending_open.set(None);
+                        save_status.set(SaveStatus::Error(
+                            "Unexpected tool response while saving file.".to_owned(),
+                        ));
+                        return;
+                    }
+                    Err(msg) => {
+                        pending_open.set(None);
+                        save_status.set(SaveStatus::Error(msg));
+                        return;
+                    }
                 }
             }
         });
     };
 
-    let on_done = move |_| {
-        if session.saving.get_untracked() {
+    let reload_from_disk = move || {
+        let Some(meta) = editable_meta_untracked() else {
             return;
-        }
-        if session.is_dirty_untracked() && !confirm_discard_changes() {
-            return;
-        }
-        editor_session.set(None);
+        };
+        let epoch = save_epoch.get_untracked() + 1;
+        save_epoch.set(epoch);
+        pending_open.set(None);
+        save_status.set(SaveStatus::Idle);
+        let path = meta.path;
+
+        spawn_local(async move {
+            let res = load_disk_snapshot(path).await;
+            if save_epoch.get_untracked() != epoch {
+                return;
+            }
+            match res {
+                Ok(loaded) => {
+                    draft.set(loaded.editor_text.clone());
+                    baseline.set(loaded);
+                    save_status.set(SaveStatus::Idle);
+                }
+                Err(msg) => {
+                    save_status.set(SaveStatus::Error(msg));
+                }
+            }
+        });
     };
 
-    let on_revert = move |_| {
-        if session.saving.get_untracked() {
+    let handle_open_request = move |req: OpenFileRequest| {
+        if let Some(meta) = editable_meta_untracked()
+            && meta.path == req.path
+            && req.page.is_none()
+        {
+            if req.target_line.is_some() {
+                scroll_editor_to_line(viewport_ref, req.target_line);
+            }
             return;
         }
-        let orig = session.original.get_untracked();
-        session.draft.set(orig);
-        session.error.set(None);
-        session.saved_notice.set(false);
+        if matches!(save_status.get_untracked(), SaveStatus::Saving) {
+            pending_open.set(Some(req));
+            return;
+        }
+        if is_dirty_untracked() {
+            if matches!(
+                save_status.get_untracked(),
+                SaveStatus::Conflict(_) | SaveStatus::Error(_)
+            ) {
+                if confirm_discard_changes_with_message(
+                    "This file has unsaved changes that were not saved to disk. Discard your changes?",
+                ) {
+                    start_load_request(req);
+                }
+            } else {
+                pending_open.set(Some(req));
+                save_current(false);
+            }
+        } else {
+            start_load_request(req);
+        }
+    };
+
+    Effect::new(move || {
+        if let Some(req) = open_request.get()
+            && req.seq != last_open_seq.get_untracked()
+        {
+            last_open_seq.set(req.seq);
+            handle_open_request(req);
+        }
+    });
+
+    // Keep the textarea DOM value in sync when `draft` changes externally (file load, revert,
+    // reload) without resetting caret position or native undo stack during normal typing.
+    #[cfg(target_arch = "wasm32")]
+    Effect::new(move || {
+        let text = draft.get();
+        if let Some(ta) = textarea_ref.get()
+            && ta.value() != text
+        {
+            ta.set_value(&text);
+        }
+    });
+
+    #[cfg(target_arch = "wasm32")]
+    let _window_blur = window_event_listener(leptos::ev::blur, move |_| {
+        textarea_focused.set(false);
+        save_current(false);
+    });
+
+    let on_revert = move |_| {
+        if matches!(save_status.get_untracked(), SaveStatus::Saving) {
+            return;
+        }
+        let orig = baseline.with_untracked(|b| b.editor_text.clone());
+        draft.set(orig);
+        save_status.set(SaveStatus::Idle);
+    };
+
+    let on_focus = move |_| {
+        textarea_focused.set(true);
+        let Some(meta) = editable_meta_untracked() else {
+            return;
+        };
+        if is_dirty_untracked()
+            || !matches!(
+                save_status.get_untracked(),
+                SaveStatus::Idle | SaveStatus::Saved
+            )
+        {
+            return;
+        }
+        let epoch = save_epoch.get_untracked();
+        let expected = baseline.get_untracked();
+        let path = meta.path;
+
+        spawn_local(async move {
+            let Ok(disk) = load_disk_snapshot(path).await else {
+                return;
+            };
+            if save_epoch.get_untracked() != epoch
+                || is_dirty_untracked()
+                || !matches!(
+                    save_status.get_untracked(),
+                    SaveStatus::Idle | SaveStatus::Saved
+                )
+            {
+                return;
+            }
+            if !disk_matches_baseline(&disk, &expected) {
+                draft.set(disk.editor_text.clone());
+                baseline.set(disk);
+                save_status.set(SaveStatus::Idle);
+            }
+        });
+    };
+
+    let on_blur = move |_| {
+        textarea_focused.set(false);
+        save_current(false);
     };
 
     let on_keydown = move |ev: leptos::ev::KeyboardEvent| {
         if (ev.ctrl_key() || ev.meta_key()) && ev.key().eq_ignore_ascii_case("s") {
             ev.prevent_default();
-            trigger_save();
-            return;
-        }
-        if ev.key() == "Escape" && !session.is_dirty_untracked() && !session.saving.get_untracked() {
-            editor_session.set(None);
+            save_current(false);
             return;
         }
         if ev.key() == "Tab" && !ev.ctrl_key() && !ev.meta_key() && !ev.alt_key() {
             ev.prevent_default();
             #[cfg(target_arch = "wasm32")]
-            if let Some(ta) = textarea_ref.get() {
+            if let Some(meta) = editable_meta_untracked()
+                && let Some(ta) = textarea_ref.get()
+            {
                 let start = ta.selection_start().ok().flatten().unwrap_or(0) as usize;
                 let end = ta.selection_end().ok().flatten().unwrap_or(0) as usize;
                 let current = ta.value();
                 let (next, new_start, new_end) =
-                    apply_tab_edit(&current, start, end, lang.indent(), ev.shift_key());
+                    apply_tab_edit(&current, start, end, meta.lang.indent(), ev.shift_key());
                 ta.set_value(&next);
                 let _ = ta.set_selection_range(new_start, new_end);
-                session.draft.set(next);
-                session.saved_notice.set(false);
+                draft.set(next);
+                if matches!(
+                    save_status.get_untracked(),
+                    SaveStatus::Saved | SaveStatus::Error(_)
+                ) {
+                    save_status.set(SaveStatus::Idle);
+                }
             }
         }
     };
 
-    let line_count = move || session.draft.with(|d| d.split('\n').count());
+    let line_count = move || draft.with(|d| d.split('\n').count());
     let byte_count = move || {
-        session.draft.with(|d| {
-            let suffix = session.trailing_newline.get_value();
+        draft.with(|d| {
+            let suffix = baseline.with(|b| b.trailing_newline);
             let full_len = if d.is_empty() {
                 0
-            } else if !suffix.is_empty() && !d.ends_with('\n') {
+            } else if !suffix.is_empty() {
                 d.len() + suffix.len()
             } else {
                 d.len()
@@ -655,107 +892,338 @@ fn EditorPane(
         })
     };
 
+    let open_readonly_page = move |path: String, start: usize, end: usize| {
+        let next_seq = last_open_seq.get_untracked() + 1;
+        last_open_seq.set(next_seq);
+        start_load_request(OpenFileRequest {
+            seq: next_seq,
+            path,
+            target_line: None,
+            page: Some((start, end)),
+        });
+    };
+
     view! {
-        <div class="reader-header">
-            <div class="file-path" title=path_title>{path_display}</div>
-            <div class="file-badges">
-                {move || {
-                    if session.is_dirty() {
-                        Some(view! { <span class="badge badge-dirty">"Modified"</span> }.into_any())
-                    } else if session.saved_notice.get() {
-                        Some(view! { <span class="badge badge-saved">"Saved"</span> }.into_any())
-                    } else {
-                        None
+        <section class="reader-pane slot-main">
+            {move || match view_state.get() {
+                FileViewState::Empty => view! {
+                    <div class="reader-empty">
+                        <div class="empty-title">"Select a file to view and edit"</div>
+                        <div class="empty-subtitle">
+                            "Browse any directory on the left or open a file from Tools, Mikado, Tickets, or Eval."
+                        </div>
+                    </div>
+                }
+                .into_any(),
+
+                FileViewState::Loading(path) => {
+                    let title = path.clone();
+                    view! {
+                        <div class="reader-header">
+                            <div class="file-path" title=title>{path}</div>
+                        </div>
+                        <div class="reader-state">"Loading file…"</div>
                     }
-                }}
-                {(lang != Language::Plain).then(|| view! {
-                    <span class="badge badge-lang">{lang.label()}</span>
-                })}
-                <span class="badge">{move || format!("{} lines", line_count())}</span>
-                <span class="badge">{byte_count}</span>
-                <button
-                    type="button"
-                    class="nav-btn go-btn pager-btn"
-                    title="Save (Ctrl+S)"
-                    disabled=move || !session.is_dirty() || session.saving.get()
-                    on:click=move |_| trigger_save()
-                >
-                    {move || if session.saving.get() { "Saving…" } else { "Save" }}
-                </button>
-                <button
-                    type="button"
-                    class="nav-btn pager-btn"
-                    disabled=move || !session.is_dirty() || session.saving.get()
-                    on:click=on_revert
-                >
-                    "Revert"
-                </button>
-                <button
-                    type="button"
-                    class="nav-btn pager-btn"
-                    disabled=move || session.saving.get()
-                    on:click=on_done
-                >
-                    "Done"
-                </button>
-            </div>
-        </div>
+                    .into_any()
+                }
 
-        {move || session.error.get().map(|err| view! {
-            <div class="editor-error" role="alert">{err}</div>
-        })}
+                FileViewState::Error { path, message } => {
+                    let title = path.clone();
+                    view! {
+                        <div class="reader-header">
+                            <div class="file-path" title=title>{path}</div>
+                        </div>
+                        <div class="reader-error">
+                            <div class="error-title">"Cannot read file"</div>
+                            <div class="error-msg">{message}</div>
+                        </div>
+                    }
+                    .into_any()
+                }
 
-        <div class="editor-viewport">
-            <div class="editor-surface">
-                <div class="editor-gutter" aria-hidden="true">
-                    {move || {
-                        let count = line_count();
-                        (1..=count)
-                            .map(|n| view! { <div class="editor-gutter-line">{n}</div> })
-                            .collect_view()
-                    }}
-                </div>
-                <div class="editor-stack">
-                    <pre class="editor-highlight" aria-hidden="true">
-                        {move || {
-                            let text = session.draft.get();
-                            let lines = highlight_lines(lang, &text);
-                            let last_idx = lines.len().saturating_sub(1);
-                            lines
+                FileViewState::ReadOnly { file, reason } => {
+                    let lang = detect_language(&file.path);
+                    let size_str = format_bytes(file.total_bytes);
+                    let line_badge = line_range_badge(&file);
+                    let has_prev = file.start_line > 1;
+                    let at_known_end = file
+                        .total_lines
+                        .is_some_and(|total| file.end_line >= total);
+                    let has_next = file.truncated && !at_known_end;
+                    let show_pager = file.start_line > 1 || file.truncated;
+                    let capped_single_line = file.truncated && at_known_end;
+
+                    let prev_path = file.path.clone();
+                    let prev_start = file.start_line.saturating_sub(LINE_PAGE_SIZE).max(1);
+                    let prev_end = prev_start + LINE_PAGE_SIZE - 1;
+
+                    let next_path = file.path.clone();
+                    let next_start = file.end_line + 1;
+                    let next_end = next_start.saturating_add(LINE_PAGE_SIZE - 1);
+
+                    let is_binary = file.is_binary;
+                    let end_line = file.end_line;
+                    let start_line = file.start_line;
+                    let total_lines = file.total_lines;
+                    let content = file.content;
+                    let file_title = file.path.clone();
+
+                    view! {
+                        <div class="reader-header">
+                            <div class="file-path" title=file_title>{file.path}</div>
+                            <div class="file-badges">
+                                {reason.map(|label| view! {
+                                    <span class="badge badge-warn">{label}</span>
+                                })}
+                                {(lang != Language::Plain).then(|| view! {
+                                    <span class="badge badge-lang">{lang.label()}</span>
+                                })}
+                                <span class="badge">{size_str.clone()}</span>
+                                <span class="badge">{line_badge}</span>
+                                {capped_single_line.then(|| view! {
+                                    <span class="badge badge-warn">"Capped at 256 KB"</span>
+                                })}
+                                {show_pager.then(|| view! {
+                                    <div class="pager">
+                                        <button
+                                            type="button"
+                                            class="nav-btn pager-btn"
+                                            disabled=!has_prev
+                                            on:click=move |_| {
+                                                open_readonly_page(prev_path.clone(), prev_start, prev_end);
+                                            }
+                                        >
+                                            "Prev"
+                                        </button>
+                                        <button
+                                            type="button"
+                                            class="nav-btn pager-btn"
+                                            disabled=!has_next
+                                            on:click=move |_| {
+                                                open_readonly_page(next_path.clone(), next_start, next_end);
+                                            }
+                                        >
+                                            "Next"
+                                        </button>
+                                    </div>
+                                })}
+                            </div>
+                        </div>
+
+                        {if is_binary {
+                            view! {
+                                <div class="reader-state">
+                                    {format!("Binary file ({size_str}) — cannot be displayed as text.")}
+                                </div>
+                            }
+                            .into_any()
+                        } else if end_line == 0 {
+                            view! {
+                                <div class="reader-state">
+                                    {if total_lines == Some(0) {
+                                        "Empty file".to_owned()
+                                    } else {
+                                        "No lines in requested range".to_owned()
+                                    }}
+                                </div>
+                            }
+                            .into_any()
+                        } else {
+                            let lines = highlight_lines(lang, &content)
                                 .into_iter()
                                 .enumerate()
-                                .map(|(idx, tokens)| {
-                                    let is_last = idx == last_idx;
-                                    let is_empty = tokens.is_empty();
+                                .map(|(offset, tokens)| {
+                                    let line_no = start_line + offset;
                                     view! {
-                                        <span class="editor-highlight-line">
-                                            {if is_empty && is_last {
-                                                view! { <span>" "</span> }.into_any()
-                                            } else {
-                                                render_tokens(tokens)
-                                            }}
-                                            {(!is_last).then_some("\n")}
-                                        </span>
+                                        <div class="code-line">
+                                            <span class="line-no">{line_no}</span>
+                                            <span class="line-text">{render_tokens(tokens)}</span>
+                                        </div>
                                     }
                                 })
-                                .collect_view()
+                                .collect_view();
+
+                            view! {
+                                <div class="code-view">
+                                    <div class="code-lines">{lines}</div>
+                                </div>
+                            }
+                            .into_any()
                         }}
-                    </pre>
-                    <textarea
-                        class="editor-textarea"
-                        node_ref=textarea_ref
-                        spellcheck="false"
-                        autocomplete="off"
-                        prop:value=move || session.draft.get()
-                        on:input=move |ev| {
-                            session.draft.set(event_target_value(&ev));
-                            session.saved_notice.set(false);
-                        }
-                        on:keydown=on_keydown
-                    />
-                </div>
-            </div>
-        </div>
+                    }
+                    .into_any()
+                }
+
+                FileViewState::Editable(meta) => {
+                    let path_display = meta.path;
+                    let path_title = path_display.clone();
+                    let lang = meta.lang;
+                    let initial_draft = draft.get_untracked();
+                    let _ = meta.load_seq;
+                    let _ = meta.target_line;
+
+                    view! {
+                        <div class="reader-header">
+                            <div class="file-path" title=path_title>{path_display}</div>
+                            <div class="file-badges">
+                                {move || match save_status.get() {
+                                    SaveStatus::Saving => Some(
+                                        view! { <span class="badge badge-saving">"Saving…"</span> }
+                                            .into_any(),
+                                    ),
+                                    SaveStatus::Conflict(_) => Some(
+                                        view! { <span class="badge badge-conflict">"Conflict"</span> }
+                                            .into_any(),
+                                    ),
+                                    SaveStatus::Error(_) => Some(
+                                        view! { <span class="badge badge-error">"Save failed"</span> }
+                                            .into_any(),
+                                    ),
+                                    SaveStatus::Saved if !is_dirty() => Some(
+                                        view! { <span class="badge badge-saved">"Saved"</span> }
+                                            .into_any(),
+                                    ),
+                                    SaveStatus::Idle | SaveStatus::Saved if is_dirty() => Some(
+                                        view! { <span class="badge badge-dirty">"Modified"</span> }
+                                            .into_any(),
+                                    ),
+                                    SaveStatus::Idle | SaveStatus::Saved => None,
+                                }}
+                                {(lang != Language::Plain).then(|| view! {
+                                    <span class="badge badge-lang">{lang.label()}</span>
+                                })}
+                                <span class="badge">{move || format!("{} lines", line_count())}</span>
+                                <span class="badge">{byte_count}</span>
+                                {move || {
+                                    (is_dirty()
+                                        && !matches!(save_status.get(), SaveStatus::Saving))
+                                    .then(|| view! {
+                                        <button
+                                            type="button"
+                                            class="nav-btn pager-btn"
+                                            on:mousedown=|ev| ev.prevent_default()
+                                            on:click=on_revert
+                                        >
+                                            "Revert"
+                                        </button>
+                                    })
+                                }}
+                            </div>
+                        </div>
+
+                        {move || match save_status.get() {
+                            SaveStatus::Conflict(msg) => Some(
+                                view! {
+                                    <div class="editor-conflict" role="alert">
+                                        <span class="editor-conflict-msg">{msg}</span>
+                                        <div class="editor-conflict-actions">
+                                            <button
+                                                type="button"
+                                                class="nav-btn pager-btn"
+                                                on:mousedown=|ev| ev.prevent_default()
+                                                on:click=move |_| reload_from_disk()
+                                            >
+                                                "Reload from disk"
+                                            </button>
+                                            <button
+                                                type="button"
+                                                class="nav-btn pager-btn danger-btn"
+                                                on:mousedown=|ev| ev.prevent_default()
+                                                on:click=move |_| save_current(true)
+                                            >
+                                                "Overwrite disk"
+                                            </button>
+                                        </div>
+                                    </div>
+                                }
+                                .into_any(),
+                            ),
+                            SaveStatus::Error(err) => Some(
+                                view! {
+                                    <div class="editor-error" role="alert">
+                                        <span class="editor-conflict-msg">{err}</span>
+                                        <div class="editor-conflict-actions">
+                                            <button
+                                                type="button"
+                                                class="nav-btn pager-btn"
+                                                on:mousedown=|ev| ev.prevent_default()
+                                                on:click=move |_| save_current(false)
+                                            >
+                                                "Retry"
+                                            </button>
+                                        </div>
+                                    </div>
+                                }
+                                .into_any(),
+                            ),
+                            SaveStatus::Idle | SaveStatus::Saving | SaveStatus::Saved => None,
+                        }}
+
+                        <div class="editor-viewport" node_ref=viewport_ref>
+                            <div class="editor-surface">
+                                <div class="editor-gutter" aria-hidden="true">
+                                    {move || {
+                                        let count = line_count();
+                                        (1..=count)
+                                            .map(|n| view! { <div class="editor-gutter-line">{n}</div> })
+                                            .collect_view()
+                                    }}
+                                </div>
+                                <div class="editor-stack">
+                                    <pre class="editor-highlight" aria-hidden="true">
+                                        {move || {
+                                            let text = draft.get();
+                                            let lines = highlight_lines(lang, &text);
+                                            let last_idx = lines.len().saturating_sub(1);
+                                            lines
+                                                .into_iter()
+                                                .enumerate()
+                                                .map(|(idx, tokens)| {
+                                                    let is_last = idx == last_idx;
+                                                    let is_empty = tokens.is_empty();
+                                                    view! {
+                                                        <span class="editor-highlight-line">
+                                                            {if is_empty && is_last {
+                                                                view! { <span>" "</span> }.into_any()
+                                                            } else {
+                                                                render_tokens(tokens)
+                                                            }}
+                                                            {(!is_last).then_some("\n")}
+                                                        </span>
+                                                    }
+                                                })
+                                                .collect_view()
+                                        }}
+                                    </pre>
+                                    <textarea
+                                        class="editor-textarea"
+                                        node_ref=textarea_ref
+                                        spellcheck="false"
+                                        autocomplete="off"
+                                        wrap="off"
+                                        on:input=move |ev| {
+                                            draft.set(event_target_value(&ev));
+                                            if matches!(
+                                                save_status.get_untracked(),
+                                                SaveStatus::Saved | SaveStatus::Error(_)
+                                            ) {
+                                                save_status.set(SaveStatus::Idle);
+                                            }
+                                        }
+                                        on:focus=on_focus
+                                        on:blur=on_blur
+                                        on:keydown=on_keydown
+                                    >
+                                        {initial_draft}
+                                    </textarea>
+                                </div>
+                            </div>
+                        </div>
+                    }
+                    .into_any()
+                }
+            }}
+        </section>
     }
 }
 
@@ -794,17 +1262,83 @@ mod tests {
         }
     }
 
+    fn render_file_view(
+        initial_state: FileViewState,
+        initial_baseline: DiskBaseline,
+        initial_draft: &str,
+        initial_save_status: SaveStatus,
+    ) -> String {
+        let _ = Executor::init_custom_executor(NoopExecutor);
+        let owner = Owner::new();
+        owner.with(|| {
+            untrack(|| {
+                view! {
+                    <FileViewInner
+                        open_request=RwSignal::new(None)
+                        selected_file_path=RwSignal::new(None)
+                        on_file_saved=Callback::new(|_| {})
+                        initial_state=initial_state
+                        initial_baseline=initial_baseline
+                        initial_draft=initial_draft.to_owned()
+                        initial_save_status=initial_save_status
+                    />
+                }
+                .to_html()
+            })
+        })
+    }
+
     #[test]
     fn trailing_newline_helpers_preserve_exact_ending() {
         assert_eq!(detect_trailing_newline(0, 0), "");
+        assert_eq!(detect_trailing_newline(0, 1), "\n");
         assert_eq!(detect_trailing_newline(5, 5), "");
         assert_eq!(detect_trailing_newline(5, 6), "\n");
         assert_eq!(detect_trailing_newline(5, 7), "\r\n");
+
+        assert_eq!(reconstruct_disk_text("", 0, ""), "");
+        assert_eq!(reconstruct_disk_text("", 1, "\n"), "\n");
+        assert_eq!(reconstruct_disk_text("a\n", 3, "\n"), "a\n\n");
+        assert_eq!(reconstruct_disk_text("hello", 7, "\r\n"), "hello\r\n");
+        assert_eq!(reconstruct_disk_text("hello", 5, ""), "hello");
+
         assert_eq!(apply_trailing_newline("", "\n"), "");
         assert_eq!(apply_trailing_newline("hello", "\n"), "hello\n");
         assert_eq!(apply_trailing_newline("hello", "\r\n"), "hello\r\n");
-        assert_eq!(apply_trailing_newline("hello\n", "\n"), "hello\n");
+        assert_eq!(apply_trailing_newline("a\n", "\n"), "a\n\n");
+        assert_eq!(apply_trailing_newline("hello\n", ""), "hello\n");
         assert_eq!(apply_trailing_newline("hello", ""), "hello");
+    }
+
+    #[test]
+    fn disk_baseline_tracks_saves_and_detects_external_changes() {
+        // Empty file -> user writes "hello\n" -> re-read strips trailing \n -> matches baseline.
+        let empty = DiskBaseline::empty();
+        let (written, saved) = empty.after_save("hello\n".to_owned());
+        assert_eq!(written, "hello\n");
+        assert_eq!(saved.total_bytes, 6);
+        let reread = DiskBaseline::from_loaded("hello".to_owned(), 6, "\n");
+        assert!(disk_matches_baseline(&reread, &saved));
+
+        // File with trailing LF -> user deletes all content -> empty file matches baseline.
+        let with_lf = DiskBaseline::from_loaded("hello".to_owned(), 6, "\n");
+        let (cleared_disk, cleared_baseline) = with_lf.after_save(String::new());
+        assert_eq!(cleared_disk, "");
+        assert_eq!(cleared_baseline.total_bytes, 0);
+        assert!(disk_matches_baseline(&DiskBaseline::empty(), &cleared_baseline));
+
+        // Same byte length, different bytes -> conflict.
+        let expected = DiskBaseline::from_loaded("abc".to_owned(), 4, "\n");
+        let modified_same_len = DiskBaseline::from_loaded("abd".to_owned(), 4, "\n");
+        assert!(!disk_matches_baseline(&modified_same_len, &expected));
+
+        // Trailing newline removed externally -> conflict.
+        let no_nl = DiskBaseline::from_loaded("abc".to_owned(), 3, "");
+        assert!(!disk_matches_baseline(&no_nl, &expected));
+
+        // LF -> CRLF changed externally -> conflict.
+        let crlf = DiskBaseline::from_loaded("abc".to_owned(), 5, "\r\n");
+        assert!(!disk_matches_baseline(&crlf, &expected));
     }
 
     #[test]
@@ -835,123 +1369,98 @@ mod tests {
     }
 
     #[test]
-    fn read_mode_renders_rust_highlighting_and_edit_button_rules() {
-        let _ = Executor::init_custom_executor(NoopExecutor);
-        let owner = Owner::new();
+    fn editable_rust_file_opens_directly_without_edit_or_done_buttons() {
+        let content = "fn main() {\n    // hi\n    let s = \"ok\";\n}";
+        let base = DiskBaseline::from_loaded(content.to_owned(), content.len() as u64 + 1, "\n");
+        let meta = EditableFileMeta {
+            path: "/repo/main.rs".to_owned(),
+            lang: Language::Rust,
+            load_seq: 1,
+            target_line: None,
+        };
 
-        let rust_html = owner.with(|| {
-            untrack(|| {
-                let file_state = RwSignal::new(FileState::Loaded(sample_read(
-                    "/repo/main.rs",
-                    "fn main() {\n    // hi\n    let s = \"ok\";\n}",
-                    false,
-                )));
-                let editor_dirty = RwSignal::new(false);
-                let reset_editor_seq = RwSignal::new(0u64);
-                let on_open_page = Callback::new(|_| {});
-                let on_file_saved = Callback::new(|_| {});
-                view! {
-                    <FileView
-                        file_state=file_state
-                        editor_dirty=editor_dirty
-                        reset_editor_seq=reset_editor_seq
-                        on_open_page=on_open_page
-                        on_file_saved=on_file_saved
-                    />
-                }
-                .to_html()
-            })
-        });
-        assert!(rust_html.contains("tok-kw"));
-        assert!(rust_html.contains("tok-fn"));
-        assert!(rust_html.contains("tok-str"));
-        assert!(rust_html.contains("tok-comment"));
-        assert!(rust_html.contains(">Rust<"));
-        assert!(rust_html.contains(">Edit<"));
+        let clean_html = render_file_view(
+            FileViewState::Editable(meta.clone()),
+            base.clone(),
+            content,
+            SaveStatus::Idle,
+        );
+        assert!(clean_html.contains("editor-highlight"));
+        assert!(clean_html.contains("editor-textarea"));
+        assert!(clean_html.contains("editor-gutter"));
+        assert!(clean_html.contains("tok-kw"));
+        assert!(clean_html.contains("tok-fn"));
+        assert!(clean_html.contains("tok-str"));
+        assert!(clean_html.contains("tok-comment"));
+        assert!(clean_html.contains(">Rust<"));
+        assert!(!clean_html.contains(">Edit<"));
+        assert!(!clean_html.contains(">Done<"));
+        assert!(!clean_html.contains(">Revert<"));
+        assert!(!clean_html.contains(">Modified<"));
 
-        let bin_html = owner.with(|| {
-            untrack(|| {
-                let file_state = RwSignal::new(FileState::Loaded(sample_read(
-                    "/repo/data.bin",
-                    "",
-                    true,
-                )));
-                let editor_dirty = RwSignal::new(false);
-                let reset_editor_seq = RwSignal::new(0u64);
-                view! {
-                    <FileView
-                        file_state=file_state
-                        editor_dirty=editor_dirty
-                        reset_editor_seq=reset_editor_seq
-                        on_open_page=Callback::new(|_| {})
-                        on_file_saved=Callback::new(|_| {})
-                    />
-                }
-                .to_html()
-            })
-        });
-        assert!(!bin_html.contains(">Edit<"));
-
-        let empty_html = owner.with(|| {
-            untrack(|| {
-                let file_state = RwSignal::new(FileState::Loaded(sample_read(
-                    "/repo/empty.txt",
-                    "",
-                    false,
-                )));
-                let editor_dirty = RwSignal::new(false);
-                let reset_editor_seq = RwSignal::new(0u64);
-                view! {
-                    <FileView
-                        file_state=file_state
-                        editor_dirty=editor_dirty
-                        reset_editor_seq=reset_editor_seq
-                        on_open_page=Callback::new(|_| {})
-                        on_file_saved=Callback::new(|_| {})
-                    />
-                }
-                .to_html()
-            })
-        });
-        assert!(empty_html.contains(">Edit<"));
-        assert!(empty_html.contains("Empty file"));
+        let dirty_html = render_file_view(
+            FileViewState::Editable(meta),
+            base,
+            "fn changed() {}",
+            SaveStatus::Idle,
+        );
+        assert!(dirty_html.contains(">Modified<"));
+        assert!(dirty_html.contains(">Revert<"));
+        assert!(!dirty_html.contains(">Edit<"));
+        assert!(!dirty_html.contains(">Done<"));
     }
 
     #[test]
-    fn edit_mode_renders_overlay_controls_and_dirty_badge() {
-        let _ = Executor::init_custom_executor(NoopExecutor);
-        let owner = Owner::new();
-        let html = owner.with(|| {
-            untrack(|| {
-                let file_state = RwSignal::new(FileState::Loaded(sample_read(
-                    "/repo/lib.rs",
-                    "fn a() {}",
-                    false,
-                )));
-                let session = EditorSession::new("/repo/lib.rs".to_owned(), "fn a() {}".to_owned(), "\n");
-                session.draft.set("fn b() {}".to_owned());
-                let editor_session = RwSignal::new(Some(session));
-                view! {
-                    <FileViewInner
-                        file_state=file_state
-                        editor_dirty=RwSignal::new(true)
-                        reset_editor_seq=RwSignal::new(0u64)
-                        editor_session=editor_session
-                        on_open_page=Callback::new(|_| {})
-                        on_file_saved=Callback::new(|_| {})
-                    />
-                }
-                .to_html()
-            })
-        });
-        assert!(html.contains("editor-textarea"));
-        assert!(html.contains("editor-highlight"));
-        assert!(html.contains("editor-gutter"));
-        assert!(html.contains(">Save<"));
-        assert!(html.contains(">Revert<"));
-        assert!(html.contains(">Done<"));
-        assert!(html.contains(">Modified<"));
-        assert!(html.contains("tok-kw"));
-        assert!(html.contains("tok-fn"));
+    fn conflict_state_renders_banner_and_resolution_buttons() {
+        let base = DiskBaseline::from_loaded("fn a() {}".to_owned(), 10, "\n");
+        let meta = EditableFileMeta {
+            path: "/repo/lib.rs".to_owned(),
+            lang: Language::Rust,
+            load_seq: 1,
+            target_line: None,
+        };
+        let html = render_file_view(
+            FileViewState::Editable(meta),
+            base,
+            "fn b() {}",
+            SaveStatus::Conflict("File changed on disk.".to_owned()),
+        );
+        assert!(html.contains("editor-conflict"));
+        assert!(html.contains(">Conflict<"));
+        assert!(html.contains(">Reload from disk<"));
+        assert!(html.contains(">Overwrite disk<"));
+        assert!(html.contains("File changed on disk."));
+    }
+
+    #[test]
+    fn readonly_binary_and_large_files_have_no_textarea_or_edit_button() {
+        let bin_html = render_file_view(
+            FileViewState::ReadOnly {
+                file: sample_read("/repo/data.bin", "", true),
+                reason: None,
+            },
+            DiskBaseline::empty(),
+            "",
+            SaveStatus::Idle,
+        );
+        assert!(!bin_html.contains("editor-textarea"));
+        assert!(!bin_html.contains(">Edit<"));
+        assert!(bin_html.contains("Binary file"));
+
+        let mut large = sample_read("/repo/huge.rs", "fn big() {}", false);
+        large.total_bytes = MAX_EDITABLE_BYTES + 1;
+        let large_html = render_file_view(
+            FileViewState::ReadOnly {
+                file: large,
+                reason: Some("Read-only (> 2 MB)".to_owned()),
+            },
+            DiskBaseline::empty(),
+            "",
+            SaveStatus::Idle,
+        );
+        assert!(!large_html.contains("editor-textarea"));
+        assert!(!large_html.contains(">Edit<"));
+        assert!(large_html.contains("Read-only (&gt; 2 MB)"));
+        assert!(large_html.contains("tok-kw"));
     }
 }

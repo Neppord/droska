@@ -1,5 +1,5 @@
 use droska_protocol::{
-    DirEntryInfo, EntryKind, ListDirArgs, ListDirOutput, ReadFileArgs, ToolCall, ToolOutput,
+    DirEntryInfo, EntryKind, ListDirArgs, ListDirOutput, ToolCall, ToolOutput,
 };
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -7,8 +7,8 @@ use leptos::task::spawn_local;
 use crate::api;
 use crate::chat_view::ChatView;
 use crate::eval_view::EvalView;
-use crate::file_view::{FileState, FileView, confirm_discard_changes};
-use crate::format::{LINE_PAGE_SIZE, format_bytes, is_within_root, scoped_breadcrumbs};
+use crate::file_view::{FileView, OpenFileRequest};
+use crate::format::{format_bytes, is_within_root, scoped_breadcrumbs};
 use crate::mikado_view::MikadoView;
 use crate::sidebar::{DrawerSide, LeftDrawer, MainView, ResizableSidebar, RightDrawer, SidebarState};
 use crate::ticket_view::TicketView;
@@ -75,10 +75,8 @@ fn AppWithInitialTab(initial_tab: MainView) -> impl IntoView {
     let dir_req_id = RwSignal::new(0u64);
 
     let selected_file_path = RwSignal::new(None::<String>);
-    let file_state = RwSignal::new(FileState::Empty);
-    let file_req_id = RwSignal::new(0u64);
-    let editor_dirty = RwSignal::new(false);
-    let reset_editor_seq = RwSignal::new(0u64);
+    let open_request = RwSignal::new(None::<OpenFileRequest>);
+    let open_req_seq = RwSignal::new(0u64);
 
     let open_dir = move |target_path: String, hidden: bool| {
         let trimmed = target_path.trim().to_owned();
@@ -124,49 +122,19 @@ fn AppWithInitialTab(initial_tab: MainView) -> impl IntoView {
         });
     };
 
-    let open_file =
-        move |target_path: String, start_line: Option<usize>, end_line: Option<usize>| {
-            if editor_dirty.get_untracked() && !confirm_discard_changes() {
-                return;
-            }
-            reset_editor_seq.set(reset_editor_seq.get_untracked() + 1);
+    let request_open_file = move |target_path: String, target_line: Option<usize>| {
+        let seq = open_req_seq.get_untracked() + 1;
+        open_req_seq.set(seq);
+        sidebar_state.main_view.set(MainView::Files);
+        open_request.set(Some(OpenFileRequest {
+            seq,
+            path: target_path,
+            target_line,
+            page: None,
+        }));
+    };
 
-            let req_id = file_req_id.get_untracked() + 1;
-            file_req_id.set(req_id);
-            selected_file_path.set(Some(target_path.clone()));
-            file_state.set(FileState::Loading(target_path.clone()));
-            sidebar_state.main_view.set(MainView::Files);
-
-            spawn_local(async move {
-                let result = api::invoke_tool(ToolCall::ReadFile(ReadFileArgs {
-                    path: target_path.clone(),
-                    start_line,
-                    end_line,
-                }))
-                .await;
-
-                if file_req_id.get_untracked() != req_id {
-                    return;
-                }
-
-                match result {
-                    Ok(ToolOutput::ReadFile(output)) => {
-                        selected_file_path.set(Some(output.path.clone()));
-                        file_state.set(FileState::Loaded(output));
-                    }
-                    Ok(_) => file_state.set(FileState::Error {
-                        path: target_path,
-                        message: "unexpected tool response".to_owned(),
-                    }),
-                    Err(message) => file_state.set(FileState::Error {
-                        path: target_path,
-                        message,
-                    }),
-                }
-            });
-        };
-
-    let refresh_saved_file = move |saved_path: String| {
+    let refresh_dir_after_save = move |saved_path: String| {
         let dir = current_dir.get_untracked();
         if !dir.is_empty() && is_within_root(&saved_path, &dir) {
             let hidden = show_hidden.get_untracked();
@@ -184,23 +152,6 @@ fn AppWithInitialTab(initial_tab: MainView) -> impl IntoView {
                 }
             });
         }
-
-        let req_id = file_req_id.get_untracked() + 1;
-        file_req_id.set(req_id);
-        let reload_path = saved_path;
-        spawn_local(async move {
-            if let Ok(ToolOutput::ReadFile(output)) = api::invoke_tool(ToolCall::ReadFile(ReadFileArgs {
-                path: reload_path,
-                start_line: None,
-                end_line: None,
-            }))
-            .await
-                && file_req_id.get_untracked() == req_id
-            {
-                selected_file_path.set(Some(output.path.clone()));
-                file_state.set(FileState::Loaded(output));
-            }
-        });
     };
 
     spawn_local(async move {
@@ -219,25 +170,17 @@ fn AppWithInitialTab(initial_tab: MainView) -> impl IntoView {
     let on_open_raw_file = Callback::new(move |file_path: String| {
         sidebar_state.left_drawer.set(Some(LeftDrawer::Files));
         sidebar_state.main_view.set(MainView::Files);
-        open_file(file_path, None, None);
+        request_open_file(file_path, None);
     });
 
     let on_open_match = Callback::new(move |(file_path, line): (String, usize)| {
-        let start = line.saturating_sub(10).max(1);
-        let end = start + LINE_PAGE_SIZE - 1;
         sidebar_state.left_drawer.set(Some(LeftDrawer::Files));
         sidebar_state.main_view.set(MainView::Files);
-        open_file(file_path, Some(start), Some(end));
+        request_open_file(file_path, Some(line));
     });
 
-    let on_open_page = Callback::new(
-        move |(path, start_line, end_line): (String, Option<usize>, Option<usize>)| {
-            open_file(path, start_line, end_line);
-        },
-    );
-
     let on_file_saved = Callback::new(move |saved_path: String| {
-        refresh_saved_file(saved_path);
+        refresh_dir_after_save(saved_path);
     });
 
     let on_open_tickets_tab = Callback::new(move |()| {
@@ -533,7 +476,7 @@ fn AppWithInitialTab(initial_tab: MainView) -> impl IntoView {
                                                                         show_hidden.get_untracked(),
                                                                     );
                                                                 } else {
-                                                                    open_file(entry_path.clone(), None, None);
+                                                                    request_open_file(entry_path.clone(), None);
                                                                 }
                                                             }
                                                         >
@@ -560,10 +503,8 @@ fn AppWithInitialTab(initial_tab: MainView) -> impl IntoView {
                 </ResizableSidebar>
 
                 <FileView
-                    file_state=file_state
-                    editor_dirty=editor_dirty
-                    reset_editor_seq=reset_editor_seq
-                    on_open_page=on_open_page
+                    open_request=open_request
+                    selected_file_path=selected_file_path
                     on_file_saved=on_file_saved
                 />
                 </div>

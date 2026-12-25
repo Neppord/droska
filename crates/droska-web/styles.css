@@ -532,20 +532,75 @@ body {
   border-color: rgba(255, 219, 130, 0.4);
 }
 
+.badge-saving {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: rgba(150, 206, 255, 0.4);
+}
+
+.badge-conflict {
+  color: var(--warn-text);
+  background: var(--warn-bg);
+  border-color: rgba(240, 180, 91, 0.5);
+}
+
+.badge-error {
+  color: var(--error-text);
+  background: var(--error-bg);
+  border-color: var(--error-border);
+}
+
 .badge-saved {
   color: var(--success-text);
   background: rgba(40, 112, 85, 0.22);
   border-color: rgba(86, 194, 152, 0.4);
 }
 
-.editor-error {
+.editor-error,
+.editor-conflict {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
   padding: 8px 14px;
-  background: var(--error-bg);
-  border-bottom: 1px solid var(--error-border);
-  color: var(--error-text);
   font-family: var(--font-mono);
   font-size: 12px;
   flex: 0 0 auto;
+  flex-wrap: wrap;
+}
+
+.editor-error {
+  background: var(--error-bg);
+  border-bottom: 1px solid var(--error-border);
+  color: var(--error-text);
+}
+
+.editor-conflict {
+  background: var(--warn-bg);
+  border-bottom: 1px solid rgba(240, 180, 91, 0.45);
+  color: var(--warn-text);
+}
+
+.editor-conflict-msg {
+  flex: 1 1 240px;
+  min-width: 0;
+}
+
+.editor-conflict-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
+.nav-btn.danger-btn {
+  background: var(--error-bg);
+  border-color: var(--error-border);
+  color: var(--error-text);
+}
+
+.nav-btn.danger-btn:hover:not(:disabled) {
+  background: rgba(201, 74, 74, 0.3);
 }
 
 .editor-viewport {
@@ -571,8 +626,8 @@ body {
   padding: 8px 12px 8px 10px;
   text-align: right;
   font-family: var(--font-mono);
-  font-size: 12.5px;
-  line-height: 1.55;
+  font-size: 13px;
+  line-height: 20px;
   color: var(--text-muted);
   background: var(--bg-canvas);
   border-right: 1px solid var(--border-subtle);
@@ -580,7 +635,7 @@ body {
 }
 
 .editor-gutter-line {
-  height: 1.55em;
+  height: 20px;
 }
 
 .editor-stack {
@@ -597,8 +652,8 @@ body {
   border: 0;
   padding: 8px 16px 8px 14px;
   font-family: var(--font-mono);
-  font-size: 12.5px;
-  line-height: 1.55;
+  font-size: 13px;
+  line-height: 20px;
   tab-size: 4;
   white-space: pre;
   overflow-wrap: normal;
