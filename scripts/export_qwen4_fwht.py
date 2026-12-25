@@ -516,13 +516,18 @@ def run_self_test() -> None:
                 )
                 raise AssertionError("expected ValueError when out_dir == base_snap")
             except ValueError as exc:
-                assert "--out-dir must differ from --base-snapshot" in str(exc), str(exc)
+                assert "--out-dir must differ from --base-snap" in str(exc), str(exc)
             assert shard1_path.read_bytes() == shard1_bytes
             assert shard2_path.read_bytes() == shard2_bytes
             assert index_path.read_bytes() == index_bytes
 
-            # Verify out-of-range ple_layer_ids rejected upfront
-            for bad_ple in ([0], [4]):
+            # Verify out-of-range and non-int/bool ple_layer_ids rejected upfront
+            for bad_ple, expected_msg in (
+                ([0], "out of range"),
+                ([4], "out of range"),
+                ([True], "must be an int"),
+                ([1.5], "must be an int"),
+            ):
                 bad_ple_dir = td / f"hf_bad_ple_{bad_ple[0]}"
                 bad_ple_dir.mkdir()
                 (bad_ple_dir / "config.json").write_text(
@@ -549,7 +554,9 @@ def run_self_test() -> None:
                     )
                     raise AssertionError(f"expected ValueError for ple_layer_ids={bad_ple}")
                 except ValueError as exc:
-                    assert "PLE layer id" in str(exc), f"unexpected ValueError message: {exc}"
+                    assert "PLE layer id" in str(exc) and expected_msg in str(exc), (
+                        f"unexpected ValueError message for {bad_ple}: {exc}"
+                    )
         finally:
             HF_OUTPUT_SHARD_BYTES = prev_shard_bytes
 
@@ -856,10 +863,13 @@ def _new_bytes_by_group() -> Dict[str, int]:
 
 
 def _validate_ple_layer_ids(text_cfg: Dict[str, Any], num_layers: int) -> List[int]:
-    ple_layer_ids = [int(lid) for lid in text_cfg.get("ple_layer_ids", [])]
-    for lid in ple_layer_ids:
+    ple_layer_ids: List[int] = []
+    for lid in text_cfg.get("ple_layer_ids", []):
+        if isinstance(lid, bool) or not isinstance(lid, int):
+            raise ValueError(f"PLE layer id must be an int, got {lid!r}")
         if not (1 <= lid <= num_layers):
             raise ValueError(f"PLE layer id {lid} out of range 1..{num_layers}")
+        ple_layer_ids.append(lid)
     return ple_layer_ids
 
 
@@ -900,7 +910,7 @@ def export_model(args: argparse.Namespace) -> None:
     out_dir = Path(args.out_dir)
     base_snap = Path(args.base_snap).resolve()
     if out_dir.resolve() == base_snap:
-        raise ValueError("--out-dir must differ from --base-snapshot")
+        raise ValueError("--out-dir must differ from --base-snap")
     out_dir.mkdir(parents=True, exist_ok=True)
 
     t0 = time.perf_counter()

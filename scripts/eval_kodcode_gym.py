@@ -46,7 +46,7 @@ TASK_DROSKA_CONFIG = (
 
 _CONTAINER_SEQ = itertools.count(1)
 _CONTAINER_LOCK = threading.Lock()
-_ACTIVE_CONTAINERS: set[str] = set()
+_ACTIVE_CONTAINERS: dict[str, subprocess.Popen[str] | None] = {}
 _shutdown_event = threading.Event()
 
 
@@ -55,14 +55,25 @@ def _next_container_name(prefix: str, slug: str) -> str:
     return f"droska-kc-{prefix}-{safe_slug}-{os.getpid()}-{next(_CONTAINER_SEQ)}"
 
 
-def _register_container(name: str) -> None:
+def _start_docker_container(
+    container_name: str,
+    cmd: list[str],
+    *,
+    stdout,
+    stderr,
+    text: bool = True,
+) -> subprocess.Popen:
     with _CONTAINER_LOCK:
-        _ACTIVE_CONTAINERS.add(name)
+        if _shutdown_event.is_set():
+            raise RuntimeError("shutdown requested")
+        proc = subprocess.Popen(cmd, stdout=stdout, stderr=stderr, text=text)
+        _ACTIVE_CONTAINERS[container_name] = proc
+        return proc
 
 
 def _unregister_container(name: str) -> None:
     with _CONTAINER_LOCK:
-        _ACTIVE_CONTAINERS.discard(name)
+        _ACTIVE_CONTAINERS.pop(name, None)
 
 
 def _force_remove_container(name: str) -> None:
@@ -75,10 +86,16 @@ def _force_remove_container(name: str) -> None:
 
 def _cleanup_all_containers() -> None:
     with _CONTAINER_LOCK:
-        names = list(_ACTIVE_CONTAINERS)
-        _ACTIVE_CONTAINERS.clear()
-    for name in names:
+        items = list(_ACTIVE_CONTAINERS.items())
+    for name, proc in items:
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
         _force_remove_container(name)
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
 
 
 def build_env() -> dict[str, str]:
@@ -343,64 +360,72 @@ def grade_solution(task_dir: Path, problem: dict, slug: str) -> tuple[bool, str 
     if _shutdown_event.is_set():
         return False, "shutdown requested"
     grade_name = _next_container_name("grade", slug)
-    _register_container(grade_name)
+    proc: subprocess.Popen[str] | None = None
     try:
         with tempfile.TemporaryDirectory(prefix="droska-kc-grade-") as grade_dir_str:
             grade_dir = Path(grade_dir_str)
             shutil.copy2(solution_path, grade_dir / "solution.py")
             (grade_dir / "test_solution.py").write_text(test_src, encoding="utf-8")
-            if _shutdown_event.is_set():
-                return False, "shutdown requested"
-            proc = subprocess.run(
-                [
-                    "docker",
-                    "run",
-                    "--rm",
-                    "--name",
+            try:
+                proc = _start_docker_container(
                     grade_name,
-                    "--network=none",
-                    "--user",
-                    f"{os.getuid()}:{os.getgid()}",
-                    "--read-only",
-                    "--tmpfs",
-                    "/tmp:rw,nosuid,nodev,size=64m",
-                    "--cap-drop=ALL",
-                    "--security-opt=no-new-privileges:true",
-                    "--memory=512m",
-                    "--cpus=1",
-                    "--pids-limit=256",
-                    "-e",
-                    "HOME=/tmp",
-                    "-e",
-                    "TMPDIR=/tmp",
-                    "-e",
-                    "PYTHONDONTWRITEBYTECODE=1",
-                    "-v",
-                    f"{grade_dir.resolve()}:/workspace:ro",
-                    "-w",
-                    "/workspace",
-                    DOCKER_IMAGE,
-                    "python3",
-                    "-m",
-                    "pytest",
-                    "-q",
-                    "-o",
-                    "cache_dir=/tmp/.pytest_cache",
-                    "test_solution.py",
-                ],
-                text=True,
-                capture_output=True,
-                timeout=DEFAULT_GRADE_TIMEOUT_SEC,
-            )
+                    [
+                        "docker",
+                        "run",
+                        "--rm",
+                        "--name",
+                        grade_name,
+                        "--network=none",
+                        "--user",
+                        f"{os.getuid()}:{os.getgid()}",
+                        "--read-only",
+                        "--tmpfs",
+                        "/tmp:rw,nosuid,nodev,size=64m",
+                        "--cap-drop=ALL",
+                        "--security-opt=no-new-privileges:true",
+                        "--memory=512m",
+                        "--cpus=1",
+                        "--pids-limit=256",
+                        "-e",
+                        "HOME=/tmp",
+                        "-e",
+                        "TMPDIR=/tmp",
+                        "-e",
+                        "PYTHONDONTWRITEBYTECODE=1",
+                        "-v",
+                        f"{grade_dir.resolve()}:/workspace:ro",
+                        "-w",
+                        "/workspace",
+                        DOCKER_IMAGE,
+                        "python3",
+                        "-m",
+                        "pytest",
+                        "-q",
+                        "-o",
+                        "cache_dir=/tmp/.pytest_cache",
+                        "test_solution.py",
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+            except RuntimeError:
+                return False, "shutdown requested"
+            out, err = proc.communicate(timeout=DEFAULT_GRADE_TIMEOUT_SEC)
     except subprocess.TimeoutExpired:
         _force_remove_container(grade_name)
+        if proc.poll() is None:
+            proc.kill()
+        proc.communicate()
         return False, f"docker grading timed out after {DEFAULT_GRADE_TIMEOUT_SEC}s"
     finally:
+        if proc is not None and _shutdown_event.is_set():
+            _force_remove_container(grade_name)
         _unregister_container(grade_name)
     if proc.returncode == 0:
         return True, None
-    err = (proc.stderr or proc.stdout).strip()
-    return False, err[-800:] if err else f"docker exited with {proc.returncode}"
+    err_text = (err or out).strip()
+    return False, err_text[-800:] if err_text else f"docker exited with {proc.returncode}"
 
 
 def validate_token_trace(trace: dict, source: str) -> tuple[list[int], list[bool], list[float]]:
@@ -518,25 +543,25 @@ def run_task(
     started = time.monotonic()
     active_path = run_dir / "active" / f"{slug}.json"
     stats_dir = run_dir / "active" / f"{slug}.stats.d"
-    stats_dir.mkdir(parents=True, exist_ok=True)
-    atomic_write_json(
-        active_path,
-        {
-            "task_id": task_id,
-            "subset": problem.get("subset"),
-            "difficulty": difficulty_of(problem),
-            "started_at_unix": time.time(),
-            "pid": os.getpid(),
-        },
-    )
     if _shutdown_event.is_set():
         raise RuntimeError("shutdown requested")
     container_name = _next_container_name("run", slug)
-    _register_container(container_name)
     droska_exit_code: int | None = None
     droska_error: str | None = None
+    run_proc: subprocess.Popen[str] | None = None
 
     try:
+        stats_dir.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(
+            active_path,
+            {
+                "task_id": task_id,
+                "subset": problem.get("subset"),
+                "difficulty": difficulty_of(problem),
+                "started_at_unix": time.time(),
+                "pid": os.getpid(),
+            },
+        )
         cmd = [
             "docker",
             "run",
@@ -597,18 +622,22 @@ def run_task(
         )
         with log_path.open("w", encoding="utf-8") as log_fh:
             try:
-                run_proc = subprocess.run(
+                run_proc = _start_docker_container(
+                    container_name,
                     cmd,
                     stdout=log_fh,
                     stderr=subprocess.STDOUT,
                     text=True,
-                    timeout=task_timeout,
                 )
+                run_proc.wait(timeout=task_timeout)
                 droska_exit_code = run_proc.returncode
                 if run_proc.returncode != 0:
                     droska_error = f"droska container exited with {run_proc.returncode}"
             except subprocess.TimeoutExpired:
                 _force_remove_container(container_name)
+                if run_proc.poll() is None:
+                    run_proc.kill()
+                run_proc.wait()
                 droska_exit_code = -1
                 droska_error = f"droska run timed out after {task_timeout}s"
 
@@ -634,6 +663,8 @@ def run_task(
         passed = grade_passed and droska_exit_code == 0 and clean_worktree
         rollouts = extract_rollouts(task_dir, task_id, passed)
     finally:
+        if run_proc is not None and _shutdown_event.is_set():
+            _force_remove_container(container_name)
         _unregister_container(container_name)
         shutil.rmtree(stats_dir, ignore_errors=True)
         active_path.unlink(missing_ok=True)
@@ -783,19 +814,28 @@ def _read_ready_line(proc: subprocess.Popen[str], timeout: float) -> str:
 
 
 def stop_infer_server(proc: subprocess.Popen[str]) -> None:
-    if proc.poll() is None:
-        proc.terminate()
-        try:
-            proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
-    if proc.stdout is not None:
-        proc.stdout.close()
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            except KeyboardInterrupt:
+                proc.kill()
+                proc.wait()
+                raise
+    finally:
+        if proc.stdout is not None:
+            proc.stdout.close()
+        if proc.stderr is not None:
+            proc.stderr.close()
 
 
 def _handle_sigterm(_signum: int, _frame: object) -> None:
     _shutdown_event.set()
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
     raise SystemExit(128 + signal.SIGTERM)
 
 
@@ -861,207 +901,220 @@ def start_infer_server(
 
 def main() -> None:
     _shutdown_event.clear()
-    signal.signal(signal.SIGTERM, _handle_sigterm)
-    args = parse_args()
-    if args.max_ticks < 1:
-        raise SystemExit("error: --max-ticks must be >= 1")
-    if args.jobs < 1:
-        raise SystemExit("error: --jobs must be >= 1")
-    if args.task_timeout <= 0:
-        raise SystemExit("error: --task-timeout must be > 0")
-    if not (math.isfinite(args.server_startup_timeout) and args.server_startup_timeout > 0.0):
-        raise SystemExit("error: --server-startup-timeout must be finite and > 0")
-    if args.max_tokens is not None and args.max_tokens < 1:
-        raise SystemExit("error: --max-tokens must be >= 1")
-    external_sock_path: Path | None = None
-    if args.infer_addr is not None:
-        if args.adapter is not None:
-            raise SystemExit(
-                "error: --adapter requires --model-dir (cannot be combined with --infer-addr)"
-            )
-        try:
-            external_sock_path = parse_unix_infer_addr(args.infer_addr)
-        except ValueError as exc:
-            raise SystemExit(f"error: {exc}") from exc
-        if not external_sock_path.exists():
-            raise SystemExit(f"error: inference socket not found: {external_sock_path}")
-    if args.model_dir is not None and not Path(args.model_dir).is_dir():
-        raise SystemExit(f"error: --model-dir not found: {args.model_dir}")
-    if args.adapter is not None and not Path(args.adapter).is_file():
-        raise SystemExit(f"error: --adapter not found: {args.adapter}")
-
-    droska_bin = Path(args.droska_bin).resolve()
-    if not droska_bin.is_file():
-        raise SystemExit(f"error: droska binary not found: {droska_bin}")
-
-    rows = load_dataset_rows(args.dataset_path)
-    selected = select_tasks(
-        rows,
-        subset=args.subset,
-        difficulty=args.difficulty,
-        style=args.style,
-        start=args.start,
-        limit=args.limit,
-        seed=args.seed,
-        shuffle=args.shuffle,
-    )
-    ensure_docker_image()
-
-    run_dir = Path(args.runs_dir) / args.run_name
-    if args.fresh and run_dir.exists():
-        shutil.rmtree(run_dir)
-    run_dir.mkdir(parents=True, exist_ok=True)
-    results_path = run_dir / "results.jsonl"
-    rollouts_path = run_dir / "opd_rollouts.jsonl"
-    if args.record_token_trace:
-        rollouts_path.touch(exist_ok=True)
-    records = load_existing_results(results_path)
-    pending = [p for p in selected if task_id_of(p) not in records]
-
-    atomic_write_json(
-        run_dir / "manifest.json",
-        {
-            "run_name": args.run_name,
-            "benchmark": "kodcode-v1",
-            "dataset_path": args.dataset_path,
-            "subset": args.subset,
-            "difficulty": args.difficulty,
-            "style": args.style,
-            "seed": args.seed,
-            "shuffle": args.shuffle,
-            "sandbox": "docker:network=none",
-            "model_dir": args.model_dir,
-            "infer_addr": args.infer_addr,
-            "adapter": args.adapter,
-            "record_token_trace": args.record_token_trace,
-            "started_at_unix": time.time(),
-            "max_ticks": args.max_ticks,
-            "max_tokens": args.max_tokens,
-            "task_timeout_sec": args.task_timeout,
-            "jobs": args.jobs,
-            "tasks": [
-                {
-                    "task_id": task_id_of(p),
-                    "subset": p.get("subset"),
-                    "difficulty": difficulty_of(p),
-                }
-                for p in selected
-            ],
-        },
-    )
-    infer_desc = (
-        f"infer_addr={args.infer_addr}"
-        if args.infer_addr is not None
-        else f"model_dir={args.model_dir}"
-        + (f", adapter={args.adapter}" if args.adapter is not None else "")
-    )
-    print(
-        f"Run '{args.run_name}': {len(selected)} selected, "
-        f"{len(selected) - len(pending)} cached, {len(pending)} pending "
-        f"(sandbox=docker:network=none, {infer_desc}, "
-        f"record_token_trace={args.record_token_trace}, max_ticks={args.max_ticks}, jobs={args.jobs})",
-        flush=True,
-    )
-
-    env = build_env()
-    write_lock = threading.Lock()
-
-    def handle_result(rec: dict, rollouts: list[dict]) -> None:
-        with write_lock:
-            records[rec["task_id"]] = rec
-            atomic_write_jsonl(results_path, list(records.values()))
-            if rollouts:
-                with rollouts_path.open("a", encoding="utf-8") as fh:
-                    for item in rollouts:
-                        fh.write(json.dumps(item) + "\n")
-                    fh.flush()
-                    os.fsync(fh.fileno())
-            print_result(rec)
-
-    if pending:
-        sock_dir: Path | None = None
-        server_proc: subprocess.Popen[str] | None = None
-        pool: ThreadPoolExecutor | None = None
-        if external_sock_path is not None:
-            sock_path = external_sock_path
-        else:
-            assert args.model_dir is not None
-            sock_dir = Path(tempfile.mkdtemp(prefix="droska-kc-"))
-            os.chmod(sock_dir, 0o700)
-            sock_path = sock_dir / "infer.sock"
-        try:
-            if external_sock_path is None:
-                assert args.model_dir is not None
-                server_proc = start_infer_server(
-                    droska_bin,
-                    args.model_dir,
-                    max(1, args.jobs),
-                    sock_path,
-                    run_dir,
-                    env,
-                    args.adapter,
-                    args.server_startup_timeout,
+    prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
+    try:
+        args = parse_args()
+        if args.start < 0:
+            raise SystemExit("error: --start must be >= 0")
+        if args.limit is not None and args.limit < 0:
+            raise SystemExit("error: --limit must be >= 0")
+        if args.max_ticks < 1:
+            raise SystemExit("error: --max-ticks must be >= 1")
+        if args.jobs < 1:
+            raise SystemExit("error: --jobs must be >= 1")
+        if args.task_timeout <= 0:
+            raise SystemExit("error: --task-timeout must be > 0")
+        if not (math.isfinite(args.server_startup_timeout) and args.server_startup_timeout > 0.0):
+            raise SystemExit("error: --server-startup-timeout must be finite and > 0")
+        if args.max_tokens is not None and args.max_tokens < 1:
+            raise SystemExit("error: --max-tokens must be >= 1")
+        external_sock_path: Path | None = None
+        if args.infer_addr is not None:
+            if args.adapter is not None:
+                raise SystemExit(
+                    "error: --adapter requires --model-dir (cannot be combined with --infer-addr)"
                 )
-            pool = ThreadPoolExecutor(max_workers=max(1, args.jobs))
-            futures = {
-                pool.submit(
-                    run_task,
-                    problem,
-                    run_dir,
-                    droska_bin,
-                    sock_path,
-                    args.max_ticks,
-                    args.task_timeout,
-                    args.record_token_trace,
-                    args.max_tokens,
-                ): problem
-                for problem in pending
-            }
-            for fut in as_completed(futures):
-                problem = futures[fut]
-                try:
-                    rec, rollouts = fut.result()
-                except Exception as exc:
-                    rec = {
-                        "task_id": task_id_of(problem),
-                        "subset": problem.get("subset"),
-                        "difficulty": difficulty_of(problem),
-                        "droska_exit_code": -1,
-                        "passed": False,
-                        "duration_sec": 0.0,
-                        "tickets": 0,
-                        "transcripts": 0,
-                        "rollouts": 0,
-                        "clean_worktree": False,
-                        "grade_error": None,
-                        "droska_error": f"{type(exc).__name__}: {exc}",
-                    }
-                    rollouts = []
-                handle_result(rec, rollouts)
-        finally:
-            _shutdown_event.set()
-            _cleanup_all_containers()
-            if pool is not None:
-                pool.shutdown(wait=True, cancel_futures=True)
-            _cleanup_all_containers()
-            if server_proc is not None:
-                stop_infer_server(server_proc)
-            if sock_dir is not None:
-                shutil.rmtree(sock_dir, ignore_errors=True)
+            try:
+                external_sock_path = parse_unix_infer_addr(args.infer_addr)
+            except ValueError as exc:
+                raise SystemExit(f"error: {exc}") from exc
+            if not external_sock_path.exists():
+                raise SystemExit(f"error: inference socket not found: {external_sock_path}")
+        if args.model_dir is not None and not Path(args.model_dir).is_dir():
+            raise SystemExit(f"error: --model-dir not found: {args.model_dir}")
+        if args.adapter is not None and not Path(args.adapter).is_file():
+            raise SystemExit(f"error: --adapter not found: {args.adapter}")
 
-    print_summary(selected, records)
-    if args.record_token_trace:
-        rollout_count = sum(
-            1
-            for line in rollouts_path.read_text(encoding="utf-8").splitlines()
-            if line.strip()
+        droska_bin = Path(args.droska_bin).resolve()
+        if not droska_bin.is_file():
+            raise SystemExit(f"error: droska binary not found: {droska_bin}")
+        if args.infer_addr is None:
+            infer_bin = droska_bin.parent / "droska-infer"
+            if not infer_bin.is_file():
+                raise SystemExit(
+                    f"error: Expected droska-infer binary next to {droska_bin}: {infer_bin}"
+                )
+
+        rows = load_dataset_rows(args.dataset_path)
+        selected = select_tasks(
+            rows,
+            subset=args.subset,
+            difficulty=args.difficulty,
+            style=args.style,
+            start=args.start,
+            limit=args.limit,
+            seed=args.seed,
+            shuffle=args.shuffle,
         )
-        if rollout_count == 0:
-            print(
-                f"WARNING: 0 OPD rollouts written to {rollouts_path}",
-                file=sys.stderr,
-                flush=True,
+        ensure_docker_image()
+
+        run_dir = Path(args.runs_dir) / args.run_name
+        if args.fresh and run_dir.exists():
+            shutil.rmtree(run_dir)
+        run_dir.mkdir(parents=True, exist_ok=True)
+        results_path = run_dir / "results.jsonl"
+        rollouts_path = run_dir / "opd_rollouts.jsonl"
+        if args.record_token_trace:
+            rollouts_path.touch(exist_ok=True)
+        records = load_existing_results(results_path)
+        pending = [p for p in selected if task_id_of(p) not in records]
+
+        atomic_write_json(
+            run_dir / "manifest.json",
+            {
+                "run_name": args.run_name,
+                "benchmark": "kodcode-v1",
+                "dataset_path": args.dataset_path,
+                "subset": args.subset,
+                "difficulty": args.difficulty,
+                "style": args.style,
+                "seed": args.seed,
+                "shuffle": args.shuffle,
+                "sandbox": "docker:network=none",
+                "model_dir": args.model_dir,
+                "infer_addr": args.infer_addr,
+                "adapter": args.adapter,
+                "record_token_trace": args.record_token_trace,
+                "started_at_unix": time.time(),
+                "max_ticks": args.max_ticks,
+                "max_tokens": args.max_tokens,
+                "task_timeout_sec": args.task_timeout,
+                "jobs": args.jobs,
+                "tasks": [
+                    {
+                        "task_id": task_id_of(p),
+                        "subset": p.get("subset"),
+                        "difficulty": difficulty_of(p),
+                    }
+                    for p in selected
+                ],
+            },
+        )
+        infer_desc = (
+            f"infer_addr={args.infer_addr}"
+            if args.infer_addr is not None
+            else f"model_dir={args.model_dir}"
+            + (f", adapter={args.adapter}" if args.adapter is not None else "")
+        )
+        print(
+            f"Run '{args.run_name}': {len(selected)} selected, "
+            f"{len(selected) - len(pending)} cached, {len(pending)} pending "
+            f"(sandbox=docker:network=none, {infer_desc}, "
+            f"record_token_trace={args.record_token_trace}, max_ticks={args.max_ticks}, jobs={args.jobs})",
+            flush=True,
+        )
+
+        env = build_env()
+        write_lock = threading.Lock()
+
+        def handle_result(rec: dict, rollouts: list[dict]) -> None:
+            with write_lock:
+                records[rec["task_id"]] = rec
+                atomic_write_jsonl(results_path, list(records.values()))
+                if rollouts:
+                    with rollouts_path.open("a", encoding="utf-8") as fh:
+                        for item in rollouts:
+                            fh.write(json.dumps(item) + "\n")
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                print_result(rec)
+
+        if pending:
+            sock_dir: Path | None = None
+            server_proc: subprocess.Popen[str] | None = None
+            pool: ThreadPoolExecutor | None = None
+            if external_sock_path is not None:
+                sock_path = external_sock_path
+            else:
+                assert args.model_dir is not None
+                sock_dir = Path(tempfile.mkdtemp(prefix="droska-kc-"))
+                os.chmod(sock_dir, 0o700)
+                sock_path = sock_dir / "infer.sock"
+            try:
+                if external_sock_path is None:
+                    assert args.model_dir is not None
+                    server_proc = start_infer_server(
+                        droska_bin,
+                        args.model_dir,
+                        max(1, args.jobs),
+                        sock_path,
+                        run_dir,
+                        env,
+                        args.adapter,
+                        args.server_startup_timeout,
+                    )
+                pool = ThreadPoolExecutor(max_workers=max(1, args.jobs))
+                futures = {
+                    pool.submit(
+                        run_task,
+                        problem,
+                        run_dir,
+                        droska_bin,
+                        sock_path,
+                        args.max_ticks,
+                        args.task_timeout,
+                        args.record_token_trace,
+                        args.max_tokens,
+                    ): problem
+                    for problem in pending
+                }
+                for fut in as_completed(futures):
+                    problem = futures[fut]
+                    try:
+                        rec, rollouts = fut.result()
+                    except Exception as exc:
+                        rec = {
+                            "task_id": task_id_of(problem),
+                            "subset": problem.get("subset"),
+                            "difficulty": difficulty_of(problem),
+                            "droska_exit_code": -1,
+                            "passed": False,
+                            "duration_sec": 0.0,
+                            "tickets": 0,
+                            "transcripts": 0,
+                            "rollouts": 0,
+                            "clean_worktree": False,
+                            "grade_error": None,
+                            "droska_error": f"{type(exc).__name__}: {exc}",
+                        }
+                        rollouts = []
+                    handle_result(rec, rollouts)
+            finally:
+                _shutdown_event.set()
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                _cleanup_all_containers()
+                if pool is not None:
+                    pool.shutdown(wait=True, cancel_futures=True)
+                if server_proc is not None:
+                    stop_infer_server(server_proc)
+                if sock_dir is not None:
+                    shutil.rmtree(sock_dir, ignore_errors=True)
+
+        print_summary(selected, records)
+        if args.record_token_trace:
+            rollout_count = sum(
+                1
+                for line in rollouts_path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
             )
+            if rollout_count == 0:
+                print(
+                    f"WARNING: 0 OPD rollouts written to {rollouts_path}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+    finally:
+        signal.signal(signal.SIGTERM, prev_sigterm)
 
 
 if __name__ == "__main__":
