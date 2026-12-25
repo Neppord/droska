@@ -354,7 +354,10 @@ pub fn EvalView(on_open_raw_file: Callback<String>) -> impl IntoView {
     refresh_once(ctx, true);
     schedule_poll(ctx);
 
+    let sidebar_state = expect_context::<SidebarState>();
+
     let on_select_run = move |bench: String, name: String| {
+        sidebar_state.main_view.set(MainView::Eval);
         selected_run.set(Some((bench.clone(), name.clone())));
         selected_slug.set(None);
         log_status.set(LogStatus::Closed);
