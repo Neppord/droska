@@ -232,24 +232,6 @@ fn AppWithInitialTab(initial_tab: MainView) -> impl IntoView {
                 >
                     "Chat"
                 </button>
-
-                <Show when=move || sidebar_state.left_drawer.get() == Some(LeftDrawer::Files)>
-                    <div class="nav-actions">
-                        <button
-                            type="button"
-                            class="nav-btn"
-                            title="Parent directory"
-                            disabled=move || up_target().is_none()
-                            on:click=move |_| {
-                                if let Some(target) = up_target() {
-                                    open_dir(target, show_hidden.get_untracked());
-                                }
-                            }
-                        >
-                            "Up"
-                        </button>
-                    </div>
-                </Show>
             </header>
 
             <div class="workbench">
@@ -301,40 +283,55 @@ fn AppWithInitialTab(initial_tab: MainView) -> impl IntoView {
                     }
                 }>
                 <ResizableSidebar class="sidebar" side=DrawerSide::Left>
-                    <nav class="breadcrumbs" aria-label="Current directory path">
-                        {move || {
-                            let crumbs = scoped_breadcrumbs(&current_dir.get(), &root_dir.get());
-                            if crumbs.is_empty() {
-                                view! { <span class="crumb-placeholder">"…"</span> }.into_any()
-                            } else {
-                                let last_idx = crumbs.len().saturating_sub(1);
-                                let first_is_root = crumbs.first().is_some_and(|c| c.label == "/");
-                                crumbs
-                                    .into_iter()
-                                    .enumerate()
-                                    .map(|(idx, crumb)| {
-                                        let target = crumb.path.clone();
-                                        let is_last = idx == last_idx;
-                                        view! {
-                                            <>
-                                                {(idx > 0 && !(idx == 1 && first_is_root)).then(|| {
-                                                    view! { <span class="crumb-sep">"/"</span> }
-                                                })}
-                                                <button
-                                                    type="button"
-                                                    class=if is_last { "crumb current" } else { "crumb" }
-                                                    on:click=move |_| open_dir(target.clone(), show_hidden.get_untracked())
-                                                >
-                                                    {crumb.label}
-                                                </button>
-                                            </>
-                                        }
-                                    })
-                                    .collect_view()
-                                    .into_any()
+                    <div class="files-path-bar">
+                        <button
+                            type="button"
+                            class="nav-btn pager-btn files-up-btn"
+                            title="Parent directory"
+                            disabled=move || up_target().is_none()
+                            on:click=move |_| {
+                                if let Some(target) = up_target() {
+                                    open_dir(target, show_hidden.get_untracked());
+                                }
                             }
-                        }}
-                    </nav>
+                        >
+                            "↑ Up"
+                        </button>
+                        <nav class="breadcrumbs" aria-label="Current directory path">
+                            {move || {
+                                let crumbs = scoped_breadcrumbs(&current_dir.get(), &root_dir.get());
+                                if crumbs.is_empty() {
+                                    view! { <span class="crumb-placeholder">"…"</span> }.into_any()
+                                } else {
+                                    let last_idx = crumbs.len().saturating_sub(1);
+                                    let first_is_root = crumbs.first().is_some_and(|c| c.label == "/");
+                                    crumbs
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(|(idx, crumb)| {
+                                            let target = crumb.path.clone();
+                                            let is_last = idx == last_idx;
+                                            view! {
+                                                <>
+                                                    {(idx > 0 && !(idx == 1 && first_is_root)).then(|| {
+                                                        view! { <span class="crumb-sep">"/"</span> }
+                                                    })}
+                                                    <button
+                                                        type="button"
+                                                        class=if is_last { "crumb current" } else { "crumb" }
+                                                        on:click=move |_| open_dir(target.clone(), show_hidden.get_untracked())
+                                                    >
+                                                        {crumb.label}
+                                                    </button>
+                                                </>
+                                            }
+                                        })
+                                        .collect_view()
+                                        .into_any()
+                                }
+                            }}
+                        </nav>
+                    </div>
                     <div class="filter-bar">
                         <input
                             type="text"

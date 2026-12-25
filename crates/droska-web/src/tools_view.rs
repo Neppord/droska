@@ -267,7 +267,7 @@ pub fn ToolsView(
                                         }
                                     >
                                         <div class="tool-card-top">
-                                            <span class="tool-card-name">{name}</span>
+                                            <span class="tool-card-name" title=name.clone()>{name.clone()}</span>
                                             <span class=backend_cls>{backend_label}</span>
                                         </div>
                                         <div class="tool-card-badges">
