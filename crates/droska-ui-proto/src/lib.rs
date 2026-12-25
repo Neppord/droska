@@ -1,6 +1,6 @@
 use droska_protocol::{
     ChatToolTrace, ChatTurn, MikadoAction, MikadoNodeStatus, MikadoOutput, Role, TicketAction,
-    TicketOutput, TicketStatus, ToolError,
+    TicketOutput, TicketStatus, ToolError, TranscriptMessage, TranscriptOutcome,
 };
 use serde::{Deserialize, Serialize};
 
@@ -293,6 +293,34 @@ pub struct EvalChallengeLog {
     pub graph: Option<MikadoActivityGraph>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_phase: Option<String>,
+}
+
+/// One recorded transcript returned for Eval graph node/ticket drill-down (omits tool schemas & token_trace).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvalChallengeTranscript {
+    pub id: String,
+    pub role: Role,
+    pub phase: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mikado_goal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mikado_node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub started_at: String,
+    pub finished_at: String,
+    pub outcome: TranscriptOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub messages: Vec<TranscriptMessage>,
+}
+
+/// Batch response for `GET /api/eval/runs/{benchmark}/{run_name}/logs/{slug}/transcripts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvalChallengeTranscripts {
+    pub transcripts: Vec<EvalChallengeTranscript>,
 }
 
 /// Request payload for `POST /api/chat` (ephemeral; never persisted to disk).

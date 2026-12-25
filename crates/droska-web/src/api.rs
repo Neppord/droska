@@ -4,10 +4,10 @@ use droska_protocol::{
 };
 use droska_ui_proto::{
     AppContext, ChatJobStatus, ChatRequest, CursorActionsJobStatus, CursorActionsRequest,
-    CursorInterviewJobStatus, CursorInterviewRequest, EvalChallengeLog, EvalRunDetail,
-    EvalRunsList, MikadoExecutionStatus, MikadoRequest, MikadoResponse, MikadoResult,
-    TicketExecutionStatus, TicketRequest, TicketResponse, TicketResult, ToolJobRequest,
-    ToolJobStatus,
+    CursorInterviewJobStatus, CursorInterviewRequest, EvalChallengeLog, EvalChallengeTranscripts,
+    EvalRunDetail, EvalRunsList, MikadoExecutionStatus, MikadoRequest, MikadoResponse,
+    MikadoResult, TicketExecutionStatus, TicketRequest, TicketResponse, TicketResult,
+    ToolJobRequest, ToolJobStatus,
 };
 use gloo_net::http::Request;
 
@@ -219,6 +219,35 @@ pub async fn fetch_eval_challenge_log(
     resp.json::<EvalChallengeLog>()
         .await
         .map_err(|err| format!("invalid eval log payload: {err}"))
+}
+
+pub async fn fetch_eval_challenge_transcripts(
+    benchmark: &str,
+    run_name: &str,
+    slug: &str,
+    ids: &[String],
+) -> Result<EvalChallengeTranscripts, String> {
+    let encoded_ids = ids
+        .iter()
+        .map(|id| encode_path_segment(id))
+        .collect::<Vec<_>>()
+        .join(",");
+    let url = format!(
+        "/api/eval/runs/{}/{}/logs/{}/transcripts?ids={encoded_ids}",
+        encode_path_segment(benchmark),
+        encode_path_segment(run_name),
+        encode_path_segment(slug),
+    );
+    let resp = Request::get(&url)
+        .send()
+        .await
+        .map_err(|err| format!("failed to fetch eval transcripts: {err}"))?;
+    if !resp.ok() {
+        return Err(format!("HTTP {} {}", resp.status(), resp.status_text()));
+    }
+    resp.json::<EvalChallengeTranscripts>()
+        .await
+        .map_err(|err| format!("invalid eval transcripts payload: {err}"))
 }
 
 pub async fn start_chat(

@@ -827,6 +827,10 @@ fn build_router(dist_dir: PathBuf, state: AppState) -> Router {
             "/api/eval/runs/{benchmark}/{run_name}/logs/{slug}",
             get(get_eval_log_handler),
         )
+        .route(
+            "/api/eval/runs/{benchmark}/{run_name}/logs/{slug}/transcripts",
+            get(get_eval_transcripts_handler),
+        )
         .fallback_service(static_files)
         .layer(middleware::from_fn(localhost_guard))
         .with_state(state)
@@ -1601,6 +1605,29 @@ async fn get_eval_log_handler(
 ) -> Result<Json<droska_ui_proto::EvalChallengeLog>, (StatusCode, String)> {
     let root = state.event_loop.watched_root();
     droska_eval::load_eval_challenge_log(&root, &benchmark, &run_name, &slug)
+        .map(Json)
+        .map_err(eval_error_to_http)
+}
+
+#[derive(Deserialize)]
+struct EvalTranscriptsQuery {
+    ids: String,
+}
+
+async fn get_eval_transcripts_handler(
+    State(state): State<AppState>,
+    AxumPath((benchmark, run_name, slug)): AxumPath<(String, String, String)>,
+    Query(query): Query<EvalTranscriptsQuery>,
+) -> Result<Json<droska_ui_proto::EvalChallengeTranscripts>, (StatusCode, String)> {
+    let root = state.event_loop.watched_root();
+    let ids: Vec<String> = query
+        .ids
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    droska_eval::load_eval_challenge_transcripts(&root, &benchmark, &run_name, &slug, &ids)
         .map(Json)
         .map_err(eval_error_to_http)
 }
@@ -5500,6 +5527,90 @@ mod tests {
             serde_json::from_slice(&detail_bytes).unwrap();
         assert_eq!(detail_json.challenges.len(), 1);
         assert_eq!(detail_json.challenges[0].task_id, "HumanEval/0");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn eval_transcripts_endpoint_loads_and_validates() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "droska_eval_transcripts_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let tr_dir = dir
+            .join("benchmarks")
+            .join("humaneval")
+            .join("runs")
+            .join("smoke")
+            .join("repos")
+            .join("HumanEval_0")
+            .join(".droska")
+            .join("transcripts");
+        std::fs::create_dir_all(&tr_dir).unwrap();
+        std::fs::write(
+            tr_dir.join("tr-a.json"),
+            serde_json::json!({
+                "id": "tr-a",
+                "role": "requester",
+                "phase": "plan_experiment",
+                "started_at": "2026-12-25T00:00:00Z",
+                "finished_at": "2026-12-25T00:00:02Z",
+                "outcome": "succeeded",
+                "messages": [{ "role": "assistant", "content": "ok" }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let app = router(dir.clone(), dir.clone(), None);
+
+        let ok_resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/eval/runs/humaneval/smoke/logs/HumanEval_0/transcripts?ids=tr-a")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let ok_bytes = http_body_util::BodyExt::collect(ok_resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let ok_json: droska_ui_proto::EvalChallengeTranscripts =
+            serde_json::from_slice(&ok_bytes).unwrap();
+        assert_eq!(ok_json.transcripts.len(), 1);
+        assert_eq!(ok_json.transcripts[0].id, "tr-a");
+
+        let bad_resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/eval/runs/humaneval/smoke/logs/HumanEval_0/transcripts?ids=../x")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        let missing_resp = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/eval/runs/humaneval/smoke/logs/HumanEval_0/transcripts?ids=nope")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

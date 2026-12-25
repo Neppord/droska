@@ -7,8 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use droska_store::ticket;
 use droska_ui_proto::{
-    EvalChallengeLog, EvalChallengeProgress, EvalRunDetail, EvalRunSummary, EvalRunsList,
-    EvalTaskStatus,
+    EvalChallengeLog, EvalChallengeProgress, EvalChallengeTranscript, EvalChallengeTranscripts,
+    EvalRunDetail, EvalRunSummary, EvalRunsList, EvalTaskStatus,
 };
 use serde::Deserialize;
 
@@ -907,6 +907,75 @@ pub fn load_eval_challenge_log(
     })
 }
 
+/// Load a bounded batch of recorded transcripts from `repos/<slug>/.droska/transcripts/`
+/// for graph node/ticket drill-down, preserving first-seen ID order and omitting `tools` / `token_trace`.
+pub fn load_eval_challenge_transcripts(
+    initial_dir: &Path,
+    benchmark: &str,
+    run_name: &str,
+    slug: &str,
+    ids: &[String],
+) -> Result<EvalChallengeTranscripts, EvalError> {
+    const MAX_BATCH: usize = 128;
+
+    validate_segment(benchmark, "benchmark")?;
+    validate_segment(run_name, "run_name")?;
+    validate_segment(slug, "slug")?;
+    if ids.is_empty() {
+        return Err(EvalError::BadRequest(
+            "transcript ids must not be empty".to_owned(),
+        ));
+    }
+    if ids.len() > MAX_BATCH {
+        return Err(EvalError::BadRequest(format!(
+            "too many transcript ids requested ({} > {MAX_BATCH})",
+            ids.len()
+        )));
+    }
+
+    let transcripts_dir = benchmarks_root(initial_dir)
+        .join(benchmark)
+        .join("runs")
+        .join(run_name)
+        .join("repos")
+        .join(slug)
+        .join(".droska")
+        .join("transcripts");
+
+    let mut seen = BTreeSet::new();
+    let mut transcripts = Vec::with_capacity(ids.len());
+    for raw_id in ids {
+        let id = raw_id.as_str();
+        validate_segment(id, "transcript_id")?;
+        if !seen.insert(id) {
+            continue;
+        }
+        let path = transcripts_dir.join(format!("{id}.json"));
+        if !path.is_file() {
+            return Err(EvalError::NotFound(format!("transcript not found: {id}")));
+        }
+        let tr = droska_store::transcript::load_transcript(&path).map_err(|err| {
+            EvalError::Internal(format!("failed loading transcript {id}: {}", err.message))
+        })?;
+        transcripts.push(EvalChallengeTranscript {
+            id: tr.id,
+            role: tr.role,
+            phase: tr.phase,
+            mikado_goal_id: tr.mikado_goal_id,
+            mikado_node_id: tr.mikado_node_id,
+            ticket_id: tr.ticket_id,
+            model: tr.model,
+            started_at: tr.started_at,
+            finished_at: tr.finished_at,
+            outcome: tr.outcome,
+            error: tr.error,
+            messages: tr.messages,
+        });
+    }
+
+    Ok(EvalChallengeTranscripts { transcripts })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1487,6 +1556,88 @@ mod tests {
         let (acc_legacy, _) = load_live_stats(&run_dir, "HumanEval_1").unwrap();
         assert_eq!(acc_legacy.pp_tokens, 50);
         assert_eq!(acc_legacy.tg_tokens, 5);
+
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn load_eval_challenge_transcripts_dedupes_preserves_order_and_validates() {
+        let repo = temp_dir("transcripts-batch");
+        let tr_dir = repo
+            .join("benchmarks")
+            .join("humaneval")
+            .join("runs")
+            .join("demo")
+            .join("repos")
+            .join("HumanEval_0")
+            .join(".droska")
+            .join("transcripts");
+        fs::create_dir_all(&tr_dir).unwrap();
+
+        for (id, role, phase) in [
+            ("tr-1", "requester", "plan_experiment"),
+            ("tr-2", "verifier", "verify"),
+        ] {
+            fs::write(
+                tr_dir.join(format!("{id}.json")),
+                serde_json::json!({
+                    "id": id,
+                    "role": role,
+                    "phase": phase,
+                    "started_at": "2026-12-25T00:00:00Z",
+                    "finished_at": "2026-12-25T00:00:05Z",
+                    "outcome": "succeeded",
+                    "tools": [{ "name": "huge_schema" }],
+                    "messages": [{ "role": "user", "content": format!("msg for {id}") }]
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+
+        let batch = load_eval_challenge_transcripts(
+            &repo,
+            "humaneval",
+            "demo",
+            "HumanEval_0",
+            &["tr-2".to_owned(), "tr-1".to_owned(), "tr-2".to_owned()],
+        )
+        .unwrap();
+        assert_eq!(batch.transcripts.len(), 2);
+        assert_eq!(batch.transcripts[0].id, "tr-2");
+        assert_eq!(batch.transcripts[1].id, "tr-1");
+        assert_eq!(
+            batch.transcripts[0].messages[0].content.as_deref(),
+            Some("msg for tr-2")
+        );
+
+        assert!(matches!(
+            load_eval_challenge_transcripts(&repo, "humaneval", "demo", "HumanEval_0", &[])
+                .unwrap_err(),
+            EvalError::BadRequest(_)
+        ));
+        assert!(matches!(
+            load_eval_challenge_transcripts(
+                &repo,
+                "humaneval",
+                "demo",
+                "HumanEval_0",
+                &["../x".to_owned()]
+            )
+            .unwrap_err(),
+            EvalError::BadRequest(_)
+        ));
+        assert!(matches!(
+            load_eval_challenge_transcripts(
+                &repo,
+                "humaneval",
+                "demo",
+                "HumanEval_0",
+                &["missing-id".to_owned()]
+            )
+            .unwrap_err(),
+            EvalError::NotFound(_)
+        ));
 
         let _ = fs::remove_dir_all(&repo);
     }
