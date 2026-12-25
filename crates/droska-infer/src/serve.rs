@@ -19,7 +19,10 @@ use crate::generate::{
     sample_next_token_inner, should_abort_loop, verify_draft_token,
 };
 use crate::lora::Qwen4LoraAdapter;
-use crate::model::{DecodeCache, DecodeCacheCheckpoint, MultiSlotScratch, Qwen4Model, SlotForwardItem};
+use crate::model::{
+    DecodeCache, DecodeCacheCheckpoint, MultiSlotScratch, PrefixSnapshot, Qwen4Model,
+    SlotForwardItem,
+};
 use crate::tokenizer::{ChatMessage, Qwen4Tokenizer, ReasoningEffort};
 use crate::train::log_softmax_at;
 
@@ -28,6 +31,7 @@ const PREFILL_CHUNK: usize = 256;
 const SCORE_LOGITS_BATCH: usize = 64;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(1000);
 const MAX_POOLED_CHECKPOINTS: usize = 8;
+const PREFIX_CACHE_CAPACITY: usize = 16;
 
 pub use droska_infer_proto::serve::{
     ClientRequest, ServerEvent, TokenTeacherScore, TurnErrorKind, TurnStats, TurnTokenTrace,
@@ -123,6 +127,8 @@ enum SchedCmd {
     StartTurn {
         slot_id: usize,
         prompt_ids: Vec<u32>,
+        lookup_boundaries: Vec<(usize, u64)>,
+        save_boundaries: Vec<usize>,
         tools: Vec<Value>,
         effort: ReasoningEffort,
         max_tokens: usize,
@@ -181,6 +187,8 @@ enum SlotPhase {
         tokens: Vec<u32>,
         offset: usize,
         hidden_prefix_len: usize,
+        lookup_boundaries: Vec<(usize, u64)>,
+        save_boundaries: Vec<usize>,
         turn: ActiveTurn,
     },
     ReadyToDecode {
@@ -238,6 +246,16 @@ impl CachePools {
         }
     }
 
+    fn acquire_cache_for_snapshot(
+        &mut self,
+        model: &Qwen4Model,
+        snapshot: &PrefixSnapshot,
+    ) -> DecodeCache {
+        let mut cache = self.free_caches.pop().unwrap_or_else(|| model.new_cache());
+        cache.restore_full_snapshot(snapshot);
+        cache
+    }
+
     fn acquire_checkpoint(&mut self) -> DecodeCacheCheckpoint {
         self.free_checkpoints.pop().unwrap_or_default()
     }
@@ -278,6 +296,143 @@ impl CachePools {
     }
 }
 
+fn hash_tokens(tokens: &[u32]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    for &tok in tokens {
+        h ^= tok as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+struct PrefixCacheEntry {
+    hash: u64,
+    last_used: u64,
+    snapshot: PrefixSnapshot,
+}
+
+/// Bounded LRU cache of full cross-slot [`PrefixSnapshot`]s keyed by `(hash, len)` with exact
+/// token-slice equality verification (zero hash-collision risk).
+struct PrefixCache {
+    capacity: usize,
+    clock: u64,
+    entries: Vec<PrefixCacheEntry>,
+}
+
+impl PrefixCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            clock: 0,
+            entries: Vec::with_capacity(capacity),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn next_tick(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
+    }
+
+    fn find_exact(&self, tokens: &[u32], hash: u64) -> Option<usize> {
+        self.entries
+            .iter()
+            .position(|e| e.hash == hash && e.snapshot.fed_tokens() == tokens)
+    }
+
+    fn lookup_longest(
+        &mut self,
+        prompt_ids: &[u32],
+        lookup_boundaries: &[(usize, u64)],
+    ) -> Option<&PrefixSnapshot> {
+        for &(end, hash) in lookup_boundaries.iter().rev() {
+            if end == 0 || end >= prompt_ids.len() {
+                continue;
+            }
+            if let Some(idx) = self.find_exact(&prompt_ids[..end], hash) {
+                let tick = self.next_tick();
+                self.entries[idx].last_used = tick;
+                return Some(&self.entries[idx].snapshot);
+            }
+        }
+        None
+    }
+
+    fn insert_from_cache(&mut self, cache: &DecodeCache) {
+        let tokens = cache.fed_tokens();
+        if tokens.is_empty() || self.capacity == 0 {
+            return;
+        }
+        let hash = hash_tokens(tokens);
+        if let Some(idx) = self.find_exact(tokens, hash) {
+            self.entries[idx].last_used = self.next_tick();
+            return;
+        }
+        let tick = self.next_tick();
+        if self.entries.len() < self.capacity {
+            let mut snapshot = PrefixSnapshot::default();
+            cache.save_full_snapshot(&mut snapshot);
+            self.entries.push(PrefixCacheEntry {
+                hash,
+                last_used: tick,
+                snapshot,
+            });
+        } else {
+            let lru_idx = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(i, _)| i)
+                .expect("non-empty prefix cache at capacity");
+            let entry = &mut self.entries[lru_idx];
+            cache.save_full_snapshot(&mut entry.snapshot);
+            entry.hash = hash;
+            entry.last_used = tick;
+        }
+    }
+}
+
+fn compute_start_turn_boundaries(
+    prompt_ids: &[u32],
+    message_ends: &[usize],
+    history_len: usize,
+) -> (Vec<(usize, u64)>, Vec<usize>) {
+    let prompt_len = prompt_ids.len();
+    let mut lookup_boundaries = Vec::with_capacity(history_len + 1);
+    for &end in &message_ends[..=history_len] {
+        if end > 0 && end < prompt_len && lookup_boundaries.last().is_none_or(|&(prev, _)| prev < end)
+        {
+            lookup_boundaries.push((end, hash_tokens(&prompt_ids[..end])));
+        }
+    }
+    let mut save_boundaries = Vec::with_capacity(2);
+    let sys_tools_end = message_ends[0];
+    if sys_tools_end > 0 && sys_tools_end < prompt_len {
+        save_boundaries.push(sys_tools_end);
+    }
+    if history_len > 0 {
+        let history_end = message_ends[history_len];
+        if history_end > sys_tools_end && history_end < prompt_len {
+            save_boundaries.push(history_end);
+        }
+    }
+    (lookup_boundaries, save_boundaries)
+}
+
+fn shift_save_boundaries(save_boundaries: &[usize], matched_len: usize, remaining_len: usize) -> Vec<usize> {
+    save_boundaries
+        .iter()
+        .filter_map(|&b| {
+            let rel = b.checked_sub(matched_len)?;
+            (rel > 0 && rel < remaining_len).then_some(rel)
+        })
+        .collect()
+}
+
 enum PreparedStep {
     Prefill {
         tokens: Vec<u32>,
@@ -286,6 +441,8 @@ enum PreparedStep {
         offset: usize,
         hidden_prefix_len: usize,
         full_tokens: Vec<u32>,
+        save_snapshot_after: bool,
+        save_boundaries: Vec<usize>,
         turn: ActiveTurn,
     },
     DecodeSingle {
@@ -776,6 +933,7 @@ fn handle_reload_adapter(
     active_adapter: &mut Option<LoadedAdapter>,
     adapter_epoch: &mut u64,
     caches: &mut CachePools,
+    prefix_cache: &mut PrefixCache,
     reply: Sender<ServerEvent>,
 ) {
     let ev = match path {
@@ -784,6 +942,7 @@ fn handle_reload_adapter(
             *adapter_epoch += 1;
             caches.free_caches.clear();
             caches.free_checkpoints.clear();
+            prefix_cache.clear();
             ServerEvent::AdapterReloaded {
                 path: None,
                 format: None,
@@ -796,6 +955,7 @@ fn handle_reload_adapter(
                 *adapter_epoch += 1;
                 caches.free_caches.clear();
                 caches.free_checkpoints.clear();
+                prefix_cache.clear();
                 ServerEvent::AdapterReloaded {
                     path: Some(p),
                     format: Some(format),
@@ -819,6 +979,7 @@ fn handle_cmd(
     pp_queue: &mut VecDeque<usize>,
     pool: &SlotPool,
     caches: &mut CachePools,
+    prefix_cache: &mut PrefixCache,
 ) -> bool {
     match cmd {
         SchedCmd::Shutdown => return false,
@@ -847,6 +1008,8 @@ fn handle_cmd(
         SchedCmd::StartTurn {
             slot_id,
             prompt_ids,
+            lookup_boundaries,
+            save_boundaries,
             tools,
             effort,
             max_tokens,
@@ -863,14 +1026,29 @@ fn handle_cmd(
             }
             let now = Instant::now();
             let queue_ms = enqueued_at.elapsed().as_secs_f64() * 1000.0;
-            let pp_tokens = prompt_ids.len();
             let lookup = PromptLookupIndex::from_tokens(&prompt_ids);
-            let cache = caches.acquire_cache(model);
             let trace_prompt_ids = if return_token_trace {
                 prompt_ids.clone()
             } else {
                 Vec::new()
             };
+            let (cache, tokens, pending_lookup, pending_saves) =
+                if let Some(snap) = prefix_cache.lookup_longest(&prompt_ids, &lookup_boundaries) {
+                    let matched_len = snap.seq_len();
+                    let cache = caches.acquire_cache_for_snapshot(model, snap);
+                    let suffix = prompt_ids[matched_len..].to_vec();
+                    let saves =
+                        shift_save_boundaries(&save_boundaries, matched_len, suffix.len());
+                    (cache, suffix, Vec::new(), saves)
+                } else {
+                    (
+                        caches.acquire_cache(model),
+                        prompt_ids,
+                        lookup_boundaries,
+                        save_boundaries,
+                    )
+                };
+            let pp_tokens = tokens.len();
             slots[slot_id] = Some(Slot {
                 cache,
                 lookup,
@@ -892,9 +1070,11 @@ fn handle_cmd(
                 cands: Vec::new(),
                 draft_buf: Vec::new(),
                 phase: SlotPhase::Prefill {
-                    tokens: prompt_ids,
+                    tokens,
                     offset: 0,
                     hidden_prefix_len: 0,
+                    lookup_boundaries: pending_lookup,
+                    save_boundaries: pending_saves,
                     turn: ActiveTurn {
                         reply,
                         max_new_tokens: max_tokens,
@@ -980,6 +1160,8 @@ fn start_continuation_turn(
         tokens: combined,
         offset: 0,
         hidden_prefix_len,
+        lookup_boundaries: Vec::new(),
+        save_boundaries: Vec::new(),
         turn: ActiveTurn {
             reply,
             max_new_tokens: slot.max_tokens,
@@ -1280,6 +1462,7 @@ fn scheduler_loop(
     let mut slots: Vec<Option<Slot>> = (0..max_slots).map(|_| None).collect();
     let mut pp_queue: VecDeque<usize> = VecDeque::new();
     let mut caches = CachePools::default();
+    let mut prefix_cache = PrefixCache::new(PREFIX_CACHE_CAPACITY);
     let mut scratch: MultiSlotScratch = model.new_multi_slot_scratch(DEFAULT_MAX_BATCH_TOKENS);
     let mut out_logits: Vec<f32> = Vec::new();
     let mut out_hidden: Vec<f32> = Vec::new();
@@ -1330,6 +1513,7 @@ fn scheduler_loop(
                         &mut active_adapter,
                         &mut adapter_epoch,
                         &mut caches,
+                        &mut prefix_cache,
                         reply,
                     );
                 }
@@ -1343,6 +1527,7 @@ fn scheduler_loop(
                         &mut pp_queue,
                         &pool,
                         &mut caches,
+                        &mut prefix_cache,
                     ) {
                         return;
                     }
@@ -1378,16 +1563,40 @@ fn scheduler_loop(
             let slot = slots[pp_sid].as_mut().expect("front pp_queue slot exists");
             let phase = std::mem::replace(&mut slot.phase, SlotPhase::Idle);
             let SlotPhase::Prefill {
-                tokens,
+                mut tokens,
                 offset,
                 hidden_prefix_len,
-                turn,
+                lookup_boundaries,
+                mut save_boundaries,
+                mut turn,
             } = phase
             else {
                 unreachable!("front pp_queue slot validated as Prefill");
             };
+            // Re-check PrefixCache lazily before chunk 0 so concurrent cold bursts hit snapshots
+            // populated while this request was waiting in `pp_queue`.
+            if offset == 0 && !lookup_boundaries.is_empty()
+                && let Some(snap) = prefix_cache.lookup_longest(&tokens, &lookup_boundaries)
+            {
+                let matched_len = snap.seq_len();
+                slot.cache.restore_full_snapshot(snap);
+                tokens = tokens[matched_len..].to_vec();
+                save_boundaries =
+                    shift_save_boundaries(&save_boundaries, matched_len, tokens.len());
+                turn.pp_tokens = tokens.len();
+            }
             let rem = tokens.len() - offset;
-            let chunk_len = rem.min(PREFILL_CHUNK);
+            let (chunk_len, save_snapshot_after) = match save_boundaries.first().copied() {
+                Some(b) if b > offset && b < tokens.len() => {
+                    let to_b = b - offset;
+                    if to_b <= PREFILL_CHUNK {
+                        (to_b, true)
+                    } else {
+                        (PREFILL_CHUNK, false)
+                    }
+                }
+                _ => (rem.min(PREFILL_CHUNK), false),
+            };
             let is_final = offset + chunk_len == tokens.len();
             let sub = tokens[offset..offset + chunk_len].to_vec();
             let logits_start = if is_final { chunk_len - 1 } else { chunk_len };
@@ -1400,6 +1609,8 @@ fn scheduler_loop(
                     offset: offset + chunk_len,
                     hidden_prefix_len,
                     full_tokens: tokens,
+                    save_snapshot_after,
+                    save_boundaries,
                     turn,
                 },
             ));
@@ -1600,10 +1811,18 @@ fn scheduler_loop(
                     offset,
                     hidden_prefix_len,
                     full_tokens,
+                    save_snapshot_after,
+                    mut save_boundaries,
                     mut turn,
                     ..
                 } => {
                     turn.pp_ms += step_ms;
+                    if save_snapshot_after {
+                        prefix_cache.insert_from_cache(&slot.cache);
+                        if !save_boundaries.is_empty() {
+                            save_boundaries.remove(0);
+                        }
+                    }
                     let visible_done = offset.saturating_sub(hidden_prefix_len);
                     if is_final {
                         turn.tg_ms += sample_ms;
@@ -1634,6 +1853,8 @@ fn scheduler_loop(
                             tokens: full_tokens,
                             offset,
                             hidden_prefix_len,
+                            lookup_boundaries: Vec::new(),
+                            save_boundaries,
                             turn,
                         };
                     }
@@ -1887,6 +2108,49 @@ fn write_event(
     writer.flush()
 }
 
+struct EncodedStartTurn {
+    effort: ReasoningEffort,
+    prompt_ids: Vec<u32>,
+    lookup_boundaries: Vec<(usize, u64)>,
+    save_boundaries: Vec<usize>,
+    sampling: SamplingConfig,
+    rng_state: u64,
+}
+
+fn encode_start_turn(
+    tokenizer: &Qwen4Tokenizer,
+    system: String,
+    history: Vec<ChatMessage>,
+    user: String,
+    tools: &[Value],
+    effort: &str,
+    temperature: Option<f32>,
+) -> Result<EncodedStartTurn, InferError> {
+    let parsed_effort = ReasoningEffort::parse(effort)?;
+    let history_len = history.len();
+    let msgs = build_start_turn_messages(system, history, user);
+    let encoded =
+        tokenizer.encode_chat_with_boundaries(&msgs, tools, true, parsed_effort, true)?;
+    if encoded.token_ids.is_empty() {
+        return Err(InferError::InvalidConfig("empty encoded prompt".into()));
+    }
+    let (lookup_boundaries, save_boundaries) = compute_start_turn_boundaries(
+        &encoded.token_ids,
+        &encoded.message_ends,
+        history_len,
+    );
+    let sampling = SamplingConfig::qwen4_with_temperature(parsed_effort, temperature);
+    let rng_state = init_rng(sampling.seed)?;
+    Ok(EncodedStartTurn {
+        effort: parsed_effort,
+        prompt_ids: encoded.token_ids,
+        lookup_boundaries,
+        save_boundaries,
+        sampling,
+        rng_state,
+    })
+}
+
 fn handle_client<R: Read, W: Write>(
     mut reader: BufReader<R>,
     mut writer: W,
@@ -1947,19 +2211,22 @@ fn handle_client<R: Read, W: Write>(
                 return_token_trace,
                 include_logprobs,
             } => {
-                let encoded = (|| -> Result<(ReasoningEffort, Vec<u32>, SamplingConfig, u64), InferError> {
-                    let parsed_effort = ReasoningEffort::parse(&effort)?;
-                    let msgs = build_start_turn_messages(system, history, user);
-                    let prompt_ids =
-                        tokenizer.encode_chat(&msgs, &tools, true, parsed_effort, true)?;
-                    if prompt_ids.is_empty() {
-                        return Err(InferError::InvalidConfig("empty encoded prompt".into()));
-                    }
-                    let sampling = SamplingConfig::qwen4_with_temperature(parsed_effort, temperature);
-                    let rng_state = init_rng(sampling.seed)?;
-                    Ok((parsed_effort, prompt_ids, sampling, rng_state))
-                })();
-                let (parsed_effort, prompt_ids, sampling, rng_state) = match encoded {
+                let EncodedStartTurn {
+                    effort: parsed_effort,
+                    prompt_ids,
+                    lookup_boundaries,
+                    save_boundaries,
+                    sampling,
+                    rng_state,
+                } = match encode_start_turn(
+                    &tokenizer,
+                    system,
+                    history,
+                    user,
+                    &tools,
+                    &effort,
+                    temperature,
+                ) {
                     Ok(v) => v,
                     Err(err) => {
                         if write_event(
@@ -1984,6 +2251,8 @@ fn handle_client<R: Read, W: Write>(
                     .send(SchedCmd::StartTurn {
                         slot_id,
                         prompt_ids,
+                        lookup_boundaries,
+                        save_boundaries,
                         tools,
                         effort: parsed_effort,
                         max_tokens,
@@ -2973,6 +3242,8 @@ mod tests {
             .send(SchedCmd::StartTurn {
                 slot_id: sid,
                 prompt_ids: vec![10, 257],
+                lookup_boundaries: Vec::new(),
+                save_boundaries: Vec::new(),
                 tools: Vec::new(),
                 effort: ReasoningEffort::Off,
                 max_tokens: 1,
@@ -3051,6 +3322,82 @@ mod tests {
         }
         cmd_tx.send(SchedCmd::Shutdown).unwrap();
         sched.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prefix_cache_lru_longest_match_and_hash_collision_safety() {
+        let mut cache = PrefixCache::new(2);
+
+        let make_entry = |tokens: Vec<u32>, hash: u64, tick: u64| PrefixCacheEntry {
+            hash,
+            last_used: tick,
+            snapshot: PrefixSnapshot::from_fed_tokens_for_test(tokens),
+        };
+
+        // Insert two prefixes sharing a root: [1, 2, 3] and [1, 2, 3, 4, 5].
+        let p_short = vec![1u32, 2, 3];
+        let p_long = vec![1u32, 2, 3, 4, 5];
+        let h_short = hash_tokens(&p_short);
+        let h_long = hash_tokens(&p_long);
+        cache.entries.push(make_entry(p_short.clone(), h_short, 1));
+        cache.entries.push(make_entry(p_long.clone(), h_long, 2));
+        cache.clock = 2;
+
+        // Longest boundary match wins over shorter boundary.
+        let full = vec![1u32, 2, 3, 4, 5, 6, 7];
+        let bounds = vec![(3, h_short), (5, h_long)];
+        let hit = cache.lookup_longest(&full, &bounds).expect("must hit longest");
+        assert_eq!(hit.seq_len(), 5);
+        assert_eq!(hit.fed_tokens(), p_long.as_slice());
+
+        // Forced hash collision: same hash & length as p_short, different token IDs -> MUST MISS!
+        let colliding = vec![9u32, 8, 7, 6];
+        let forged_bounds = vec![(3, h_short)];
+        assert!(
+            cache.lookup_longest(&colliding, &forged_bounds).is_none(),
+            "hash collision with distinct tokens must never return a false hit"
+        );
+
+        // Touch p_short so p_long becomes LRU, then verify min last_used identifies p_long.
+        let hit_short = cache
+            .lookup_longest(&[1, 2, 3, 99], &[(3, h_short)])
+            .expect("must hit short");
+        assert_eq!(hit_short.seq_len(), 3);
+        let lru_idx = cache
+            .entries
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, e)| e.last_used)
+            .map(|(i, _)| i)
+            .unwrap();
+        assert_eq!(cache.entries[lru_idx].snapshot.seq_len(), 5);
+
+        // Verify start-turn boundary computation and boundary shifting.
+        let (dir, tok) = load_serve_test_tokenizer("prefix_bounds");
+        let msgs = build_start_turn_messages(
+            "system prompt".to_owned(),
+            vec![
+                ChatMessage::user("u1"),
+                ChatMessage::assistant(Some("a1".to_owned()), None, Vec::new()),
+            ],
+            "u2".to_owned(),
+        );
+        let encoded = tok
+            .encode_chat_with_boundaries(&msgs, &[], true, ReasoningEffort::Off, true)
+            .unwrap();
+        let (lookup_b, save_b) =
+            compute_start_turn_boundaries(&encoded.token_ids, &encoded.message_ends, 2);
+        assert_eq!(lookup_b.len(), 3);
+        assert_eq!(lookup_b[0].0, encoded.message_ends[0]);
+        assert_eq!(lookup_b[2].0, encoded.message_ends[2]);
+        assert_eq!(save_b, vec![encoded.message_ends[0], encoded.message_ends[2]]);
+
+        let rem_len = encoded.token_ids.len() - encoded.message_ends[0];
+        let shifted = shift_save_boundaries(&save_b, encoded.message_ends[0], rem_len);
+        assert_eq!(shifted, vec![encoded.message_ends[2] - encoded.message_ends[0]]);
+        assert!(shift_save_boundaries(&save_b, encoded.message_ends[2], encoded.token_ids.len() - encoded.message_ends[2]).is_empty());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

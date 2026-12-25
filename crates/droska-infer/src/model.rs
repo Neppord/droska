@@ -276,6 +276,53 @@ pub struct DecodeCacheCheckpoint {
     attn_states: Vec<AttnCheckpoint>,
 }
 
+enum AttnFullSnapshot {
+    Linear {
+        conv_state: Vec<f32>,
+        recurrent_state: Vec<f32>,
+    },
+    Full {
+        k_cache: Vec<u16>,
+        v_cache: Vec<u16>,
+        compressed_k: Vec<f32>,
+        tail_k: Vec<f32>,
+        tail_len: usize,
+        tail_start_pos: usize,
+    },
+    None,
+}
+
+/// Full cross-slot snapshot of sequence state in [`DecodeCache`] (GDN, PLE, QSA KV/indexer, and
+/// `fed_tokens`), used by cross-request prefix caching.
+#[derive(Default)]
+pub struct PrefixSnapshot {
+    pos: usize,
+    fed_tokens: Vec<u32>,
+    ple_states: Vec<Option<PleCheckpoint>>,
+    attn_states: Vec<AttnFullSnapshot>,
+}
+
+impl PrefixSnapshot {
+    pub fn seq_len(&self) -> usize {
+        self.pos
+    }
+
+    pub fn fed_tokens(&self) -> &[u32] {
+        &self.fed_tokens
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_fed_tokens_for_test(tokens: Vec<u32>) -> Self {
+        let pos = tokens.len();
+        Self {
+            pos,
+            fed_tokens: tokens,
+            ple_states: Vec::new(),
+            attn_states: Vec::new(),
+        }
+    }
+}
+
 /// Incremental decode cache and reusable per-step scratch buffers.
 pub struct DecodeCache {
     pub(crate) pos: usize,
@@ -742,6 +789,161 @@ impl DecodeCache {
                 _ => unreachable!("checkpoint layer type mismatch"),
             }
         }
+    }
+
+    /// Capture a complete cross-slot snapshot (GDN, PLE, QSA KV/indexer, and `fed_tokens`) into
+    /// `out`, reusing existing allocations and parallelizing per-layer copies across threads.
+    pub fn save_full_snapshot(&self, out: &mut PrefixSnapshot) {
+        out.pos = self.pos;
+        out.fed_tokens.clone_from(&self.fed_tokens);
+
+        out.ple_states.resize_with(self.ple_states.len(), || None);
+        for (dst, src) in out.ple_states.iter_mut().zip(self.ple_states.iter()) {
+            match src {
+                None => *dst = None,
+                Some(ple) => {
+                    if let Some(cp) = dst {
+                        cp.hist.clone_from(&ple.hist);
+                        cp.hist_len = ple.hist_len;
+                        cp.conv_state.clone_from(&ple.conv_state);
+                    } else {
+                        *dst = Some(PleCheckpoint {
+                            hist: ple.hist.clone(),
+                            hist_len: ple.hist_len,
+                            conv_state: ple.conv_state.clone(),
+                        });
+                    }
+                }
+            }
+        }
+
+        out.attn_states
+            .resize_with(self.attn_states.len(), || AttnFullSnapshot::None);
+        let src_states = &self.attn_states;
+        pool::par_chunks_mut(&mut out.attn_states, 1, |i, dst_slice| {
+            let dst = &mut dst_slice[0];
+            match &src_states[i] {
+                AttnState::Linear {
+                    conv_state,
+                    recurrent_state,
+                } => {
+                    if let AttnFullSnapshot::Linear {
+                        conv_state: dst_conv,
+                        recurrent_state: dst_rec,
+                    } = dst
+                    {
+                        dst_conv.clone_from(conv_state);
+                        dst_rec.clone_from(recurrent_state);
+                    } else {
+                        *dst = AttnFullSnapshot::Linear {
+                            conv_state: conv_state.clone(),
+                            recurrent_state: recurrent_state.clone(),
+                        };
+                    }
+                }
+                AttnState::Full {
+                    k_cache,
+                    v_cache,
+                    compressed_k,
+                    tail_k,
+                    tail_len,
+                    tail_start_pos,
+                } => {
+                    if let AttnFullSnapshot::Full {
+                        k_cache: dst_k,
+                        v_cache: dst_v,
+                        compressed_k: dst_comp,
+                        tail_k: dst_tail,
+                        tail_len: dst_tail_len,
+                        tail_start_pos: dst_tail_start,
+                    } = dst
+                    {
+                        dst_k.clone_from(k_cache);
+                        dst_v.clone_from(v_cache);
+                        dst_comp.clone_from(compressed_k);
+                        dst_tail.clone_from(tail_k);
+                        *dst_tail_len = *tail_len;
+                        *dst_tail_start = *tail_start_pos;
+                    } else {
+                        *dst = AttnFullSnapshot::Full {
+                            k_cache: k_cache.clone(),
+                            v_cache: v_cache.clone(),
+                            compressed_k: compressed_k.clone(),
+                            tail_k: tail_k.clone(),
+                            tail_len: *tail_len,
+                            tail_start_pos: *tail_start_pos,
+                        };
+                    }
+                }
+                AttnState::None => *dst = AttnFullSnapshot::None,
+            }
+        });
+    }
+
+    /// Restore a complete cross-slot [`PrefixSnapshot`] into this cache, recycling existing
+    /// vector allocations and parallelizing per-layer copies across threads.
+    pub fn restore_full_snapshot(&mut self, snap: &PrefixSnapshot) {
+        self.pos = snap.pos;
+        self.fed_tokens.clone_from(&snap.fed_tokens);
+        assert_eq!(self.ple_states.len(), snap.ple_states.len());
+        for (dst, src) in self.ple_states.iter_mut().zip(snap.ple_states.iter()) {
+            match (dst.as_mut(), src.as_ref()) {
+                (Some(ple), Some(cp)) => {
+                    ple.hist.clone_from(&cp.hist);
+                    ple.hist_len = cp.hist_len;
+                    ple.conv_state.clone_from(&cp.conv_state);
+                }
+                (None, None) => {}
+                _ => unreachable!("prefix snapshot PLE layer mismatch"),
+            }
+        }
+        assert_eq!(self.attn_states.len(), snap.attn_states.len());
+        let src_states = &snap.attn_states;
+        pool::par_chunks_mut(&mut self.attn_states, 1, |i, dst_slice| {
+            let dst = &mut dst_slice[0];
+            match (dst, &src_states[i]) {
+                (
+                    AttnState::Linear {
+                        conv_state,
+                        recurrent_state,
+                    },
+                    AttnFullSnapshot::Linear {
+                        conv_state: src_conv,
+                        recurrent_state: src_rec,
+                    },
+                ) => {
+                    conv_state.clone_from(src_conv);
+                    recurrent_state.clone_from(src_rec);
+                }
+                (
+                    AttnState::Full {
+                        k_cache,
+                        v_cache,
+                        compressed_k,
+                        tail_k,
+                        tail_len,
+                        tail_start_pos,
+                    },
+                    AttnFullSnapshot::Full {
+                        k_cache: src_k,
+                        v_cache: src_v,
+                        compressed_k: src_comp,
+                        tail_k: src_tail,
+                        tail_len: src_tail_len,
+                        tail_start_pos: src_tail_start,
+                    },
+                ) => {
+                    k_cache.clone_from(src_k);
+                    v_cache.clone_from(src_v);
+                    compressed_k.clone_from(src_comp);
+                    tail_k.clone_from(src_tail);
+                    *tail_len = *src_tail_len;
+                    *tail_start_pos = *src_tail_start;
+                }
+                (AttnState::None, AttnFullSnapshot::None) => {}
+                _ => unreachable!("prefix snapshot layer type mismatch"),
+            }
+        });
     }
 }
 

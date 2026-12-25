@@ -46,6 +46,15 @@ pub struct Qwen4Tokenizer {
     special_regex: Option<Regex>,
 }
 
+/// Encoded chat prompt along with cumulative token counts at the end of each input message.
+pub struct EncodedChat {
+    pub token_ids: Vec<u32>,
+    /// `message_ends[k]` is the cumulative token count in `token_ids` immediately after
+    /// rendering normalized input message `k` (including the prepended reasoning-effort + tools
+    /// system block before index 0).
+    pub message_ends: Vec<usize>,
+}
+
 struct Segment<'a> {
     text: String,
     allow_special: bool,
@@ -264,6 +273,27 @@ impl Qwen4Tokenizer {
         reasoning_effort: ReasoningEffort,
         preserve_thinking: bool,
     ) -> Result<Vec<u32>, InferError> {
+        Ok(self
+            .encode_chat_with_boundaries(
+                messages,
+                tools,
+                add_generation_prompt,
+                reasoning_effort,
+                preserve_thinking,
+            )?
+            .token_ids)
+    }
+
+    /// Render a conversation and optional tool schemas into Qwen4 token IDs, recording exact
+    /// cumulative token offsets at the end of each input message.
+    pub fn encode_chat_with_boundaries(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[serde_json::Value],
+        add_generation_prompt: bool,
+        reasoning_effort: ReasoningEffort,
+        preserve_thinking: bool,
+    ) -> Result<EncodedChat, InferError> {
         let mut msgs = normalize_messages(messages, preserve_thinking);
         let tools_norm = normalize_tools(tools)?;
 
@@ -277,8 +307,11 @@ impl Qwen4Tokenizer {
 
         let tools_target = if tools_norm.is_empty() { None } else { Some(0usize) };
         let mut segs: Vec<Segment<'_>> = Vec::new();
+        let mut token_ids = Vec::new();
+        let mut message_ends = Vec::with_capacity(messages.len());
 
         for (i, msg) in msgs.iter().enumerate() {
+            segs.clear();
             match msg.role {
                 ChatRole::System => {
                     let attached = if tools_target == Some(i) {
@@ -306,13 +339,26 @@ impl Qwen4Tokenizer {
                     push_sp(&mut segs, format!("\n{IM_END}\n"));
                 }
             }
+            for seg in &segs {
+                token_ids.extend(self.tokenize_segment(&seg.text, seg.allow_special)?);
+            }
+            if i >= 1 {
+                message_ends.push(token_ids.len());
+            }
         }
 
         if add_generation_prompt {
+            segs.clear();
             push_generation_prompt(&mut segs, reasoning_effort);
+            for seg in &segs {
+                token_ids.extend(self.tokenize_segment(&seg.text, seg.allow_special)?);
+            }
         }
 
-        self.tokenize_segments(&segs)
+        Ok(EncodedChat {
+            token_ids,
+            message_ends,
+        })
     }
 
     /// Encode only the incremental suffix appending one or more `tool` turns and assistant prompt after `<|im_end|>`.
@@ -1809,6 +1855,61 @@ mod tests {
             tok.parse_assistant_response_ids_with_tools(&bad_param, &tools),
             Err(InferError::Tokenizer(_))
         ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encode_chat_with_boundaries_matches_standalone_prefixes() {
+        let (dir, tok) = load_minimal_test_tokenizer("boundaries");
+        let tools = vec![serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "path": { "type": "string" } },
+                    "required": ["path"]
+                }
+            }
+        })];
+        let sys = ChatMessage::system("You are a helper.");
+        let hist_u = ChatMessage::user("first question");
+        let hist_a = ChatMessage::assistant(
+            Some("first answer".to_owned()),
+            Some("thinking".to_owned()),
+            Vec::new(),
+        );
+        let usr2 = ChatMessage::user("second question");
+        let msgs = vec![sys.clone(), hist_u.clone(), hist_a.clone(), usr2];
+
+        let encoded = tok
+            .encode_chat_with_boundaries(&msgs, &tools, true, ReasoningEffort::High, true)
+            .unwrap();
+        let plain = tok
+            .encode_chat(&msgs, &tools, true, ReasoningEffort::High, true)
+            .unwrap();
+        assert_eq!(encoded.token_ids, plain);
+        assert_eq!(encoded.message_ends.len(), msgs.len());
+
+        let sys_only = tok
+            .encode_chat(
+                std::slice::from_ref(&sys),
+                &tools,
+                false,
+                ReasoningEffort::High,
+                true,
+            )
+            .unwrap();
+        assert_eq!(&encoded.token_ids[..encoded.message_ends[0]], sys_only.as_slice());
+
+        let with_history = tok
+            .encode_chat(&[sys, hist_u, hist_a], &tools, false, ReasoningEffort::High, true)
+            .unwrap();
+        assert_eq!(
+            &encoded.token_ids[..encoded.message_ends[2]],
+            with_history.as_slice()
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

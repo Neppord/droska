@@ -3155,3 +3155,495 @@ fn synthetic_qwen4_serve_multiturn_history_malformed_rollback_and_eos_norm() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn synthetic_qwen4_prefix_snapshot_and_serve_prefix_cache_bit_exact() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpStream;
+    use std::sync::Arc;
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64;
+    use droska_infer::model::{MultiSlotScratch, PrefixSnapshot, SlotForwardItem};
+    use droska_infer::serve::{ClientRequest, ServerEvent, start_server_with_model};
+
+    let dir = std::env::temp_dir().join(format!(
+        "droska-syn-prefix-cache-{}",
+        std::process::id()
+    ));
+    let (model, vocab, _hidden) = build_multi_slot_test_model(&dir, 264);
+    let mut lines = Vec::new();
+    for b in 0..=255u8 {
+        lines.push(format!("{} {b}", BASE64.encode([b])));
+    }
+    fs::write(dir.join("tiktoken.model"), lines.join("\n")).unwrap();
+    fs::write(
+        dir.join("tokenizer_config.json"),
+        serde_json::json!({
+            "added_tokens_decoder": {
+                "256": { "content": "<|im_start|>" },
+                "257": { "content": "<|im_end|>" },
+                "258": { "content": "<tool_call>" },
+                "259": { "content": "</tool_call>" },
+                "260": { "content": "<think>" },
+                "261": { "content": "</think>" },
+                "262": { "content": "<|endoftext|>" },
+                "263": { "content": "<|pad|>" }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let tok = Arc::new(Qwen4Tokenizer::load(&dir).unwrap());
+    let model = Arc::new(model);
+
+    // 1. Direct DecodeCache full snapshot -> restore into both fresh and dirty caches is bit-exact.
+    let prefix_toks: Vec<u32> = (0..37).map(|i| ((i * 17 + 5) % 256) as u32).collect();
+    let suffix_toks: Vec<u32> = (0..19).map(|i| ((i * 29 + 11) % 256) as u32).collect();
+    let mut ref_cache = model.new_cache();
+    let mut scratch: MultiSlotScratch = model.new_multi_slot_scratch(256);
+    let mut ref_logits = vec![0.0_f32; vocab];
+    model.forward_multi_slot_into(
+        &mut [SlotForwardItem {
+            cache: &mut ref_cache,
+            tokens: &prefix_toks,
+            logits_start: prefix_toks.len(),
+        }],
+        &mut scratch,
+        &mut [],
+    );
+    let mut snap = PrefixSnapshot::default();
+    ref_cache.save_full_snapshot(&mut snap);
+    assert_eq!(snap.seq_len(), prefix_toks.len());
+    assert_eq!(snap.fed_tokens(), prefix_toks.as_slice());
+
+    model.forward_multi_slot_into(
+        &mut [SlotForwardItem {
+            cache: &mut ref_cache,
+            tokens: &suffix_toks,
+            logits_start: suffix_toks.len() - 1,
+        }],
+        &mut scratch,
+        &mut ref_logits,
+    );
+
+    // Restore into a brand-new cache AND into a dirty cache that previously ran different tokens.
+    let mut fresh_cache = model.new_cache();
+    fresh_cache.restore_full_snapshot(&snap);
+    let mut fresh_logits = vec![0.0_f32; vocab];
+    model.forward_multi_slot_into(
+        &mut [SlotForwardItem {
+            cache: &mut fresh_cache,
+            tokens: &suffix_toks,
+            logits_start: suffix_toks.len() - 1,
+        }],
+        &mut scratch,
+        &mut fresh_logits,
+    );
+    assert_eq!(
+        fresh_logits, ref_logits,
+        "fresh cache restore_full_snapshot must be bit-exact"
+    );
+
+    let mut dirty_cache = model.new_cache();
+    let junk: Vec<u32> = (0..64).map(|i| ((i * 7 + 3) % 256) as u32).collect();
+    model.forward_multi_slot_into(
+        &mut [SlotForwardItem {
+            cache: &mut dirty_cache,
+            tokens: &junk,
+            logits_start: junk.len(),
+        }],
+        &mut scratch,
+        &mut [],
+    );
+    dirty_cache.restore_full_snapshot(&snap);
+    assert_eq!(dirty_cache.seq_len(), prefix_toks.len());
+    assert_eq!(dirty_cache.fed_tokens(), prefix_toks.as_slice());
+    let mut dirty_logits = vec![0.0_f32; vocab];
+    model.forward_multi_slot_into(
+        &mut [SlotForwardItem {
+            cache: &mut dirty_cache,
+            tokens: &suffix_toks,
+            logits_start: suffix_toks.len() - 1,
+        }],
+        &mut scratch,
+        &mut dirty_logits,
+    );
+    assert_eq!(
+        dirty_logits, ref_logits,
+        "recycled dirty cache restore_full_snapshot must be bit-exact"
+    );
+
+    // 2. End-to-end serve PrefixCache test: multi-chunk system+tools (>256 tok), sys_tools_end
+    //    hits, history_end hits, incremental multi-turn hits, and bit-exact greedy output vs cold.
+    let tools = vec![serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "Read a workspace file.",
+            "parameters": {
+                "type": "object",
+                "properties": { "path": { "type": "string" } },
+                "required": ["path"]
+            }
+        }
+    })];
+    // Long system prompt so sys_tools_end > 256 tokens (exercises multi-chunk boundary stop).
+    let long_system = "Shared system instructions for solver. ".repeat(10);
+
+    let (addr, _accept, _sched) =
+        start_server_with_model(Arc::clone(&model), Arc::clone(&tok), "127.0.0.1:0", 2).unwrap();
+
+    let run_start_turn = |req: &ClientRequest| -> (String, droska_infer::serve::TurnStats) {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let s = serde_json::to_string(req).unwrap();
+        stream.write_all(s.as_bytes()).unwrap();
+        stream.write_all(b"\n").unwrap();
+        stream.flush().unwrap();
+        let mut chunks = String::new();
+        let mut line = String::new();
+        let stats = loop {
+            line.clear();
+            let n = reader.read_line(&mut line).unwrap();
+            assert!(n > 0, "server closed connection prematurely");
+            let ev: ServerEvent = serde_json::from_str(line.trim()).unwrap();
+            match ev {
+                ServerEvent::Chunk { text } => chunks.push_str(&text),
+                ServerEvent::Done { stats, .. } | ServerEvent::TurnError { stats, .. } => {
+                    break stats;
+                }
+                ServerEvent::Error { message } => panic!("unexpected server error: {message}"),
+                _ => {}
+            }
+        };
+        let close = serde_json::to_string(&ClientRequest::Close).unwrap();
+        let _ = stream.write_all(close.as_bytes());
+        let _ = stream.write_all(b"\n");
+        let _ = stream.flush();
+        (chunks, stats)
+    };
+
+    let run_cold_reference = |req: &ClientRequest| -> String {
+        let (ref_addr, _ra, _rs) = start_server_with_model(
+            Arc::clone(&model),
+            Arc::clone(&tok),
+            "127.0.0.1:0",
+            1,
+        )
+        .unwrap();
+        let mut stream = TcpStream::connect(ref_addr).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let s = serde_json::to_string(req).unwrap();
+        stream.write_all(s.as_bytes()).unwrap();
+        stream.write_all(b"\n").unwrap();
+        stream.flush().unwrap();
+        let mut chunks = String::new();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).unwrap();
+            assert!(n > 0);
+            let ev: ServerEvent = serde_json::from_str(line.trim()).unwrap();
+            match ev {
+                ServerEvent::Chunk { text } => chunks.push_str(&text),
+                ServerEvent::Done { .. } | ServerEvent::TurnError { .. } => break,
+                ServerEvent::Error { message } => panic!("cold ref error: {message}"),
+                _ => {}
+            }
+        }
+        chunks
+    };
+
+    // Turn 1 (cold): populates sys_tools_end (> 256 tokens).
+    let req1 = ClientRequest::StartTurn {
+        system: long_system.clone(),
+        history: Vec::new(),
+        user: "task alpha".to_owned(),
+        tools: tools.clone(),
+        effort: "off".to_owned(),
+        max_tokens: 6,
+        temperature: Some(0.0),
+        return_token_trace: false,
+        include_logprobs: false,
+    };
+    let enc1 = tok
+        .encode_chat_with_boundaries(
+            &[
+                ChatMessage::system(long_system.clone()),
+                ChatMessage::user("task alpha"),
+            ],
+            &tools,
+            true,
+            ReasoningEffort::Off,
+            true,
+        )
+        .unwrap();
+    let sys_tools_end = enc1.message_ends[0];
+    assert!(
+        sys_tools_end > 256,
+        "expected multi-chunk sys_tools_end > 256, got {sys_tools_end}"
+    );
+
+    let (out1, stats1) = run_start_turn(&req1);
+    assert_eq!(stats1.pp_tokens, enc1.token_ids.len());
+    assert_eq!(out1, run_cold_reference(&req1));
+
+    // Turn 2 (warm hit on sys_tools_end): skips prefilling sys_tools_end, bit-exact match vs cold!
+    let req2 = ClientRequest::StartTurn {
+        system: long_system.clone(),
+        history: Vec::new(),
+        user: "task beta with different prompt".to_owned(),
+        tools: tools.clone(),
+        effort: "off".to_owned(),
+        max_tokens: 6,
+        temperature: Some(0.0),
+        return_token_trace: false,
+        include_logprobs: false,
+    };
+    let enc2 = tok
+        .encode_chat_with_boundaries(
+            &[
+                ChatMessage::system(long_system.clone()),
+                ChatMessage::user("task beta with different prompt"),
+            ],
+            &tools,
+            true,
+            ReasoningEffort::Off,
+            true,
+        )
+        .unwrap();
+    let (out2, stats2) = run_start_turn(&req2);
+    assert_eq!(
+        stats2.pp_tokens,
+        enc2.token_ids.len() - sys_tools_end,
+        "Turn 2 must skip sys_tools_end"
+    );
+    assert_eq!(
+        out2,
+        run_cold_reference(&req2),
+        "Turn 2 warm sys_tools_end hit must be bit-exact with cold prefill"
+    );
+
+    // Turn 3 (multi-turn with history1): hits sys_tools_end, populates history1_end.
+    let history1 = vec![
+        ChatMessage::user("first q"),
+        ChatMessage::assistant(Some("first a".to_owned()), None, Vec::new()),
+    ];
+    let req3 = ClientRequest::StartTurn {
+        system: long_system.clone(),
+        history: history1.clone(),
+        user: "follow up A".to_owned(),
+        tools: tools.clone(),
+        effort: "off".to_owned(),
+        max_tokens: 6,
+        temperature: Some(0.0),
+        return_token_trace: false,
+        include_logprobs: false,
+    };
+    let mut msgs3 = vec![ChatMessage::system(long_system.clone())];
+    msgs3.extend(history1.clone());
+    msgs3.push(ChatMessage::user("follow up A"));
+    let enc3 = tok
+        .encode_chat_with_boundaries(&msgs3, &tools, true, ReasoningEffort::Off, true)
+        .unwrap();
+    let history1_end = enc3.message_ends[2];
+    let (out3, stats3) = run_start_turn(&req3);
+    assert_eq!(stats3.pp_tokens, enc3.token_ids.len() - sys_tools_end);
+    assert_eq!(out3, run_cold_reference(&req3));
+
+    // Turn 4 (same history1, different user): hits history1_end directly!
+    let req4 = ClientRequest::StartTurn {
+        system: long_system.clone(),
+        history: history1.clone(),
+        user: "follow up B".to_owned(),
+        tools: tools.clone(),
+        effort: "off".to_owned(),
+        max_tokens: 6,
+        temperature: Some(0.0),
+        return_token_trace: false,
+        include_logprobs: false,
+    };
+    let mut msgs4 = vec![ChatMessage::system(long_system.clone())];
+    msgs4.extend(history1.clone());
+    msgs4.push(ChatMessage::user("follow up B"));
+    let enc4 = tok
+        .encode_chat_with_boundaries(&msgs4, &tools, true, ReasoningEffort::Off, true)
+        .unwrap();
+    let (out4, stats4) = run_start_turn(&req4);
+    assert_eq!(
+        stats4.pp_tokens,
+        enc4.token_ids.len() - history1_end,
+        "Turn 4 must hit history1_end"
+    );
+    assert_eq!(
+        out4,
+        run_cold_reference(&req4),
+        "Turn 4 warm history_end hit must be bit-exact with cold prefill"
+    );
+
+    // Turn 5 (extended multi-turn history2 = history1 + [u2, a2]): hits history1_end incrementally!
+    let mut history2 = history1;
+    history2.push(ChatMessage::user("follow up A"));
+    history2.push(ChatMessage::assistant(Some("answer A".to_owned()), None, Vec::new()));
+    let req5 = ClientRequest::StartTurn {
+        system: long_system.clone(),
+        history: history2.clone(),
+        user: "follow up C".to_owned(),
+        tools: tools.clone(),
+        effort: "off".to_owned(),
+        max_tokens: 6,
+        temperature: Some(0.0),
+        return_token_trace: false,
+        include_logprobs: false,
+    };
+    let mut msgs5 = vec![ChatMessage::system(long_system)];
+    msgs5.extend(history2);
+    msgs5.push(ChatMessage::user("follow up C"));
+    let enc5 = tok
+        .encode_chat_with_boundaries(&msgs5, &tools, true, ReasoningEffort::Off, true)
+        .unwrap();
+    let (out5, stats5) = run_start_turn(&req5);
+    assert_eq!(
+        stats5.pp_tokens,
+        enc5.token_ids.len() - history1_end,
+        "Turn 5 must hit Turn 3's cached history1_end boundary"
+    );
+    assert_eq!(
+        out5,
+        run_cold_reference(&req5),
+        "Turn 5 incremental history hit must be bit-exact with cold prefill"
+    );
+
+    // 3. Concurrent cold burst with a brand-new shared system prompt: the second queued StartTurn
+    //    lazily picks up the snapshot populated by the first request.
+    let burst_sys = "Brand new concurrent burst system instructions. ".repeat(9);
+    let burst_reqs: Vec<ClientRequest> = ["burst user one", "burst user two"]
+        .iter()
+        .map(|u| ClientRequest::StartTurn {
+            system: burst_sys.clone(),
+            history: Vec::new(),
+            user: (*u).to_owned(),
+            tools: tools.clone(),
+            effort: "off".to_owned(),
+            max_tokens: 5,
+            temperature: Some(0.0),
+            return_token_trace: false,
+            include_logprobs: false,
+        })
+        .collect();
+    let burst_full_lens: Vec<usize> = ["burst user one", "burst user two"]
+        .iter()
+        .map(|u| {
+            tok.encode_chat_with_boundaries(
+                &[ChatMessage::system(burst_sys.clone()), ChatMessage::user(*u)],
+                &tools,
+                true,
+                ReasoningEffort::Off,
+                true,
+            )
+            .unwrap()
+            .token_ids
+            .len()
+        })
+        .collect();
+    let burst_sys_end = tok
+        .encode_chat_with_boundaries(
+            &[
+                ChatMessage::system(burst_sys),
+                ChatMessage::user("burst user one"),
+            ],
+            &tools,
+            true,
+            ReasoningEffort::Off,
+            true,
+        )
+        .unwrap()
+        .message_ends[0];
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let handles: Vec<_> = burst_reqs
+        .iter()
+        .cloned()
+        .map(|req| {
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                let mut stream = TcpStream::connect(addr).unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let payload = serde_json::to_string(&req).unwrap() + "\n";
+                barrier.wait();
+                stream.write_all(payload.as_bytes()).unwrap();
+                stream.flush().unwrap();
+                let mut chunks = String::new();
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    let n = reader.read_line(&mut line).unwrap();
+                    assert!(n > 0);
+                    let ev: ServerEvent = serde_json::from_str(line.trim()).unwrap();
+                    match ev {
+                        ServerEvent::Chunk { text } => chunks.push_str(&text),
+                        ServerEvent::Done { stats, .. } | ServerEvent::TurnError { stats, .. } => {
+                            return (chunks, stats);
+                        }
+                        ServerEvent::Error { message } => panic!("burst error: {message}"),
+                        _ => {}
+                    }
+                }
+            })
+        })
+        .collect();
+    let burst_res: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let hit_count = burst_res
+        .iter()
+        .zip(burst_full_lens.iter())
+        .filter(|((_, st), full)| st.pp_tokens == *full - burst_sys_end)
+        .count();
+    assert_eq!(
+        hit_count, 1,
+        "expected exactly one cold populate and one cache hit in 2-client burst: {burst_res:?}"
+    );
+    for (i, (out, _)) in burst_res.iter().enumerate() {
+        assert_eq!(
+            *out,
+            run_cold_reference(&burst_reqs[i]),
+            "burst client {i} output must be bit-exact with cold reference"
+        );
+    }
+
+    // 4. ReloadAdapter must invalidate PrefixCache so subsequent StartTurns re-prefill cleanly.
+    {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let payload =
+            serde_json::to_string(&ClientRequest::ReloadAdapter { path: None }).unwrap() + "\n";
+        stream.write_all(payload.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).unwrap();
+        assert!(n > 0);
+        let ev: ServerEvent = serde_json::from_str(line.trim()).unwrap();
+        assert!(
+            matches!(ev, ServerEvent::AdapterReloaded { path: None, .. }),
+            "expected AdapterReloaded, got {ev:?}"
+        );
+    }
+    let (post_reload_out, post_reload_stats) = run_start_turn(&burst_reqs[0]);
+    assert_eq!(
+        post_reload_stats.pp_tokens, burst_full_lens[0],
+        "ReloadAdapter must clear PrefixCache so repeated StartTurn prefills full prompt"
+    );
+    assert_eq!(post_reload_out, run_cold_reference(&burst_reqs[0]));
+
+    let _ = fs::remove_dir_all(&dir);
+}
