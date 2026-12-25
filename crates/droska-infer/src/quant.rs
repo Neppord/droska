@@ -811,7 +811,7 @@ unsafe fn dot_w8_g64_row_avx2(row: &[u8], x: &[f32]) -> f32 {
 fn has_avx512f() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
-        std::arch::is_x86_feature_detected!("avx512f")
+        std::arch::is_x86_feature_detected!("avx512f") && std::arch::is_x86_feature_detected!("avx2")
     }
     #[cfg(not(target_arch = "x86_64"))]
     false
@@ -854,7 +854,7 @@ impl QuantAct16 {
         self.q.resize(batch * cols, 0);
         self.d.resize(batch * n16, 0.0);
         self.sum128.resize(batch * n16, 0);
-        if batch >= 8 {
+        if batch >= 2 && batch * cols >= 4_096 {
             let q_ptr = SendI8MutPtr(self.q.as_mut_ptr());
             let d_ptr = SendMutPtr(self.d.as_mut_ptr());
             let s_ptr = SendI32MutPtr(self.sum128.as_mut_ptr());
@@ -898,6 +898,11 @@ struct SendU8MutPtr(*mut u8);
 unsafe impl Send for SendU8MutPtr {}
 unsafe impl Sync for SendU8MutPtr {}
 
+/// Packed bytes per 64-weight group per token in a per-16 activation panel:
+/// 4 sub-groups x (16B `i8` + 4B `neg_sum128` + 4B `d`) = 96B.
+const ACT_PANEL_GROUP_BYTES: usize = 96;
+const ACT_PANEL_MAX_P: usize = 4;
+
 #[derive(Clone, Copy)]
 struct PanelDesc {
     byte_off: usize,
@@ -906,7 +911,267 @@ struct PanelDesc {
     indexed: bool,
 }
 
-/// Packed token micro-panels (`width <= 8`) with sequential `[qq=0..4][s=0..P]`, `sum128[P]`, `d[P]` layout.
+/// Transpose 4 token vectors of 16 `u32` quads (`[tok=0..4][q=0..16]`) into
+/// 4 sequential vectors `[q=0..4][tok=0..4]`, `[q=4..8]`, `[q=8..12]`, `[q=12..16]`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[inline]
+unsafe fn transpose_4x16_u32_avx512(
+    t0: std::arch::x86_64::__m512i,
+    t1: std::arch::x86_64::__m512i,
+    t2: std::arch::x86_64::__m512i,
+    t3: std::arch::x86_64::__m512i,
+) -> [std::arch::x86_64::__m512i; 4] {
+    use std::arch::x86_64::*;
+    let a0 = _mm512_unpacklo_epi32(t0, t1);
+    let a1 = _mm512_unpackhi_epi32(t0, t1);
+    let b0 = _mm512_unpacklo_epi32(t2, t3);
+    let b1 = _mm512_unpackhi_epi32(t2, t3);
+    let r0 = _mm512_unpacklo_epi64(a0, b0);
+    let r1 = _mm512_unpackhi_epi64(a0, b0);
+    let r2 = _mm512_unpacklo_epi64(a1, b1);
+    let r3 = _mm512_unpackhi_epi64(a1, b1);
+    let u0 = _mm512_shuffle_i32x4::<0x44>(r0, r1);
+    let u1 = _mm512_shuffle_i32x4::<0xEE>(r0, r1);
+    let u2 = _mm512_shuffle_i32x4::<0x44>(r2, r3);
+    let u3 = _mm512_shuffle_i32x4::<0xEE>(r2, r3);
+    [
+        _mm512_shuffle_i32x4::<0x88>(u0, u2),
+        _mm512_shuffle_i32x4::<0xDD>(u0, u2),
+        _mm512_shuffle_i32x4::<0x88>(u1, u3),
+        _mm512_shuffle_i32x4::<0xDD>(u1, u3),
+    ]
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[inline]
+unsafe fn transpose_4x4_ps(
+    r0: std::arch::x86_64::__m128,
+    r1: std::arch::x86_64::__m128,
+    r2: std::arch::x86_64::__m128,
+    r3: std::arch::x86_64::__m128,
+) -> [std::arch::x86_64::__m128; 4] {
+    use std::arch::x86_64::*;
+    let t0 = _mm_unpacklo_ps(r0, r1);
+    let t1 = _mm_unpackhi_ps(r0, r1);
+    let t2 = _mm_unpacklo_ps(r2, r3);
+    let t3 = _mm_unpackhi_ps(r2, r3);
+    [
+        _mm_movelh_ps(t0, t2),
+        _mm_movehl_ps(t2, t0),
+        _mm_movelh_ps(t1, t3),
+        _mm_movehl_ps(t3, t1),
+    ]
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[inline]
+unsafe fn transpose_4x4_epi32(
+    r0: std::arch::x86_64::__m128i,
+    r1: std::arch::x86_64::__m128i,
+    r2: std::arch::x86_64::__m128i,
+    r3: std::arch::x86_64::__m128i,
+) -> [std::arch::x86_64::__m128i; 4] {
+    use std::arch::x86_64::*;
+    let t0 = _mm_unpacklo_epi32(r0, r1);
+    let t1 = _mm_unpackhi_epi32(r0, r1);
+    let t2 = _mm_unpacklo_epi32(r2, r3);
+    let t3 = _mm_unpackhi_epi32(r2, r3);
+    [
+        _mm_unpacklo_epi64(t0, t2),
+        _mm_unpackhi_epi64(t0, t2),
+        _mm_unpacklo_epi64(t1, t3),
+        _mm_unpackhi_epi64(t1, t3),
+    ]
+}
+
+/// Quantize one 64-float block as four per-16 sub-groups in parallel:
+/// returns `(q64: __m512i, sum128_4: __m128i, d_4: __m128)` with one 4-lane IEEE `vdivps`
+/// and zero branches (100% bit-exact with scalar per-16 quantization).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx2")]
+#[inline]
+unsafe fn quantize_act16_group_avx512(
+    gx: *const f32,
+) -> (
+    std::arch::x86_64::__m512i,
+    std::arch::x86_64::__m128i,
+    std::arch::x86_64::__m128,
+) {
+    use std::arch::x86_64::*;
+
+    let abs_mask = _mm512_set1_epi32(0x7fff_ffff_u32 as i32);
+    let q_min = _mm512_set1_epi32(-127);
+    let q_max = _mm512_set1_epi32(127);
+
+    unsafe {
+        let v0 = _mm512_loadu_ps(gx);
+        let v1 = _mm512_loadu_ps(gx.add(16));
+        let v2 = _mm512_loadu_ps(gx.add(32));
+        let v3 = _mm512_loadu_ps(gx.add(48));
+
+        let a0 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(v0), abs_mask));
+        let a1 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(v1), abs_mask));
+        let a2 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(v2), abs_mask));
+        let a3 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(v3), abs_mask));
+
+        let m0_256 = _mm256_max_ps(
+            _mm512_castps512_ps256(a0),
+            _mm256_castpd_ps(_mm512_extractf64x4_pd::<1>(_mm512_castps_pd(a0))),
+        );
+        let m1_256 = _mm256_max_ps(
+            _mm512_castps512_ps256(a1),
+            _mm256_castpd_ps(_mm512_extractf64x4_pd::<1>(_mm512_castps_pd(a1))),
+        );
+        let m2_256 = _mm256_max_ps(
+            _mm512_castps512_ps256(a2),
+            _mm256_castpd_ps(_mm512_extractf64x4_pd::<1>(_mm512_castps_pd(a2))),
+        );
+        let m3_256 = _mm256_max_ps(
+            _mm512_castps512_ps256(a3),
+            _mm256_castpd_ps(_mm512_extractf64x4_pd::<1>(_mm512_castps_pd(a3))),
+        );
+
+        let m0 = _mm_max_ps(_mm256_castps256_ps128(m0_256), _mm256_extractf128_ps::<1>(m0_256));
+        let m1 = _mm_max_ps(_mm256_castps256_ps128(m1_256), _mm256_extractf128_ps::<1>(m1_256));
+        let m2 = _mm_max_ps(_mm256_castps256_ps128(m2_256), _mm256_extractf128_ps::<1>(m2_256));
+        let m3 = _mm_max_ps(_mm256_castps256_ps128(m3_256), _mm256_extractf128_ps::<1>(m3_256));
+
+        let [r0, r1, r2, r3] = transpose_4x4_ps(m0, m1, m2, m3);
+        let amax4 = _mm_max_ps(_mm_max_ps(r0, r1), _mm_max_ps(r2, r3));
+
+        let d4 = _mm_mul_ps(amax4, _mm_set1_ps(1.0_f32 / 127.0_f32));
+        let nz = _mm_cmpgt_ps(amax4, _mm_setzero_ps());
+        let inv4 = _mm_and_ps(nz, _mm_div_ps(_mm_set1_ps(127.0_f32), amax4));
+
+        let inv0 = _mm512_broadcastss_ps(inv4);
+        let inv1 = _mm512_broadcastss_ps(_mm_permute_ps::<0x55>(inv4));
+        let inv2 = _mm512_broadcastss_ps(_mm_permute_ps::<0xAA>(inv4));
+        let inv3 = _mm512_broadcastss_ps(_mm_permute_ps::<0xFF>(inv4));
+
+        let q0 = _mm512_min_epi32(
+            _mm512_max_epi32(_mm512_cvtps_epi32(_mm512_mul_ps(v0, inv0)), q_min),
+            q_max,
+        );
+        let q1 = _mm512_min_epi32(
+            _mm512_max_epi32(_mm512_cvtps_epi32(_mm512_mul_ps(v1, inv1)), q_min),
+            q_max,
+        );
+        let q2 = _mm512_min_epi32(
+            _mm512_max_epi32(_mm512_cvtps_epi32(_mm512_mul_ps(v2, inv2)), q_min),
+            q_max,
+        );
+        let q3 = _mm512_min_epi32(
+            _mm512_max_epi32(_mm512_cvtps_epi32(_mm512_mul_ps(v3, inv3)), q_min),
+            q_max,
+        );
+
+        let mut q64 = _mm512_castsi128_si512(_mm512_cvtsepi32_epi8(q0));
+        q64 = _mm512_inserti32x4::<1>(q64, _mm512_cvtsepi32_epi8(q1));
+        q64 = _mm512_inserti32x4::<2>(q64, _mm512_cvtsepi32_epi8(q2));
+        q64 = _mm512_inserti32x4::<3>(q64, _mm512_cvtsepi32_epi8(q3));
+
+        let s0_256 =
+            _mm256_add_epi32(_mm512_castsi512_si256(q0), _mm512_extracti64x4_epi64::<1>(q0));
+        let s1_256 =
+            _mm256_add_epi32(_mm512_castsi512_si256(q1), _mm512_extracti64x4_epi64::<1>(q1));
+        let s2_256 =
+            _mm256_add_epi32(_mm512_castsi512_si256(q2), _mm512_extracti64x4_epi64::<1>(q2));
+        let s3_256 =
+            _mm256_add_epi32(_mm512_castsi512_si256(q3), _mm512_extracti64x4_epi64::<1>(q3));
+
+        let s0 =
+            _mm_add_epi32(_mm256_castsi256_si128(s0_256), _mm256_extracti128_si256::<1>(s0_256));
+        let s1 =
+            _mm_add_epi32(_mm256_castsi256_si128(s1_256), _mm256_extracti128_si256::<1>(s1_256));
+        let s2 =
+            _mm_add_epi32(_mm256_castsi256_si128(s2_256), _mm256_extracti128_si256::<1>(s2_256));
+        let s3 =
+            _mm_add_epi32(_mm256_castsi256_si128(s3_256), _mm256_extracti128_si256::<1>(s3_256));
+
+        let [sr0, sr1, sr2, sr3] = transpose_4x4_epi32(s0, s1, s2, s3);
+        let sum4 = _mm_add_epi32(_mm_add_epi32(sr0, sr1), _mm_add_epi32(sr2, sr3));
+        let s128_4 = _mm_slli_epi32::<7>(sum4);
+        (q64, s128_4, d4)
+    }
+}
+
+/// Write one 64-weight group for `P = 4` tokens purely in AVX-512/XMM registers (`384 B`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[inline]
+unsafe fn write_panel_group16_p4_avx512(
+    dst: *mut u8,
+    q_vecs: [std::arch::x86_64::__m512i; 4],
+    s_vecs: [std::arch::x86_64::__m128i; 4],
+    d_vecs: [std::arch::x86_64::__m128; 4],
+) {
+    use std::arch::x86_64::*;
+
+    let (q_t, s_t, d_t) = unsafe {
+        (
+            transpose_4x16_u32_avx512(q_vecs[0], q_vecs[1], q_vecs[2], q_vecs[3]),
+            transpose_4x4_epi32(s_vecs[0], s_vecs[1], s_vecs[2], s_vecs[3]),
+            transpose_4x4_ps(d_vecs[0], d_vecs[1], d_vecs[2], d_vecs[3]),
+        )
+    };
+    let zero128 = _mm_setzero_si128();
+    unsafe {
+        for sub in 0..4 {
+            let cur = dst.add(sub * 96);
+            _mm512_storeu_si512(cur as *mut __m512i, q_t[sub]);
+            _mm_storeu_si128(cur.add(64) as *mut __m128i, _mm_sub_epi32(zero128, s_t[sub]));
+            _mm_storeu_ps(cur.add(80) as *mut f32, d_t[sub]);
+        }
+    }
+}
+
+/// Write one 64-weight group for `P in 1..=3` tokens into `dst` (`96 * P` bytes).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[inline]
+unsafe fn write_panel_group16_small_avx512(
+    dst: *mut u8,
+    p: usize,
+    q_vecs: &[std::arch::x86_64::__m512i; ACT_PANEL_MAX_P],
+    s_vecs: &[std::arch::x86_64::__m128i; ACT_PANEL_MAX_P],
+    d_vecs: &[std::arch::x86_64::__m128; ACT_PANEL_MAX_P],
+) {
+    use std::arch::x86_64::*;
+
+    let mut q_arr = [[0i32; 16]; ACT_PANEL_MAX_P];
+    let mut s_arr = [[0i32; 4]; ACT_PANEL_MAX_P];
+    let mut d_arr = [[0.0_f32; 4]; ACT_PANEL_MAX_P];
+    unsafe {
+        for s in 0..p {
+            _mm512_storeu_si512(q_arr[s].as_mut_ptr() as *mut __m512i, q_vecs[s]);
+            _mm_storeu_si128(s_arr[s].as_mut_ptr() as *mut __m128i, s_vecs[s]);
+            _mm_storeu_ps(d_arr[s].as_mut_ptr(), d_vecs[s]);
+        }
+        let mut cur = dst;
+        for sub in 0..4 {
+            for qq in 0..4 {
+                let q_idx = sub * 4 + qq;
+                for row in q_arr.iter().take(p) {
+                    std::ptr::write_unaligned(cur as *mut i32, row[q_idx]);
+                    cur = cur.add(4);
+                }
+            }
+            for s_row in s_arr.iter().take(p) {
+                std::ptr::write_unaligned(cur as *mut i32, -s_row[sub]);
+                cur = cur.add(4);
+            }
+            for d_row in d_arr.iter().take(p) {
+                std::ptr::write_unaligned(cur as *mut f32, d_row[sub]);
+                cur = cur.add(4);
+            }
+        }
+    }
+}
+
+/// Packed token micro-panels (`width <= 4`) with sequential per-16 layout (`neg_sum128` pre-negated).
 /// Each 64-weight block occupies `96 * P` contiguous bytes per panel so AVX-512 kernels walk one pointer
 /// with zero `cols` stride, zero power-of-2 L1d conflicts, and zero per-chunk gather copies.
 #[derive(Default)]
@@ -930,7 +1195,10 @@ impl QuantAct16Panels {
     fn plan_tokens(&mut self, ng: usize, tok_off: usize, n_tok: usize, indexed: bool) -> (usize, usize) {
         debug_assert!(n_tok >= 2);
         let start = self.descs.len();
-        let mut cur_off = self.descs.last().map_or(0, |d| d.byte_off + ng * 96 * d.width);
+        let mut cur_off = self
+            .descs
+            .last()
+            .map_or(0, |d| d.byte_off + ng * ACT_PANEL_GROUP_BYTES * d.width);
         let mut push_desc = |local_s: usize, width: usize| {
             self.descs.push(PanelDesc {
                 byte_off: cur_off,
@@ -938,43 +1206,55 @@ impl QuantAct16Panels {
                 tok_off: tok_off + local_s,
                 indexed,
             });
-            cur_off += ng * 96 * width;
+            cur_off += ng * ACT_PANEL_GROUP_BYTES * width;
         };
-        if n_tok <= 4 {
-            push_desc(0, n_tok);
-        } else {
-            let mut s0 = 0usize;
-            while s0 + 4 <= n_tok {
-                push_desc(s0, 4);
-                s0 += 4;
+        let mut s0 = 0usize;
+        let mut rem = n_tok;
+        while rem > 6 {
+            push_desc(s0, ACT_PANEL_MAX_P);
+            s0 += ACT_PANEL_MAX_P;
+            rem -= ACT_PANEL_MAX_P;
+        }
+        match rem {
+            0 => {}
+            1..=4 => push_desc(s0, rem),
+            5 => {
+                push_desc(s0, 3);
+                push_desc(s0 + 3, 2);
             }
-            let rem = n_tok - s0;
-            if rem > 0 {
-                push_desc(s0, rem);
+            6 => {
+                push_desc(s0, 3);
+                push_desc(s0 + 3, 3);
             }
+            _ => unreachable!(),
         }
         (start, self.descs.len() - start)
     }
 
     fn fill_planned(&mut self, src: &QuantAct16, tok_indices: &[usize]) {
         let ng = src.cols / W8_GROUP;
-        let total_bytes = self.descs.last().map_or(0, |d| d.byte_off + ng * 96 * d.width);
+        let total_bytes = self
+            .descs
+            .last()
+            .map_or(0, |d| d.byte_off + ng * ACT_PANEL_GROUP_BYTES * d.width);
         if total_bytes == 0 {
             return;
         }
         self.bytes.reserve(total_bytes);
         let dst_base = SendU8MutPtr(self.bytes.spare_capacity_mut().as_mut_ptr() as *mut u8);
-        let n16 = ng * 4;
         let cols = src.cols;
+        let n16 = ng * 4;
         let q_src = src.q.as_ptr() as usize;
         let d_src = src.d.as_ptr() as usize;
         let s_src = src.sum128.as_ptr() as usize;
         let descs = self.descs.as_slice();
+        #[cfg(target_arch = "x86_64")]
+        let use_avx512 = has_avx512f();
 
-        let write_panel = |di: usize| {
+        let write_panel_range = |di: usize, g_start: usize, g_end: usize| {
             let pd = descs[di];
             let p = pd.width;
-            let mut toks = [0usize; 8];
+            let mut toks = [0usize; ACT_PANEL_MAX_P];
             if pd.indexed {
                 for (s, slot) in toks[..p].iter_mut().enumerate() {
                     *slot = tok_indices[pd.tok_off + s];
@@ -987,12 +1267,23 @@ impl QuantAct16Panels {
             let qp = q_src as *const i8;
             let dp = d_src as *const f32;
             let sp = s_src as *const i32;
-            let mut dst = unsafe { { dst_base }.0.add(pd.byte_off) };
-            for g in 0..ng {
-                let g4 = g * 4;
+            let stride = ACT_PANEL_GROUP_BYTES * p;
+            let base_dst = unsafe { { dst_base }.0.add(pd.byte_off) };
+
+            #[cfg(target_arch = "x86_64")]
+            if use_avx512 {
+                unsafe {
+                    pack_panel_range_from_act_avx512(
+                        qp, dp, sp, cols, n16, &toks, p, g_start, g_end, base_dst,
+                    );
+                }
+                return;
+            }
+            for g in g_start..g_end {
                 let k_base = g * W8_GROUP;
+                let mut dst = unsafe { base_dst.add(g * stride) };
                 for sub in 0..4 {
-                    let sub_idx = g4 + sub;
+                    let sub_idx = g * 4 + sub;
                     let sub_k = k_base + sub * 16;
                     unsafe {
                         for qq in 0..4 {
@@ -1006,8 +1297,8 @@ impl QuantAct16Panels {
                             }
                         }
                         for &tok in &toks[..p] {
-                            let s128 = *sp.add(tok * n16 + sub_idx);
-                            std::ptr::write_unaligned(dst as *mut i32, s128);
+                            let neg_s128 = -*sp.add(tok * n16 + sub_idx);
+                            std::ptr::write_unaligned(dst as *mut i32, neg_s128);
                             dst = dst.add(4);
                         }
                         for &tok in &toks[..p] {
@@ -1020,11 +1311,133 @@ impl QuantAct16Panels {
             }
         };
 
-        if total_bytes >= 65_536 && descs.len() >= 4 {
-            pool::parallel_for_dynamic(descs.len(), write_panel);
+        let n_threads = pool::num_threads();
+        if total_bytes >= 16_384 && descs.len() >= n_threads {
+            pool::parallel_for_dynamic(descs.len(), |di| write_panel_range(di, 0, ng));
+        } else if total_bytes >= 16_384 && ng >= 8 {
+            let g_splits = n_threads.div_ceil(descs.len()).clamp(2, ng / 4);
+            pool::parallel_for_dynamic(descs.len() * g_splits, |ti| {
+                let di = ti / g_splits;
+                let gi = ti % g_splits;
+                let g_start = (gi * ng) / g_splits;
+                let g_end = ((gi + 1) * ng) / g_splits;
+                write_panel_range(di, g_start, g_end);
+            });
         } else {
             for di in 0..descs.len() {
-                write_panel(di);
+                write_panel_range(di, 0, ng);
+            }
+        }
+        // SAFETY: Every byte in `[0..total_bytes)` across all planned panels was initialized above.
+        unsafe { self.bytes.set_len(total_bytes) };
+    }
+
+    /// Single-pass fused FP32 quantization + SIMD panel packing for contiguous batches (`batch >= 2`),
+    /// eliminating the intermediate `QuantAct16` pass and saving one thread-pool barrier per projection.
+    fn pack_f32_contiguous(&mut self, x_batch: &[f32], batch: usize, cols: usize) {
+        assert!(cols.is_multiple_of(W8_GROUP) && cols > 0);
+        assert_eq!(x_batch.len(), batch * cols);
+        self.clear();
+        let ng = cols / W8_GROUP;
+        let _ = self.plan_tokens(ng, 0, batch, false);
+        let total_bytes = self
+            .descs
+            .last()
+            .map_or(0, |d| d.byte_off + ng * ACT_PANEL_GROUP_BYTES * d.width);
+        if total_bytes == 0 {
+            return;
+        }
+        self.bytes.reserve(total_bytes);
+        let dst_base = SendU8MutPtr(self.bytes.spare_capacity_mut().as_mut_ptr() as *mut u8);
+        let x_ptr_raw = x_batch.as_ptr() as usize;
+        let descs = self.descs.as_slice();
+        #[cfg(target_arch = "x86_64")]
+        let use_avx512 = has_avx512f();
+
+        let pack_range = |di: usize, g_start: usize, g_end: usize| {
+            let pd = descs[di];
+            let p = pd.width;
+            let xp = x_ptr_raw as *const f32;
+            let base_dst = unsafe { { dst_base }.0.add(pd.byte_off) };
+            #[cfg(target_arch = "x86_64")]
+            if use_avx512 {
+                unsafe {
+                    pack_panel_range_from_f32_avx512(
+                        xp, cols, pd.tok_off, p, g_start, g_end, base_dst,
+                    );
+                }
+                return;
+            }
+            let stride = ACT_PANEL_GROUP_BYTES * p;
+            let mut q_tmp = [[0i8; W8_GROUP]; ACT_PANEL_MAX_P];
+            let mut neg_s_tmp = [[0i32; ACT_PANEL_MAX_P]; 4];
+            let mut d_tmp = [[0.0_f32; ACT_PANEL_MAX_P]; 4];
+            for g in g_start..g_end {
+                for s in 0..p {
+                    let row = unsafe {
+                        std::slice::from_raw_parts(
+                            xp.add((pd.tok_off + s) * cols + g * W8_GROUP),
+                            W8_GROUP,
+                        )
+                    };
+                    let mut d4 = [0.0_f32; 4];
+                    let mut s4 = [0i32; 4];
+                    quantize_act16_row_scalar(row, &mut q_tmp[s], &mut d4, &mut s4);
+                    for sub in 0..4 {
+                        neg_s_tmp[sub][s] = -s4[sub];
+                        d_tmp[sub][s] = d4[sub];
+                    }
+                }
+                let mut dst = unsafe { base_dst.add(g * stride) };
+                unsafe {
+                    for sub in 0..4 {
+                        for qq in 0..4 {
+                            let x_off = sub * 16 + qq * 4;
+                            for row in q_tmp.iter().take(p) {
+                                let x4 = std::ptr::read_unaligned(
+                                    row.as_ptr().add(x_off) as *const i32,
+                                );
+                                std::ptr::write_unaligned(dst as *mut i32, x4);
+                                dst = dst.add(4);
+                            }
+                        }
+                        std::ptr::copy_nonoverlapping(
+                            neg_s_tmp[sub].as_ptr() as *const u8,
+                            dst,
+                            p * 4,
+                        );
+                        std::ptr::copy_nonoverlapping(
+                            d_tmp[sub].as_ptr() as *const u8,
+                            dst.add(p * 4),
+                            p * 4,
+                        );
+                        dst = dst.add(p * 8);
+                    }
+                }
+            }
+        };
+
+        let n_threads = pool::num_threads();
+        if batch * cols >= 4_096 {
+            if descs.len() >= n_threads {
+                pool::parallel_for_dynamic(descs.len(), |di| pack_range(di, 0, ng));
+            } else if ng >= 4 {
+                let g_splits = n_threads.div_ceil(descs.len()).clamp(2, ng / 2);
+                pool::parallel_for_dynamic(descs.len() * g_splits, |ti| {
+                    let di = ti / g_splits;
+                    let gi = ti % g_splits;
+                    let g_start = (gi * ng) / g_splits;
+                    let g_end = ((gi + 1) * ng) / g_splits;
+                    pack_range(di, g_start, g_end);
+                });
+            } else {
+                for di in 0..descs.len() {
+                    pack_range(di, 0, ng);
+                }
+            }
+        } else {
+            for di in 0..descs.len() {
+                pack_range(di, 0, ng);
             }
         }
         // SAFETY: Every byte in `[0..total_bytes)` across all planned panels was initialized above.
@@ -1071,6 +1484,146 @@ impl QuantAct16Panels {
             }
         }
         self.fill_planned(src, tok_indices);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn pack_panel_range_from_act_avx512(
+    qp: *const i8,
+    dp: *const f32,
+    sp: *const i32,
+    cols: usize,
+    n16: usize,
+    toks: &[usize; ACT_PANEL_MAX_P],
+    p: usize,
+    g_start: usize,
+    g_end: usize,
+    base_dst: *mut u8,
+) {
+    use std::arch::x86_64::*;
+
+    let stride = ACT_PANEL_GROUP_BYTES * p;
+    if p == 4 {
+        let (t0, t1, t2, t3) = (toks[0], toks[1], toks[2], toks[3]);
+        for g in g_start..g_end {
+            let k_base = g * W8_GROUP;
+            let sub0 = g * 4;
+            unsafe {
+                let q_vecs = [
+                    _mm512_loadu_si512(qp.add(t0 * cols + k_base) as *const __m512i),
+                    _mm512_loadu_si512(qp.add(t1 * cols + k_base) as *const __m512i),
+                    _mm512_loadu_si512(qp.add(t2 * cols + k_base) as *const __m512i),
+                    _mm512_loadu_si512(qp.add(t3 * cols + k_base) as *const __m512i),
+                ];
+                let s_vecs = [
+                    _mm_loadu_si128(sp.add(t0 * n16 + sub0) as *const __m128i),
+                    _mm_loadu_si128(sp.add(t1 * n16 + sub0) as *const __m128i),
+                    _mm_loadu_si128(sp.add(t2 * n16 + sub0) as *const __m128i),
+                    _mm_loadu_si128(sp.add(t3 * n16 + sub0) as *const __m128i),
+                ];
+                let d_vecs = [
+                    _mm_loadu_ps(dp.add(t0 * n16 + sub0)),
+                    _mm_loadu_ps(dp.add(t1 * n16 + sub0)),
+                    _mm_loadu_ps(dp.add(t2 * n16 + sub0)),
+                    _mm_loadu_ps(dp.add(t3 * n16 + sub0)),
+                ];
+                write_panel_group16_p4_avx512(base_dst.add(g * stride), q_vecs, s_vecs, d_vecs);
+            }
+        }
+        return;
+    }
+
+    let zero512 = _mm512_setzero_si512();
+    let zero128i = _mm_setzero_si128();
+    let zero128f = _mm_setzero_ps();
+    for g in g_start..g_end {
+        let k_base = g * W8_GROUP;
+        let sub0 = g * 4;
+        let mut q_vecs = [zero512; ACT_PANEL_MAX_P];
+        let mut s_vecs = [zero128i; ACT_PANEL_MAX_P];
+        let mut d_vecs = [zero128f; ACT_PANEL_MAX_P];
+        unsafe {
+            for s in 0..p {
+                let tok = toks[s];
+                q_vecs[s] = _mm512_loadu_si512(qp.add(tok * cols + k_base) as *const __m512i);
+                s_vecs[s] = _mm_loadu_si128(sp.add(tok * n16 + sub0) as *const __m128i);
+                d_vecs[s] = _mm_loadu_ps(dp.add(tok * n16 + sub0));
+            }
+            write_panel_group16_small_avx512(
+                base_dst.add(g * stride),
+                p,
+                &q_vecs,
+                &s_vecs,
+                &d_vecs,
+            );
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn pack_panel_range_from_f32_avx512(
+    xp: *const f32,
+    cols: usize,
+    tok_off: usize,
+    p: usize,
+    g_start: usize,
+    g_end: usize,
+    base_dst: *mut u8,
+) {
+    use std::arch::x86_64::*;
+
+    let stride = ACT_PANEL_GROUP_BYTES * p;
+    if p == 4 {
+        let x0 = unsafe { xp.add(tok_off * cols) };
+        let x1 = unsafe { xp.add((tok_off + 1) * cols) };
+        let x2 = unsafe { xp.add((tok_off + 2) * cols) };
+        let x3 = unsafe { xp.add((tok_off + 3) * cols) };
+        for g in g_start..g_end {
+            let k_base = g * W8_GROUP;
+            unsafe {
+                let (q0, s0, d0) = quantize_act16_group_avx512(x0.add(k_base));
+                let (q1, s1, d1) = quantize_act16_group_avx512(x1.add(k_base));
+                let (q2, s2, d2) = quantize_act16_group_avx512(x2.add(k_base));
+                let (q3, s3, d3) = quantize_act16_group_avx512(x3.add(k_base));
+                write_panel_group16_p4_avx512(
+                    base_dst.add(g * stride),
+                    [q0, q1, q2, q3],
+                    [s0, s1, s2, s3],
+                    [d0, d1, d2, d3],
+                );
+            }
+        }
+        return;
+    }
+
+    let zero512 = _mm512_setzero_si512();
+    let zero128i = _mm_setzero_si128();
+    let zero128f = _mm_setzero_ps();
+    for g in g_start..g_end {
+        let k_base = g * W8_GROUP;
+        let mut q_vecs = [zero512; ACT_PANEL_MAX_P];
+        let mut s_vecs = [zero128i; ACT_PANEL_MAX_P];
+        let mut d_vecs = [zero128f; ACT_PANEL_MAX_P];
+        unsafe {
+            for s in 0..p {
+                let (qv, sv, dv) =
+                    quantize_act16_group_avx512(xp.add((tok_off + s) * cols + k_base));
+                q_vecs[s] = qv;
+                s_vecs[s] = sv;
+                d_vecs[s] = dv;
+            }
+            write_panel_group16_small_avx512(
+                base_dst.add(g * stride),
+                p,
+                &q_vecs,
+                &s_vecs,
+                &d_vecs,
+            );
+        }
     }
 }
 
@@ -1170,40 +1723,26 @@ fn quantize_act16_row_scalar(x: &[f32], q: &mut [i8], d: &mut [f32], sum128: &mu
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f")]
+#[target_feature(enable = "avx512f,avx2")]
 unsafe fn quantize_act16_row_avx512(x: &[f32], q: &mut [i8], d: &mut [f32], sum128: &mut [i32]) {
     use std::arch::x86_64::*;
 
-    let n16 = x.len() / 16;
-    debug_assert_eq!(q.len(), n16 * 16);
-    debug_assert_eq!(d.len(), n16);
-    debug_assert_eq!(sum128.len(), n16);
+    let ng = x.len() / W8_GROUP;
+    debug_assert_eq!(q.len(), ng * W8_GROUP);
+    debug_assert_eq!(d.len(), ng * 4);
+    debug_assert_eq!(sum128.len(), ng * 4);
 
     let x_ptr = x.as_ptr();
     let q_ptr = q.as_mut_ptr();
     let d_ptr = d.as_mut_ptr();
     let s_ptr = sum128.as_mut_ptr();
-    let abs_mask = _mm512_set1_epi32(0x7fff_ffff_u32 as i32);
-    let q_min = _mm512_set1_epi32(-127);
-    let q_max = _mm512_set1_epi32(127);
-    let inv127 = 1.0_f32 / 127.0_f32;
 
-    for b in 0..n16 {
+    for g in 0..ng {
         unsafe {
-            let v0 = _mm512_loadu_ps(x_ptr.add(b * 16));
-            let a0 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(v0), abs_mask));
-            let amax = _mm512_reduce_max_ps(a0);
-            let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
-            *d_ptr.add(b) = amax * inv127;
-            let q0 = _mm512_min_epi32(
-                _mm512_max_epi32(
-                    _mm512_cvtps_epi32(_mm512_mul_ps(v0, _mm512_set1_ps(inv))),
-                    q_min,
-                ),
-                q_max,
-            );
-            _mm_storeu_si128(q_ptr.add(b * 16) as *mut __m128i, _mm512_cvtsepi32_epi8(q0));
-            *s_ptr.add(b) = _mm512_reduce_add_epi32(q0) << 7;
+            let (q64, s4, d4) = quantize_act16_group_avx512(x_ptr.add(g * W8_GROUP));
+            _mm512_storeu_si512(q_ptr.add(g * W8_GROUP) as *mut __m512i, q64);
+            _mm_storeu_ps(d_ptr.add(g * 4), d4);
+            _mm_storeu_si128(s_ptr.add(g * 4) as *mut __m128i, s4);
         }
     }
 }
@@ -1561,7 +2100,7 @@ unsafe fn store_32_rows_avx512(
 }
 
 /// Direct single-token kernel for 64 output rows (4x16 = two adjacent `32x64` blocks),
-/// sharing every activation load/broadcast across 4 `vpdpbusd` streams (~20 ZMMs).
+/// sharing every activation load/broadcast across 4 `vpdpbusd` streams (~20 ZMMs, per-16 epilogue).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
 #[inline]
@@ -1593,10 +2132,12 @@ unsafe fn w8r16_4groups_1tok_avx512(
         let mut t2 = _mm512_setzero_ps();
         let mut t3 = _mm512_setzero_ps();
         for sub in 0..4 {
-            let mut p0 = _mm512_setzero_si512();
-            let mut p1 = _mm512_setzero_si512();
-            let mut p2 = _mm512_setzero_si512();
-            let mut p3 = _mm512_setzero_si512();
+            // Initialize accumulators with `-sum128` to eliminate 4 vector `vpsubd` ops per sub-group.
+            let neg_s = unsafe { _mm512_set1_epi32(-*sp) };
+            let mut p0 = neg_s;
+            let mut p1 = neg_s;
+            let mut p2 = neg_s;
+            let mut p3 = neg_s;
             for qq in 0..4 {
                 let w_off = (sub * 4 + qq) * 128;
                 let x4 = _mm512_set1_epi32(unsafe {
@@ -1611,12 +2152,11 @@ unsafe fn w8r16_4groups_1tok_avx512(
                 p2 = _mm512_dpbusd_epi32(p2, wv2, x4);
                 p3 = _mm512_dpbusd_epi32(p3, wv3, x4);
             }
-            let s_sub = unsafe { _mm512_set1_epi32(*sp) };
             let d_sub = unsafe { _mm512_set1_ps(*dp) };
-            let diff0 = _mm512_cvtepi32_ps(_mm512_sub_epi32(p0, s_sub));
-            let diff1 = _mm512_cvtepi32_ps(_mm512_sub_epi32(p1, s_sub));
-            let diff2 = _mm512_cvtepi32_ps(_mm512_sub_epi32(p2, s_sub));
-            let diff3 = _mm512_cvtepi32_ps(_mm512_sub_epi32(p3, s_sub));
+            let diff0 = _mm512_cvtepi32_ps(p0);
+            let diff1 = _mm512_cvtepi32_ps(p1);
+            let diff2 = _mm512_cvtepi32_ps(p2);
+            let diff3 = _mm512_cvtepi32_ps(p3);
             if sub == 0 {
                 t0 = _mm512_mul_ps(diff0, d_sub);
                 t1 = _mm512_mul_ps(diff1, d_sub);
@@ -1668,7 +2208,7 @@ unsafe fn w8r16_4groups_1tok_avx512(
     }
 }
 
-/// Direct single-token kernel for up to 32 output rows (one `32x64` monotonic block).
+/// Direct single-token kernel for up to 32 output rows (one `32x64` monotonic block, per-16 epilogue).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
 #[inline]
@@ -1695,8 +2235,9 @@ unsafe fn w8r16_2groups_1tok_avx512(
         let mut t0 = _mm512_setzero_ps();
         let mut t1 = _mm512_setzero_ps();
         for sub in 0..4 {
-            let mut p0 = _mm512_setzero_si512();
-            let mut p1 = _mm512_setzero_si512();
+            let neg_s = unsafe { _mm512_set1_epi32(-*sp) };
+            let mut p0 = neg_s;
+            let mut p1 = neg_s;
             for qq in 0..4 {
                 let w_off = (sub * 4 + qq) * 128;
                 let wv0 = unsafe { _mm512_loadu_si512(blk.add(w_off) as *const __m512i) };
@@ -1707,10 +2248,9 @@ unsafe fn w8r16_2groups_1tok_avx512(
                 p0 = _mm512_dpbusd_epi32(p0, wv0, x4);
                 p1 = _mm512_dpbusd_epi32(p1, wv1, x4);
             }
-            let s_sub = unsafe { _mm512_set1_epi32(*sp) };
             let d_sub = unsafe { _mm512_set1_ps(*dp) };
-            let diff0 = _mm512_cvtepi32_ps(_mm512_sub_epi32(p0, s_sub));
-            let diff1 = _mm512_cvtepi32_ps(_mm512_sub_epi32(p1, s_sub));
+            let diff0 = _mm512_cvtepi32_ps(p0);
+            let diff1 = _mm512_cvtepi32_ps(p1);
             if sub == 0 {
                 t0 = _mm512_mul_ps(diff0, d_sub);
                 t1 = _mm512_mul_ps(diff1, d_sub);
@@ -1739,8 +2279,8 @@ unsafe fn w8r16_2groups_1tok_avx512(
     unsafe { store_32_rows_avx512(out_raw.add(row_start), acc0, acc1, valid_rows) };
 }
 
-/// Process 32 output rows (one `32x64` monotonic block) against one packed `P`-wide panel (`P <= 4`)
-/// for `g_count` blocks, streaming weights forward in strict cache-line order.
+/// Process 32 output rows (one `32x64` monotonic block) against one packed `P`-wide per-16 panel (`P <= 4`),
+/// sharing every activation broadcast across both 16-row halves (bit-exact, zero `vpsubd`, 27 ZMMs at `P = 4`).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
 #[inline]
@@ -1759,8 +2299,16 @@ unsafe fn w8r16_2groups_panel_gslice_avx512<const P: usize>(
         let mut t0 = [_mm512_setzero_ps(); P];
         let mut t1 = [_mm512_setzero_ps(); P];
         for sub in 0..4 {
+            let neg_s_ptr = unsafe { pp.add(16 * P) };
             let mut p0 = [_mm512_setzero_si512(); P];
             let mut p1 = [_mm512_setzero_si512(); P];
+            for s in 0..P {
+                let ns = unsafe {
+                    _mm512_set1_epi32(std::ptr::read_unaligned(neg_s_ptr.add(s * 4) as *const i32))
+                };
+                p0[s] = ns;
+                p1[s] = ns;
+            }
             for qq in 0..4 {
                 let w_off = (sub * 4 + qq) * 128;
                 let wv0 = unsafe { _mm512_loadu_si512(blk.add(w_off) as *const __m512i) };
@@ -1774,17 +2322,13 @@ unsafe fn w8r16_2groups_panel_gslice_avx512<const P: usize>(
                 }
                 pp = unsafe { pp.add(4 * P) };
             }
+            let d_ptr = unsafe { pp.add(4 * P) };
             for s in 0..P {
-                let s_sub = unsafe {
-                    _mm512_set1_epi32(std::ptr::read_unaligned(pp.add(s * 4) as *const i32))
-                };
                 let d_sub = unsafe {
-                    _mm512_set1_ps(std::ptr::read_unaligned(
-                        pp.add(4 * P + s * 4) as *const f32,
-                    ))
+                    _mm512_set1_ps(std::ptr::read_unaligned(d_ptr.add(s * 4) as *const f32))
                 };
-                let diff0 = _mm512_cvtepi32_ps(_mm512_sub_epi32(p0[s], s_sub));
-                let diff1 = _mm512_cvtepi32_ps(_mm512_sub_epi32(p1[s], s_sub));
+                let diff0 = _mm512_cvtepi32_ps(p0[s]);
+                let diff1 = _mm512_cvtepi32_ps(p1[s]);
                 if sub == 0 {
                     t0[s] = _mm512_mul_ps(diff0, d_sub);
                     t1[s] = _mm512_mul_ps(diff1, d_sub);
@@ -1813,6 +2357,11 @@ unsafe fn w8r16_2groups_panel_gslice_avx512<const P: usize>(
     }
 }
 
+/// L1d/L2 cache-blocked panel executor (100% bit-exact per-16):
+/// - Outer `B_L2 = 256` tokens streams weights from DRAM/L3 exactly once for full `PREFILL_CHUNK = 256`
+///   (`12.4 KiB` weights + `144 KiB` panels + `32 KiB` acc = `188 KiB << 1 MiB` L2).
+/// - Inner `G_TILE = 6` col-groups (`384` K-channels) pins `6 x 2112 B = 12.4 KiB` weights cleanly in
+///   32 KiB L1d alongside `2.25 KiB` active panel + `0.5 KiB` active acc (`15.1 KiB < 32 KiB` L1d).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
 #[allow(clippy::too_many_arguments)]
@@ -1829,8 +2378,8 @@ unsafe fn w8r16_2groups_exec_panels_avx512(
     use std::arch::x86_64::*;
     use std::mem::MaybeUninit;
 
-    const MAX_B: usize = 128;
-    const G_TILE: usize = 8;
+    const B_L2: usize = 256;
+    const G_TILE: usize = 6;
 
     let base_pp = panels_bytes.as_ptr();
     macro_rules! run_2g_panel {
@@ -1839,8 +2388,8 @@ unsafe fn w8r16_2groups_exec_panels_avx512(
             let mut acc1 = [_mm512_setzero_ps(); $p];
             if !$first {
                 for s in 0..$p {
-                    acc0[s] = unsafe { _mm512_loadu_ps($acc0_buf[s].as_ptr()) };
-                    acc1[s] = unsafe { _mm512_loadu_ps($acc1_buf[s].as_ptr()) };
+                    acc0[s] = unsafe { _mm512_loadu_ps($acc0_buf[s].as_ptr() as *const f32) };
+                    acc1[s] = unsafe { _mm512_loadu_ps($acc1_buf[s].as_ptr() as *const f32) };
                 }
             }
             unsafe {
@@ -1860,8 +2409,8 @@ unsafe fn w8r16_2groups_exec_panels_avx512(
             } else {
                 for s in 0..$p {
                     unsafe {
-                        _mm512_storeu_ps($acc0_buf[s].as_mut_ptr(), acc0[s]);
-                        _mm512_storeu_ps($acc1_buf[s].as_mut_ptr(), acc1[s]);
+                        _mm512_storeu_ps($acc0_buf[s].as_mut_ptr() as *mut f32, acc0[s]);
+                        _mm512_storeu_ps($acc1_buf[s].as_mut_ptr() as *mut f32, acc1[s]);
                     }
                 }
             }
@@ -1872,7 +2421,7 @@ unsafe fn w8r16_2groups_exec_panels_avx512(
         let pd = descs[0];
         let pp = unsafe { base_pp.add(pd.byte_off) };
         let out_base = unsafe { out_raw.add(row_start) };
-        let dummy: &mut [[f32; 16]] = &mut [];
+        let dummy: &mut [MaybeUninit<[f32; 16]>] = &mut [];
         match pd.width {
             1 => run_2g_panel!(1, grp_ptr, pp, ng, dummy, dummy, true, true, out_base),
             2 => run_2g_panel!(2, grp_ptr, pp, ng, dummy, dummy, true, true, out_base),
@@ -1883,20 +2432,14 @@ unsafe fn w8r16_2groups_exec_panels_avx512(
         return;
     }
 
-    let mut acc0_uninit = [MaybeUninit::<[f32; 16]>::uninit(); MAX_B];
-    let mut acc1_uninit = [MaybeUninit::<[f32; 16]>::uninit(); MAX_B];
-    let acc0_buf = unsafe {
-        std::slice::from_raw_parts_mut(acc0_uninit.as_mut_ptr() as *mut [f32; 16], MAX_B)
-    };
-    let acc1_buf = unsafe {
-        std::slice::from_raw_parts_mut(acc1_uninit.as_mut_ptr() as *mut [f32; 16], MAX_B)
-    };
+    let mut acc0_buf = [MaybeUninit::<[f32; 16]>::uninit(); B_L2];
+    let mut acc1_buf = [MaybeUninit::<[f32; 16]>::uninit(); B_L2];
     let mut b0 = 0usize;
     let mut d0 = 0usize;
     while d0 < descs.len() {
         let mut d_end = d0;
         let mut nb = 0usize;
-        while d_end < descs.len() && nb + descs[d_end].width <= MAX_B {
+        while d_end < descs.len() && nb + descs[d_end].width <= B_L2 {
             nb += descs[d_end].width;
             d_end += 1;
         }
@@ -1909,7 +2452,7 @@ unsafe fn w8r16_2groups_exec_panels_avx512(
             let mut s0 = 0usize;
             for pd in &descs[d0..d_end] {
                 let p = pd.width;
-                let pp = unsafe { base_pp.add(pd.byte_off + g0 * 96 * p) };
+                let pp = unsafe { base_pp.add(pd.byte_off + g0 * ACT_PANEL_GROUP_BYTES * p) };
                 let out_base = unsafe { out_raw.add((b0 + s0) * total_rows + row_start) };
                 match p {
                     1 => run_2g_panel!(1, blk, pp, g_count, &mut acc0_buf[s0..s0 + 1], &mut acc1_buf[s0..s0 + 1], first, last, out_base),
@@ -3533,6 +4076,11 @@ impl LinearWeight {
     }
 
     #[inline]
+    pub fn is_w8_r16(&self) -> bool {
+        matches!(self, Self::W8R16 { .. })
+    }
+
+    #[inline]
     pub fn is_fwht(&self) -> bool {
         matches!(self, Self::FwhtW4G64 { .. } | Self::FwhtRegD4G32 { .. })
     }
@@ -3624,8 +4172,7 @@ impl LinearWeight {
                     assert_eq!(x_batch.len(), batch * *cols);
                     assert_eq!(out_batch.len(), batch * *rows);
                     let mut guard = ActScratchGuard::take(0);
-                    guard.act.quantize(x_batch, batch, *cols);
-                    guard.panels.pack_contiguous(&guard.act, 0, batch);
+                    guard.panels.pack_f32_contiguous(x_batch, batch, *cols);
                     let out_ptr = SendMutPtr(out_batch.as_mut_ptr());
                     let p_bytes = guard.panels.bytes.as_slice();
                     let p_descs = guard.panels.descs.as_slice();
@@ -3877,20 +4424,42 @@ impl LinearWeight {
     }
 }
 
-/// Execute multiple sibling linear `matvec` projections in a single Rayon dispatch.
+/// Execute multiple sibling linear `matvec` projections in a single dispatch.
 pub fn matvec_fused_par(items: &mut [(&LinearWeight, &[f32], &mut [f32])]) {
+    matvec_fused_par_inner(items, None);
+}
+
+/// Execute multiple sibling linear `matvec` projections, reusing `prequant` whenever an item's
+/// input slice matches `prequant_x` (eliminating redundant quantization across MoE projections).
+pub fn matvec_fused_par_prequant(
+    items: &mut [(&LinearWeight, &[f32], &mut [f32])],
+    prequant_x: &[f32],
+    prequant: &QuantAct16,
+) {
+    matvec_fused_par_inner(items, Some((prequant_x.as_ptr() as usize, prequant_x.len(), prequant)));
+}
+
+fn matvec_fused_par_inner(
+    items: &mut [(&LinearWeight, &[f32], &mut [f32])],
+    prequant: Option<(usize, usize, &QuantAct16)>,
+) {
     let total_work: usize = items.iter().map(|(w, _, _)| w.rows() * w.cols()).sum();
     let any_r16 = items
         .iter()
         .any(|(w, _, _)| matches!(w, LinearWeight::W8R16 { .. }));
     if any_r16 {
         let mut guards: Vec<ActScratchGuard> = Vec::new();
+        // `Some(usize::MAX)` references `prequant`; `Some(gi)` references `guards[gi]`.
         let mut item_act: Vec<Option<usize>> = Vec::with_capacity(items.len());
         let mut seen: Vec<(usize, usize, usize)> = Vec::new();
         for (w, x, _) in items.iter() {
             if matches!(w, LinearWeight::W8R16 { .. }) {
                 let key = (x.as_ptr() as usize, x.len());
-                if let Some(&(_, _, gi)) = seen.iter().find(|&&(p, l, _)| (p, l) == key) {
+                if let Some((pp, pl, _)) = prequant
+                    && (pp, pl) == key
+                {
+                    item_act.push(Some(usize::MAX));
+                } else if let Some(&(_, _, gi)) = seen.iter().find(|&&(p, l, _)| (p, l) == key) {
                     item_act.push(Some(gi));
                 } else {
                     let gi = guards.len();
@@ -3924,19 +4493,19 @@ pub fn matvec_fused_par(items: &mut [(&LinearWeight, &[f32], &mut [f32])]) {
                 (*w, *x, SendMutPtr(out.as_mut_ptr()), rows, gi)
             })
             .collect();
+        let prequant_act = prequant.map(|(_, _, a)| a);
         if total_work < PAR_WORK_THRESHOLD {
             for (w, x, out_ptr, rows, gi) in meta {
                 #[cfg(target_arch = "x86_64")]
                 if let LinearWeight::W8R16 { r16, cols, .. } = w {
+                    let idx = gi.unwrap();
+                    let act = if idx == usize::MAX {
+                        prequant_act.unwrap()
+                    } else {
+                        &guards[idx].act
+                    };
                     w8r16_1tok_row_range_avx512(
-                        r16,
-                        0,
-                        *cols,
-                        &guards[gi.unwrap()].act,
-                        0,
-                        0,
-                        rows,
-                        out_ptr,
+                        r16, 0, *cols, act, 0, 0, rows, out_ptr,
                     );
                     continue;
                 }
@@ -3978,15 +4547,14 @@ pub fn matvec_fused_par(items: &mut [(&LinearWeight, &[f32], &mut [f32])]) {
             let (w, x, out_ptr, _rows, gi) = meta[idx];
             #[cfg(target_arch = "x86_64")]
             if let LinearWeight::W8R16 { r16, cols, .. } = w {
+                let gidx = gi.unwrap();
+                let act = if gidx == usize::MAX {
+                    prequant_act.unwrap()
+                } else {
+                    &guards_ref[gidx].act
+                };
                 w8r16_1tok_row_range_avx512(
-                    r16,
-                    0,
-                    *cols,
-                    &guards_ref[gi.unwrap()].act,
-                    0,
-                    row_start,
-                    n_rows,
-                    out_ptr,
+                    r16, 0, *cols, act, 0, row_start, n_rows, out_ptr,
                 );
                 return;
             }
@@ -4035,10 +4603,33 @@ pub fn matvec_fused_par(items: &mut [(&LinearWeight, &[f32], &mut [f32])]) {
     FUSED_TASKS_TLS.with(|c| *c.borrow_mut() = tasks);
 }
 
-/// Execute multiple sibling linear `matmat` projections in a single Rayon dispatch.
+/// Execute multiple sibling linear `matmat` projections in a single dispatch.
 pub fn matmat_fused_par(items: &mut [(&LinearWeight, &[f32], &mut [f32])], batch: usize) {
+    matmat_fused_par_inner(items, batch, None);
+}
+
+/// Execute multiple sibling linear `matmat` projections, reusing `prequant` whenever an item's
+/// input slice matches `prequant_x` (eliminating redundant quantization across MoE projections).
+pub fn matmat_fused_par_prequant(
+    items: &mut [(&LinearWeight, &[f32], &mut [f32])],
+    batch: usize,
+    prequant_x: &[f32],
+    prequant: &QuantAct16,
+) {
+    matmat_fused_par_inner(
+        items,
+        batch,
+        Some((prequant_x.as_ptr() as usize, prequant_x.len(), prequant)),
+    );
+}
+
+fn matmat_fused_par_inner(
+    items: &mut [(&LinearWeight, &[f32], &mut [f32])],
+    batch: usize,
+    prequant: Option<(usize, usize, &QuantAct16)>,
+) {
     if batch == 1 {
-        matvec_fused_par(items);
+        matvec_fused_par_inner(items, prequant);
         return;
     }
     let total_work: usize = items
@@ -4068,8 +4659,13 @@ pub fn matmat_fused_par(items: &mut [(&LinearWeight, &[f32], &mut [f32])], batch
                             panels: QuantAct16Panels::new(),
                         }
                     };
-                    g.act.quantize(x, batch, w.cols());
-                    g.panels.pack_contiguous(&g.act, 0, batch);
+                    if let Some((pp, pl, act)) = prequant
+                        && (pp, pl) == key
+                    {
+                        g.panels.pack_contiguous(act, 0, batch);
+                    } else {
+                        g.panels.pack_f32_contiguous(x, batch, w.cols());
+                    }
                     guards.push(g);
                     seen.push((key.0, key.1, gi));
                     item_act.push(Some(gi));
@@ -4455,8 +5051,7 @@ impl ExpertWeight {
                 #[cfg(target_arch = "x86_64")]
                 {
                     let mut guard = ActScratchGuard::take(0);
-                    guard.act.quantize(x_batch, batch, *cols);
-                    guard.panels.pack_contiguous(&guard.act, 0, batch);
+                    guard.panels.pack_f32_contiguous(x_batch, batch, *cols);
                     w8r16_panels_row_range_avx512(
                         r16,
                         expert,
@@ -4759,8 +5354,25 @@ impl ExpertWeight {
     }
 }
 
-/// Run single-token projections across multiple MoE experts with row splitting in one Rayon dispatch.
+/// Run single-token projections across multiple MoE experts with row splitting in one dispatch.
 pub fn matvec_experts_par(weight: &ExpertWeight, jobs: &mut [(usize, &[f32], &mut [f32])]) {
+    matvec_experts_par_inner(weight, jobs, None);
+}
+
+/// Run single-token projections across multiple MoE experts sharing one pre-quantized input vector.
+pub fn matvec_experts_prequant_par(
+    weight: &ExpertWeight,
+    jobs: &mut [(usize, &[f32], &mut [f32])],
+    prequant: &QuantAct16,
+) {
+    matvec_experts_par_inner(weight, jobs, Some(prequant));
+}
+
+fn matvec_experts_par_inner(
+    weight: &ExpertWeight,
+    jobs: &mut [(usize, &[f32], &mut [f32])],
+    prequant: Option<&QuantAct16>,
+) {
     if jobs.is_empty() {
         return;
     }
@@ -4772,27 +5384,50 @@ pub fn matvec_experts_par(weight: &ExpertWeight, jobs: &mut [(usize, &[f32], &mu
         cols,
     } = weight
     {
-        let mut guard = ActScratchGuard::take(0);
-        let share_x = jobs.windows(2).all(|w| w[0].1.as_ptr() == w[1].1.as_ptr());
-        if share_x {
-            guard.act.quantize(jobs[0].1, 1, *cols);
+        let mut guard_opt: Option<ActScratchGuard> = None;
+        let share_x = prequant.is_some() || jobs.windows(2).all(|w| w[0].1.as_ptr() == w[1].1.as_ptr());
+        let act_ref: &QuantAct16 = if let Some(pq) = prequant {
+            pq
         } else {
-            let n = jobs.len();
-            let n16 = cols / 16;
-            guard.act.batch = n;
-            guard.act.cols = *cols;
-            guard.act.q.resize(n * cols, 0);
-            guard.act.d.resize(n * n16, 0.0);
-            guard.act.sum128.resize(n * n16, 0);
-            for (ji, &(_, x, _)) in jobs.iter().enumerate() {
-                quantize_act16_row(
-                    x,
-                    &mut guard.act.q[ji * cols..(ji + 1) * cols],
-                    &mut guard.act.d[ji * n16..(ji + 1) * n16],
-                    &mut guard.act.sum128[ji * n16..(ji + 1) * n16],
-                );
+            let guard = guard_opt.insert(ActScratchGuard::take(0));
+            if share_x {
+                guard.act.quantize(jobs[0].1, 1, *cols);
+            } else {
+                let n = jobs.len();
+                let n16 = cols / 16;
+                guard.act.batch = n;
+                guard.act.cols = *cols;
+                guard.act.q.resize(n * cols, 0);
+                guard.act.d.resize(n * n16, 0.0);
+                guard.act.sum128.resize(n * n16, 0);
+                if n >= 2 && n * *cols >= 4_096 {
+                    let q_ptr = SendI8MutPtr(guard.act.q.as_mut_ptr());
+                    let d_ptr = SendMutPtr(guard.act.d.as_mut_ptr());
+                    let s_ptr = SendI32MutPtr(guard.act.sum128.as_mut_ptr());
+                    let x_ptrs: Vec<usize> = jobs.iter().map(|&(_, x, _)| x.as_ptr() as usize).collect();
+                    pool::parallel_for_dynamic(n, |ji| {
+                        // SAFETY: Each `ji` reads its own input slice and writes disjoint `[ji * cols..]` / `[ji * n16..]`.
+                        unsafe {
+                            let x_row = std::slice::from_raw_parts(x_ptrs[ji] as *const f32, *cols);
+                            let qt = std::slice::from_raw_parts_mut({ q_ptr }.0.add(ji * *cols), *cols);
+                            let dt = std::slice::from_raw_parts_mut({ d_ptr }.0.add(ji * n16), n16);
+                            let st = std::slice::from_raw_parts_mut({ s_ptr }.0.add(ji * n16), n16);
+                            quantize_act16_row(x_row, qt, dt, st);
+                        }
+                    });
+                } else {
+                    for (ji, &(_, x, _)) in jobs.iter().enumerate() {
+                        quantize_act16_row(
+                            x,
+                            &mut guard.act.q[ji * cols..(ji + 1) * cols],
+                            &mut guard.act.d[ji * n16..(ji + 1) * n16],
+                            &mut guard.act.sum128[ji * n16..(ji + 1) * n16],
+                        );
+                    }
+                }
             }
-        }
+            &guard.act
+        };
         let target = pool::num_threads() * 8;
         let n_splits = target.div_ceil(jobs.len()).max(1);
         let raw_chunk = rows.div_ceil(n_splits);
@@ -4819,7 +5454,6 @@ pub fn matvec_experts_par(weight: &ExpertWeight, jobs: &mut [(usize, &[f32], &mu
                 out_ptr
             })
             .collect();
-        let act_ref = &guard.act;
         let tasks_ref = tasks.as_slice();
         pool::parallel_for_dynamic(tasks_ref.len(), |ti| {
             let (ji, exp_idx, tok_idx, r, n_r, _) = tasks_ref[ti];
@@ -4837,6 +5471,7 @@ pub fn matvec_experts_par(weight: &ExpertWeight, jobs: &mut [(usize, &[f32], &mu
         EXPERT_TASKS_TLS.with(|c| *c.borrow_mut() = tasks);
         return;
     }
+    let _ = prequant;
     let rows = weight.rows();
     let target = pool::num_threads() * 8;
     let n_splits = target.div_ceil(jobs.len()).max(1);
@@ -4869,13 +5504,36 @@ pub fn matvec_experts_par(weight: &ExpertWeight, jobs: &mut [(usize, &[f32], &mu
     FUSED_TASKS_TLS.with(|c| *c.borrow_mut() = tasks);
 }
 
-/// Run batched projections across active MoE experts in one load-balanced Rayon dispatch,
+/// Run batched projections across active MoE experts in one load-balanced dispatch,
 /// quantizing `x_all` (`x_count` tokens) once and indexing directly via `tok_indices` (zero gather copy).
 pub fn matmat_experts_indexed_par(
     weight: &ExpertWeight,
     specs: &[(usize, usize, usize)],
     x_all: &[f32],
     x_count: usize,
+    tok_indices: &[usize],
+    out_all: &mut [f32],
+) {
+    matmat_experts_indexed_par_inner(weight, specs, Some((x_all, x_count)), None, tok_indices, out_all);
+}
+
+/// Run batched projections across active MoE experts reusing a pre-quantized [`QuantAct16`] buffer
+/// (eliminating double quantization of `x_all` per MoE layer).
+pub fn matmat_experts_indexed_prequant_par(
+    weight: &ExpertWeight,
+    specs: &[(usize, usize, usize)],
+    act: &QuantAct16,
+    tok_indices: &[usize],
+    out_all: &mut [f32],
+) {
+    matmat_experts_indexed_par_inner(weight, specs, None, Some(act), tok_indices, out_all);
+}
+
+fn matmat_experts_indexed_par_inner(
+    weight: &ExpertWeight,
+    specs: &[(usize, usize, usize)],
+    x_opt: Option<(&[f32], usize)>,
+    prequant: Option<&QuantAct16>,
     tok_indices: &[usize],
     out_all: &mut [f32],
 ) {
@@ -4891,8 +5549,14 @@ pub fn matmat_experts_indexed_par(
     } = weight
     {
         let mut guard = ActScratchGuard::take(0);
-        guard.act.quantize(x_all, x_count, *cols);
-        guard.panels.pack_specs_indexed(&guard.act, specs, tok_indices);
+        let act_ref: &QuantAct16 = if let Some(pq) = prequant {
+            pq
+        } else {
+            let (x_all, x_count) = x_opt.unwrap();
+            guard.act.quantize(x_all, x_count, *cols);
+            &guard.act
+        };
+        guard.panels.pack_specs_indexed(act_ref, specs, tok_indices);
         let total_toks: usize = specs.iter().map(|&(_, _, n)| n).sum();
         let target = pool::num_threads() * 8;
         let mut tasks = EXPERT_TASKS_TLS.with(|c| std::mem::take(&mut *c.borrow_mut()));
@@ -4910,7 +5574,6 @@ pub fn matmat_experts_indexed_par(
             }
         }
         tasks.sort_unstable_by_key(|t| std::cmp::Reverse(t.3 * t.5));
-        let act_ref = &guard.act;
         let panels_ref = &guard.panels;
         let out_ptr = SendMutPtr(out_all.as_mut_ptr());
         let tasks_ref = tasks.as_slice();
@@ -4945,7 +5608,7 @@ pub fn matmat_experts_indexed_par(
         EXPERT_TASKS_TLS.with(|c| *c.borrow_mut() = tasks);
         return;
     }
-    let _ = (x_all, x_count, tok_indices, out_all);
+    let _ = (x_opt, prequant, tok_indices, out_all);
     unreachable!("matmat_experts_indexed_par called on non-w8_r16 expert weight");
 }
 
@@ -5486,8 +6149,8 @@ mod tests {
                 let diff_o0 = max_abs_diff(&r0, &o0[t * rows..(t + 1) * rows]);
                 let diff_fo0 = max_abs_diff(&r0, &fo0[t * rows..(t + 1) * rows]);
                 let diff_fo1 = max_abs_diff(&r1, &fo1[t * rows..(t + 1) * rows]);
-                let (mut xq, mut xd, mut xs) =
-                    (vec![0i8; cols], vec![0.0f32; cols / 16], vec![0i32; cols / 16]);
+                let n16 = cols / 16;
+                let (mut xq, mut xd, mut xs) = (vec![0i8; cols], vec![0.0f32; n16], vec![0i32; n16]);
                 quantize_act16_row_scalar(&xb[t * cols..(t + 1) * cols], &mut xq, &mut xd, &mut xs);
                 let x_deq: Vec<f32> = (0..cols).map(|i| (xq[i] as f32) * xd[i / 16]).collect();
                 let r0_q: Vec<f32> = (0..rows)
@@ -5532,8 +6195,8 @@ mod tests {
                         )
                     })
                     .collect();
-                let (mut xq, mut xd, mut xs) =
-                    (vec![0i8; cols], vec![0.0f32; cols / 16], vec![0i32; cols / 16]);
+                let n16 = cols / 16;
+                let (mut xq, mut xd, mut xs) = (vec![0i8; cols], vec![0.0f32; n16], vec![0i32; n16]);
                 quantize_act16_row_scalar(&x_all[t * cols..(t + 1) * cols], &mut xq, &mut xd, &mut xs);
                 let x_deq: Vec<f32> = (0..cols).map(|i| (xq[i] as f32) * xd[i / 16]).collect();
                 let ref_q: Vec<f32> = (0..rows)
@@ -5568,8 +6231,8 @@ mod tests {
                             )
                         })
                         .collect();
-                    let (mut xq, mut xd, mut xs) =
-                        (vec![0i8; cols], vec![0.0f32; cols / 16], vec![0i32; cols / 16]);
+                    let n16 = cols / 16;
+                    let (mut xq, mut xd, mut xs) = (vec![0i8; cols], vec![0.0f32; n16], vec![0i32; n16]);
                     quantize_act16_row_scalar(&x_all[t * cols..(t + 1) * cols], &mut xq, &mut xd, &mut xs);
                     let x_deq: Vec<f32> = (0..cols).map(|i| (xq[i] as f32) * xd[i / 16]).collect();
                     let ref_q: Vec<f32> = (0..rows)
@@ -5595,7 +6258,7 @@ mod tests {
         let mut seed = 0x55aa_1234_9876_fedc_u64;
         let cols = 512usize;
         let mut x: Vec<f32> = (0..cols).map(|_| lcg_next(&mut seed) * 3.5).collect();
-        x[32..48].fill(0.0);
+        x[64..96].fill(0.0);
         let n16 = cols / 16;
         let (mut qs, mut ds, mut ss) = (vec![0i8; cols], vec![0.0f32; n16], vec![0i32; n16]);
         quantize_act16_row_scalar(&x, &mut qs, &mut ds, &mut ss);
@@ -5909,15 +6572,16 @@ mod tests {
                 let mut out = vec![0.0_f32; b_sz * rows];
                 w.matmat(&xb, b_sz, &mut out);
                 for t in 0..b_sz {
-                    let (mut xq, mut xd, mut xs) =
-                        (vec![0i8; cols], vec![0.0f32; cols / 16], vec![0i32; cols / 16]);
+                    let n16 = cols / 16;
+                    let (mut xq, mut xd, mut xs) = (vec![0i8; cols], vec![0.0f32; n16], vec![0i32; n16]);
                     quantize_act16_row_scalar(
                         &xb[t * cols..(t + 1) * cols],
                         &mut xq,
                         &mut xd,
                         &mut xs,
                     );
-                    let x_deq: Vec<f32> = (0..cols).map(|i| (xq[i] as f32) * xd[i / 16]).collect();
+                    let x_deq: Vec<f32> =
+                        (0..cols).map(|i| (xq[i] as f32) * xd[i / 16]).collect();
                     let ref_q: Vec<f32> = (0..rows)
                         .map(|r| dot_w8_g64_row_scalar(&packed[r * rb..(r + 1) * rb], &x_deq))
                         .collect();
@@ -5957,14 +6621,108 @@ mod tests {
             assert!(max_abs_diff(&ref_bf, &out_bf) < 1e-4);
             let rb = w8_row_bytes(cols);
             for t in 0..b_sz {
-                let (mut xq, mut xd, mut xs) =
-                    (vec![0i8; cols], vec![0.0f32; cols / 16], vec![0i32; cols / 16]);
+                let n16 = cols / 16;
+                let (mut xq, mut xd, mut xs) = (vec![0i8; cols], vec![0.0f32; n16], vec![0i32; n16]);
                 quantize_act16_row_scalar(&xb[t * cols..(t + 1) * cols], &mut xq, &mut xd, &mut xs);
                 let x_deq: Vec<f32> = (0..cols).map(|i| (xq[i] as f32) * xd[i / 16]).collect();
                 let ref_w8: Vec<f32> = (0..w8_rows)
                     .map(|r| dot_w8_g64_row_scalar(&packed_w8[r * rb..(r + 1) * rb], &x_deq))
                     .collect();
                 assert!(max_abs_diff(&ref_w8, &out_w8[t * w8_rows..(t + 1) * w8_rows]) < 1e-4);
+            }
+        }
+    }
+
+    #[test]
+    fn w8r16_l1_l2_blocking_fused_pack_and_prequant_b1_to_256_parity() {
+        let mut seed = 0x1618_0339_8874_9895_u64;
+        // Verify fused `pack_f32_contiguous` matches two-pass `quantize` + `pack_contiguous` byte-for-byte
+        // across all panel widths P=2..=4 and multi-panel B up to 256.
+        for &cols in &[64usize, 192, 1024] {
+            for &b_sz in &[2usize, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 17, 32, 33, 48, 64, 129, 256] {
+                let xb: Vec<f32> = (0..b_sz * cols).map(|_| lcg_next(&mut seed) * 2.0).collect();
+                let mut act = QuantAct16::new();
+                act.quantize(&xb, b_sz, cols);
+                let mut p_two = QuantAct16Panels::new();
+                p_two.pack_contiguous(&act, 0, b_sz);
+                let mut p_fused = QuantAct16Panels::new();
+                p_fused.pack_f32_contiguous(&xb, b_sz, cols);
+                assert_eq!(
+                    p_two.bytes, p_fused.bytes,
+                    "fused pack mismatch cols={cols} b_sz={b_sz}"
+                );
+            }
+        }
+
+        // Verify 2-level L1/L2 blocked GEMM (B up to 256, odd rows, tail K ng not multiple of G_L2/G_TILE)
+        // and prequant MoE/fused reuse match scalar quantized reference to < 1e-4.
+        for &(rows, cols) in &[(67usize, 192usize), (131, 1088), (256, 1280)] {
+            let rb = w8_row_bytes(cols);
+            let mut packed = vec![0u8; rows * rb];
+            for r in 0..rows {
+                for g in 0..(cols / W8_GROUP) {
+                    let off = r * rb + g * W8_BLOCK_BYTES;
+                    let s_bits = f32_to_bf16((lcg_next(&mut seed).abs() * 0.04 + 0.002).max(1e-4));
+                    packed[off..off + 2].copy_from_slice(&s_bits.to_le_bytes());
+                    for i in 0..W8_GROUP {
+                        let q =
+                            ((lcg_next(&mut seed) * 127.0).round() as i32).clamp(-127, 127) as i8;
+                        packed[off + 2 + i] = q as u8;
+                    }
+                }
+            }
+            let w = LinearWeight::from_w8_g64(
+                RawBytesTensor::from_bytes_for_test(packed.clone(), vec![rows, rb]),
+                rows,
+                cols,
+            );
+            let exp = ExpertWeight::from_w8_g64(
+                RawBytesTensor::from_bytes_for_test(packed.clone(), vec![1, rows, rb]),
+                1,
+                rows,
+                cols,
+            );
+            for &b_sz in &[1usize, 2, 5, 6, 7, 8, 9, 12, 31, 32, 33, 64, 129, 256] {
+                let xb: Vec<f32> = (0..b_sz * cols).map(|_| lcg_next(&mut seed)).collect();
+                let mut out = vec![0.0_f32; b_sz * rows];
+                w.matmat(&xb, b_sz, &mut out);
+
+                let mut act = QuantAct16::new();
+                act.quantize(&xb, b_sz, cols);
+                let mut out_pq = vec![0.0_f32; b_sz * rows];
+                matmat_fused_par_prequant(&mut [(&w, &xb, &mut out_pq)], b_sz, &xb, &act);
+                assert_eq!(out, out_pq, "prequant fused mismatch rows={rows} cols={cols} b={b_sz}");
+
+                if exp.is_w8_r16() {
+                    let tok_indices: Vec<usize> = (0..b_sz).collect();
+                    let specs = [(0usize, 0usize, b_sz)];
+                    let mut out_exp = vec![0.0_f32; b_sz * rows];
+                    matmat_experts_indexed_prequant_par(&exp, &specs, &act, &tok_indices, &mut out_exp);
+                    assert_eq!(out, out_exp, "prequant expert mismatch rows={rows} cols={cols} b={b_sz}");
+                }
+
+                // Spot-check first, middle, and last tokens against exact scalar reference.
+                let n16 = cols / 16;
+                for &t in &[0usize, b_sz / 2, b_sz - 1] {
+                    let (mut xq, mut xd, mut xs) =
+                        (vec![0i8; cols], vec![0.0f32; n16], vec![0i32; n16]);
+                    quantize_act16_row_scalar(
+                        &xb[t * cols..(t + 1) * cols],
+                        &mut xq,
+                        &mut xd,
+                        &mut xs,
+                    );
+                    let x_deq: Vec<f32> =
+                        (0..cols).map(|i| (xq[i] as f32) * xd[i / 16]).collect();
+                    let ref_q: Vec<f32> = (0..rows)
+                        .map(|r| dot_w8_g64_row_scalar(&packed[r * rb..(r + 1) * rb], &x_deq))
+                        .collect();
+                    let diff = max_abs_diff(&ref_q, &out[t * rows..(t + 1) * rows]);
+                    assert!(
+                        diff < 1e-4,
+                        "rows={rows} cols={cols} b_sz={b_sz} t={t} diff={diff}"
+                    );
+                }
             }
         }
     }

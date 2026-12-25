@@ -25,9 +25,11 @@ use crate::ops::{
 };
 use crate::quant::{
     ExpertWeight, FWHT_REG_D4_SUPER_BLOCK, FWHT_W4_GROUP, FwhtRegD4Codebook, LinearWeight,
-    W8_GROUP, decode_row_w8_g64, fwht_f32, fwht_f32_in_place, fwht_reg_d4_row_bytes,
-    fwht_w4_row_bytes, matmat_bf16, matmat_experts_indexed_par, matmat_experts_par, matmat_f32,
-    matmat_fused_par, matvec_experts_par, matvec_f32, matvec_fused_par, w8_row_bytes,
+    QuantAct16, W8_GROUP, decode_row_w8_g64, fwht_f32, fwht_f32_in_place, fwht_reg_d4_row_bytes,
+    fwht_w4_row_bytes, matmat_bf16, matmat_experts_indexed_par,
+    matmat_experts_indexed_prequant_par, matmat_experts_par, matmat_f32, matmat_fused_par,
+    matmat_fused_par_prequant, matvec_experts_par, matvec_experts_prequant_par, matvec_f32,
+    matvec_fused_par, matvec_fused_par_prequant, w8_row_bytes,
 };
 use crate::safetensors::{Bf16Tensor, FileBf16Tensor, SafetensorsStore};
 
@@ -243,6 +245,7 @@ struct Scratch {
     moe_sh_out_buf: Vec<f32>,
     moe_exp_gu_buf: Vec<f32>,
     moe_exp_out_buf: Vec<f32>,
+    moe_x_act: QuantAct16,
 }
 
 struct PleCheckpoint {
@@ -1700,6 +1703,7 @@ impl Qwen4Model {
                 moe_sh_out_buf: vec![0.0; cfg.hidden_size],
                 moe_exp_gu_buf: vec![0.0; cfg.num_experts_per_tok * 2 * cfg.moe_intermediate_size],
                 moe_exp_out_buf: vec![0.0; cfg.num_experts_per_tok * cfg.hidden_size],
+                moe_x_act: QuantAct16::new(),
             },
             spec_scratch: None,
         }
@@ -4066,6 +4070,7 @@ struct BatchScratch {
     moe_exp_gu_all: Vec<f32>,
     moe_exp_dn_in_all: Vec<f32>,
     moe_exp_out_all: Vec<f32>,
+    moe_x_act: QuantAct16,
 }
 
 impl BatchScratch {
@@ -4128,6 +4133,7 @@ impl BatchScratch {
             moe_exp_gu_all: vec![0.0; max_pairs * 2 * cfg.moe_intermediate_size],
             moe_exp_dn_in_all: vec![0.0; max_pairs * cfg.moe_intermediate_size],
             moe_exp_out_all: vec![0.0; max_pairs * h],
+            moe_x_act: QuantAct16::new(),
         }
     }
 }
@@ -4284,22 +4290,39 @@ fn step_moe_batch(
     let sh_gate_all = &mut b.moe_sh_gate_all[..t_len * i_sh];
     let sh_up_all = &mut b.moe_sh_up_all[..t_len * i_sh];
     let sh_out_all = &mut b.moe_sh_out_all[..t_len * h];
-    matmat_fused_par(
-        &mut [
-            (&moe.gate, x_all, router_all),
-            (
-                &moe.shared_gate,
-                if moe.shared_gate.is_fwht() { x_rot } else { x_all },
-                sh_gate_all,
-            ),
-            (
-                &moe.shared_up,
-                if moe.shared_up.is_fwht() { x_rot } else { x_all },
-                sh_up_all,
-            ),
-        ],
-        t_len,
-    );
+    let reuse_x_act = !need_rot
+        && (moe.shared_gate.is_w8_r16() || moe.shared_up.is_w8_r16())
+        && moe.experts_gate_up.is_w8_r16();
+    if reuse_x_act {
+        b.moe_x_act.quantize(x_all, t_len, h);
+        matmat_fused_par_prequant(
+            &mut [
+                (&moe.gate, x_all, router_all),
+                (&moe.shared_gate, x_all, sh_gate_all),
+                (&moe.shared_up, x_all, sh_up_all),
+            ],
+            t_len,
+            x_all,
+            &b.moe_x_act,
+        );
+    } else {
+        matmat_fused_par(
+            &mut [
+                (&moe.gate, x_all, router_all),
+                (
+                    &moe.shared_gate,
+                    if moe.shared_gate.is_fwht() { x_rot } else { x_all },
+                    sh_gate_all,
+                ),
+                (
+                    &moe.shared_up,
+                    if moe.shared_up.is_fwht() { x_rot } else { x_all },
+                    sh_up_all,
+                ),
+            ],
+            t_len,
+        );
+    }
 
     for bucket in b.moe_buckets.iter_mut().take(n_exp) {
         bucket.clear();
@@ -4389,14 +4412,24 @@ fn step_moe_batch(
 
     let dn_fwht = moe.experts_down.is_fwht();
     if use_indexed {
-        matmat_experts_indexed_par(
-            &moe.experts_gate_up,
-            specs,
-            x_exp_gu,
-            t_len,
-            &b.moe_tok_indices[..total_pairs],
-            &mut b.moe_exp_gu_all[..total_pairs * 2 * i_moe],
-        );
+        if reuse_x_act {
+            matmat_experts_indexed_prequant_par(
+                &moe.experts_gate_up,
+                specs,
+                &b.moe_x_act,
+                &b.moe_tok_indices[..total_pairs],
+                &mut b.moe_exp_gu_all[..total_pairs * 2 * i_moe],
+            );
+        } else {
+            matmat_experts_indexed_par(
+                &moe.experts_gate_up,
+                specs,
+                x_exp_gu,
+                t_len,
+                &b.moe_tok_indices[..total_pairs],
+                &mut b.moe_exp_gu_all[..total_pairs * 2 * i_moe],
+            );
+        }
     } else {
         matmat_experts_par(
             &moe.experts_gate_up,
@@ -5031,9 +5064,14 @@ fn step_moe(
     let i_sh = cfg.shared_expert_intermediate_size;
     let i_moe = cfg.moe_intermediate_size;
 
-    if moe.shared_gate.is_fwht() || moe.shared_up.is_fwht() || moe.experts_gate_up.is_fwht() {
+    let need_rot =
+        moe.shared_gate.is_fwht() || moe.shared_up.is_fwht() || moe.experts_gate_up.is_fwht();
+    if need_rot {
         fwht_f32(x, &mut s.mixed_rot_buf);
     }
+    let reuse_x_act = !need_rot
+        && (moe.shared_gate.is_w8_r16() || moe.shared_up.is_w8_r16())
+        && moe.experts_gate_up.is_w8_r16();
     let x_sh_gate = if moe.shared_gate.is_fwht() {
         &s.mixed_rot_buf
     } else {
@@ -5050,11 +5088,24 @@ fn step_moe(
         x
     };
     let router = &mut s.moe_router_buf[..moe.num_experts];
-    matvec_fused_par(&mut [
-        (&moe.gate, x, router),
-        (&moe.shared_gate, x_sh_gate, &mut s.moe_sh_gate_buf),
-        (&moe.shared_up, x_sh_up, &mut s.moe_sh_up_buf),
-    ]);
+    if reuse_x_act {
+        s.moe_x_act.quantize(x, 1, h);
+        matvec_fused_par_prequant(
+            &mut [
+                (&moe.gate, x, router),
+                (&moe.shared_gate, x_sh_gate, &mut s.moe_sh_gate_buf),
+                (&moe.shared_up, x_sh_up, &mut s.moe_sh_up_buf),
+            ],
+            x,
+            &s.moe_x_act,
+        );
+    } else {
+        matvec_fused_par(&mut [
+            (&moe.gate, x, router),
+            (&moe.shared_gate, x_sh_gate, &mut s.moe_sh_gate_buf),
+            (&moe.shared_up, x_sh_up, &mut s.moe_sh_up_buf),
+        ]);
+    }
     softmax_in_place(router);
 
     s.moe_topk_buf.clear();
@@ -5111,7 +5162,11 @@ fn step_moe(
         .zip(topk.iter())
         .map(|(gu_buf, &(exp_idx, _))| (exp_idx, x_exp_gu.as_slice(), gu_buf))
         .collect();
-    matvec_experts_par(&moe.experts_gate_up, &mut gu_jobs);
+    if reuse_x_act {
+        matvec_experts_prequant_par(&moe.experts_gate_up, &mut gu_jobs, &s.moe_x_act);
+    } else {
+        matvec_experts_par(&moe.experts_gate_up, &mut gu_jobs);
+    }
     drop(gu_jobs);
 
     let dn_fwht = moe.experts_down.is_fwht();
