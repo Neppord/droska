@@ -1,6 +1,5 @@
 use droska_protocol::{
-    DirEntryInfo, EntryKind, ListDirArgs, ListDirOutput, ReadFileArgs, ReadFileOutput, ToolCall,
-    ToolOutput,
+    DirEntryInfo, EntryKind, ListDirArgs, ListDirOutput, ReadFileArgs, ToolCall, ToolOutput,
 };
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -8,6 +7,7 @@ use leptos::task::spawn_local;
 use crate::api;
 use crate::chat_view::ChatView;
 use crate::eval_view::EvalView;
+use crate::file_view::{FileState, FileView, confirm_discard_changes};
 use crate::format::{LINE_PAGE_SIZE, format_bytes, is_within_root, scoped_breadcrumbs};
 use crate::mikado_view::MikadoView;
 use crate::sidebar::{DrawerSide, LeftDrawer, MainView, ResizableSidebar, RightDrawer, SidebarState};
@@ -51,14 +51,6 @@ enum DirState {
     Error(String),
 }
 
-#[derive(Clone)]
-enum FileState {
-    Empty,
-    Loading(String),
-    Loaded(ReadFileOutput),
-    Error { path: String, message: String },
-}
-
 #[component]
 pub fn App() -> impl IntoView {
     AppWithInitialTab(AppWithInitialTabProps {
@@ -85,6 +77,8 @@ fn AppWithInitialTab(initial_tab: MainView) -> impl IntoView {
     let selected_file_path = RwSignal::new(None::<String>);
     let file_state = RwSignal::new(FileState::Empty);
     let file_req_id = RwSignal::new(0u64);
+    let editor_dirty = RwSignal::new(false);
+    let reset_editor_seq = RwSignal::new(0u64);
 
     let open_dir = move |target_path: String, hidden: bool| {
         let trimmed = target_path.trim().to_owned();
@@ -132,6 +126,11 @@ fn AppWithInitialTab(initial_tab: MainView) -> impl IntoView {
 
     let open_file =
         move |target_path: String, start_line: Option<usize>, end_line: Option<usize>| {
+            if editor_dirty.get_untracked() && !confirm_discard_changes() {
+                return;
+            }
+            reset_editor_seq.set(reset_editor_seq.get_untracked() + 1);
+
             let req_id = file_req_id.get_untracked() + 1;
             file_req_id.set(req_id);
             selected_file_path.set(Some(target_path.clone()));
@@ -167,6 +166,43 @@ fn AppWithInitialTab(initial_tab: MainView) -> impl IntoView {
             });
         };
 
+    let refresh_saved_file = move |saved_path: String| {
+        let dir = current_dir.get_untracked();
+        if !dir.is_empty() && is_within_root(&saved_path, &dir) {
+            let hidden = show_hidden.get_untracked();
+            let req_id = dir_req_id.get_untracked() + 1;
+            dir_req_id.set(req_id);
+            spawn_local(async move {
+                if let Ok(ToolOutput::ListDir(output)) = api::invoke_tool(ToolCall::ListDir(ListDirArgs {
+                    path: dir,
+                    show_hidden: hidden,
+                }))
+                .await
+                    && dir_req_id.get_untracked() == req_id
+                {
+                    dir_state.set(DirState::Loaded(output));
+                }
+            });
+        }
+
+        let req_id = file_req_id.get_untracked() + 1;
+        file_req_id.set(req_id);
+        let reload_path = saved_path;
+        spawn_local(async move {
+            if let Ok(ToolOutput::ReadFile(output)) = api::invoke_tool(ToolCall::ReadFile(ReadFileArgs {
+                path: reload_path,
+                start_line: None,
+                end_line: None,
+            }))
+            .await
+                && file_req_id.get_untracked() == req_id
+            {
+                selected_file_path.set(Some(output.path.clone()));
+                file_state.set(FileState::Loaded(output));
+            }
+        });
+    };
+
     spawn_local(async move {
         match api::fetch_context().await {
             Ok(ctx) => {
@@ -192,6 +228,16 @@ fn AppWithInitialTab(initial_tab: MainView) -> impl IntoView {
         sidebar_state.left_drawer.set(Some(LeftDrawer::Files));
         sidebar_state.main_view.set(MainView::Files);
         open_file(file_path, Some(start), Some(end));
+    });
+
+    let on_open_page = Callback::new(
+        move |(path, start_line, end_line): (String, Option<usize>, Option<usize>)| {
+            open_file(path, start_line, end_line);
+        },
+    );
+
+    let on_file_saved = Callback::new(move |saved_path: String| {
+        refresh_saved_file(saved_path);
     });
 
     let on_open_tickets_tab = Callback::new(move |()| {
@@ -513,139 +559,13 @@ fn AppWithInitialTab(initial_tab: MainView) -> impl IntoView {
                     </div>
                 </ResizableSidebar>
 
-                <section class="reader-pane slot-main">
-                    {move || match file_state.get() {
-                        FileState::Empty => view! {
-                            <div class="reader-empty">
-                                <div class="empty-title">"Select a file to read"</div>
-                                <div class="empty-subtitle">
-                                    "Browse any directory on the left or enter a path above."
-                                </div>
-                            </div>
-                        }
-                        .into_any(),
-
-                        FileState::Loading(path) => view! {
-                            <div class="reader-header">
-                                <div class="file-path" title=path.clone()>{path.clone()}</div>
-                            </div>
-                            <div class="reader-state">"Loading file…"</div>
-                        }
-                        .into_any(),
-
-                        FileState::Error { path, message } => view! {
-                            <div class="reader-header">
-                                <div class="file-path" title=path.clone()>{path.clone()}</div>
-                            </div>
-                            <div class="reader-error">
-                                <div class="error-title">"Cannot read file"</div>
-                                <div class="error-msg">{message}</div>
-                            </div>
-                        }
-                        .into_any(),
-
-                        FileState::Loaded(file) => {
-                            let size_str = format_bytes(file.total_bytes);
-                            let line_badge = line_range_badge(&file);
-                            let has_prev = file.start_line > 1;
-                            let at_known_end = file
-                                .total_lines
-                                .is_some_and(|total| file.end_line >= total);
-                            let has_next = file.truncated && !at_known_end;
-                            let show_pager = file.start_line > 1 || file.truncated;
-                            let capped_single_line = file.truncated && at_known_end;
-
-                            let prev_path = file.path.clone();
-                            let prev_start = file.start_line.saturating_sub(LINE_PAGE_SIZE).max(1);
-                            let prev_end = prev_start + LINE_PAGE_SIZE - 1;
-
-                            let next_path = file.path.clone();
-                            let next_start = file.end_line + 1;
-                            let next_end = next_start.saturating_add(LINE_PAGE_SIZE - 1);
-
-                            view! {
-                                <div class="reader-header">
-                                    <div class="file-path" title=file.path.clone()>{file.path.clone()}</div>
-                                    <div class="file-badges">
-                                        <span class="badge">{size_str.clone()}</span>
-                                        <span class="badge">{line_badge}</span>
-                                        {capped_single_line.then(|| view! {
-                                            <span class="badge badge-warn">"Capped at 256 KB"</span>
-                                        })}
-                                        {show_pager.then(|| view! {
-                                            <div class="pager">
-                                                <button
-                                                    type="button"
-                                                    class="nav-btn pager-btn"
-                                                    disabled=!has_prev
-                                                    on:click=move |_| {
-                                                        open_file(prev_path.clone(), Some(prev_start), Some(prev_end));
-                                                    }
-                                                >
-                                                    "Prev"
-                                                </button>
-                                                <button
-                                                    type="button"
-                                                    class="nav-btn pager-btn"
-                                                    disabled=!has_next
-                                                    on:click=move |_| {
-                                                        open_file(next_path.clone(), Some(next_start), Some(next_end));
-                                                    }
-                                                >
-                                                    "Next"
-                                                </button>
-                                            </div>
-                                        })}
-                                    </div>
-                                </div>
-
-                                {if file.is_binary {
-                                    view! {
-                                        <div class="reader-state">
-                                            {format!("Binary file ({size_str}) — cannot be displayed as text.")}
-                                        </div>
-                                    }
-                                    .into_any()
-                                } else if file.end_line == 0 {
-                                    view! {
-                                        <div class="reader-state">
-                                            {if file.total_lines == Some(0) {
-                                                "Empty file".to_owned()
-                                            } else {
-                                                "No lines in requested range".to_owned()
-                                            }}
-                                        </div>
-                                    }
-                                    .into_any()
-                                } else {
-                                    let lines = file
-                                        .content
-                                        .split('\n')
-                                        .enumerate()
-                                        .map(|(offset, line_text)| {
-                                            let line_no = file.start_line + offset;
-                                            let line_text = line_text.to_owned();
-                                            view! {
-                                                <div class="code-line">
-                                                    <span class="line-no">{line_no}</span>
-                                                    <span class="line-text">{line_text}</span>
-                                                </div>
-                                            }
-                                        })
-                                        .collect_view();
-
-                                    view! {
-                                        <div class="code-view">
-                                            <div class="code-lines">{lines}</div>
-                                        </div>
-                                    }
-                                    .into_any()
-                                }}
-                            }
-                            .into_any()
-                        }
-                    }}
-                </section>
+                <FileView
+                    file_state=file_state
+                    editor_dirty=editor_dirty
+                    reset_editor_seq=reset_editor_seq
+                    on_open_page=on_open_page
+                    on_file_saved=on_file_saved
+                />
                 </div>
 
                 <Show when=move || {
@@ -734,23 +654,6 @@ fn AppWithInitialTab(initial_tab: MainView) -> impl IntoView {
                 </nav>
             </div>
         </div>
-    }
-}
-
-fn line_range_badge(file: &ReadFileOutput) -> String {
-    if file.is_binary {
-        return "Binary".to_owned();
-    }
-    if file.end_line == 0 {
-        return match file.total_lines {
-            Some(0) => "0 lines".to_owned(),
-            Some(total) => format!("EOF ({total} lines)"),
-            None => "No lines".to_owned(),
-        };
-    }
-    match file.total_lines {
-        Some(total) => format!("Lines {}–{} of {total}", file.start_line, file.end_line),
-        None => format!("Lines {}–{}", file.start_line, file.end_line),
     }
 }
 

@@ -464,7 +464,174 @@ body {
 .line-text {
   padding: 0 16px 0 14px;
   white-space: pre;
+  tab-size: 4;
   color: var(--text-primary);
+}
+
+/* Syntax highlighting harmonized with introspection-01 palette */
+.tok-kw {
+  color: var(--p-rose);
+}
+
+.tok-type {
+  color: var(--p-amber);
+}
+
+.tok-fn {
+  color: var(--p-sky);
+}
+
+.tok-str {
+  color: var(--success-text);
+}
+
+.tok-num {
+  color: #c99ef7;
+}
+
+.tok-comment {
+  color: var(--p-olive);
+  font-style: italic;
+}
+
+.tok-macro,
+.tok-attr {
+  color: #d49ef5;
+}
+
+.tok-key {
+  color: var(--p-sky);
+}
+
+.tok-tag {
+  color: var(--p-rose);
+}
+
+.tok-heading {
+  color: var(--p-amber);
+  font-weight: 600;
+}
+
+.tok-op {
+  color: rgba(255, 241, 253, 0.72);
+}
+
+.tok-punct {
+  color: rgba(255, 241, 253, 0.62);
+}
+
+/* File editor badges & synchronized highlight overlay */
+.badge-lang {
+  color: var(--accent);
+  border-color: rgba(150, 206, 255, 0.35);
+}
+
+.badge-dirty {
+  color: var(--warn-text);
+  background: var(--warn-bg);
+  border-color: rgba(255, 219, 130, 0.4);
+}
+
+.badge-saved {
+  color: var(--success-text);
+  background: rgba(40, 112, 85, 0.22);
+  border-color: rgba(86, 194, 152, 0.4);
+}
+
+.editor-error {
+  padding: 8px 14px;
+  background: var(--error-bg);
+  border-bottom: 1px solid var(--error-border);
+  color: var(--error-text);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  flex: 0 0 auto;
+}
+
+.editor-viewport {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  background: var(--bg-canvas);
+}
+
+.editor-surface {
+  display: flex;
+  align-items: stretch;
+  min-width: max-content;
+  min-height: 100%;
+}
+
+.editor-gutter {
+  position: sticky;
+  left: 0;
+  z-index: 2;
+  flex: 0 0 auto;
+  min-width: 4.5rem;
+  padding: 8px 12px 8px 10px;
+  text-align: right;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--text-muted);
+  background: var(--bg-canvas);
+  border-right: 1px solid var(--border-subtle);
+  user-select: none;
+}
+
+.editor-gutter-line {
+  height: 1.55em;
+}
+
+.editor-stack {
+  display: grid;
+  flex: 1 1 auto;
+  position: relative;
+  min-width: 0;
+}
+
+.editor-highlight,
+.editor-textarea {
+  grid-area: 1 / 1;
+  margin: 0;
+  border: 0;
+  padding: 8px 16px 8px 14px;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.55;
+  tab-size: 4;
+  white-space: pre;
+  overflow-wrap: normal;
+  word-break: normal;
+  box-sizing: border-box;
+  letter-spacing: normal;
+}
+
+.editor-highlight {
+  pointer-events: none;
+  color: var(--text-primary);
+  background: transparent;
+  min-height: 100%;
+}
+
+.editor-textarea {
+  width: 100%;
+  height: 100%;
+  min-width: 24ch;
+  min-height: 100%;
+  resize: none;
+  overflow: hidden;
+  outline: none;
+  background: transparent;
+  color: transparent;
+  caret-color: var(--text-primary);
+  -webkit-text-fill-color: transparent;
+}
+
+.editor-textarea::selection {
+  background: rgba(150, 206, 255, 0.28);
+  color: transparent;
+  -webkit-text-fill-color: transparent;
 }
 
 @media (max-width: 760px) {
