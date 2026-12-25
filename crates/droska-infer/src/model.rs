@@ -3180,6 +3180,8 @@ fn step_gdn_multi(
 
     matmat_fused_par(
         &mut [
+            (&gdn.in_proj_b, x_all, b_all),
+            (&gdn.in_proj_a, x_all, a_all),
             (
                 &gdn.in_proj_qkv,
                 if gdn.in_proj_qkv.is_fwht() { x_rot } else { x_all },
@@ -3190,8 +3192,6 @@ fn step_gdn_multi(
                 if gdn.in_proj_z.is_fwht() { x_rot } else { x_all },
                 z_all,
             ),
-            (&gdn.in_proj_b, x_all, b_all),
-            (&gdn.in_proj_a, x_all, a_all),
         ],
         t_total,
     );
@@ -3560,6 +3560,7 @@ fn step_qsa_multi(
 
     matmat_fused_par(
         &mut [
+            (&qsa.index_qk_proj, x_all, iqk_all),
             (
                 &qsa.q_proj,
                 if qsa.q_proj.is_fwht() { x_rot } else { x_all },
@@ -3575,7 +3576,6 @@ fn step_qsa_multi(
                 if qsa.v_proj.is_fwht() { x_rot } else { x_all },
                 v_all,
             ),
-            (&qsa.index_qk_proj, x_all, iqk_all),
         ],
         t_total,
     );
@@ -4658,6 +4658,8 @@ fn step_gdn(
         fwht_f32(x, &mut s.mixed_rot_buf);
     }
     matvec_fused_par(&mut [
+        (&gdn.in_proj_b, x, &mut s.gdn_b_buf),
+        (&gdn.in_proj_a, x, &mut s.gdn_a_buf),
         (
             &gdn.in_proj_qkv,
             if gdn.in_proj_qkv.is_fwht() { &s.mixed_rot_buf } else { x },
@@ -4668,8 +4670,6 @@ fn step_gdn(
             if gdn.in_proj_z.is_fwht() { &s.mixed_rot_buf } else { x },
             &mut s.gdn_z_buf,
         ),
-        (&gdn.in_proj_b, x, &mut s.gdn_b_buf),
-        (&gdn.in_proj_a, x, &mut s.gdn_a_buf),
     ]);
 
     let key_dim = cfg.linear_num_key_heads * cfg.linear_key_head_dim;
@@ -4852,6 +4852,7 @@ fn step_qsa(
         fwht_f32(x, &mut s.mixed_rot_buf);
     }
     matvec_fused_par(&mut [
+        (&qsa.index_qk_proj, x, &mut s.qsa_iqk_buf),
         (
             &qsa.q_proj,
             if qsa.q_proj.is_fwht() { &s.mixed_rot_buf } else { x },
@@ -4867,7 +4868,6 @@ fn step_qsa(
             if qsa.v_proj.is_fwht() { &s.mixed_rot_buf } else { x },
             &mut s.qsa_v_buf,
         ),
-        (&qsa.index_qk_proj, x, &mut s.qsa_iqk_buf),
     ]);
 
     for h in 0..n_q {

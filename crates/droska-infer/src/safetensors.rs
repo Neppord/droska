@@ -144,6 +144,19 @@ impl Bf16Tensor {
     #[cfg(not(unix))]
     #[inline]
     pub fn advise_random(&self) {}
+
+    #[cfg(test)]
+    pub(crate) fn from_bytes_for_test(bytes: Vec<u8>, shape: Vec<usize>) -> Self {
+        let mut anon = MmapOptions::new().len(bytes.len()).map_anon().unwrap();
+        anon.copy_from_slice(&bytes);
+        let mmap = anon.make_read_only().unwrap();
+        Self {
+            mmap: Arc::new(mmap),
+            byte_start: 0,
+            byte_len: bytes.len(),
+            shape,
+        }
+    }
 }
 
 /// File-backed read-only view over a BF16 tensor read via positional `pread` I/O

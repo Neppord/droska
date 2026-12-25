@@ -1617,11 +1617,27 @@ unsafe fn mul_sigmoid_in_place_avx512(out: &mut [f32], gate: &[f32]) {
     let one = _mm512_set1_ps(1.0);
     let neg_zero = _mm512_set1_ps(-0.0);
     let mut i = 0usize;
-    while i + 16 <= len {
+    while i + 32 <= len {
+        unsafe {
+            let g0 = _mm512_loadu_ps(gp.add(i));
+            let g1 = _mm512_loadu_ps(gp.add(i + 16));
+            let e0 = exp_f32x16_avx512(_mm512_xor_ps(g0, neg_zero));
+            let e1 = exp_f32x16_avx512(_mm512_xor_ps(g1, neg_zero));
+            let s0 = rcp_nr_f32x16_avx512(_mm512_add_ps(one, e0));
+            let s1 = rcp_nr_f32x16_avx512(_mm512_add_ps(one, e1));
+            _mm512_storeu_ps(op.add(i), _mm512_mul_ps(_mm512_loadu_ps(op.add(i)), s0));
+            _mm512_storeu_ps(
+                op.add(i + 16),
+                _mm512_mul_ps(_mm512_loadu_ps(op.add(i + 16)), s1),
+            );
+        }
+        i += 32;
+    }
+    if i + 16 <= len {
         unsafe {
             let g = _mm512_loadu_ps(gp.add(i));
             let e = exp_f32x16_avx512(_mm512_xor_ps(g, neg_zero));
-            let s = _mm512_div_ps(one, _mm512_add_ps(one, e));
+            let s = rcp_nr_f32x16_avx512(_mm512_add_ps(one, e));
             _mm512_storeu_ps(op.add(i), _mm512_mul_ps(_mm512_loadu_ps(op.add(i)), s));
         }
         i += 16;
@@ -1822,14 +1838,47 @@ unsafe fn rmsnorm_gated_in_place_avx512(
     let neg_zero = _mm512_set1_ps(-0.0);
     let is_silu = matches!(act, GateActivation::Silu);
     let mut i = 0usize;
-    while i + 16 <= len {
+    while i + 32 <= len {
+        unsafe {
+            let x0 = _mm512_loadu_ps(xp.add(i));
+            let x1 = _mm512_loadu_ps(xp.add(i + 16));
+            let w0 = _mm512_loadu_ps(wp.add(i));
+            let w1 = _mm512_loadu_ps(wp.add(i + 16));
+            let g0 = _mm512_loadu_ps(gp.add(i));
+            let g1 = _mm512_loadu_ps(gp.add(i + 16));
+            let e0 = exp_f32x16_avx512(_mm512_xor_ps(g0, neg_zero));
+            let e1 = exp_f32x16_avx512(_mm512_xor_ps(g1, neg_zero));
+            let d0 = _mm512_add_ps(one, e0);
+            let d1 = _mm512_add_ps(one, e1);
+            let a0 = if is_silu {
+                div_nr_f32x16_avx512(g0, d0)
+            } else {
+                rcp_nr_f32x16_avx512(d0)
+            };
+            let a1 = if is_silu {
+                div_nr_f32x16_avx512(g1, d1)
+            } else {
+                rcp_nr_f32x16_avx512(d1)
+            };
+            let r0 = _mm512_mul_ps(_mm512_mul_ps(_mm512_mul_ps(x0, inv_v), w0), a0);
+            let r1 = _mm512_mul_ps(_mm512_mul_ps(_mm512_mul_ps(x1, inv_v), w1), a1);
+            _mm512_storeu_ps(xp.add(i), r0);
+            _mm512_storeu_ps(xp.add(i + 16), r1);
+        }
+        i += 32;
+    }
+    if i + 16 <= len {
         unsafe {
             let xv = _mm512_loadu_ps(xp.add(i));
             let wv = _mm512_loadu_ps(wp.add(i));
             let gv = _mm512_loadu_ps(gp.add(i));
             let e = exp_f32x16_avx512(_mm512_xor_ps(gv, neg_zero));
-            let num = if is_silu { gv } else { one };
-            let g_act = _mm512_div_ps(num, _mm512_add_ps(one, e));
+            let d = _mm512_add_ps(one, e);
+            let g_act = if is_silu {
+                div_nr_f32x16_avx512(gv, d)
+            } else {
+                rcp_nr_f32x16_avx512(d)
+            };
             let res = _mm512_mul_ps(_mm512_mul_ps(_mm512_mul_ps(xv, inv_v), wv), g_act);
             _mm512_storeu_ps(xp.add(i), res);
         }
@@ -1917,6 +1966,41 @@ pub fn silu(x: f32) -> f32 {
     x * sigmoid(x)
 }
 
+/// Pipelined exact-rounded reciprocal `1.0 / d` via `vrcp14ps` + FMA Newton-Raphson.
+/// Caller guarantees `d` is finite and `>= 1.0` (e.g., `1.0 + exp(...)`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[inline]
+unsafe fn rcp_nr_f32x16_avx512(d: std::arch::x86_64::__m512) -> std::arch::x86_64::__m512 {
+    use std::arch::x86_64::*;
+    let one = _mm512_set1_ps(1.0);
+    let y0 = _mm512_rcp14_ps(d);
+    let r0 = _mm512_fnmadd_ps(d, y0, one);
+    let y1 = _mm512_fmadd_ps(y0, r0, y0);
+    // Second residual refinement guarantees exact IEEE-754 nearest rounding.
+    let r1 = _mm512_fnmadd_ps(d, y1, one);
+    _mm512_fmadd_ps(y1, r1, y1)
+}
+
+/// Pipelined exact-rounded quotient `num / d` via `vrcp14ps` + Markstein FMA refinement.
+/// Matches IEEE-754 `_mm512_div_ps(num, d)` to `<= 0.5 ULP` while staying fully pipelined.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[inline]
+unsafe fn div_nr_f32x16_avx512(
+    num: std::arch::x86_64::__m512,
+    d: std::arch::x86_64::__m512,
+) -> std::arch::x86_64::__m512 {
+    use std::arch::x86_64::*;
+    let one = _mm512_set1_ps(1.0);
+    let y0 = _mm512_rcp14_ps(d);
+    let r0 = _mm512_fnmadd_ps(d, y0, one);
+    let y1 = _mm512_fmadd_ps(y0, r0, y0);
+    let q0 = _mm512_mul_ps(num, y1);
+    let rem = _mm512_fnmadd_ps(q0, d, num);
+    _mm512_fmadd_ps(rem, y1, q0)
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
 #[inline]
@@ -1944,12 +2028,7 @@ unsafe fn exp_f32x16_avx512(x: std::arch::x86_64::__m512) -> std::arch::x86_64::
     p = _mm512_fmadd_ps(p, r, one);
     p = _mm512_fmadd_ps(p, r, one);
 
-    let k_i32 = _mm512_cvtps_epi32(k);
-    let pow2k = _mm512_castsi512_ps(_mm512_slli_epi32::<23>(_mm512_add_epi32(
-        k_i32,
-        _mm512_set1_epi32(127),
-    )));
-    _mm512_mul_ps(p, pow2k)
+    _mm512_scalef_ps(p, k)
 }
 
 /// Apply `sigmoid` element-wise in place (AVX-512F vectorized when available).
@@ -1977,11 +2056,22 @@ unsafe fn sigmoid_slice_in_place_avx512(x: &mut [f32]) {
     let one = _mm512_set1_ps(1.0);
     let neg_zero = _mm512_set1_ps(-0.0);
     let mut i = 0usize;
-    while i + 16 <= len {
+    while i + 32 <= len {
+        unsafe {
+            let v0 = _mm512_loadu_ps(ptr.add(i));
+            let v1 = _mm512_loadu_ps(ptr.add(i + 16));
+            let e0 = exp_f32x16_avx512(_mm512_xor_ps(v0, neg_zero));
+            let e1 = exp_f32x16_avx512(_mm512_xor_ps(v1, neg_zero));
+            _mm512_storeu_ps(ptr.add(i), rcp_nr_f32x16_avx512(_mm512_add_ps(one, e0)));
+            _mm512_storeu_ps(ptr.add(i + 16), rcp_nr_f32x16_avx512(_mm512_add_ps(one, e1)));
+        }
+        i += 32;
+    }
+    if i + 16 <= len {
         unsafe {
             let v = _mm512_loadu_ps(ptr.add(i));
             let e = exp_f32x16_avx512(_mm512_xor_ps(v, neg_zero));
-            _mm512_storeu_ps(ptr.add(i), _mm512_div_ps(one, _mm512_add_ps(one, e)));
+            _mm512_storeu_ps(ptr.add(i), rcp_nr_f32x16_avx512(_mm512_add_ps(one, e)));
         }
         i += 16;
     }
@@ -2019,11 +2109,25 @@ unsafe fn silu_slice_in_place_avx512(x: &mut [f32]) {
     let one = _mm512_set1_ps(1.0);
     let neg_zero = _mm512_set1_ps(-0.0);
     let mut i = 0usize;
-    while i + 16 <= len {
+    while i + 32 <= len {
+        unsafe {
+            let v0 = _mm512_loadu_ps(ptr.add(i));
+            let v1 = _mm512_loadu_ps(ptr.add(i + 16));
+            let e0 = exp_f32x16_avx512(_mm512_xor_ps(v0, neg_zero));
+            let e1 = exp_f32x16_avx512(_mm512_xor_ps(v1, neg_zero));
+            _mm512_storeu_ps(ptr.add(i), div_nr_f32x16_avx512(v0, _mm512_add_ps(one, e0)));
+            _mm512_storeu_ps(
+                ptr.add(i + 16),
+                div_nr_f32x16_avx512(v1, _mm512_add_ps(one, e1)),
+            );
+        }
+        i += 32;
+    }
+    if i + 16 <= len {
         unsafe {
             let v = _mm512_loadu_ps(ptr.add(i));
             let e = exp_f32x16_avx512(_mm512_xor_ps(v, neg_zero));
-            _mm512_storeu_ps(ptr.add(i), _mm512_div_ps(v, _mm512_add_ps(one, e)));
+            _mm512_storeu_ps(ptr.add(i), div_nr_f32x16_avx512(v, _mm512_add_ps(one, e)));
         }
         i += 16;
     }
@@ -2065,12 +2169,27 @@ unsafe fn swiglu_slice_avx512(gate: &[f32], up: &[f32], out: &mut [f32]) {
     let one = _mm512_set1_ps(1.0);
     let neg_zero = _mm512_set1_ps(-0.0);
     let mut i = 0usize;
-    while i + 16 <= len {
+    while i + 32 <= len {
+        unsafe {
+            let g0 = _mm512_loadu_ps(g_ptr.add(i));
+            let g1 = _mm512_loadu_ps(g_ptr.add(i + 16));
+            let u0 = _mm512_loadu_ps(u_ptr.add(i));
+            let u1 = _mm512_loadu_ps(u_ptr.add(i + 16));
+            let e0 = exp_f32x16_avx512(_mm512_xor_ps(g0, neg_zero));
+            let e1 = exp_f32x16_avx512(_mm512_xor_ps(g1, neg_zero));
+            let s0 = div_nr_f32x16_avx512(g0, _mm512_add_ps(one, e0));
+            let s1 = div_nr_f32x16_avx512(g1, _mm512_add_ps(one, e1));
+            _mm512_storeu_ps(o_ptr.add(i), _mm512_mul_ps(s0, u0));
+            _mm512_storeu_ps(o_ptr.add(i + 16), _mm512_mul_ps(s1, u1));
+        }
+        i += 32;
+    }
+    if i + 16 <= len {
         unsafe {
             let g = _mm512_loadu_ps(g_ptr.add(i));
             let u = _mm512_loadu_ps(u_ptr.add(i));
             let e = exp_f32x16_avx512(_mm512_xor_ps(g, neg_zero));
-            let s = _mm512_div_ps(g, _mm512_add_ps(one, e));
+            let s = div_nr_f32x16_avx512(g, _mm512_add_ps(one, e));
             _mm512_storeu_ps(o_ptr.add(i), _mm512_mul_ps(s, u));
         }
         i += 16;
@@ -2110,12 +2229,27 @@ unsafe fn swiglu_in_place_avx512(gate: &mut [f32], up: &[f32]) {
     let one = _mm512_set1_ps(1.0);
     let neg_zero = _mm512_set1_ps(-0.0);
     let mut i = 0usize;
-    while i + 16 <= len {
+    while i + 32 <= len {
+        unsafe {
+            let g0 = _mm512_loadu_ps(g_ptr.add(i));
+            let g1 = _mm512_loadu_ps(g_ptr.add(i + 16));
+            let u0 = _mm512_loadu_ps(u_ptr.add(i));
+            let u1 = _mm512_loadu_ps(u_ptr.add(i + 16));
+            let e0 = exp_f32x16_avx512(_mm512_xor_ps(g0, neg_zero));
+            let e1 = exp_f32x16_avx512(_mm512_xor_ps(g1, neg_zero));
+            let s0 = div_nr_f32x16_avx512(g0, _mm512_add_ps(one, e0));
+            let s1 = div_nr_f32x16_avx512(g1, _mm512_add_ps(one, e1));
+            _mm512_storeu_ps(g_ptr.add(i), _mm512_mul_ps(s0, u0));
+            _mm512_storeu_ps(g_ptr.add(i + 16), _mm512_mul_ps(s1, u1));
+        }
+        i += 32;
+    }
+    if i + 16 <= len {
         unsafe {
             let g = _mm512_loadu_ps(g_ptr.add(i));
             let u = _mm512_loadu_ps(u_ptr.add(i));
             let e = exp_f32x16_avx512(_mm512_xor_ps(g, neg_zero));
-            let s = _mm512_div_ps(g, _mm512_add_ps(one, e));
+            let s = div_nr_f32x16_avx512(g, _mm512_add_ps(one, e));
             _mm512_storeu_ps(g_ptr.add(i), _mm512_mul_ps(s, u));
         }
         i += 16;
@@ -2438,6 +2572,79 @@ mod tests {
         let mut got_sw_ip = input.clone();
         swiglu_in_place(&mut got_sw_ip, &up);
         assert_eq!(got_sw_ip, got_sw);
+    }
+
+    #[test]
+    fn fast_activations_rcp_nr_and_scalef_match_scalar() {
+        for &len in &[1usize, 15, 16, 17, 31, 32, 33, 47, 48, 49, 67, 131] {
+            let x: Vec<f32> = (0..len)
+                .map(|i| {
+                    if i == 0 {
+                        -100.0
+                    } else if i == len - 1 && len > 1 {
+                        100.0
+                    } else {
+                        -18.0 + (i as f32) * (36.0 / (len.max(2) as f32))
+                    }
+                })
+                .collect();
+            let u: Vec<f32> = (0..len)
+                .map(|i| ((i % 23) as f32 - 11.0) * 0.13)
+                .collect();
+            let w: Vec<f32> = (0..len)
+                .map(|i| ((i % 19) as f32 - 9.0) * 0.09)
+                .collect();
+
+            let mut got_sig = x.clone();
+            sigmoid_slice_in_place(&mut got_sig);
+            for (i, (&xv, &g)) in x.iter().zip(&got_sig).enumerate() {
+                let e = sigmoid(xv);
+                assert!((g - e).abs() < 1e-6, "sigmoid len={len} i={i} x={xv}: {g} vs {e}");
+            }
+
+            let mut got_silu = x.clone();
+            silu_slice_in_place(&mut got_silu);
+            for (i, (&xv, &g)) in x.iter().zip(&got_silu).enumerate() {
+                let e = silu(xv);
+                assert!((g - e).abs() < 1e-5, "silu len={len} i={i} x={xv}: {g} vs {e}");
+            }
+
+            let mut got_sw = vec![0.0_f32; len];
+            swiglu_slice(&x, &u, &mut got_sw);
+            let mut got_sw_ip = x.clone();
+            swiglu_in_place(&mut got_sw_ip, &u);
+            assert_eq!(got_sw, got_sw_ip);
+            for (i, ((&xv, &uv), &g)) in x.iter().zip(&u).zip(&got_sw).enumerate() {
+                let e = silu(xv) * uv;
+                assert!((g - e).abs() < 1e-5, "swiglu len={len} i={i}: {g} vs {e}");
+            }
+
+            let mut got_ms = u.clone();
+            mul_sigmoid_in_place(&mut got_ms, &x);
+            for (i, ((&uv, &xv), &g)) in u.iter().zip(&x).zip(&got_ms).enumerate() {
+                let e = uv * sigmoid(xv);
+                assert!((g - e).abs() < 1e-5, "mul_sigmoid len={len} i={i}: {g} vs {e}");
+            }
+
+            let msq = u.iter().map(|v| v * v).sum::<f32>() / (len as f32);
+            let inv = (msq + 1e-6).sqrt().recip();
+            for act in [GateActivation::Sigmoid, GateActivation::Silu] {
+                let mut got_rn = u.clone();
+                rmsnorm_gated_in_place(&mut got_rn, &x, &w, 1e-6, act);
+                for i in 0..len {
+                    let ga = match act {
+                        GateActivation::Sigmoid => sigmoid(x[i]),
+                        GateActivation::Silu => silu(x[i]),
+                    };
+                    let e = (u[i] * inv) * w[i] * ga;
+                    assert!(
+                        (got_rn[i] - e).abs() < 1e-5,
+                        "rmsnorm_gated {act:?} len={len} i={i}: {} vs {e}",
+                        got_rn[i]
+                    );
+                }
+            }
+        }
     }
 
     #[test]
