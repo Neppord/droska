@@ -166,6 +166,7 @@ fn handle_proxy_client<R, W, F>(
                             &ServerEvent::Done {
                                 parsed,
                                 stats: TurnStats::default(),
+                                token_trace: None,
                             },
                         )
                         .is_err()
@@ -227,6 +228,7 @@ fn handle_proxy_client<R, W, F>(
                             &ServerEvent::Done {
                                 parsed,
                                 stats: TurnStats::default(),
+                                token_trace: None,
                             },
                         )
                         .is_err()
@@ -280,6 +282,7 @@ fn handle_proxy_client<R, W, F>(
                             &ServerEvent::Done {
                                 parsed,
                                 stats: TurnStats::default(),
+                                token_trace: None,
                             },
                         )
                         .is_err()
@@ -296,6 +299,30 @@ fn handle_proxy_client<R, W, F>(
                         );
                         break;
                     }
+                }
+            }
+            ClientRequest::ScoreSequence { .. } => {
+                if write_event(
+                    &mut writer,
+                    &ServerEvent::Error {
+                        message: "score_sequence is not supported by proxy backend".into(),
+                    },
+                )
+                .is_err()
+                {
+                    break;
+                }
+            }
+            ClientRequest::ReloadAdapter { .. } => {
+                if write_event(
+                    &mut writer,
+                    &ServerEvent::Error {
+                        message: "reload_adapter is not supported by proxy backend".into(),
+                    },
+                )
+                .is_err()
+                {
+                    break;
                 }
             }
         }

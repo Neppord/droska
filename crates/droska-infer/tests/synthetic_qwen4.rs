@@ -2545,6 +2545,8 @@ fn synthetic_qwen4_serve_four_concurrent_clients() {
                         effort: "off".to_owned(),
                         max_tokens: 4,
                         temperature: Some(0.0),
+                        return_token_trace: false,
+                        include_logprobs: false,
                     },
                 );
                 assert!(matches!(
@@ -2591,6 +2593,8 @@ fn synthetic_qwen4_serve_four_concurrent_clients() {
             effort: "off".to_owned(),
             max_tokens: 3,
             temperature: Some(0.0),
+            return_token_trace: false,
+            include_logprobs: false,
         },
     );
     assert!(matches!(
@@ -2663,6 +2667,8 @@ fn synthetic_qwen4_serve_pp_priority_and_queue_accounting() {
                     effort: "off".to_owned(),
                     max_tokens: 4,
                     temperature: Some(0.0),
+                    return_token_trace: false,
+                    include_logprobs: false,
                 };
                 let payload = serde_json::to_string(&req).unwrap() + "\n";
                 barrier.wait();
@@ -2784,6 +2790,8 @@ fn synthetic_qwen4_serve_unix_socket_roundtrip() {
             effort: "off".to_owned(),
             max_tokens: 4,
             temperature: Some(0.0),
+            return_token_trace: false,
+            include_logprobs: false,
         },
     );
     assert!(matches!(
@@ -2893,6 +2901,8 @@ fn synthetic_qwen4_serve_idle_continuation_preserves_max_tokens() {
                 effort: "off".to_owned(),
                 max_tokens: 4,
                 temperature: Some(0.0),
+                return_token_trace: false,
+                include_logprobs: false,
             },
         ),
     );
@@ -3060,6 +3070,8 @@ fn synthetic_qwen4_serve_multiturn_history_malformed_rollback_and_eos_norm() {
                 effort: "high".to_owned(),
                 max_tokens: 4,
                 temperature: Some(0.0),
+                return_token_trace: false,
+                include_logprobs: false,
             },
         );
         match ev1 {
@@ -3111,6 +3123,8 @@ fn synthetic_qwen4_serve_multiturn_history_malformed_rollback_and_eos_norm() {
                 effort: "off".to_owned(),
                 max_tokens: 4,
                 temperature: Some(0.0),
+                return_token_trace: false,
+                include_logprobs: false,
             },
         );
         match ev1 {

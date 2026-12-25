@@ -6,7 +6,7 @@ use std::sync::Arc;
 use droska_infer_proto::serve::{ClientRequest, ServerEvent, TurnErrorKind, TurnStats};
 use droska_infer_proto::tokenizer::{ChatMessage, ParsedAssistantResponse, ReasoningEffort};
 use droska_protocol::{
-    MikadoStartExperimentOutput, ToolBackendKind, ToolDescriptor, ToolError,
+    MikadoStartExperimentOutput, RolloutTokenTrace, ToolBackendKind, ToolDescriptor, ToolError,
 };
 use droska_store::ticket;
 use droska_tools::{ToolRegistry, WizardExecutor, WizardToolRequest};
@@ -560,6 +560,10 @@ pub trait ChatBackend {
     fn starts_in_thinking(&self) -> bool {
         false
     }
+
+    fn take_token_trace(&mut self) -> Option<RolloutTokenTrace> {
+        None
+    }
 }
 
 struct LiveStatsWriter {
@@ -747,6 +751,12 @@ pub struct RemoteQwen4ChatBackend {
     tools: Vec<Value>,
     conversational: bool,
     live_stats: LiveStatsWriter,
+    record_token_trace: bool,
+    trace_buf: Option<RolloutTokenTrace>,
+}
+
+fn parse_record_token_trace_flag(val: Option<&std::ffi::OsStr>) -> bool {
+    val.is_some_and(|v| v == "1")
 }
 
 impl RemoteQwen4ChatBackend {
@@ -765,11 +775,21 @@ impl RemoteQwen4ChatBackend {
             tools: Vec::new(),
             conversational: false,
             live_stats: LiveStatsWriter::from_env(),
+            record_token_trace: parse_record_token_trace_flag(
+                std::env::var_os("DROSKA_RECORD_TOKEN_TRACE").as_deref(),
+            ),
+            trace_buf: None,
         }
     }
 
     pub fn with_conversational(mut self, conversational: bool) -> Self {
         self.conversational = conversational;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_record_token_trace(mut self, enabled: bool) -> Self {
+        self.record_token_trace = enabled;
         self
     }
 
@@ -854,7 +874,11 @@ impl RemoteQwen4ChatBackend {
                                 draft_accepted,
                             );
                         }
-                        ServerEvent::Done { parsed, stats } => {
+                        ServerEvent::Done {
+                            parsed,
+                            stats,
+                            token_trace,
+                        } => {
                             if stats.pp_tokens > 0 || stats.tg_tokens > 0 {
                                 print_qwen4_turn_summary(
                                     stats.pp_tokens,
@@ -867,8 +891,33 @@ impl RemoteQwen4ChatBackend {
                                     stats.draft_accepted,
                                 );
                             }
+                            if let (Some(buf), Some(trace)) = (&mut self.trace_buf, token_trace) {
+                                if trace.generated_logprobs.len() != trace.generated_ids.len() {
+                                    live_stats.clear();
+                                    return Err(AgentError::ContractViolation(format!(
+                                        "token_trace generated_logprobs len ({}) != generated_ids len ({})",
+                                        trace.generated_logprobs.len(),
+                                        trace.generated_ids.len(),
+                                    )));
+                                }
+                                buf.token_ids.extend_from_slice(&trace.prompt_ids);
+                                buf.assistant_mask
+                                    .resize(buf.assistant_mask.len() + trace.prompt_ids.len(), false);
+                                buf.token_ids.extend_from_slice(&trace.generated_ids);
+                                buf.assistant_mask
+                                    .resize(buf.assistant_mask.len() + trace.generated_ids.len(), true);
+                                buf.student_logprobs
+                                    .extend_from_slice(&trace.generated_logprobs);
+                            }
                             live_stats.clear();
                             break Ok(parsed);
+                        }
+                        ServerEvent::SequenceScores { .. }
+                        | ServerEvent::AdapterReloaded { .. } => {
+                            live_stats.clear();
+                            return Err(AgentError::ContractViolation(
+                                "unexpected non-turn event from droska-infer server".to_owned(),
+                            ));
                         }
                         ServerEvent::TurnError {
                             kind,
@@ -963,6 +1012,11 @@ impl ChatBackend for RemoteQwen4ChatBackend {
         on_chunk: &mut dyn FnMut(&str),
     ) -> Result<ParsedAssistantResponse, AgentError> {
         self.tools = tools.to_vec();
+        self.trace_buf = self.record_token_trace.then(|| RolloutTokenTrace {
+            token_ids: Vec::new(),
+            assistant_mask: Vec::new(),
+            student_logprobs: Vec::new(),
+        });
         let req = ClientRequest::StartTurn {
             system: system_prompt.to_owned(),
             history: history.to_vec(),
@@ -971,6 +1025,8 @@ impl ChatBackend for RemoteQwen4ChatBackend {
             effort: self.effort.as_str().to_owned(),
             max_tokens: self.max_tokens,
             temperature: self.temperature,
+            return_token_trace: self.record_token_trace,
+            include_logprobs: self.record_token_trace,
         };
         self.run_turn_with_retry(req, on_chunk)
     }
@@ -1013,6 +1069,10 @@ impl ChatBackend for RemoteQwen4ChatBackend {
 
     fn starts_in_thinking(&self) -> bool {
         self.effort != ReasoningEffort::Off
+    }
+
+    fn take_token_trace(&mut self) -> Option<RolloutTokenTrace> {
+        self.trace_buf.take().filter(|t| !t.token_ids.is_empty())
     }
 }
 
@@ -1660,6 +1720,7 @@ mod tests {
                     tool_calls: Vec::new(),
                 },
                 stats: TurnStats::default(),
+                token_trace: None,
             }],
         ]);
         let mut backend = RemoteQwen4ChatBackend::new(
@@ -1961,6 +2022,7 @@ mod tests {
                     tool_calls: Vec::new(),
                 },
                 stats: TurnStats::default(),
+                token_trace: None,
             }],
         ]);
         let mut backend = RemoteQwen4ChatBackend::new(
@@ -2084,6 +2146,7 @@ mod tests {
                     tool_calls: Vec::new(),
                 },
                 stats: TurnStats::default(),
+                token_trace: None,
             }],
         ]);
         let mut backend_think = RemoteQwen4ChatBackend::new(
@@ -2130,6 +2193,7 @@ mod tests {
                     tool_calls: Vec::new(),
                 },
                 stats: TurnStats::default(),
+                token_trace: None,
             }],
         ]);
         let mut backend_loop = RemoteQwen4ChatBackend::new(
@@ -2196,5 +2260,188 @@ mod tests {
 
         let pi_default = BackendProvider::Pi(PiConfig::default());
         assert_eq!(pi_default.model_identity(), "pi");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_backend_captures_multiturn_token_trace_excluding_failed_retry() {
+        use crate::transcript_recorder::TranscriptRecorder;
+        use droska_infer_proto::serve::TurnTokenTrace;
+        use droska_protocol::{Role, TranscriptOutcome};
+        use std::ffi::OsStr;
+
+        assert!(!parse_record_token_trace_flag(None));
+        assert!(!parse_record_token_trace_flag(Some(OsStr::new("0"))));
+        assert!(!parse_record_token_trace_flag(Some(OsStr::new("true"))));
+        assert!(parse_record_token_trace_flag(Some(OsStr::new("1"))));
+
+        let init_git_repo = |label: &str| {
+            let dir = std::env::temp_dir().join(format!(
+                "droska-trace-rec-{label}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let run = |args: &[&str]| {
+                let status = std::process::Command::new("git")
+                    .current_dir(&dir)
+                    .args(args)
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "git {args:?} failed");
+            };
+            run(&["init", "-b", "main"]);
+            run(&["config", "user.email", "test@example.com"]);
+            run(&["config", "user.name", "Test"]);
+            std::fs::write(dir.join("README.md"), "init\n").unwrap();
+            run(&["add", "README.md"]);
+            run(&["commit", "-m", "init"]);
+            dir
+        };
+
+        // 1. Enabled: requests return_token_trace + include_logprobs, skips failed attempt,
+        //    persists RolloutTokenTrace on transcript with exact invariants.
+        let (sock_on, rec_on, handle_on) = spawn_mock_infer_server(vec![
+            // Turn 1 succeeds
+            vec![ServerEvent::Done {
+                parsed: ParsedAssistantResponse {
+                    reasoning_content: Some("r1".to_owned()),
+                    content: Some("call".to_owned()),
+                    tool_calls: Vec::new(),
+                },
+                stats: TurnStats::default(),
+                token_trace: Some(TurnTokenTrace {
+                    prompt_ids: vec![1, 2, 3],
+                    generated_ids: vec![10, 11],
+                    generated_logprobs: vec![-0.2, -0.5],
+                }),
+            }],
+            // Turn 2 fails (Malformed) -> retried internally, MUST be excluded from trace
+            vec![ServerEvent::TurnError {
+                kind: TurnErrorKind::Malformed,
+                message: "missing </think>".to_owned(),
+                stats: TurnStats::default(),
+            }],
+            // Turn 2 retry succeeds; prompt_ids includes the rolled-back turn's prompt + close tokens + retry suffix
+            vec![ServerEvent::Done {
+                parsed: ParsedAssistantResponse {
+                    reasoning_content: Some("r2".to_owned()),
+                    content: Some("done".to_owned()),
+                    tool_calls: Vec::new(),
+                },
+                stats: TurnStats::default(),
+                token_trace: Some(TurnTokenTrace {
+                    prompt_ids: vec![20, 21, 22, 23],
+                    generated_ids: vec![30, 31, 32],
+                    generated_logprobs: vec![-0.1, -0.3, -0.7],
+                }),
+            }],
+        ]);
+        let mut backend_on = RemoteQwen4ChatBackend::new(
+            format!("unix:{}", sock_on.display()),
+            ReasoningEffort::High,
+            128,
+            Some(0.0),
+        )
+        .with_record_token_trace(true);
+        let mut recorder = TranscriptRecorder::new(Role::Requester, "plan_experiment");
+        recorder.push_system("sys");
+        recorder.push_user("u1");
+        let p1 = backend_on.start_turn("sys", "u1", &[], &mut |_| {}).unwrap();
+        recorder.push_assistant_parsed(&p1);
+        let p2 = backend_on
+            .continue_with_tool_results(
+                &[ToolResultMessage {
+                    call_id: None,
+                    content: "tool out".to_owned(),
+                }],
+                &mut |_| {},
+            )
+            .unwrap();
+        recorder.push_assistant_parsed(&p2);
+        recorder.set_token_trace(backend_on.take_token_trace());
+        let repo_on = init_git_repo("on");
+        recorder.finish_and_record(&repo_on, TranscriptOutcome::Succeeded, None);
+        drop(backend_on);
+        handle_on.join().unwrap();
+        let _ = std::fs::remove_file(&sock_on);
+
+        let reqs_on = rec_on.lock().unwrap();
+        match &reqs_on[0] {
+            ClientRequest::StartTurn {
+                return_token_trace,
+                include_logprobs,
+                ..
+            } => {
+                assert!(*return_token_trace);
+                assert!(*include_logprobs);
+            }
+            other => panic!("expected StartTurn, got {other:?}"),
+        }
+
+        let trs_on = droska_store::transcript::list_transcripts(&repo_on).unwrap();
+        assert_eq!(trs_on.len(), 1);
+        let trace = trs_on[0].token_trace.as_ref().expect("token_trace recorded");
+        assert_eq!(trace.token_ids, vec![1, 2, 3, 10, 11, 20, 21, 22, 23, 30, 31, 32]);
+        assert_eq!(
+            trace.assistant_mask,
+            vec![
+                false, false, false, true, true, false, false, false, false, true, true, true
+            ]
+        );
+        assert_eq!(trace.assistant_mask.len(), trace.token_ids.len());
+        let score_pos_count = (1..trace.token_ids.len())
+            .filter(|&i| trace.assistant_mask[i])
+            .count();
+        assert_eq!(trace.student_logprobs.len(), score_pos_count);
+        assert_eq!(trace.student_logprobs, vec![-0.2, -0.5, -0.1, -0.3, -0.7]);
+        let _ = std::fs::remove_dir_all(&repo_on);
+
+        // 2. Disabled: sends false flags and leaves transcript.token_trace as None (omitted in JSON).
+        let (sock_off, rec_off, handle_off) = spawn_mock_infer_server(vec![vec![
+            ServerEvent::Done {
+                parsed: ParsedAssistantResponse {
+                    reasoning_content: None,
+                    content: Some("ok".to_owned()),
+                    tool_calls: Vec::new(),
+                },
+                stats: TurnStats::default(),
+                token_trace: None,
+            },
+        ]]);
+        let mut backend_off = RemoteQwen4ChatBackend::new(
+            format!("unix:{}", sock_off.display()),
+            ReasoningEffort::Off,
+            64,
+            Some(0.0),
+        )
+        .with_record_token_trace(false);
+        let mut recorder_off = TranscriptRecorder::new(Role::Verifier, "verify");
+        let p_off = backend_off.start_turn("sys", "u1", &[], &mut |_| {}).unwrap();
+        recorder_off.push_assistant_parsed(&p_off);
+        recorder_off.set_token_trace(backend_off.take_token_trace());
+        let repo_off = init_git_repo("off");
+        recorder_off.finish_and_record(&repo_off, TranscriptOutcome::Succeeded, None);
+        drop(backend_off);
+        handle_off.join().unwrap();
+        let _ = std::fs::remove_file(&sock_off);
+
+        let reqs_off = rec_off.lock().unwrap();
+        match &reqs_off[0] {
+            ClientRequest::StartTurn {
+                return_token_trace,
+                include_logprobs,
+                ..
+            } => {
+                assert!(!*return_token_trace);
+                assert!(!*include_logprobs);
+            }
+            other => panic!("expected StartTurn, got {other:?}"),
+        }
+        let trs_off = droska_store::transcript::list_transcripts(&repo_off).unwrap();
+        assert_eq!(trs_off.len(), 1);
+        assert_eq!(trs_off[0].token_trace, None);
+        assert!(serde_json::to_value(&trs_off[0]).unwrap().get("token_trace").is_none());
+        let _ = std::fs::remove_dir_all(&repo_off);
     }
 }

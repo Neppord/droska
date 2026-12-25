@@ -14,15 +14,58 @@ use crate::generate::{
     PromptLookupIndex, SamplingConfig, emit_token_utf8, init_rng, mark_seen_local,
     sample_next_token_inner, should_abort_loop, verify_draft_token,
 };
+use crate::lora::Qwen4LoraAdapter;
 use crate::model::{DecodeCache, DecodeCacheCheckpoint, MultiSlotScratch, Qwen4Model, SlotForwardItem};
 use crate::tokenizer::{ChatMessage, Qwen4Tokenizer, ReasoningEffort};
+use crate::train::log_softmax_at;
 
 const DEFAULT_MAX_BATCH_TOKENS: usize = 256;
 const PREFILL_CHUNK: usize = 256;
+const SCORE_LOGITS_BATCH: usize = 64;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(1000);
 const MAX_POOLED_CHECKPOINTS: usize = 8;
 
-pub use droska_infer_proto::serve::{ClientRequest, ServerEvent, TurnErrorKind, TurnStats};
+pub use droska_infer_proto::serve::{
+    ClientRequest, ServerEvent, TokenTeacherScore, TurnErrorKind, TurnStats, TurnTokenTrace,
+};
+
+enum LoadedAdapter {
+    /// `DRSKLR01`: `lm_head`-only LoRA (`Qwen4LoraAdapter`).
+    LoraV1(Qwen4LoraAdapter),
+    // Hook for `DRSKLR02` (multi-layer LoRA from OPD autograd): add a variant here once landed.
+}
+
+impl LoadedAdapter {
+    fn format_name(&self) -> &'static str {
+        match self {
+            Self::LoraV1(_) => "DRSKLR01",
+        }
+    }
+
+    fn load(path: &Path, model: &Qwen4Model) -> Result<Self, InferError> {
+        let adapter = Qwen4LoraAdapter::load_from_file(path)?;
+        if adapter.lm_head.in_dim != model.config.hidden_size
+            || adapter.lm_head.out_dim != model.config.lm_head_vocab_size
+        {
+            return Err(InferError::ShapeMismatch(format!(
+                "LoRA adapter dims ({} -> {}) do not match model ({} -> {})",
+                adapter.lm_head.in_dim,
+                adapter.lm_head.out_dim,
+                model.config.hidden_size,
+                model.config.lm_head_vocab_size,
+            )));
+        }
+        Ok(Self::LoraV1(adapter))
+    }
+
+    fn apply_logits(&self, hidden: &[f32], logits: &mut [f32]) {
+        match self {
+            Self::LoraV1(adapter) => {
+                let _ = adapter.lm_head.forward_add(hidden, logits);
+            }
+        }
+    }
+}
 
 struct SlotPool {
     free: Mutex<Vec<usize>>,
@@ -62,6 +105,8 @@ enum SchedCmd {
         effort: ReasoningEffort,
         max_tokens: usize,
         temperature: Option<f32>,
+        return_token_trace: bool,
+        include_logprobs: bool,
         enqueued_at: Instant,
         reply: Sender<ServerEvent>,
     },
@@ -69,6 +114,16 @@ enum SchedCmd {
         slot_id: usize,
         suffix: Vec<u32>,
         enqueued_at: Instant,
+        reply: Sender<ServerEvent>,
+    },
+    ScoreSequence {
+        token_ids: Vec<u32>,
+        score_positions: Vec<usize>,
+        top_k: usize,
+        reply: Sender<ServerEvent>,
+    },
+    ReloadAdapter {
+        path: Option<String>,
         reply: Sender<ServerEvent>,
     },
     DropSlot {
@@ -80,7 +135,11 @@ enum SchedCmd {
 struct ActiveTurn {
     reply: Sender<ServerEvent>,
     max_new_tokens: usize,
+    return_token_trace: bool,
+    include_logprobs: bool,
+    prompt_ids: Vec<u32>,
     generated_ids: Vec<u32>,
+    generated_logprobs: Vec<f32>,
     seen_local_ids: Vec<u32>,
     pending_bytes: Vec<u8>,
     pp_tokens: usize,
@@ -130,6 +189,10 @@ struct Slot {
     turn_lookup_len: usize,
     pending_prefix_tokens: Vec<u32>,
     pending_prefix_count_in_pp: usize,
+    pending_already_generated: usize,
+    return_token_trace: bool,
+    include_logprobs: bool,
+    unemitted_prompt_ids: Vec<u32>,
     cands: Vec<(u32, f32)>,
     draft_buf: Vec<u32>,
     phase: SlotPhase,
@@ -277,6 +340,7 @@ fn rollback_slot_turn(
     tokenizer: &Qwen4Tokenizer,
     im_end: u32,
     caches: &mut CachePools,
+    rolled_back_prompt: Vec<u32>,
 ) {
     if let Some(mut ckpt) = slot.turn_checkpoint.take() {
         slot.cache.restore_checkpoint_swap(&mut ckpt);
@@ -288,6 +352,10 @@ fn rollback_slot_turn(
     slot.lookup.truncate(slot.turn_lookup_len);
     slot.pending_prefix_tokens = rollback_close_tokens(tokenizer, slot.effort, im_end);
     slot.pending_prefix_count_in_pp = slot.pending_prefix_tokens.len();
+    slot.pending_already_generated = 0;
+    if slot.return_token_trace {
+        slot.unemitted_prompt_ids = rolled_back_prompt;
+    }
 }
 
 fn prepend_pending_prefix(
@@ -312,8 +380,8 @@ fn finish_turn(
     effort: ReasoningEffort,
     stop_token: Option<u32>,
     aborted_loop: bool,
-    turn: ActiveTurn,
-) -> Option<TurnErrorKind> {
+    mut turn: ActiveTurn,
+) -> (Option<TurnErrorKind>, Vec<u32>) {
     let tg_tokens = turn.generated_ids.len() + usize::from(stop_token.is_some());
     let stats = TurnStats {
         pp_tokens: turn.pp_tokens,
@@ -325,7 +393,7 @@ fn finish_turn(
         draft_proposed: turn.draft_proposed,
         draft_accepted: turn.draft_accepted,
     };
-    let (event, error_kind) = if aborted_loop {
+    let (event, error_kind, rolled_back_prompt) = if aborted_loop {
         (
             ServerEvent::TurnError {
                 kind: TurnErrorKind::AbortedLoop,
@@ -333,6 +401,7 @@ fn finish_turn(
                 stats,
             },
             Some(TurnErrorKind::AbortedLoop),
+            std::mem::take(&mut turn.prompt_ids),
         )
     } else if stop_token.is_none() {
         (
@@ -342,10 +411,26 @@ fn finish_turn(
                 stats,
             },
             Some(TurnErrorKind::MaxTokens),
+            Vec::new(),
         )
     } else {
         match tokenizer.parse_generated_turn_with_tools(&turn.generated_ids, effort, tools) {
-            Ok(parsed) => (ServerEvent::Done { parsed, stats }, None),
+            Ok(parsed) => {
+                let token_trace = turn.return_token_trace.then(|| TurnTokenTrace {
+                    prompt_ids: std::mem::take(&mut turn.prompt_ids),
+                    generated_ids: turn.generated_ids,
+                    generated_logprobs: turn.generated_logprobs,
+                });
+                (
+                    ServerEvent::Done {
+                        parsed,
+                        stats,
+                        token_trace,
+                    },
+                    None,
+                    Vec::new(),
+                )
+            }
             Err(InferError::Tokenizer(message)) => (
                 ServerEvent::TurnError {
                     kind: TurnErrorKind::Malformed,
@@ -353,17 +438,19 @@ fn finish_turn(
                     stats,
                 },
                 Some(TurnErrorKind::Malformed),
+                std::mem::take(&mut turn.prompt_ids),
             ),
             Err(err) => (
                 ServerEvent::Error {
                     message: err.to_string(),
                 },
                 None,
+                Vec::new(),
             ),
         }
     };
     let _ = turn.reply.send(event);
-    error_kind
+    (error_kind, rolled_back_prompt)
 }
 
 fn emit_chunk(
@@ -437,9 +524,211 @@ fn drop_slot(
     }
 }
 
+fn score_logits_row(
+    logits: &[f32],
+    target_local: usize,
+    top_k: usize,
+    model: &Qwen4Model,
+    cands: &mut Vec<(u32, f32)>,
+) -> (f32, f32, Vec<u32>, Vec<f32>) {
+    let max_v = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let sum_exp: f64 = logits.iter().map(|&v| ((v - max_v) as f64).exp()).sum();
+    let ln_sum_exp = sum_exp.ln();
+    let log_z = (max_v as f64 + ln_sum_exp) as f32;
+    let target_logprob = ((logits[target_local] as f64 - max_v as f64) - ln_sum_exp) as f32;
+    if top_k == 0 {
+        return (target_logprob, log_z, Vec::new(), Vec::new());
+    }
+    cands.clear();
+    cands.reserve(logits.len().saturating_sub(cands.capacity()));
+    for (local_i, &v) in logits.iter().enumerate() {
+        if v.is_finite() {
+            cands.push((local_i as u32, v));
+        }
+    }
+    let k = top_k.min(cands.len());
+    if k == 0 {
+        return (target_logprob, log_z, Vec::new(), Vec::new());
+    }
+    let cmp = |a: &(u32, f32), b: &(u32, f32)| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0));
+    if k < cands.len() {
+        cands.select_nth_unstable_by(k - 1, cmp);
+        cands.truncate(k);
+    }
+    cands.sort_unstable_by(cmp);
+    let top_k_ids = cands
+        .iter()
+        .map(|&(local_id, _)| model.map_local_to_global(local_id))
+        .collect();
+    let top_k_logits = cands.iter().map(|&(_, v)| v).collect();
+    (target_logprob, log_z, top_k_ids, top_k_logits)
+}
+
+fn handle_score_sequence(
+    model: &Qwen4Model,
+    active_adapter: Option<&LoadedAdapter>,
+    caches: &mut CachePools,
+    token_ids: Vec<u32>,
+    score_positions: Vec<usize>,
+    top_k: usize,
+) -> ServerEvent {
+    if token_ids.is_empty() {
+        return ServerEvent::Error {
+            message: "score_sequence requires non-empty token_ids".into(),
+        };
+    }
+    for (idx, &tok) in token_ids.iter().enumerate() {
+        if (tok as usize) >= model.config.vocab_size {
+            return ServerEvent::Error {
+                message: format!(
+                    "token_ids[{idx}]={tok} out of vocab_size {}",
+                    model.config.vocab_size
+                ),
+            };
+        }
+    }
+    if score_positions.is_empty() {
+        return ServerEvent::SequenceScores {
+            scores: Vec::new(),
+            pp_tokens: 0,
+            pp_ms: 0.0,
+        };
+    }
+    for &pos in &score_positions {
+        let Some(next_pos) = pos.checked_add(1) else {
+            return ServerEvent::Error {
+                message: format!("score position {pos} overflows usize"),
+            };
+        };
+        if next_pos >= token_ids.len() {
+            return ServerEvent::Error {
+                message: format!(
+                    "score position {pos} requires pos + 1 < token_ids.len() ({})",
+                    token_ids.len()
+                ),
+            };
+        }
+        let target = token_ids[next_pos];
+        if model.map_global_to_local(target).is_none() {
+            return ServerEvent::Error {
+                message: format!(
+                    "target token {target} at index {next_pos} is absent from trimmed lm_head vocab"
+                ),
+            };
+        }
+    }
+
+    let t0 = Instant::now();
+    let mut ordered: Vec<(usize, usize)> = score_positions
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|(orig_idx, pos)| (pos, orig_idx))
+        .collect();
+    ordered.sort_unstable_by_key(|&(pos, orig_idx)| (pos, orig_idx));
+    let sorted_positions: Vec<usize> = ordered.iter().map(|&(pos, _)| pos).collect();
+    let pp_tokens = sorted_positions[sorted_positions.len() - 1] + 1;
+
+    let hidden = model.config.hidden_size;
+    let vocab = model.config.lm_head_vocab_size;
+    let n_scores = sorted_positions.len();
+    let mut hidden_all = vec![0.0_f32; n_scores * hidden];
+    let mut cache = caches.acquire_cache(model);
+    model.forward_hidden_at_positions_into(
+        &mut cache,
+        &token_ids[..pp_tokens],
+        &sorted_positions,
+        &mut hidden_all,
+    );
+    caches.free_caches.push(cache);
+
+    let mut scores: Vec<Option<TokenTeacherScore>> = vec![None; n_scores];
+    let mut batch_logits = Vec::new();
+    let mut cands = Vec::new();
+    for start in (0..n_scores).step_by(SCORE_LOGITS_BATCH) {
+        let end = (start + SCORE_LOGITS_BATCH).min(n_scores);
+        let b_rows = end - start;
+        batch_logits.resize(b_rows * vocab, 0.0);
+        let h_slice = &hidden_all[start * hidden..end * hidden];
+        model.logits_batch_into(h_slice, b_rows, &mut batch_logits);
+        if let Some(adapter) = active_adapter {
+            for r in 0..b_rows {
+                adapter.apply_logits(
+                    &h_slice[r * hidden..(r + 1) * hidden],
+                    &mut batch_logits[r * vocab..(r + 1) * vocab],
+                );
+            }
+        }
+        for r in 0..b_rows {
+            let (pos, orig_idx) = ordered[start + r];
+            let target_token = token_ids[pos + 1];
+            let target_local = model
+                .map_global_to_local(target_token)
+                .expect("validated target_token in lm_head vocab");
+            let row = &batch_logits[r * vocab..(r + 1) * vocab];
+            let (target_logprob, log_z, top_k_ids, top_k_logits) =
+                score_logits_row(row, target_local as usize, top_k, model, &mut cands);
+            scores[orig_idx] = Some(TokenTeacherScore {
+                position: pos,
+                target_token,
+                target_logprob,
+                log_z,
+                top_k_ids,
+                top_k_logits,
+            });
+        }
+    }
+
+    ServerEvent::SequenceScores {
+        scores: scores
+            .into_iter()
+            .map(|s| s.expect("every score position populated"))
+            .collect(),
+        pp_tokens,
+        pp_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    }
+}
+
+fn handle_reload_adapter(
+    path: Option<String>,
+    model: &Qwen4Model,
+    active_adapter: &mut Option<LoadedAdapter>,
+    caches: &mut CachePools,
+    reply: Sender<ServerEvent>,
+) {
+    let ev = match path {
+        None => {
+            *active_adapter = None;
+            caches.free_caches.clear();
+            caches.free_checkpoints.clear();
+            ServerEvent::AdapterReloaded {
+                path: None,
+                format: None,
+            }
+        }
+        Some(p) => match LoadedAdapter::load(Path::new(&p), model) {
+            Ok(adapter) => {
+                let format = adapter.format_name().to_owned();
+                *active_adapter = Some(adapter);
+                caches.free_caches.clear();
+                caches.free_checkpoints.clear();
+                ServerEvent::AdapterReloaded {
+                    path: Some(p),
+                    format: Some(format),
+                }
+            }
+            Err(err) => ServerEvent::Error {
+                message: err.to_string(),
+            },
+        },
+    };
+    let _ = reply.send(ev);
+}
+
 fn handle_cmd(
     cmd: SchedCmd,
     model: &Qwen4Model,
+    active_adapter: Option<&LoadedAdapter>,
     slots: &mut [Option<Slot>],
     pp_queue: &mut VecDeque<usize>,
     pool: &SlotPool,
@@ -450,6 +739,25 @@ fn handle_cmd(
         SchedCmd::DropSlot { slot_id } => {
             drop_slot(slot_id, slots, pp_queue, pool, caches);
         }
+        SchedCmd::ScoreSequence {
+            token_ids,
+            score_positions,
+            top_k,
+            reply,
+        } => {
+            let ev = handle_score_sequence(
+                model,
+                active_adapter,
+                caches,
+                token_ids,
+                score_positions,
+                top_k,
+            );
+            let _ = reply.send(ev);
+        }
+        SchedCmd::ReloadAdapter { .. } => {
+            unreachable!("ReloadAdapter is handled by scheduler_loop drain queue");
+        }
         SchedCmd::StartTurn {
             slot_id,
             prompt_ids,
@@ -457,6 +765,8 @@ fn handle_cmd(
             effort,
             max_tokens,
             temperature,
+            return_token_trace,
+            include_logprobs,
             enqueued_at,
             reply,
         } => {
@@ -472,6 +782,11 @@ fn handle_cmd(
                     let pp_tokens = prompt_ids.len();
                     let lookup = PromptLookupIndex::from_tokens(&prompt_ids);
                     let cache = caches.acquire_cache(model);
+                    let trace_prompt_ids = if return_token_trace {
+                        prompt_ids.clone()
+                    } else {
+                        Vec::new()
+                    };
                     slots[slot_id] = Some(Slot {
                         cache,
                         lookup,
@@ -485,6 +800,10 @@ fn handle_cmd(
                         turn_lookup_len: 0,
                         pending_prefix_tokens: Vec::new(),
                         pending_prefix_count_in_pp: 0,
+                        pending_already_generated: 0,
+                        return_token_trace,
+                        include_logprobs: return_token_trace && include_logprobs,
+                        unemitted_prompt_ids: Vec::new(),
                         cands: Vec::new(),
                         draft_buf: Vec::new(),
                         phase: SlotPhase::Prefill {
@@ -494,7 +813,11 @@ fn handle_cmd(
                             turn: ActiveTurn {
                                 reply,
                                 max_new_tokens: max_tokens,
+                                return_token_trace,
+                                include_logprobs: return_token_trace && include_logprobs,
+                                prompt_ids: trace_prompt_ids,
                                 generated_ids: Vec::new(),
+                                generated_logprobs: Vec::new(),
                                 seen_local_ids: Vec::new(),
                                 pending_bytes: Vec::new(),
                                 pp_tokens,
@@ -554,6 +877,14 @@ fn start_continuation_turn(
         &mut slot.pending_prefix_count_in_pp,
         suffix,
     );
+    let already_gen = std::mem::take(&mut slot.pending_already_generated).min(combined.len());
+    let prompt_ids = if slot.return_token_trace {
+        let mut p = std::mem::take(&mut slot.unemitted_prompt_ids);
+        p.extend_from_slice(&combined[already_gen..]);
+        p
+    } else {
+        Vec::new()
+    };
     slot.lookup.push_slice(&combined);
     let now = Instant::now();
     let queue_ms = enqueued_at.elapsed().as_secs_f64() * 1000.0;
@@ -565,7 +896,11 @@ fn start_continuation_turn(
         turn: ActiveTurn {
             reply,
             max_new_tokens: slot.max_tokens,
+            return_token_trace: slot.return_token_trace,
+            include_logprobs: slot.include_logprobs,
+            prompt_ids,
             generated_ids: Vec::new(),
+            generated_logprobs: Vec::new(),
             seen_local_ids: Vec::new(),
             pending_bytes: Vec::new(),
             pp_tokens,
@@ -589,17 +924,19 @@ enum DraftOutcome {
         accepted_globals: Vec<u32>,
         rejected_local: u32,
         rejected_global: u32,
+        rejected_logprob: Option<f32>,
     },
     AllAccepted {
         accepted_globals: Vec<u32>,
         bonus_local: Option<u32>,
+        bonus_logprob: Option<f32>,
     },
 }
 
 enum SampleResult {
     None,
     MaxTokensReached,
-    Single(u32),
+    Single { local_id: u32, logprob: Option<f32> },
     Draft(DraftOutcome),
 }
 
@@ -643,7 +980,10 @@ fn run_sample_job(job: &mut SampleJob, out_logits: &[f32], vocab: usize, model: 
                     &mut job.rng_state,
                     &mut job.cands,
                 );
-                job.result = SampleResult::Single(local_id);
+                let logprob = turn
+                    .include_logprobs
+                    .then(|| log_softmax_at(slot_logits, local_id as usize));
+                job.result = SampleResult::Single { local_id, logprob };
             }
         }
         PreparedStep::DecodeDraft {
@@ -671,6 +1011,10 @@ fn run_sample_job(job: &mut SampleJob, out_logits: &[f32], vocab: usize, model: 
                 let chosen_global = model.map_local_to_global(chosen_local);
                 if accepted {
                     turn.draft_accepted += 1;
+                    if turn.include_logprobs {
+                        turn.generated_logprobs
+                            .push(log_softmax_at(row, chosen_local as usize));
+                    }
                     if use_presence {
                         mark_seen_local(&mut turn.seen_local_ids, chosen_local);
                     }
@@ -689,26 +1033,37 @@ fn run_sample_job(job: &mut SampleJob, out_logits: &[f32], vocab: usize, model: 
                     }
                     continue;
                 }
+                let rejected_logprob = turn
+                    .include_logprobs
+                    .then(|| log_softmax_at(row, chosen_local as usize));
                 job.result = SampleResult::Draft(DraftOutcome::Rejected {
                     accepted_globals,
                     rejected_local: chosen_local,
                     rejected_global: chosen_global,
+                    rejected_logprob,
                 });
                 return;
             }
             let bonus_row = &slot_logits[*draft_len * vocab..(*draft_len + 1) * vocab];
-            let bonus_local = (turn.generated_ids.len() < turn.max_new_tokens).then(|| {
-                sample_next_token_inner(
+            let (bonus_local, bonus_logprob) = if turn.generated_ids.len() < turn.max_new_tokens {
+                let id = sample_next_token_inner(
                     bonus_row,
                     &job.sampling,
                     &turn.seen_local_ids,
                     &mut job.rng_state,
                     &mut job.cands,
-                )
-            });
+                );
+                let lp = turn
+                    .include_logprobs
+                    .then(|| log_softmax_at(bonus_row, id as usize));
+                (Some(id), lp)
+            } else {
+                (None, None)
+            };
             job.result = SampleResult::Draft(DraftOutcome::AllAccepted {
                 accepted_globals,
                 bonus_local,
+                bonus_logprob,
             });
         }
         PreparedStep::Prefill {
@@ -722,6 +1077,7 @@ fn apply_sampled_token(
     model: &Qwen4Model,
     tokenizer: &Qwen4Tokenizer,
     sampled_local: Option<u32>,
+    sampled_logprob: Option<f32>,
     mut turn: ActiveTurn,
     caches: &mut CachePools,
 ) -> bool {
@@ -730,13 +1086,14 @@ fn apply_sampled_token(
         let _ = finish_turn(tokenizer, &slot.tools, slot.effort, None, false, turn);
         slot.pending_prefix_tokens.clear();
         slot.pending_prefix_count_in_pp = 0;
+        slot.pending_already_generated = 0;
         caches.release_slot_checkpoints(slot);
         slot.phase = SlotPhase::Idle;
         return true;
     };
     let next_id = model.map_local_to_global(local_id);
     if let Some(feed_eos) = eos_cache_token(next_id, &model.gen_config.eos_token_ids) {
-        let error_kind = finish_turn(
+        let (error_kind, rolled_back_prompt) = finish_turn(
             tokenizer,
             &slot.tools,
             slot.effort,
@@ -748,14 +1105,18 @@ fn apply_sampled_token(
             error_kind,
             Some(TurnErrorKind::AbortedLoop | TurnErrorKind::Malformed)
         ) {
-            rollback_slot_turn(slot, tokenizer, im_end, caches);
+            rollback_slot_turn(slot, tokenizer, im_end, caches, rolled_back_prompt);
         } else {
             slot.pending_prefix_tokens = vec![feed_eos];
             slot.pending_prefix_count_in_pp = 0;
+            slot.pending_already_generated = 0;
             caches.release_slot_checkpoints(slot);
         }
         slot.phase = SlotPhase::Idle;
         return true;
+    }
+    if let Some(lp) = sampled_logprob {
+        turn.generated_logprobs.push(lp);
     }
     let use_presence =
         slot.sampling.presence_penalty.is_finite() && slot.sampling.presence_penalty != 0.0;
@@ -771,8 +1132,9 @@ fn apply_sampled_token(
         && turn.generated_ids.len().is_multiple_of(64)
         && should_abort_loop(&turn.generated_ids)
     {
-        let _ = finish_turn(tokenizer, &slot.tools, slot.effort, None, true, turn);
-        rollback_slot_turn(slot, tokenizer, im_end, caches);
+        let (_, rolled_back_prompt) =
+            finish_turn(tokenizer, &slot.tools, slot.effort, None, true, turn);
+        rollback_slot_turn(slot, tokenizer, im_end, caches, rolled_back_prompt);
         slot.phase = SlotPhase::Idle;
         return true;
     }
@@ -780,6 +1142,7 @@ fn apply_sampled_token(
         let _ = finish_turn(tokenizer, &slot.tools, slot.effort, None, false, turn);
         slot.pending_prefix_tokens = vec![next_id];
         slot.pending_prefix_count_in_pp = 0;
+        slot.pending_already_generated = 1;
         caches.release_slot_checkpoints(slot);
         slot.phase = SlotPhase::Idle;
         return true;
@@ -804,37 +1167,92 @@ fn scheduler_loop(
     cmd_rx: Receiver<SchedCmd>,
 ) {
     let vocab = model.config.lm_head_vocab_size;
+    let hidden = model.config.hidden_size;
     crate::pool::pin_current_to_core0();
     let mut slots: Vec<Option<Slot>> = (0..max_slots).map(|_| None).collect();
     let mut pp_queue: VecDeque<usize> = VecDeque::new();
     let mut caches = CachePools::default();
     let mut scratch: MultiSlotScratch = model.new_multi_slot_scratch(DEFAULT_MAX_BATCH_TOKENS);
     let mut out_logits: Vec<f32> = Vec::new();
+    let mut out_hidden: Vec<f32> = Vec::new();
+    let mut active_adapter: Option<LoadedAdapter> = None;
+    let mut pending_reloads: VecDeque<(Option<String>, Sender<ServerEvent>)> = VecDeque::new();
+    let mut deferred_cmds: VecDeque<SchedCmd> = VecDeque::new();
 
     loop {
         // Drain all queued commands without blocking when work is active; block when idle.
         let any_runnable = slots
             .iter()
             .any(|s| s.as_ref().is_some_and(|sl| sl.phase.is_runnable()));
-        if !any_runnable {
+        if !any_runnable && pending_reloads.is_empty() && deferred_cmds.is_empty() {
             match cmd_rx.recv() {
+                Ok(SchedCmd::Shutdown) | Err(_) => break,
+                Ok(SchedCmd::ReloadAdapter { path, reply }) => {
+                    pending_reloads.push_back((path, reply));
+                }
                 Ok(cmd) => {
-                    if !handle_cmd(cmd, &model, &mut slots, &mut pp_queue, &pool, &mut caches) {
+                    if !handle_cmd(
+                        cmd,
+                        &model,
+                        active_adapter.as_ref(),
+                        &mut slots,
+                        &mut pp_queue,
+                        &pool,
+                        &mut caches,
+                    ) {
                         break;
                     }
                 }
-                Err(_) => break,
             }
         }
         loop {
             match cmd_rx.try_recv() {
+                Ok(SchedCmd::Shutdown) | Err(TryRecvError::Disconnected) => return,
+                Ok(SchedCmd::ReloadAdapter { path, reply }) => {
+                    pending_reloads.push_back((path, reply));
+                }
+                Ok(SchedCmd::DropSlot { slot_id }) => {
+                    drop_slot(slot_id, &mut slots, &mut pp_queue, &pool, &mut caches);
+                }
                 Ok(cmd) => {
-                    if !handle_cmd(cmd, &model, &mut slots, &mut pp_queue, &pool, &mut caches) {
+                    if !pending_reloads.is_empty() {
+                        deferred_cmds.push_back(cmd);
+                    } else if !handle_cmd(
+                        cmd,
+                        &model,
+                        active_adapter.as_ref(),
+                        &mut slots,
+                        &mut pp_queue,
+                        &pool,
+                        &mut caches,
+                    ) {
                         return;
                     }
                 }
                 Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => return,
+            }
+        }
+
+        // Wait until all runnable turns drain before swapping the adapter and clearing idle caches.
+        let any_runnable_now = slots
+            .iter()
+            .any(|s| s.as_ref().is_some_and(|sl| sl.phase.is_runnable()));
+        if !pending_reloads.is_empty() && !any_runnable_now {
+            while let Some((path, reply)) = pending_reloads.pop_front() {
+                handle_reload_adapter(path, &model, &mut active_adapter, &mut caches, reply);
+            }
+            while let Some(cmd) = deferred_cmds.pop_front() {
+                if !handle_cmd(
+                    cmd,
+                    &model,
+                    active_adapter.as_ref(),
+                    &mut slots,
+                    &mut pp_queue,
+                    &pool,
+                    &mut caches,
+                ) {
+                    return;
+                }
             }
         }
 
@@ -991,7 +1409,23 @@ fn scheduler_loop(
                     logits_start: step.logits_start(),
                 })
                 .collect();
-            model.forward_multi_slot_into(&mut items, &mut scratch, &mut out_logits);
+            if let Some(adapter) = &active_adapter {
+                out_hidden.resize(total_out_rows * hidden, 0.0);
+                model.forward_multi_slot_with_hidden_into(
+                    &mut items,
+                    &mut scratch,
+                    &mut out_hidden,
+                    &mut out_logits,
+                );
+                for r in 0..total_out_rows {
+                    adapter.apply_logits(
+                        &out_hidden[r * hidden..(r + 1) * hidden],
+                        &mut out_logits[r * vocab..(r + 1) * vocab],
+                    );
+                }
+            } else {
+                model.forward_multi_slot_into(&mut items, &mut scratch, &mut out_logits);
+            }
         }
         let step_ms = step_t0.elapsed().as_secs_f64() * 1000.0;
 
@@ -1073,9 +1507,9 @@ fn scheduler_loop(
                         }
                         slot.turn_lookup_len = slot.lookup.len();
                         send_progress(&mut turn, true, visible_done);
-                        let sampled = match job.result {
-                            SampleResult::Single(id) => Some(id),
-                            SampleResult::MaxTokensReached => None,
+                        let (sampled, sampled_lp) = match job.result {
+                            SampleResult::Single { local_id, logprob } => (Some(local_id), logprob),
+                            SampleResult::MaxTokensReached => (None, None),
                             _ => unreachable!("final prefill always yields Single or MaxTokensReached"),
                         };
                         if !apply_sampled_token(
@@ -1083,6 +1517,7 @@ fn scheduler_loop(
                             &model,
                             &tokenizer,
                             sampled,
+                            sampled_lp,
                             turn,
                             &mut caches,
                         ) {
@@ -1102,9 +1537,9 @@ fn scheduler_loop(
                 | PreparedStep::ReplayCommit { mut turn, .. } => {
                     turn.tg_ms += step_ms + sample_ms;
                     maybe_send_progress(&mut turn, false, 0);
-                    let sampled = match job.result {
-                        SampleResult::Single(id) => Some(id),
-                        SampleResult::MaxTokensReached => None,
+                    let (sampled, sampled_lp) = match job.result {
+                        SampleResult::Single { local_id, logprob } => (Some(local_id), logprob),
+                        SampleResult::MaxTokensReached => (None, None),
                         _ => unreachable!("decode step always yields Single or MaxTokensReached"),
                     };
                     if !apply_sampled_token(
@@ -1112,6 +1547,7 @@ fn scheduler_loop(
                         &model,
                         &tokenizer,
                         sampled,
+                        sampled_lp,
                         turn,
                         &mut caches,
                     ) {
@@ -1146,7 +1582,7 @@ fn scheduler_loop(
                                 post_drop_ids.push(slot_id);
                                 continue;
                             }
-                            let _ = finish_turn(
+                            let (_, rolled_back_prompt) = finish_turn(
                                 &tokenizer,
                                 &slot.tools,
                                 slot.effort,
@@ -1154,13 +1590,20 @@ fn scheduler_loop(
                                 true,
                                 turn,
                             );
-                            rollback_slot_turn(slot, &tokenizer, im_end, &mut caches);
+                            rollback_slot_turn(
+                                slot,
+                                &tokenizer,
+                                im_end,
+                                &mut caches,
+                                rolled_back_prompt,
+                            );
                             slot.phase = SlotPhase::Idle;
                         }
                         DraftOutcome::Rejected {
                             accepted_globals,
                             rejected_local,
                             rejected_global,
+                            rejected_logprob,
                         } => {
                             if !emit_accepted(&accepted_globals, &mut turn, &mut slot.lookup) {
                                 post_drop_ids.push(slot_id);
@@ -1172,7 +1615,7 @@ fn scheduler_loop(
                             if let Some(feed_eos) =
                                 eos_cache_token(rejected_global, &model.gen_config.eos_token_ids)
                             {
-                                let error_kind = finish_turn(
+                                let (error_kind, rolled_back_prompt) = finish_turn(
                                     &tokenizer,
                                     &slot.tools,
                                     slot.effort,
@@ -1184,7 +1627,13 @@ fn scheduler_loop(
                                     error_kind,
                                     Some(TurnErrorKind::AbortedLoop | TurnErrorKind::Malformed)
                                 ) {
-                                    rollback_slot_turn(slot, &tokenizer, im_end, &mut caches);
+                                    rollback_slot_turn(
+                                        slot,
+                                        &tokenizer,
+                                        im_end,
+                                        &mut caches,
+                                        rolled_back_prompt,
+                                    );
                                 } else {
                                     let mut ckpt = slot
                                         .checkpoint
@@ -1193,6 +1642,7 @@ fn scheduler_loop(
                                     slot.cache.restore_checkpoint_swap(&mut ckpt);
                                     caches.release_checkpoint(ckpt);
                                     slot.lookup.truncate(slot.cache.seq_len());
+                                    slot.pending_already_generated = commit.len();
                                     commit.push(feed_eos);
                                     slot.pending_prefix_tokens = commit;
                                     slot.pending_prefix_count_in_pp = 0;
@@ -1202,6 +1652,9 @@ fn scheduler_loop(
                                 continue;
                             }
                             commit.push(rejected_global);
+                            if let Some(lp) = rejected_logprob {
+                                turn.generated_logprobs.push(lp);
+                            }
                             if use_presence {
                                 mark_seen_local(&mut turn.seen_local_ids, rejected_local);
                             }
@@ -1215,7 +1668,7 @@ fn scheduler_loop(
                                 && turn.generated_ids.len().is_multiple_of(64)
                                 && should_abort_loop(&turn.generated_ids)
                             {
-                                let _ = finish_turn(
+                                let (_, rolled_back_prompt) = finish_turn(
                                     &tokenizer,
                                     &slot.tools,
                                     slot.effort,
@@ -1223,7 +1676,13 @@ fn scheduler_loop(
                                     true,
                                     turn,
                                 );
-                                rollback_slot_turn(slot, &tokenizer, im_end, &mut caches);
+                                rollback_slot_turn(
+                                    slot,
+                                    &tokenizer,
+                                    im_end,
+                                    &mut caches,
+                                    rolled_back_prompt,
+                                );
                                 slot.phase = SlotPhase::Idle;
                             } else if turn.generated_ids.len() == turn.max_new_tokens {
                                 let _ = finish_turn(
@@ -1241,6 +1700,7 @@ fn scheduler_loop(
                                 slot.cache.restore_checkpoint_swap(&mut ckpt);
                                 caches.release_checkpoint(ckpt);
                                 slot.lookup.truncate(slot.cache.seq_len());
+                                slot.pending_already_generated = commit.len();
                                 slot.pending_prefix_tokens = commit;
                                 slot.pending_prefix_count_in_pp = 0;
                                 caches.release_slot_checkpoints(slot);
@@ -1262,6 +1722,7 @@ fn scheduler_loop(
                         DraftOutcome::AllAccepted {
                             accepted_globals,
                             bonus_local,
+                            bonus_logprob,
                         } => {
                             if !emit_accepted(&accepted_globals, &mut turn, &mut slot.lookup) {
                                 post_drop_ids.push(slot_id);
@@ -1276,6 +1737,7 @@ fn scheduler_loop(
                                 &model,
                                 &tokenizer,
                                 bonus_local,
+                                bonus_logprob,
                                 turn,
                                 &mut caches,
                             ) {
@@ -1295,7 +1757,11 @@ fn scheduler_loop(
 fn is_terminal_event(ev: &ServerEvent) -> bool {
     matches!(
         ev,
-        ServerEvent::Done { .. } | ServerEvent::TurnError { .. } | ServerEvent::Error { .. }
+        ServerEvent::Done { .. }
+            | ServerEvent::SequenceScores { .. }
+            | ServerEvent::AdapterReloaded { .. }
+            | ServerEvent::TurnError { .. }
+            | ServerEvent::Error { .. }
     )
 }
 
@@ -1369,6 +1835,8 @@ fn handle_client<R: Read, W: Write>(
                 effort,
                 max_tokens,
                 temperature,
+                return_token_trace,
+                include_logprobs,
             } => {
                 let encoded = (|| -> Result<(ReasoningEffort, Vec<u32>), InferError> {
                     let parsed_effort = ReasoningEffort::parse(&effort)?;
@@ -1409,7 +1877,45 @@ fn handle_client<R: Read, W: Write>(
                         effort: parsed_effort,
                         max_tokens,
                         temperature,
+                        return_token_trace,
+                        include_logprobs,
                         enqueued_at,
+                        reply: ev_tx,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                if !forward_turn_events(&mut writer, &mut write_buf, ev_rx) {
+                    break;
+                }
+            }
+            ClientRequest::ScoreSequence {
+                token_ids,
+                score_positions,
+                top_k,
+            } => {
+                let (ev_tx, ev_rx) = mpsc::channel();
+                if cmd_tx
+                    .send(SchedCmd::ScoreSequence {
+                        token_ids,
+                        score_positions,
+                        top_k,
+                        reply: ev_tx,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                if !forward_turn_events(&mut writer, &mut write_buf, ev_rx) {
+                    break;
+                }
+            }
+            ClientRequest::ReloadAdapter { path } => {
+                let (ev_tx, ev_rx) = mpsc::channel();
+                if cmd_tx
+                    .send(SchedCmd::ReloadAdapter {
+                        path,
                         reply: ev_tx,
                     })
                     .is_err()
@@ -1882,7 +2388,11 @@ mod tests {
                 ActiveTurn {
                     reply: tx,
                     max_new_tokens: 16,
+                    return_token_trace: false,
+                    include_logprobs: false,
+                    prompt_ids: Vec::new(),
                     generated_ids: gen_ids,
+                    generated_logprobs: Vec::new(),
                     seen_local_ids: Vec::new(),
                     pending_bytes: Vec::new(),
                     pp_tokens: 8,
@@ -1901,7 +2411,7 @@ mod tests {
         // 1. AbortedLoop -> Some(AbortedLoop)
         let (t1, rx1) = make_turn(vec![b'a' as u32]);
         assert_eq!(
-            finish_turn(&tok, &[], ReasoningEffort::High, None, true, t1),
+            finish_turn(&tok, &[], ReasoningEffort::High, None, true, t1).0,
             Some(TurnErrorKind::AbortedLoop)
         );
         assert!(matches!(
@@ -1915,7 +2425,7 @@ mod tests {
         // 2. Malformed (missing </think>) -> Some(Malformed)
         let (t2, rx2) = make_turn(vec![b'x' as u32]);
         assert_eq!(
-            finish_turn(&tok, &[], ReasoningEffort::High, Some(endoftext), false, t2),
+            finish_turn(&tok, &[], ReasoningEffort::High, Some(endoftext), false, t2).0,
             Some(TurnErrorKind::Malformed)
         );
         assert!(matches!(
@@ -1929,7 +2439,7 @@ mod tests {
         // 3. MaxTokens -> Some(MaxTokens) (must NOT trigger rollback)
         let (t3, rx3) = make_turn(vec![b'x' as u32]);
         assert_eq!(
-            finish_turn(&tok, &[], ReasoningEffort::High, None, false, t3),
+            finish_turn(&tok, &[], ReasoningEffort::High, None, false, t3).0,
             Some(TurnErrorKind::MaxTokens)
         );
         assert!(matches!(
@@ -1947,14 +2457,19 @@ mod tests {
         let expected_tg = ok_ids.len() + 1;
         let (t4, rx4) = make_turn(ok_ids);
         assert_eq!(
-            finish_turn(&tok, &[], ReasoningEffort::High, Some(endoftext), false, t4),
+            finish_turn(&tok, &[], ReasoningEffort::High, Some(endoftext), false, t4).0,
             None
         );
         match rx4.recv().unwrap() {
-            ServerEvent::Done { parsed, stats } => {
+            ServerEvent::Done {
+                parsed,
+                stats,
+                token_trace,
+            } => {
                 assert_eq!(parsed.reasoning_content.as_deref(), Some("thought"));
                 assert_eq!(parsed.content.as_deref(), Some("answer"));
                 assert_eq!(stats.tg_tokens, expected_tg);
+                assert_eq!(token_trace, None);
             }
             other => panic!("expected Done, got {other:?}"),
         }
