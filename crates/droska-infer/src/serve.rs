@@ -15,13 +15,14 @@ use crate::autograd::{
 };
 use crate::error::InferError;
 use crate::generate::{
-    PromptLookupIndex, SamplingConfig, emit_token_utf8, init_rng, mark_seen_local,
-    sample_next_token_inner, should_abort_loop, verify_draft_token,
+    PromptLookupIndex, SERVE_ADAPTIVE_PLD_MAX_DRAFT, SERVE_ADAPTIVE_PLD_MAX_TG_SLOTS,
+    SamplingConfig, emit_token_utf8, init_rng, mark_seen_local, sample_next_token_inner,
+    should_abort_loop, verify_draft_token,
 };
 use crate::lora::Qwen4LoraAdapter;
 use crate::model::{
     DecodeCache, DecodeCacheCheckpoint, MultiSlotScratch, PrefixSnapshot, Qwen4Model,
-    SlotForwardItem,
+    SlotForwardItem, SpecSlotForwardItem, SpecVerifyStash,
 };
 use crate::tokenizer::{ChatMessage, Qwen4Tokenizer, ReasoningEffort};
 use crate::train::log_softmax_at;
@@ -32,6 +33,7 @@ const SRPF_MAX_SKIPS: u32 = 4;
 const SCORE_LOGITS_BATCH: usize = 64;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(1000);
 const MAX_POOLED_CHECKPOINTS: usize = 8;
+const MAX_POOLED_SPEC_STASHES: usize = SERVE_ADAPTIVE_PLD_MAX_TG_SLOTS;
 const PREFIX_CACHE_CAPACITY: usize = 16;
 
 pub use droska_infer_proto::serve::{
@@ -196,10 +198,6 @@ enum SlotPhase {
         token: u32,
         turn: ActiveTurn,
     },
-    ReplayCommit {
-        tokens: Vec<u32>,
-        turn: ActiveTurn,
-    },
 }
 
 impl SlotPhase {
@@ -216,7 +214,7 @@ struct Slot {
     tools: Vec<Value>,
     max_tokens: usize,
     rng_state: u64,
-    checkpoint: Option<DecodeCacheCheckpoint>,
+    spec_stash: Option<SpecVerifyStash>,
     turn_checkpoint: Option<DecodeCacheCheckpoint>,
     turn_lookup_len: usize,
     pending_prefix_tokens: Vec<u32>,
@@ -235,6 +233,7 @@ struct Slot {
 struct CachePools {
     free_caches: Vec<DecodeCache>,
     free_checkpoints: Vec<DecodeCacheCheckpoint>,
+    free_spec_stashes: Vec<SpecVerifyStash>,
 }
 
 impl CachePools {
@@ -267,12 +266,22 @@ impl CachePools {
         }
     }
 
+    fn acquire_spec_stash(&mut self) -> SpecVerifyStash {
+        self.free_spec_stashes.pop().unwrap_or_default()
+    }
+
+    fn release_spec_stash(&mut self, stash: SpecVerifyStash) {
+        if self.free_spec_stashes.len() < MAX_POOLED_SPEC_STASHES {
+            self.free_spec_stashes.push(stash);
+        }
+    }
+
     fn release_slot_checkpoints(&mut self, slot: &mut Slot) {
         if let Some(ckpt) = slot.turn_checkpoint.take() {
             self.release_checkpoint(ckpt);
         }
-        if let Some(ckpt) = slot.checkpoint.take() {
-            self.release_checkpoint(ckpt);
+        if let Some(stash) = slot.spec_stash.take() {
+            self.release_spec_stash(stash);
         }
     }
 
@@ -280,6 +289,7 @@ impl CachePools {
         self.free_caches.push(slot.cache);
         if occupied_slots == 0 {
             self.free_checkpoints.clear();
+            self.free_spec_stashes.clear();
         } else {
             let cap = MAX_POOLED_CHECKPOINTS.min(occupied_slots);
             if let Some(ckpt) = slot.turn_checkpoint.take()
@@ -287,12 +297,10 @@ impl CachePools {
             {
                 self.free_checkpoints.push(ckpt);
             }
-            if let Some(ckpt) = slot.checkpoint.take()
-                && self.free_checkpoints.len() < cap
-            {
-                self.free_checkpoints.push(ckpt);
-            }
             self.free_checkpoints.truncate(cap);
+            if let Some(stash) = slot.spec_stash.take() {
+                self.release_spec_stash(stash);
+            }
         }
     }
 }
@@ -467,18 +475,12 @@ enum PreparedStep {
         draft_len: usize,
         turn: ActiveTurn,
     },
-    ReplayCommit {
-        tokens: Vec<u32>,
-        turn: ActiveTurn,
-    },
 }
 
 impl PreparedStep {
     fn tokens(&self) -> &[u32] {
         match self {
-            Self::Prefill { tokens, .. }
-            | Self::DecodeDraft { tokens, .. }
-            | Self::ReplayCommit { tokens, .. } => tokens,
+            Self::Prefill { tokens, .. } | Self::DecodeDraft { tokens, .. } => tokens,
             Self::DecodeSingle { token, .. } => std::slice::from_ref(token),
         }
     }
@@ -487,7 +489,6 @@ impl PreparedStep {
         match self {
             Self::Prefill { logits_start, .. } => *logits_start,
             Self::DecodeSingle { .. } | Self::DecodeDraft { .. } => 0,
-            Self::ReplayCommit { tokens, .. } => tokens.len() - 1,
         }
     }
 
@@ -540,8 +541,8 @@ fn rollback_slot_turn(
         slot.cache.restore_checkpoint_swap(&mut ckpt);
         caches.release_checkpoint(ckpt);
     }
-    if let Some(ckpt) = slot.checkpoint.take() {
-        caches.release_checkpoint(ckpt);
+    if let Some(stash) = slot.spec_stash.take() {
+        caches.release_spec_stash(stash);
     }
     slot.lookup.truncate(slot.turn_lookup_len);
     slot.pending_prefix_tokens = rollback_close_tokens(tokenizer, slot.effort, im_end);
@@ -1241,7 +1242,7 @@ fn handle_cmd(
                 tools,
                 max_tokens,
                 rng_state,
-                checkpoint: None,
+                spec_stash: None,
                 turn_checkpoint: None,
                 turn_lookup_len: 0,
                 pending_prefix_tokens: Vec::new(),
@@ -1376,7 +1377,6 @@ enum DraftOutcome {
     Rejected {
         accepted_globals: Vec<u32>,
         rejected_local: u32,
-        rejected_global: u32,
         rejected_logprob: Option<f32>,
     },
     AllAccepted {
@@ -1436,8 +1436,7 @@ fn run_sample_job(job: &mut SampleJob, out_logits: &[f32], vocab: usize, model: 
             turn,
             ..
         }
-        | PreparedStep::DecodeSingle { turn, .. }
-        | PreparedStep::ReplayCommit { turn, .. } => {
+        | PreparedStep::DecodeSingle { turn, .. } => {
             if turn.generated_ids.len() >= turn.max_new_tokens {
                 job.result = SampleResult::MaxTokensReached;
             } else {
@@ -1512,7 +1511,6 @@ fn run_sample_job(job: &mut SampleJob, out_logits: &[f32], vocab: usize, model: 
                 job.result = SampleResult::Draft(DraftOutcome::Rejected {
                     accepted_globals,
                     rejected_local: chosen_local,
-                    rejected_global: chosen_global,
                     rejected_logprob,
                 });
                 return;
@@ -1744,6 +1742,18 @@ fn scheduler_loop(
         } else {
             DEFAULT_MAX_BATCH_TOKENS - MIN_PP_RESERVE
         };
+        let runnable_tg = slots
+            .iter()
+            .filter(|s| {
+                s.as_ref()
+                    .is_some_and(|sl| matches!(sl.phase, SlotPhase::ReadyToDecode { .. }))
+            })
+            .count();
+        // Dynamic-S adaptive multi-order PLD: auto-enable ONLY at interactive concurrency
+        // (`runnable_tg <= 2`) with no concurrent PP chunk or backbone-LoRA adapter.
+        let allow_adaptive_pld = runnable_tg <= SERVE_ADAPTIVE_PLD_MAX_TG_SLOTS
+            && pp_queue.is_empty()
+            && !matches!(active_adapter, Some(LoadedAdapter::LoraV2(_)));
         let mut first_skipped_tg: Option<usize> = None;
         let mut next_tg_cursor = tg_cursor;
         for off in 0..max_slots {
@@ -1751,24 +1761,11 @@ fn scheduler_loop(
             let Some(slot) = slots[slot_id].as_mut() else {
                 continue;
             };
-            if !matches!(
-                slot.phase,
-                SlotPhase::ReadyToDecode { .. } | SlotPhase::ReplayCommit { .. }
-            ) {
+            if !matches!(slot.phase, SlotPhase::ReadyToDecode { .. }) {
                 continue;
             }
             let phase = std::mem::replace(&mut slot.phase, SlotPhase::Idle);
             match phase {
-                SlotPhase::ReplayCommit { tokens, turn } => {
-                    if used_tokens + tokens.len() > tg_budget {
-                        slot.phase = SlotPhase::ReplayCommit { tokens, turn };
-                        first_skipped_tg.get_or_insert(slot_id);
-                        continue;
-                    }
-                    used_tokens += tokens.len();
-                    prepared_tg.push((slot_id, PreparedStep::ReplayCommit { tokens, turn }));
-                    next_tg_cursor = (slot_id + 1) % max_slots;
-                }
                 SlotPhase::ReadyToDecode {
                     token: next_id,
                     mut turn,
@@ -1782,8 +1779,13 @@ fn scheduler_loop(
                         continue;
                     }
                     let remaining = turn.max_new_tokens - turn.generated_ids.len();
-                    let max_draft = if remaining >= 2 {
-                        slot.sampling.prompt_lookup_draft.min(remaining - 1)
+                    let max_draft = if allow_adaptive_pld && remaining >= 2 {
+                        let cap = if slot.sampling.prompt_lookup_draft > 0 {
+                            slot.sampling.prompt_lookup_draft
+                        } else {
+                            SERVE_ADAPTIVE_PLD_MAX_DRAFT
+                        };
+                        cap.min(remaining - 1)
                     } else {
                         0
                     };
@@ -1796,12 +1798,9 @@ fn scheduler_loop(
                         let need = 1 + draft_len;
                         turn.draft_steps += 1;
                         turn.draft_proposed += draft_len;
-                        let mut ckpt = slot
-                            .checkpoint
-                            .take()
-                            .unwrap_or_else(|| caches.acquire_checkpoint());
-                        slot.cache.save_checkpoint(&mut ckpt);
-                        slot.checkpoint = Some(ckpt);
+                        if slot.spec_stash.is_none() {
+                            slot.spec_stash = Some(caches.acquire_spec_stash());
+                        }
                         let mut toks = Vec::with_capacity(need);
                         toks.push(next_id);
                         toks.extend_from_slice(&slot.draft_buf);
@@ -1920,24 +1919,22 @@ fn scheduler_loop(
         let total_out_rows: usize = prepared.iter().map(|(_, p)| p.out_rows()).sum();
         out_logits.resize(total_out_rows * vocab, 0.0);
         {
-            // Extract disjoint mutable references to each slot's DecodeCache.
-            let mut slot_refs: Vec<(usize, *mut DecodeCache)> = Vec::with_capacity(prepared.len());
-            for &(sid, _) in &prepared {
-                let cache_ptr: *mut DecodeCache = &mut slots[sid].as_mut().unwrap().cache;
-                slot_refs.push((sid, cache_ptr));
-            }
-            let mut items: Vec<SlotForwardItem<'_>> = prepared
-                .iter()
-                .zip(slot_refs.iter())
-                .map(|((_, step), &(_, cache_ptr))| SlotForwardItem {
-                    // SAFETY: Every `sid` in `prepared` appears at most once, so `cache_ptr`s are strictly disjoint.
-                    cache: unsafe { &mut *cache_ptr },
-                    tokens: step.tokens(),
-                    logits_start: step.logits_start(),
-                })
-                .collect();
             match &active_adapter {
                 Some(LoadedAdapter::LoraV2(adapter)) => {
+                    let mut slot_refs: Vec<*mut DecodeCache> = Vec::with_capacity(prepared.len());
+                    for &(sid, _) in &prepared {
+                        slot_refs.push(&mut slots[sid].as_mut().unwrap().cache);
+                    }
+                    let mut items: Vec<SlotForwardItem<'_>> = prepared
+                        .iter()
+                        .zip(slot_refs.iter())
+                        .map(|((_, step), &cache_ptr)| SlotForwardItem {
+                            // SAFETY: Every `sid` in `prepared` appears at most once, so `cache_ptr`s are strictly disjoint.
+                            cache: unsafe { &mut *cache_ptr },
+                            tokens: step.tokens(),
+                            logits_start: step.logits_start(),
+                        })
+                        .collect();
                     forward_multi_slot_with_backbone_lora_into(
                         &model,
                         adapter,
@@ -1946,8 +1943,32 @@ fn scheduler_loop(
                     );
                 }
                 Some(adapter @ LoadedAdapter::LoraV1(_)) => {
+                    let mut slot_refs: Vec<(*mut DecodeCache, Option<*mut SpecVerifyStash>)> =
+                        Vec::with_capacity(prepared.len());
+                    for (sid, step) in &prepared {
+                        let sl = slots[*sid].as_mut().unwrap();
+                        let cache_ptr: *mut DecodeCache = &mut sl.cache;
+                        let stash_ptr = matches!(step, PreparedStep::DecodeDraft { .. }).then(|| {
+                            sl.spec_stash
+                                .as_mut()
+                                .expect("DecodeDraft acquired spec_stash")
+                                as *mut SpecVerifyStash
+                        });
+                        slot_refs.push((cache_ptr, stash_ptr));
+                    }
+                    let mut items: Vec<SpecSlotForwardItem<'_>> = prepared
+                        .iter()
+                        .zip(slot_refs.iter())
+                        .map(|((_, step), &(cache_ptr, stash_ptr))| SpecSlotForwardItem {
+                            // SAFETY: Every `sid` in `prepared` appears at most once; `cache` and `spec_stash` are distinct fields.
+                            cache: unsafe { &mut *cache_ptr },
+                            tokens: step.tokens(),
+                            logits_start: step.logits_start(),
+                            spec_stash: stash_ptr.map(|p| unsafe { &mut *p }),
+                        })
+                        .collect();
                     out_hidden.resize(total_out_rows * hidden, 0.0);
-                    model.forward_multi_slot_with_hidden_into(
+                    model.forward_multi_slot_with_spec_and_hidden_into(
                         &mut items,
                         &mut scratch,
                         &mut out_hidden,
@@ -1961,7 +1982,31 @@ fn scheduler_loop(
                     }
                 }
                 None => {
-                    model.forward_multi_slot_into(&mut items, &mut scratch, &mut out_logits);
+                    let mut slot_refs: Vec<(*mut DecodeCache, Option<*mut SpecVerifyStash>)> =
+                        Vec::with_capacity(prepared.len());
+                    for (sid, step) in &prepared {
+                        let sl = slots[*sid].as_mut().unwrap();
+                        let cache_ptr: *mut DecodeCache = &mut sl.cache;
+                        let stash_ptr = matches!(step, PreparedStep::DecodeDraft { .. }).then(|| {
+                            sl.spec_stash
+                                .as_mut()
+                                .expect("DecodeDraft acquired spec_stash")
+                                as *mut SpecVerifyStash
+                        });
+                        slot_refs.push((cache_ptr, stash_ptr));
+                    }
+                    let mut items: Vec<SpecSlotForwardItem<'_>> = prepared
+                        .iter()
+                        .zip(slot_refs.iter())
+                        .map(|((_, step), &(cache_ptr, stash_ptr))| SpecSlotForwardItem {
+                            // SAFETY: Every `sid` in `prepared` appears at most once; `cache` and `spec_stash` are distinct fields.
+                            cache: unsafe { &mut *cache_ptr },
+                            tokens: step.tokens(),
+                            logits_start: step.logits_start(),
+                            spec_stash: stash_ptr.map(|p| unsafe { &mut *p }),
+                        })
+                        .collect();
+                    model.forward_multi_slot_with_spec_into(&mut items, &mut scratch, &mut out_logits);
                 }
             }
         }
@@ -1980,7 +2025,7 @@ fn scheduler_loop(
                     turn.queue_ms += step_ms;
                     maybe_send_progress(turn, true, offset.saturating_sub(*hidden_prefix_len));
                 }
-                SlotPhase::ReadyToDecode { turn, .. } | SlotPhase::ReplayCommit { turn, .. } => {
+                SlotPhase::ReadyToDecode { turn, .. } => {
                     turn.queue_ms += step_ms;
                     maybe_send_progress(turn, false, 0);
                 }
@@ -2078,8 +2123,7 @@ fn scheduler_loop(
                         };
                     }
                 }
-                PreparedStep::DecodeSingle { mut turn, .. }
-                | PreparedStep::ReplayCommit { mut turn, .. } => {
+                PreparedStep::DecodeSingle { mut turn, .. } => {
                     turn.tg_ms += step_ms + sample_ms;
                     maybe_send_progress(&mut turn, false, 0);
                     let (sampled, sampled_lp) = match job.result {
@@ -2103,12 +2147,13 @@ fn scheduler_loop(
                     tokens, mut turn, ..
                 } => {
                     turn.tg_ms += step_ms + sample_ms;
-                    let next_id = tokens[0];
-                    let use_presence = slot.sampling.presence_penalty.is_finite()
-                        && slot.sampling.presence_penalty != 0.0;
                     let SampleResult::Draft(outcome) = job.result else {
                         unreachable!("DecodeDraft always yields Draft outcome");
                     };
+                    let stash = slot
+                        .spec_stash
+                        .take()
+                        .expect("DecodeDraft populated spec_stash");
                     let emit_accepted = |accepted_globals: &[u32],
                                          turn: &mut ActiveTurn,
                                          lookup: &mut PromptLookupIndex|
@@ -2124,9 +2169,12 @@ fn scheduler_loop(
                     match outcome {
                         DraftOutcome::AcceptedLoopAbort { accepted_globals } => {
                             if !emit_accepted(&accepted_globals, &mut turn, &mut slot.lookup) {
+                                model.commit_spec_verify(&mut slot.cache, &stash, 0);
+                                slot.spec_stash = Some(stash);
                                 post_drop_ids.push(slot_id);
                                 continue;
                             }
+                            slot.spec_stash = Some(stash);
                             let (_, rolled_back_prompt) = finish_turn(
                                 &tokenizer,
                                 &slot.tools,
@@ -2147,125 +2195,35 @@ fn scheduler_loop(
                         DraftOutcome::Rejected {
                             accepted_globals,
                             rejected_local,
-                            rejected_global,
                             rejected_logprob,
                         } => {
                             if !emit_accepted(&accepted_globals, &mut turn, &mut slot.lookup) {
+                                model.commit_spec_verify(&mut slot.cache, &stash, 0);
+                                slot.spec_stash = Some(stash);
                                 post_drop_ids.push(slot_id);
                                 continue;
                             }
-                            let mut commit = Vec::with_capacity(accepted_globals.len() + 3);
-                            commit.push(next_id);
-                            commit.extend_from_slice(&accepted_globals);
-                            if let Some(feed_eos) =
-                                eos_cache_token(rejected_global, &model.gen_config.eos_token_ids)
-                            {
-                                let (error_kind, rolled_back_prompt) = finish_turn(
-                                    &tokenizer,
-                                    &slot.tools,
-                                    slot.effort,
-                                    Some((feed_eos, rejected_logprob)),
-                                    false,
-                                    turn,
-                                );
-                                if matches!(
-                                    error_kind,
-                                    Some(TurnErrorKind::AbortedLoop | TurnErrorKind::Malformed)
-                                ) {
-                                    rollback_slot_turn(
-                                        slot,
-                                        &tokenizer,
-                                        im_end,
-                                        &mut caches,
-                                        rolled_back_prompt,
-                                    );
-                                } else {
-                                    let mut ckpt = slot
-                                        .checkpoint
-                                        .take()
-                                        .expect("DecodeDraft saved checkpoint");
-                                    slot.cache.restore_checkpoint_swap(&mut ckpt);
-                                    caches.release_checkpoint(ckpt);
-                                    slot.lookup.truncate(slot.cache.seq_len());
-                                    commit.push(feed_eos);
-                                    slot.pending_already_generated = if slot.return_token_trace {
-                                        commit.len()
-                                    } else {
-                                        commit.len() - 1
-                                    };
-                                    slot.pending_prefix_tokens = commit;
-                                    slot.pending_prefix_count_in_pp = 0;
-                                    caches.release_slot_checkpoints(slot);
-                                }
-                                slot.phase = SlotPhase::Idle;
-                                continue;
-                            }
-                            commit.push(rejected_global);
-                            if let Some(lp) = rejected_logprob {
-                                turn.generated_logprobs.push(lp);
-                            }
-                            if use_presence {
-                                mark_seen_local(&mut turn.seen_local_ids, rejected_local);
-                            }
-                            turn.generated_ids.push(rejected_global);
-                            if emit_chunk(&tokenizer, rejected_global, &mut turn).is_err() {
+                            // Deferred GDN/PLE/QSA commit: commit ONLY `[next_id, accepted_globals]`
+                            // directly in < 1-2 ms without any checkpoint copy or 40-layer replay!
+                            let commit_t0 = Instant::now();
+                            model.commit_spec_verify(
+                                &mut slot.cache,
+                                &stash,
+                                1 + accepted_globals.len(),
+                            );
+                            turn.tg_ms += commit_t0.elapsed().as_secs_f64() * 1000.0;
+                            slot.spec_stash = Some(stash);
+                            maybe_send_progress(&mut turn, false, 0);
+                            if !apply_sampled_token(
+                                slot,
+                                &model,
+                                &tokenizer,
+                                Some(rejected_local),
+                                rejected_logprob,
+                                turn,
+                                &mut caches,
+                            ) {
                                 post_drop_ids.push(slot_id);
-                                continue;
-                            }
-                            if slot.sampling.abort_on_loop
-                                && turn.generated_ids.len() >= 128
-                                && turn.generated_ids.len().is_multiple_of(64)
-                                && should_abort_loop(&turn.generated_ids)
-                            {
-                                let (_, rolled_back_prompt) = finish_turn(
-                                    &tokenizer,
-                                    &slot.tools,
-                                    slot.effort,
-                                    None,
-                                    true,
-                                    turn,
-                                );
-                                rollback_slot_turn(
-                                    slot,
-                                    &tokenizer,
-                                    im_end,
-                                    &mut caches,
-                                    rolled_back_prompt,
-                                );
-                                slot.phase = SlotPhase::Idle;
-                            } else if turn.generated_ids.len() >= turn.max_new_tokens {
-                                let _ = finish_turn(
-                                    &tokenizer,
-                                    &slot.tools,
-                                    slot.effort,
-                                    None,
-                                    false,
-                                    turn,
-                                );
-                                let mut ckpt = slot
-                                    .checkpoint
-                                    .take()
-                                    .expect("DecodeDraft saved checkpoint");
-                                slot.cache.restore_checkpoint_swap(&mut ckpt);
-                                caches.release_checkpoint(ckpt);
-                                slot.lookup.truncate(slot.cache.seq_len());
-                                slot.pending_already_generated = commit.len();
-                                slot.pending_prefix_tokens = commit;
-                                slot.pending_prefix_count_in_pp = 0;
-                                caches.release_slot_checkpoints(slot);
-                                slot.phase = SlotPhase::Idle;
-                            } else {
-                                let mut ckpt = slot
-                                    .checkpoint
-                                    .take()
-                                    .expect("DecodeDraft saved checkpoint");
-                                slot.cache.restore_checkpoint_swap(&mut ckpt);
-                                caches.release_checkpoint(ckpt);
-                                slot.lookup.push(rejected_global);
-                                slot.phase = SlotPhase::ReplayCommit {
-                                    tokens: commit,
-                                    turn,
-                                };
                             }
                         }
                         DraftOutcome::AllAccepted {
@@ -2274,12 +2232,15 @@ fn scheduler_loop(
                             bonus_logprob,
                         } => {
                             if !emit_accepted(&accepted_globals, &mut turn, &mut slot.lookup) {
+                                model.commit_spec_verify(&mut slot.cache, &stash, 0);
+                                slot.spec_stash = Some(stash);
                                 post_drop_ids.push(slot_id);
                                 continue;
                             }
-                            if let Some(ckpt) = slot.checkpoint.take() {
-                                caches.release_checkpoint(ckpt);
-                            }
+                            let commit_t0 = Instant::now();
+                            model.commit_spec_verify(&mut slot.cache, &stash, tokens.len());
+                            turn.tg_ms += commit_t0.elapsed().as_secs_f64() * 1000.0;
+                            slot.spec_stash = Some(stash);
                             maybe_send_progress(&mut turn, false, 0);
                             if !apply_sampled_token(
                                 slot,
@@ -3273,6 +3234,13 @@ mod tests {
         assert_eq!(pools.free_checkpoints.len(), MAX_POOLED_CHECKPOINTS);
         let _ = pools.acquire_checkpoint();
         assert_eq!(pools.free_checkpoints.len(), MAX_POOLED_CHECKPOINTS - 1);
+
+        for _ in 0..(MAX_POOLED_SPEC_STASHES + 3) {
+            pools.release_spec_stash(SpecVerifyStash::default());
+        }
+        assert_eq!(pools.free_spec_stashes.len(), MAX_POOLED_SPEC_STASHES);
+        let _ = pools.acquire_spec_stash();
+        assert_eq!(pools.free_spec_stashes.len(), MAX_POOLED_SPEC_STASHES - 1);
     }
 
     #[test]

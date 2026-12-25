@@ -3859,3 +3859,291 @@ fn synthetic_qwen4_serve_mixed_pp_tg_bit_exact_and_no_tg_freeze() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn synthetic_qwen4_deferred_gdn_commit_and_adaptive_multi_order_pld() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpStream;
+    use std::sync::Arc;
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64;
+    use droska_infer::model::{SpecSlotForwardItem, SpecVerifyStash};
+    use droska_infer::serve::{ClientRequest, ServerEvent, TurnStats, start_server_with_model};
+
+    let dir = std::env::temp_dir().join(format!(
+        "droska-syn-deferred-pld-{}",
+        std::process::id()
+    ));
+    let (model, vocab, hidden) = build_multi_slot_test_model(&dir, 264);
+    let mut lines = Vec::new();
+    for b in 0..=255u8 {
+        lines.push(format!("{} {b}", BASE64.encode([b])));
+    }
+    fs::write(dir.join("tiktoken.model"), lines.join("\n")).unwrap();
+    fs::write(
+        dir.join("tokenizer_config.json"),
+        serde_json::json!({
+            "added_tokens_decoder": {
+                "256": { "content": "<|im_start|>" },
+                "257": { "content": "<|im_end|>" },
+                "258": { "content": "<tool_call>" },
+                "259": { "content": "</tool_call>" },
+                "260": { "content": "<think>" },
+                "261": { "content": "</think>" },
+                "262": { "content": "<|endoftext|>" },
+                "263": { "content": "<|pad|>" }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let tok = Arc::new(Qwen4Tokenizer::load(&dir).unwrap());
+    let model = Arc::new(model);
+
+    // 1. Direct deferred speculative verify + commit across commit_len = 0, 1 (j=0), 2 (j=1),
+    //    3 (j=2), and 5 (accept-all), crossing QSA indexer compression & budget boundaries.
+    let prefix: Vec<u32> = (0..13).map(|i| ((i * 19 + 7) % 250) as u32).collect();
+    let verify_seq = [41u32, 73, 12, 99, 18];
+    let follow_toks = [64u32, 105];
+
+    let mut base_cache = model.new_cache();
+    let mut base_h = vec![0.0_f32; hidden];
+    model.prefill_tokens_into(&mut base_cache, &prefix, &mut base_h);
+    let mut base_ckpt = droska_infer::model::DecodeCacheCheckpoint::default();
+    base_cache.save_checkpoint(&mut base_ckpt);
+
+    // Non-speculative token-by-token reference for each prefix length `0..=5`.
+    let mut ref_verify_logits = vec![0.0_f32; verify_seq.len() * vocab];
+    {
+        let mut c_ref = model.new_cache();
+        model.prefill_tokens_into(&mut c_ref, &prefix, &mut base_h);
+        for (i, &tok_id) in verify_seq.iter().enumerate() {
+            model.forward_logits_into(
+                &mut c_ref,
+                tok_id,
+                &mut ref_verify_logits[i * vocab..(i + 1) * vocab],
+            );
+        }
+    }
+
+    let mut stash = SpecVerifyStash::default();
+    let mut spec_logits = vec![0.0_f32; verify_seq.len() * vocab];
+    for &commit_len in &[0usize, 1, 2, 3, verify_seq.len()] {
+        let mut c_spec = model.new_cache();
+        model.prefill_tokens_into(&mut c_spec, &prefix, &mut base_h);
+        let pos_before = c_spec.seq_len();
+        model.forward_spec_verify_into(&mut c_spec, &verify_seq, &mut stash, &mut spec_logits);
+
+        // Before commit, cache.seq_len() and fed_tokens() remain untouched.
+        assert_eq!(c_spec.seq_len(), pos_before);
+        assert_eq!(c_spec.fed_tokens(), prefix.as_slice());
+
+        // Speculative verify batch logits match non-speculative token-by-token decode.
+        let max_verify_diff = spec_logits
+            .iter()
+            .zip(&ref_verify_logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_verify_diff < 1e-4,
+            "verify logits diff={max_verify_diff} at commit_len={commit_len}"
+        );
+
+        // Commit `commit_len` tokens and verify exact state + follow-up logits vs token-by-token.
+        model.commit_spec_verify(&mut c_spec, &stash, commit_len);
+        assert_eq!(c_spec.seq_len(), prefix.len() + commit_len);
+        let mut expected_fed = prefix.clone();
+        expected_fed.extend_from_slice(&verify_seq[..commit_len]);
+        assert_eq!(c_spec.fed_tokens(), expected_fed.as_slice());
+
+        let mut c_ref = model.new_cache();
+        model.prefill_tokens_into(&mut c_ref, &prefix, &mut base_h);
+        let mut ref_tmp = vec![0.0_f32; vocab];
+        for &tok_id in &verify_seq[..commit_len] {
+            model.forward_logits_into(&mut c_ref, tok_id, &mut ref_tmp);
+        }
+        let mut got_follow = vec![0.0_f32; vocab];
+        let mut ref_follow = vec![0.0_f32; vocab];
+        for &ft in &follow_toks {
+            model.forward_logits_into(&mut c_spec, ft, &mut got_follow);
+            model.forward_logits_into(&mut c_ref, ft, &mut ref_follow);
+            let max_diff = got_follow
+                .iter()
+                .zip(&ref_follow)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_diff < 1e-5,
+                "post-commit follow-up diff={max_diff} commit_len={commit_len} tok={ft}"
+            );
+        }
+    }
+
+    // 2. Mixed multi-slot batch: slot 0 deferred (`spec_stash: Some`) + slot 1 committed (`None`).
+    {
+        let mut c0 = model.new_cache();
+        let mut c1 = model.new_cache();
+        let mut c1_ref = model.new_cache();
+        model.prefill_tokens_into(&mut c0, &prefix, &mut base_h);
+        model.prefill_tokens_into(&mut c1, &prefix[..9], &mut base_h);
+        model.prefill_tokens_into(&mut c1_ref, &prefix[..9], &mut base_h);
+
+        let mut scratch = model.new_multi_slot_scratch(32);
+        let mut mix_stash = SpecVerifyStash::default();
+        let s1_tok = 55u32;
+        let mut mix_logits = vec![0.0_f32; (verify_seq.len() + 1) * vocab];
+        let mut items = [
+            SpecSlotForwardItem {
+                cache: &mut c0,
+                tokens: &verify_seq,
+                logits_start: 0,
+                spec_stash: Some(&mut mix_stash),
+            },
+            SpecSlotForwardItem {
+                cache: &mut c1,
+                tokens: std::slice::from_ref(&s1_tok),
+                logits_start: 0,
+                spec_stash: None,
+            },
+        ];
+        model.forward_multi_slot_with_spec_into(&mut items, &mut scratch, &mut mix_logits);
+        // Slot 1 committed immediately; slot 0 deferred until `commit_spec_verify`.
+        assert_eq!(c0.seq_len(), prefix.len());
+        assert_eq!(c1.seq_len(), 10);
+        let mut ref_s1 = vec![0.0_f32; vocab];
+        model.forward_logits_into(&mut c1_ref, s1_tok, &mut ref_s1);
+        let s1_diff = mix_logits[verify_seq.len() * vocab..]
+            .iter()
+            .zip(&ref_s1)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(s1_diff < 1e-4, "mixed slot 1 logits diff={s1_diff}");
+
+        model.commit_spec_verify(&mut c0, &mix_stash, 2);
+        assert_eq!(c0.seq_len(), prefix.len() + 2);
+        let mut c0_ref = model.new_cache();
+        model.prefill_tokens_into(&mut c0_ref, &prefix, &mut base_h);
+        let mut tmp = vec![0.0_f32; vocab];
+        for &tok_id in &verify_seq[..2] {
+            model.forward_logits_into(&mut c0_ref, tok_id, &mut tmp);
+        }
+        let mut g0 = vec![0.0_f32; vocab];
+        let mut r0 = vec![0.0_f32; vocab];
+        model.forward_logits_into(&mut c0, 77, &mut g0);
+        model.forward_logits_into(&mut c0_ref, 77, &mut r0);
+        let d0 = g0.iter().zip(&r0).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+        assert!(d0 < 1e-5, "mixed slot 0 post-commit diff={d0}");
+    }
+
+    // 3. Multi-order PLD (max_draft=6) matches PLD=0 bit-exact on greedy tokens & follow-up state,
+    //    and triggers drafting automatically in `serve.rs` at S=1!
+    let base_prompt = [65u32, 66, 67, 68, 69, 70, 71, 72];
+    let mut probe = model.new_cache();
+    let mut ph = vec![0.0_f32; hidden];
+    model.prefill_tokens_into(&mut probe, &base_prompt, &mut ph);
+    let mut pl = model.logits(&ph);
+    let mut greedy_tail = Vec::new();
+    for _ in 0..12 {
+        let g = model.map_local_to_global(droska_infer::generate::argmax_first(&pl));
+        if model.gen_config.eos_token_ids.contains(&g) {
+            break;
+        }
+        greedy_tail.push(g);
+        pl = model.forward_logits(&mut probe, g);
+    }
+    let mut pld_prompt = base_prompt.to_vec();
+    pld_prompt.extend_from_slice(&greedy_tail);
+
+    let cfg_pld6 = SamplingConfig {
+        prompt_lookup_draft: 6,
+        ..SamplingConfig::greedy()
+    };
+    let cfg_pld0 = SamplingConfig {
+        prompt_lookup_draft: 0,
+        ..SamplingConfig::greedy()
+    };
+    let mut g_cache_6 = model.new_cache();
+    let mut g_cache_0 = model.new_cache();
+    let res_6 = generate(&model, &tok, &mut g_cache_6, &pld_prompt, 14, &cfg_pld6, |_| {}).unwrap();
+    let res_0 = generate(&model, &tok, &mut g_cache_0, &pld_prompt, 14, &cfg_pld0, |_| {}).unwrap();
+    assert_eq!(res_6.generated_ids, res_0.generated_ids);
+    assert_eq!(g_cache_6.fed_tokens(), g_cache_0.fed_tokens());
+    assert_eq!(res_0.draft_steps, 0);
+
+    let mut sess_6 = ChatSession::new(&model, &tok, Some(1)).unwrap();
+    let mut sess_0 = ChatSession::new(&model, &tok, Some(1)).unwrap();
+    sess_6.append_tokens(&pld_prompt).unwrap();
+    sess_0.append_tokens(&pld_prompt).unwrap();
+    let turn_6 = sess_6.generate_turn(14, &cfg_pld6, |_| {}).unwrap();
+    let turn_0 = sess_0.generate_turn(14, &cfg_pld0, |_| {}).unwrap();
+    assert_eq!(turn_6.generated_ids, turn_0.generated_ids);
+    assert_eq!(sess_6.cache().fed_tokens(), sess_0.cache().fed_tokens());
+
+    // 4. Verify `serve.rs` S=1 adaptive PLD matches non-speculative greedy output bit-exact.
+    let (addr, _accept, _sched) =
+        start_server_with_model(Arc::clone(&model), Arc::clone(&tok), "127.0.0.1:0", 2).unwrap();
+    // Seed a user prompt containing the model's own greedy continuation so S=1 adaptive PLD hits.
+    let seed_msgs = [
+        droska_infer::tokenizer::ChatMessage::system("sys"),
+        droska_infer::tokenizer::ChatMessage::user("hello world"),
+    ];
+    let seed_ids = tok
+        .encode_chat(&seed_msgs, &[], true, droska_infer::tokenizer::ReasoningEffort::Off, true)
+        .unwrap();
+    let mut sc = model.new_cache();
+    let seed_gen = generate(&model, &tok, &mut sc, &seed_ids, 12, &cfg_pld0, |_| {}).unwrap();
+    let seeded_user = format!("hello world {}{}", seed_gen.text, seed_gen.text);
+
+    let req_msgs = [
+        droska_infer::tokenizer::ChatMessage::system("sys"),
+        droska_infer::tokenizer::ChatMessage::user(seeded_user.clone()),
+    ];
+    let req_ids = tok
+        .encode_chat(&req_msgs, &[], true, droska_infer::tokenizer::ReasoningEffort::Off, true)
+        .unwrap();
+    let mut direct_c = model.new_cache();
+    let direct_out = generate(&model, &tok, &mut direct_c, &req_ids, 16, &cfg_pld0, |_| {}).unwrap();
+
+    let req = ClientRequest::StartTurn {
+        system: "sys".to_owned(),
+        history: Vec::new(),
+        user: seeded_user,
+        tools: Vec::new(),
+        effort: "off".to_owned(),
+        max_tokens: 16,
+        temperature: Some(0.0),
+        return_token_trace: true,
+        include_logprobs: false,
+    };
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .unwrap();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let payload = serde_json::to_string(&req).unwrap() + "\n";
+    stream.write_all(payload.as_bytes()).unwrap();
+    stream.flush().unwrap();
+    let mut srv_text = String::new();
+    let mut line = String::new();
+    let srv_stats: TurnStats = loop {
+        line.clear();
+        let n = reader.read_line(&mut line).unwrap();
+        assert!(n > 0);
+        let ev: ServerEvent = serde_json::from_str(line.trim()).unwrap();
+        match ev {
+            ServerEvent::Chunk { text } => srv_text.push_str(&text),
+            ServerEvent::Done { stats, .. } | ServerEvent::TurnError { stats, .. } => {
+                break stats;
+            }
+            ServerEvent::Error { message } => panic!("serve error: {message}"),
+            _ => {}
+        }
+    };
+    assert_eq!(
+        srv_text, direct_out.text,
+        "serve S=1 adaptive PLD output must match PLD=0 bit-exact"
+    );
+    assert!(srv_stats.tg_tokens > 0);
+
+    let _ = fs::remove_dir_all(&dir);
+}

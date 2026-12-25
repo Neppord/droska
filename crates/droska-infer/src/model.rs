@@ -2736,10 +2736,11 @@ impl Qwen4Model {
 
         let limit = last_stateful.map_or(self.layers.len(), |idx| idx + 1);
         let ranges = [(0usize, t_len)];
-        let mut one_slot = [SlotForwardItem {
+        let mut one_slot = [SpecSlotForwardItem {
             cache,
             tokens: chunk,
             logits_start: t_len,
+            spec_stash: None,
         }];
         prefetch_ple_before_layer0_multi(cfg, &self.layers[..limit], &one_slot, &ranges, t_len, b);
         let mut norm_ready = false;
@@ -3068,7 +3069,16 @@ impl Qwen4Model {
         scratch: &mut MultiSlotScratch,
         out_logits: &mut [f32],
     ) {
-        self.forward_multi_slot_inner(slots, scratch, None, out_logits);
+        let mut spec_slots: Vec<SpecSlotForwardItem<'_>> = slots
+            .iter_mut()
+            .map(|s| SpecSlotForwardItem {
+                cache: &mut *s.cache,
+                tokens: s.tokens,
+                logits_start: s.logits_start,
+                spec_stash: None,
+            })
+            .collect();
+        self.forward_multi_slot_core(&mut spec_slots, &mut scratch.0, None, out_logits);
     }
 
     /// Same as [`Self::forward_multi_slot_into`], also copying the post-`final_hc` hidden states
@@ -3080,13 +3090,328 @@ impl Qwen4Model {
         out_hidden: &mut [f32],
         out_logits: &mut [f32],
     ) {
-        self.forward_multi_slot_inner(slots, scratch, Some(out_hidden), out_logits);
+        let mut spec_slots: Vec<SpecSlotForwardItem<'_>> = slots
+            .iter_mut()
+            .map(|s| SpecSlotForwardItem {
+                cache: &mut *s.cache,
+                tokens: s.tokens,
+                logits_start: s.logits_start,
+                spec_stash: None,
+            })
+            .collect();
+        self.forward_multi_slot_core(
+            &mut spec_slots,
+            &mut scratch.0,
+            Some(out_hidden),
+            out_logits,
+        );
     }
 
-    fn forward_multi_slot_inner(
+    /// Execute one batched multi-slot forward step where any slot with `spec_stash: Some(..)`
+    /// defers PLE/GDN/QSA state commit into its stash until [`Self::commit_spec_verify`] is called.
+    pub fn forward_multi_slot_with_spec_into(
         &self,
-        slots: &mut [SlotForwardItem<'_>],
+        slots: &mut [SpecSlotForwardItem<'_>],
         scratch: &mut MultiSlotScratch,
+        out_logits: &mut [f32],
+    ) {
+        self.forward_multi_slot_core(slots, &mut scratch.0, None, out_logits);
+    }
+
+    /// Same as [`Self::forward_multi_slot_with_spec_into`], also copying post-`final_hc` hidden
+    /// states (`[n_out, hidden_size]`) into `out_hidden`.
+    pub fn forward_multi_slot_with_spec_and_hidden_into(
+        &self,
+        slots: &mut [SpecSlotForwardItem<'_>],
+        scratch: &mut MultiSlotScratch,
+        out_hidden: &mut [f32],
+        out_logits: &mut [f32],
+    ) {
+        self.forward_multi_slot_core(slots, &mut scratch.0, Some(out_hidden), out_logits);
+    }
+
+    /// Run a single-slot speculative verification pass over `token_ids` without permanently
+    /// mutating PLE/GDN recurrent state, populating `stash` for subsequent [`Self::commit_spec_verify`].
+    pub fn forward_spec_verify_into(
+        &self,
+        cache: &mut DecodeCache,
+        token_ids: &[u32],
+        stash: &mut SpecVerifyStash,
+        out_logits_batch: &mut [f32],
+    ) {
+        assert!(
+            !token_ids.is_empty(),
+            "forward_spec_verify_into requires at least one token"
+        );
+        let vocab = self.config.lm_head_vocab_size;
+        assert_eq!(out_logits_batch.len(), token_ids.len() * vocab);
+        let max_t = token_ids.len().max(8);
+        let rope_half = self.rope_inv_freq.len();
+        let mut b = cache
+            .spec_scratch
+            .take()
+            .filter(|s| s.max_t >= max_t)
+            .unwrap_or_else(|| BatchScratch::new(&self.config, max_t, rope_half));
+        {
+            let mut items = [SpecSlotForwardItem {
+                cache,
+                tokens: token_ids,
+                logits_start: 0,
+                spec_stash: Some(stash),
+            }];
+            self.forward_multi_slot_core(&mut items, &mut b, None, out_logits_batch);
+        }
+        cache.spec_scratch = Some(b);
+    }
+
+    /// Commit the first `commit_len` (`0..=stash.len()`) verified tokens from `stash` directly
+    /// into `cache` (PLE, GDN, QSA, `pos`, `fed_tokens`) without re-running the 40-layer forward pass.
+    pub fn commit_spec_verify(
+        &self,
+        cache: &mut DecodeCache,
+        stash: &SpecVerifyStash,
+        commit_len: usize,
+    ) {
+        let total_len = stash.tokens.len();
+        assert!(
+            commit_len <= total_len,
+            "commit_len {commit_len} exceeds stashed token len {total_len}"
+        );
+        assert_eq!(
+            cache.pos, stash.base_pos,
+            "commit_spec_verify cache.pos {} != stash base_pos {}",
+            cache.pos, stash.base_pos
+        );
+        let cfg = &self.config;
+        let hc_hidden = cfg.hc_count * cfg.hidden_size;
+
+        // 1) PLE layers: advance n-gram history and ring buffer for `0..commit_len`.
+        if commit_len > 0 {
+            let eos = cfg.eos_token_id;
+            let ctx_len = cfg.ngram_size - 1;
+            for (l_idx, ple_opt) in cache.ple_states.iter_mut().enumerate() {
+                if let (Some(state), Some(ps)) = (
+                    ple_opt.as_mut(),
+                    stash.ple_layers.get(l_idx).and_then(|o| o.as_ref()),
+                ) {
+                    for &tok in &stash.tokens[..commit_len] {
+                        ple_advance_hist(&mut state.hist, &mut state.hist_len, tok, eos, ctx_len);
+                    }
+                    let sl = state.conv_state_len;
+                    if sl > 0 {
+                        let head0 = state.conv_ring_head;
+                        let start_lt = commit_len.saturating_sub(sl);
+                        for lt in start_lt..commit_len {
+                            let dst_slot = (head0 + lt) % sl;
+                            state.conv_state
+                                [dst_slot * hc_hidden..(dst_slot + 1) * hc_hidden]
+                                .copy_from_slice(&ps.conv_in[lt * hc_hidden..(lt + 1) * hc_hidden]);
+                        }
+                        state.conv_ring_head = (head0 + commit_len) % sl;
+                    }
+                }
+            }
+        }
+
+        // 2) GDN layers: commit `conv_state` and `recurrent_state` across ALL GDN layers/heads in ONE dispatch.
+        if commit_len > 0 {
+            let key_dim = cfg.linear_num_key_heads * cfg.linear_key_head_dim;
+            let val_dim = cfg.linear_num_value_heads * cfg.linear_value_head_dim;
+            let conv_dim = key_dim * 2 + val_dim;
+            let k_head_dim = cfg.linear_key_head_dim;
+            let v_head_dim = cfg.linear_value_head_dim;
+            let nv = cfg.linear_num_value_heads;
+            let n_kh = cfg.linear_num_key_heads;
+            let v_per_k = nv / n_kh;
+            let state_len = cfg.linear_conv_kernel_dim - 1;
+            let head_stride = k_head_dim * v_head_dim;
+
+            let mut gdn_jobs: Vec<(SendMutPtr, SendMutPtr, &GdnSpecStash)> = Vec::new();
+            for (l_idx, attn_state) in cache.attn_states.iter_mut().enumerate() {
+                if let (
+                    AttnState::Linear {
+                        conv_state,
+                        recurrent_state,
+                    },
+                    Some(gs),
+                ) = (
+                    attn_state,
+                    stash.gdn_layers.get(l_idx).and_then(|o| o.as_ref()),
+                ) {
+                    gdn_jobs.push((
+                        SendMutPtr(conv_state.as_mut_ptr()),
+                        SendMutPtr(recurrent_state.as_mut_ptr()),
+                        gs,
+                    ));
+                }
+            }
+            if !gdn_jobs.is_empty() {
+                #[cfg(target_arch = "x86_64")]
+                let use_128_avx512 = k_head_dim == 128
+                    && v_head_dim == 128
+                    && std::arch::is_x86_feature_detected!("avx512f");
+                #[cfg(not(target_arch = "x86_64"))]
+                let use_128_avx512 = false;
+
+                let jobs_ref = gdn_jobs.as_slice();
+                pool::parallel_for_dynamic(jobs_ref.len() * nv, |task_idx| {
+                    let gi = task_idx / nv;
+                    let vh = task_idx % nv;
+                    let kh = vh / v_per_k;
+                    let (conv_ptr, rec_ptr, gs) = jobs_ref[gi];
+
+                    if vh == 0 && state_len > 0 {
+                        // SAFETY: Only `vh == 0` accesses layer `gi`'s SoA `[state_len][conv_dim]` `conv_state`.
+                        let conv_state = unsafe {
+                            std::slice::from_raw_parts_mut({ conv_ptr }.0, conv_dim * state_len)
+                        };
+                        if commit_len >= state_len {
+                            let base_lt = commit_len - state_len;
+                            for j in 0..state_len {
+                                conv_state[j * conv_dim..(j + 1) * conv_dim].copy_from_slice(
+                                    &gs.conv_in
+                                        [(base_lt + j) * conv_dim..(base_lt + j + 1) * conv_dim],
+                                );
+                            }
+                        } else {
+                            conv_state.copy_within(commit_len * conv_dim..state_len * conv_dim, 0);
+                            for j in 0..commit_len {
+                                let dst_tap = state_len - commit_len + j;
+                                conv_state[dst_tap * conv_dim..(dst_tap + 1) * conv_dim]
+                                    .copy_from_slice(&gs.conv_in[j * conv_dim..(j + 1) * conv_dim]);
+                            }
+                        }
+                    }
+
+                    // SAFETY: Each `(gi, vh)` owns a strictly disjoint `head_stride` slice of `recurrent_state`.
+                    let s_mat = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            { rec_ptr }.0.add(vh * head_stride),
+                            head_stride,
+                        )
+                    };
+                    if use_128_avx512 {
+                        #[cfg(target_arch = "x86_64")]
+                        unsafe {
+                            gdn_commit_head_128_tiled_avx512(
+                                s_mat,
+                                gs.k.as_ptr(),
+                                key_dim,
+                                gs.v.as_ptr(),
+                                val_dim,
+                                kh,
+                                vh,
+                                &gs.betas,
+                                &gs.decays,
+                                nv,
+                                commit_len,
+                            );
+                        }
+                    } else {
+                        for local_t in 0..commit_len {
+                            let k_vec = &gs.k[local_t * key_dim + kh * k_head_dim
+                                ..local_t * key_dim + (kh + 1) * k_head_dim];
+                            let v_vec = &gs.v[local_t * val_dim + vh * v_head_dim
+                                ..local_t * val_dim + (vh + 1) * v_head_dim];
+                            let beta = gs.betas[local_t * nv + vh];
+                            let decay = gs.decays[local_t * nv + vh];
+                            gdn_commit_head_scalar(
+                                s_mat, k_head_dim, v_head_dim, k_vec, v_vec, beta, decay,
+                            );
+                        }
+                    }
+                });
+            }
+        }
+
+        // 3) QSA layers: O(1) truncate `k_cache`/`v_cache` and restore/replay indexer tail on partial commit.
+        let kv_out = cfg.num_key_value_heads * cfg.head_dim;
+        let i_hd = cfg.indexer_head_dim;
+        let compress_ratio = cfg.indexer_compress_ratio;
+        let eps = cfg.rms_norm_eps;
+        let s = &mut cache.scratch;
+        for (l_idx, attn_state) in cache.attn_states.iter_mut().enumerate() {
+            if let (
+                AttnState::Full {
+                    k_cache,
+                    v_cache,
+                    compressed_k,
+                    tail_k,
+                    tail_len,
+                    tail_start_pos,
+                },
+                Some(qs),
+            ) = (
+                attn_state,
+                stash.qsa_layers.get(l_idx).and_then(|o| o.as_ref()),
+            ) {
+                k_cache.truncate(qs.orig_k_len + commit_len * kv_out);
+                v_cache.truncate(qs.orig_v_len + commit_len * kv_out);
+                if commit_len < total_len {
+                    compressed_k.truncate(qs.orig_compressed_k_len);
+                    tail_k.clone_from(&qs.orig_tail_k);
+                    *tail_len = qs.orig_tail_len;
+                    *tail_start_pos = qs.orig_tail_start_pos;
+                    if commit_len > 0 {
+                        let LayerAttn::Full(qsa) = &self.layers[l_idx].attn else {
+                            unreachable!("layer type mismatch between model and cache");
+                        };
+                        for local_t in 0..commit_len {
+                            let pos = stash.base_pos + local_t;
+                            let ik = &qs.ik[local_t * i_hd..(local_t + 1) * i_hd];
+                            if *tail_len == 0 {
+                                *tail_start_pos = pos;
+                            }
+                            tail_k[*tail_len * i_hd..(*tail_len + 1) * i_hd].copy_from_slice(ik);
+                            *tail_len += 1;
+                            if *tail_len == compress_ratio {
+                                s.qsa_k_mean_buf.fill(0.0);
+                                for r in 0..compress_ratio {
+                                    let src = &tail_k[r * i_hd..(r + 1) * i_hd];
+                                    for d in 0..i_hd {
+                                        s.qsa_k_mean_buf[d] += src[d];
+                                    }
+                                }
+                                let inv_r = 1.0 / (compress_ratio as f32);
+                                for v in s.qsa_k_mean_buf.iter_mut().take(i_hd) {
+                                    *v *= inv_r;
+                                }
+                                rmsnorm_one_centered(
+                                    &s.qsa_k_mean_buf,
+                                    &qsa.index_k_norm,
+                                    None,
+                                    eps,
+                                    &mut s.qsa_k_comp_buf,
+                                );
+                                compute_rope_cos_sin(
+                                    *tail_start_pos,
+                                    &self.rope_inv_freq,
+                                    &mut s.cos_g_buf,
+                                    &mut s.sin_g_buf,
+                                );
+                                apply_partial_rope_in_place(
+                                    &mut s.qsa_k_comp_buf,
+                                    &s.cos_g_buf,
+                                    &s.sin_g_buf,
+                                );
+                                compressed_k.extend_from_slice(&s.qsa_k_comp_buf);
+                                *tail_len = 0;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4) Advance sequence position and token history.
+        cache.pos = stash.base_pos + commit_len;
+        cache.fed_tokens.extend_from_slice(&stash.tokens[..commit_len]);
+    }
+
+    fn forward_multi_slot_core(
+        &self,
+        slots: &mut [SpecSlotForwardItem<'_>],
+        b: &mut BatchScratch,
         out_hidden: Option<&mut [f32]>,
         out_logits: &mut [f32],
     ) {
@@ -3106,7 +3431,7 @@ impl Qwen4Model {
         let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(slots.len());
         let mut t_total = 0usize;
         let mut n_out = 0usize;
-        for slot in slots.iter() {
+        for slot in slots.iter_mut() {
             assert!(
                 !slot.tokens.is_empty(),
                 "forward_multi_slot_into slot must contain at least one token"
@@ -3117,12 +3442,19 @@ impl Qwen4Model {
                 slot.logits_start,
                 slot.tokens.len()
             );
+            if let Some(stash) = slot.spec_stash.as_deref_mut() {
+                stash.base_pos = slot.cache.pos;
+                stash.tokens.clear();
+                stash.tokens.extend_from_slice(slot.tokens);
+                stash.ple_layers.resize_with(self.layers.len(), || None);
+                stash.gdn_layers.resize_with(self.layers.len(), || None);
+                stash.qsa_layers.resize_with(self.layers.len(), || None);
+            }
             let start = t_total;
             t_total += slot.tokens.len();
             n_out += slot.tokens.len() - slot.logits_start;
             ranges.push((start, t_total));
         }
-        let b = &mut scratch.0;
         assert!(
             t_total <= b.max_t,
             "multi-slot batch tokens {t_total} exceed scratch capacity {}",
@@ -3133,7 +3465,11 @@ impl Qwen4Model {
             assert_eq!(oh.len(), n_out * hidden);
         }
 
-        if slots.len() == 1 && slots[0].tokens.len() == 1 && slots[0].logits_start == 0 {
+        if slots.len() == 1
+            && slots[0].tokens.len() == 1
+            && slots[0].logits_start == 0
+            && slots[0].spec_stash.is_none()
+        {
             if let Some(oh) = out_hidden {
                 self.forward_hidden_into(slots[0].cache, slots[0].tokens[0], oh);
                 self.logits_into(oh, out_logits);
@@ -3222,10 +3558,12 @@ impl Qwen4Model {
             }
         }
 
-        // Advance cache positions and fed token history for every slot.
+        // Advance cache positions and fed token history only for non-deferred slots.
         for slot in slots.iter_mut() {
-            slot.cache.pos += slot.tokens.len();
-            slot.cache.fed_tokens.extend_from_slice(slot.tokens);
+            if slot.spec_stash.is_none() {
+                slot.cache.pos += slot.tokens.len();
+                slot.cache.fed_tokens.extend_from_slice(slot.tokens);
+            }
         }
 
         if n_out == 0 {
@@ -3277,6 +3615,50 @@ impl Qwen4Model {
 /// Reusable scratch buffers for multi-slot batched forward passes.
 pub struct MultiSlotScratch(BatchScratch);
 
+struct PleSpecStash {
+    conv_in: Vec<f32>,
+}
+
+struct GdnSpecStash {
+    conv_in: Vec<f32>,
+    k: Vec<f32>,
+    v: Vec<f32>,
+    betas: Vec<f32>,
+    decays: Vec<f32>,
+}
+
+struct QsaSpecStash {
+    orig_k_len: usize,
+    orig_v_len: usize,
+    orig_compressed_k_len: usize,
+    orig_tail_k: Vec<f32>,
+    orig_tail_len: usize,
+    orig_tail_start_pos: usize,
+    ik: Vec<f32>,
+}
+
+/// Reusable per-slot deferred-commit stash populated during speculative verification so only
+/// accepted tokens are committed into PLE/GDN/QSA state (eliminating 63 MiB checkpoints and
+/// full 40-layer replay passes).
+#[derive(Default)]
+pub struct SpecVerifyStash {
+    base_pos: usize,
+    tokens: Vec<u32>,
+    ple_layers: Vec<Option<PleSpecStash>>,
+    gdn_layers: Vec<Option<GdnSpecStash>>,
+    qsa_layers: Vec<Option<QsaSpecStash>>,
+}
+
+impl SpecVerifyStash {
+    pub fn len(&self) -> usize {
+        self.tokens.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tokens.is_empty()
+    }
+}
+
 /// One sequence slot's tokens and KV/state cache participating in [`Qwen4Model::forward_multi_slot_into`].
 pub struct SlotForwardItem<'a> {
     pub cache: &'a mut DecodeCache,
@@ -3284,6 +3666,15 @@ pub struct SlotForwardItem<'a> {
     /// Local token index `[logits_start..tokens.len()]` for which tail MLP and `lm_head` logits are computed.
     /// Set to `tokens.len()` to skip tail MLP and logits on non-final prefill chunks.
     pub logits_start: usize,
+}
+
+/// One sequence slot participating in [`Qwen4Model::forward_multi_slot_with_spec_into`],
+/// optionally deferring state commit into `spec_stash`.
+pub struct SpecSlotForwardItem<'a> {
+    pub cache: &'a mut DecodeCache,
+    pub tokens: &'a [u32],
+    pub logits_start: usize,
+    pub spec_stash: Option<&'a mut SpecVerifyStash>,
 }
 
 #[inline]
@@ -3391,7 +3782,7 @@ fn prefetch_ple_before_layer0_single(
 fn prefetch_ple_before_layer0_multi(
     cfg: &Qwen4Config,
     layers: &[DecoderLayerWeights],
-    slots: &[SlotForwardItem<'_>],
+    slots: &[SpecSlotForwardItem<'_>],
     ranges: &[(usize, usize)],
     t_total: usize,
     b: &mut BatchScratch,
@@ -3503,7 +3894,7 @@ fn step_ple_multi(
     cfg: &Qwen4Config,
     ple: &PleWeights,
     layer_idx: usize,
-    slots: &mut [SlotForwardItem<'_>],
+    slots: &mut [SpecSlotForwardItem<'_>],
     ranges: &[(usize, usize)],
     t_total: usize,
     b: &mut BatchScratch,
@@ -3521,25 +3912,45 @@ fn step_ple_multi(
     // later layer can never consume rows overwritten by this layer.
     if b.ple_prefetched_layer.take() == Some(layer_idx) {
         for slot in slots.iter_mut() {
-            let state = slot.cache.ple_states[layer_idx].as_mut().unwrap();
-            for &token_id in slot.tokens {
-                ple_advance_hist(&mut state.hist, &mut state.hist_len, token_id, eos, ctx_len);
+            if slot.spec_stash.is_none() {
+                let state = slot.cache.ple_states[layer_idx].as_mut().unwrap();
+                for &token_id in slot.tokens {
+                    ple_advance_hist(&mut state.hist, &mut state.hist_len, token_id, eos, ctx_len);
+                }
             }
         }
     } else {
         for (slot, &(start, _)) in slots.iter_mut().zip(ranges.iter()) {
             let state = slot.cache.ple_states[layer_idx].as_mut().unwrap();
-            for (local_t, &token_id) in slot.tokens.iter().enumerate() {
-                let t = start + local_t;
-                let row_slice = &mut b.ple_rows_all[t * ngram_heads..(t + 1) * ngram_heads];
-                ple_compute_token_rows(
-                    cfg,
-                    ple,
-                    &mut state.hist,
-                    &mut state.hist_len,
-                    token_id,
-                    row_slice,
-                );
+            if slot.spec_stash.is_none() {
+                for (local_t, &token_id) in slot.tokens.iter().enumerate() {
+                    let t = start + local_t;
+                    let row_slice = &mut b.ple_rows_all[t * ngram_heads..(t + 1) * ngram_heads];
+                    ple_compute_token_rows(
+                        cfg,
+                        ple,
+                        &mut state.hist,
+                        &mut state.hist_len,
+                        token_id,
+                        row_slice,
+                    );
+                }
+            } else {
+                let mut tmp_hist = [0u32; 8];
+                tmp_hist[..ctx_len].copy_from_slice(&state.hist);
+                let mut tmp_len = state.hist_len;
+                for (local_t, &token_id) in slot.tokens.iter().enumerate() {
+                    let t = start + local_t;
+                    let row_slice = &mut b.ple_rows_all[t * ngram_heads..(t + 1) * ngram_heads];
+                    ple_compute_token_rows(
+                        cfg,
+                        ple,
+                        &mut tmp_hist[..ctx_len],
+                        &mut tmp_len,
+                        token_id,
+                        row_slice,
+                    );
+                }
             }
         }
     }
@@ -3702,6 +4113,20 @@ fn step_ple_multi(
     let state_len = (k_size - 1) * dilation;
     let conv_in_all = &*key_all;
     let gated_ro = &*gated_all;
+    for (slot, &(start, end)) in slots.iter_mut().zip(ranges.iter()) {
+        if let Some(stash) = slot.spec_stash.as_deref_mut() {
+            let ps = stash.ple_layers[layer_idx].get_or_insert_with(|| PleSpecStash {
+                conv_in: Vec::new(),
+            });
+            if state_len > 0 {
+                let src = &conv_in_all[start * hc_hidden..end * hc_hidden];
+                ps.conv_in.clear();
+                ps.conv_in.extend_from_slice(src);
+            } else {
+                ps.conv_in.clear();
+            }
+        }
+    }
     if state_len == 0 {
         let run_k1 = |t: usize| {
             // SAFETY: Each `t` owns disjoint `[t * hc_hidden..(t + 1) * hc_hidden)` in `h_buf`.
@@ -3728,12 +4153,19 @@ fn step_ple_multi(
     }
 
     const CH_BLOCK: usize = 256;
-    let slot_meta: Vec<(usize, usize, SendMutPtr, usize)> = slots
+    let slot_meta: Vec<(usize, usize, SendMutPtr, usize, bool)> = slots
         .iter_mut()
         .zip(ranges.iter())
         .map(|(slot, &(start, end))| {
+            let commit_state = slot.spec_stash.is_none();
             let st = slot.cache.ple_states[layer_idx].as_mut().unwrap();
-            (start, end, SendMutPtr(st.conv_state.as_mut_ptr()), st.conv_ring_head)
+            (
+                start,
+                end,
+                SendMutPtr(st.conv_state.as_mut_ptr()),
+                st.conv_ring_head,
+                commit_state,
+            )
         })
         .collect();
     let n_ch_blocks = hc_hidden.div_ceil(CH_BLOCK);
@@ -3745,7 +4177,7 @@ fn step_ple_multi(
         let ci = unit % n_ch_blocks;
         let ch0 = ci * CH_BLOCK;
         let n_ch = (hc_hidden - ch0).min(CH_BLOCK);
-        let (start, end, st_ptr, mut head) = slot_meta_ref[si];
+        let (start, end, st_ptr, mut head, commit_state) = slot_meta_ref[si];
         let len = end - start;
         if len == 1 {
             let x_cur = &conv_in_all[start * hc_hidden + ch0..start * hc_hidden + ch0 + n_ch];
@@ -3779,13 +4211,15 @@ fn step_ple_multi(
                 }
                 ple_conv1d_silu_add_f32(x_cur, &taps, w_cur, &w_taps, g_slice, h_slice);
             }
-            unsafe {
-                std::slice::from_raw_parts_mut({ st_ptr }.0.add(head * hc_hidden + ch0), n_ch)
-                    .copy_from_slice(x_cur);
+            if commit_state {
+                unsafe {
+                    std::slice::from_raw_parts_mut({ st_ptr }.0.add(head * hc_hidden + ch0), n_ch)
+                        .copy_from_slice(x_cur);
+                }
             }
             return;
         }
-        // Keep `[state_len, n_ch]` hot in L1d across all `len` tokens and write back once.
+        // Keep `[state_len, n_ch]` hot in L1d across all `len` tokens and write back once (if committed).
         if state_len <= 16 {
             let mut local_ring = [0.0_f32; 16 * CH_BLOCK];
             for s in 0..state_len {
@@ -3820,12 +4254,14 @@ fn step_ple_multi(
                 local_ring[head * CH_BLOCK..head * CH_BLOCK + n_ch].copy_from_slice(x_cur);
                 head = (head + 1) % state_len;
             }
-            for s in 0..state_len {
-                // SAFETY: `(si, ci)` owns disjoint `[ch0..ch0 + n_ch)` in row `s` of `conv_state`.
-                let dst = unsafe {
-                    std::slice::from_raw_parts_mut({ st_ptr }.0.add(s * hc_hidden + ch0), n_ch)
-                };
-                dst.copy_from_slice(&local_ring[s * CH_BLOCK..s * CH_BLOCK + n_ch]);
+            if commit_state {
+                for s in 0..state_len {
+                    // SAFETY: `(si, ci)` owns disjoint `[ch0..ch0 + n_ch)` in row `s` of `conv_state`.
+                    let dst = unsafe {
+                        std::slice::from_raw_parts_mut({ st_ptr }.0.add(s * hc_hidden + ch0), n_ch)
+                    };
+                    dst.copy_from_slice(&local_ring[s * CH_BLOCK..s * CH_BLOCK + n_ch]);
+                }
             }
         } else {
             let mut local_ring = vec![0.0_f32; state_len * n_ch];
@@ -3859,11 +4295,13 @@ fn step_ple_multi(
                 local_ring[head * n_ch..(head + 1) * n_ch].copy_from_slice(x_cur);
                 head = (head + 1) % state_len;
             }
-            for s in 0..state_len {
-                let dst = unsafe {
-                    std::slice::from_raw_parts_mut({ st_ptr }.0.add(s * hc_hidden + ch0), n_ch)
-                };
-                dst.copy_from_slice(&local_ring[s * n_ch..(s + 1) * n_ch]);
+            if commit_state {
+                for s in 0..state_len {
+                    let dst = unsafe {
+                        std::slice::from_raw_parts_mut({ st_ptr }.0.add(s * hc_hidden + ch0), n_ch)
+                    };
+                    dst.copy_from_slice(&local_ring[s * n_ch..(s + 1) * n_ch]);
+                }
             }
         }
     };
@@ -3875,8 +4313,10 @@ fn step_ple_multi(
         }
     }
     for (slot, &(start, end)) in slots.iter_mut().zip(ranges.iter()) {
-        let state = slot.cache.ple_states[layer_idx].as_mut().unwrap();
-        state.conv_ring_head = (state.conv_ring_head + (end - start)) % state_len;
+        if slot.spec_stash.is_none() {
+            let state = slot.cache.ple_states[layer_idx].as_mut().unwrap();
+            state.conv_ring_head = (state.conv_ring_head + (end - start)) % state_len;
+        }
     }
 }
 
@@ -3894,7 +4334,7 @@ enum GdnBlockKind {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn gdn_conv1d_silu_l2norm_block_128_avx512<const X_FIRST: bool>(
+unsafe fn gdn_conv1d_silu_l2norm_block_128_avx512<const X_FIRST: bool, const WRITE_BACK: bool>(
     qkv_slot: *mut f32,
     conv_state: *mut f32,
     conv1d_soa: *const f32,
@@ -3927,17 +4367,21 @@ unsafe fn gdn_conv1d_silu_l2norm_block_128_avx512<const X_FIRST: bool>(
                 let s1_0 = _mm512_loadu_ps(st1.add(off0));
                 let s2_0 = _mm512_loadu_ps(st2.add(off0));
                 let x0 = _mm512_loadu_ps(row.add(off0));
-                _mm512_storeu_ps(st0.add(off0), s1_0);
-                _mm512_storeu_ps(st1.add(off0), s2_0);
-                _mm512_storeu_ps(st2.add(off0), x0);
+                if WRITE_BACK {
+                    _mm512_storeu_ps(st0.add(off0), s1_0);
+                    _mm512_storeu_ps(st1.add(off0), s2_0);
+                    _mm512_storeu_ps(st2.add(off0), x0);
+                }
 
                 let s0_1 = _mm512_loadu_ps(st0.add(off1));
                 let s1_1 = _mm512_loadu_ps(st1.add(off1));
                 let s2_1 = _mm512_loadu_ps(st2.add(off1));
                 let x1 = _mm512_loadu_ps(row.add(off1));
-                _mm512_storeu_ps(st0.add(off1), s1_1);
-                _mm512_storeu_ps(st1.add(off1), s2_1);
-                _mm512_storeu_ps(st2.add(off1), x1);
+                if WRITE_BACK {
+                    _mm512_storeu_ps(st0.add(off1), s1_1);
+                    _mm512_storeu_ps(st1.add(off1), s2_1);
+                    _mm512_storeu_ps(st2.add(off1), x1);
+                }
 
                 let p0_0 = _mm512_mul_ps(_mm512_loadu_ps(w0p.add(off0)), s0_0);
                 let p1_0 = _mm512_mul_ps(_mm512_loadu_ps(w1p.add(off0)), s1_0);
@@ -4090,10 +4534,12 @@ unsafe fn gdn_conv1d_silu_l2norm_block_128_avx512<const X_FIRST: bool>(
         r2 = prev_r0;
     }
 
-    unsafe {
-        std::ptr::copy_nonoverlapping(s_ring[r0].as_ptr(), st0, 128);
-        std::ptr::copy_nonoverlapping(s_ring[r1].as_ptr(), st1, 128);
-        std::ptr::copy_nonoverlapping(s_ring[r2].as_ptr(), st2, 128);
+    if WRITE_BACK {
+        unsafe {
+            std::ptr::copy_nonoverlapping(s_ring[r0].as_ptr(), st0, 128);
+            std::ptr::copy_nonoverlapping(s_ring[r1].as_ptr(), st1, 128);
+            std::ptr::copy_nonoverlapping(s_ring[r2].as_ptr(), st2, 128);
+        }
     }
 }
 
@@ -4222,10 +4668,12 @@ unsafe fn gdn_recurrence_head_128_avx512(
 /// Inner AVX-512F tile loop for [`gdn_recurrence_head_128_tiled_avx512`].
 /// Standalone function (not a closure) so `#[target_feature(enable = "avx512f")]` is always
 /// preserved even on generic `x86_64` builds without `-C target-cpu=native`.
+/// When `WRITE_BACK == true`, mutates permanently tiled `[4][128][32]` `sp` directly in-place;
+/// when `WRITE_BACK == false`, copies each `16 KiB` tile into a stack L1d buffer and leaves `sp` untouched.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn gdn_recurrence_head_128_tiled_inner(
+unsafe fn gdn_recurrence_head_128_tiled_inner<const WRITE_BACK: bool>(
     sp: *mut f32,
     qkv_base: *const f32,
     conv_dim: usize,
@@ -4240,10 +4688,20 @@ unsafe fn gdn_recurrence_head_128_tiled_inner(
     q_packed: Option<(*const f32, *const f32)>,
 ) {
     use std::arch::x86_64::*;
+    use std::mem::MaybeUninit;
 
+    let mut tile_uninit = MaybeUninit::<[[f32; GDN_V_TILE]; 128]>::uninit();
     for tile_idx in 0..4 {
         let vc = tile_idx * GDN_V_TILE;
-        let tp = unsafe { sp.add(tile_idx * 4096) };
+        let tp = if WRITE_BACK {
+            unsafe { sp.add(tile_idx * 4096) }
+        } else {
+            let dst = tile_uninit.as_mut_ptr() as *mut f32;
+            unsafe {
+                std::ptr::copy_nonoverlapping(sp.add(tile_idx * 4096), dst, 4096);
+            }
+            dst
+        };
         for local_t in 0..len {
             let row_t = unsafe { qkv_base.add(local_t * conv_dim) };
             let (q_ptr, k_ptr) = match q_packed {
@@ -4303,13 +4761,14 @@ unsafe fn gdn_recurrence_head_128_tiled_inner(
 }
 
 /// Permanently L1d-tiled `[4][128][32]` multi-token GDN recurrence (`k_head_dim == v_head_dim == 128`).
-/// Operates directly in-place on `s_mat`'s four `16 KiB` tiles with zero stack copy/gather/scatter,
-/// and packs `q`/`k` into a contiguous TLS buffer for `len >= 8` to eliminate 32 KiB L2 set-aliasing
+/// When `WRITE_BACK == true`, operates directly in-place on `s_mat`'s four `16 KiB` tiles with zero
+/// stack copy/gather/scatter; when `WRITE_BACK == false`, computes exact outputs without mutating `s_mat`.
+/// Packs `q`/`k` into a contiguous TLS buffer for `len >= 8` to eliminate 32 KiB L2 set-aliasing
 /// across the 4 tiles (100% bit-exact with exact decay).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn gdn_recurrence_head_128_tiled_avx512(
+unsafe fn gdn_recurrence_head_128_tiled_avx512<const WRITE_BACK: bool>(
     s_mat: &mut [f32],
     qkv_base: *const f32,
     conv_dim: usize,
@@ -4346,7 +4805,7 @@ unsafe fn gdn_recurrence_head_128_tiled_avx512(
             // SAFETY: Caller verified AVX-512F and disjoint `s_mat`/`out_base`; `pack` stays borrowed
             // and live across the call.
             unsafe {
-                gdn_recurrence_head_128_tiled_inner(
+                gdn_recurrence_head_128_tiled_inner::<WRITE_BACK>(
                     sp,
                     qkv_base,
                     conv_dim,
@@ -4365,10 +4824,146 @@ unsafe fn gdn_recurrence_head_128_tiled_avx512(
     } else {
         // SAFETY: Caller verified AVX-512F and disjoint `s_mat`/`out_base`.
         unsafe {
-            gdn_recurrence_head_128_tiled_inner(
+            gdn_recurrence_head_128_tiled_inner::<WRITE_BACK>(
                 sp, qkv_base, conv_dim, kh, vh, key_dim, out_base, val_dim, betas, decays, len,
                 None,
             );
+        }
+    }
+}
+
+/// State-only permanently-tiled `[4][128][32]` GDN commit kernel (`k_head_dim == v_head_dim == 128`)
+/// for deferred speculative commit: updates `s_mat` directly in-place for `len` accepted tokens
+/// without stack gather/scatter or computing `q @ S`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn gdn_commit_head_128_tiled_avx512(
+    s_mat: &mut [f32],
+    k_base: *const f32,
+    key_dim: usize,
+    v_base: *const f32,
+    val_dim: usize,
+    kh: usize,
+    vh: usize,
+    betas: &[f32],
+    decays: &[f32],
+    nv: usize,
+    len: usize,
+) {
+    use std::arch::x86_64::*;
+
+    let sp = s_mat.as_mut_ptr();
+    for tile_idx in 0..4 {
+        let vc = tile_idx * GDN_V_TILE;
+        let tp = unsafe { sp.add(tile_idx * 4096) };
+        for local_t in 0..len {
+            let k_ptr = unsafe { k_base.add(local_t * key_dim + kh * 128) };
+            let v_ptr = unsafe { v_base.add(local_t * val_dim + vh * 128 + vc) };
+            let dec_v = _mm512_set1_ps(decays[local_t * nv + vh]);
+            let beta_v = _mm512_set1_ps(betas[local_t * nv + vh]);
+
+            let mut kv0 = _mm512_setzero_ps();
+            let mut kv1 = _mm512_setzero_ps();
+            for k_i in 0..128 {
+                let kv = _mm512_set1_ps(unsafe { *k_ptr.add(k_i) });
+                let rp = unsafe { tp.add(k_i * GDN_V_TILE) };
+                unsafe {
+                    kv0 = _mm512_fmadd_ps(_mm512_loadu_ps(rp), kv, kv0);
+                    kv1 = _mm512_fmadd_ps(_mm512_loadu_ps(rp.add(16)), kv, kv1);
+                }
+            }
+            let (d0, d1) = unsafe {
+                (
+                    _mm512_mul_ps(
+                        _mm512_sub_ps(_mm512_loadu_ps(v_ptr), _mm512_mul_ps(kv0, dec_v)),
+                        beta_v,
+                    ),
+                    _mm512_mul_ps(
+                        _mm512_sub_ps(_mm512_loadu_ps(v_ptr.add(16)), _mm512_mul_ps(kv1, dec_v)),
+                        beta_v,
+                    ),
+                )
+            };
+
+            for k_i in 0..128 {
+                let kv = _mm512_set1_ps(unsafe { *k_ptr.add(k_i) });
+                let rp = unsafe { tp.add(k_i * GDN_V_TILE) };
+                unsafe {
+                    let r0 = _mm512_fmadd_ps(kv, d0, _mm512_mul_ps(_mm512_loadu_ps(rp), dec_v));
+                    let r1 =
+                        _mm512_fmadd_ps(kv, d1, _mm512_mul_ps(_mm512_loadu_ps(rp.add(16)), dec_v));
+                    _mm512_storeu_ps(rp, r0);
+                    _mm512_storeu_ps(rp.add(16), r1);
+                }
+            }
+        }
+    }
+}
+
+/// Scalar state-only GDN commit step supporting both permanently tiled `[4][128][32]` and general
+/// row-major `[k_head_dim][v_head_dim]` state layouts with exact decay.
+#[allow(clippy::too_many_arguments)]
+fn gdn_commit_head_scalar(
+    s_mat: &mut [f32],
+    k_head_dim: usize,
+    v_head_dim: usize,
+    k_vec: &[f32],
+    v_vec: &[f32],
+    beta: f32,
+    decay: f32,
+) {
+    if gdn_uses_tiled_state(k_head_dim, v_head_dim) {
+        let mut kv_tile = [0.0_f32; GDN_V_TILE];
+        let mut d_tile = [0.0_f32; GDN_V_TILE];
+        for tile_idx in 0..4 {
+            let vc = tile_idx * GDN_V_TILE;
+            let tile = &mut s_mat[tile_idx * 4096..(tile_idx + 1) * 4096];
+            kv_tile.fill(0.0);
+            for k_i in 0..128 {
+                let row = &mut tile[k_i * GDN_V_TILE..(k_i + 1) * GDN_V_TILE];
+                let k_val = k_vec[k_i];
+                for j in 0..GDN_V_TILE {
+                    let decayed = row[j] * decay;
+                    row[j] = decayed;
+                    kv_tile[j] += decayed * k_val;
+                }
+            }
+            for j in 0..GDN_V_TILE {
+                d_tile[j] = (v_vec[vc + j] - kv_tile[j]) * beta;
+            }
+            for k_i in 0..128 {
+                let row = &mut tile[k_i * GDN_V_TILE..(k_i + 1) * GDN_V_TILE];
+                let k_val = k_vec[k_i];
+                for j in 0..GDN_V_TILE {
+                    row[j] += k_val * d_tile[j];
+                }
+            }
+        }
+        return;
+    }
+
+    let mut kv_mem = [0.0_f32; 256];
+    let mut delta = [0.0_f32; 256];
+    let kv_s = &mut kv_mem[..v_head_dim];
+    for k_i in 0..k_head_dim {
+        let row = &mut s_mat[k_i * v_head_dim..(k_i + 1) * v_head_dim];
+        let k_val = k_vec[k_i];
+        for v_j in 0..v_head_dim {
+            let decayed = row[v_j] * decay;
+            row[v_j] = decayed;
+            kv_s[v_j] += decayed * k_val;
+        }
+    }
+    let d_s = &mut delta[..v_head_dim];
+    for v_j in 0..v_head_dim {
+        d_s[v_j] = (v_vec[v_j] - kv_s[v_j]) * beta;
+    }
+    for k_i in 0..k_head_dim {
+        let row = &mut s_mat[k_i * v_head_dim..(k_i + 1) * v_head_dim];
+        let k_val = k_vec[k_i];
+        for v_j in 0..v_head_dim {
+            row[v_j] += k_val * d_s[v_j];
         }
     }
 }
@@ -4456,7 +5051,7 @@ fn step_gdn_multi(
     cfg: &Qwen4Config,
     gdn: &GatedDeltaNetWeights,
     layer_idx: usize,
-    slots: &mut [SlotForwardItem<'_>],
+    slots: &mut [SpecSlotForwardItem<'_>],
     ranges: &[(usize, usize)],
     t_total: usize,
     b: &mut BatchScratch,
@@ -4503,15 +5098,32 @@ fn step_gdn_multi(
     let n_kh = cfg.linear_num_key_heads;
     let q_scale = (k_head_dim as f32).sqrt().recip();
 
+    // Stash raw pre-conv1d `conv_in` for any deferred speculative slot before `conv1d` runs in-place.
+    for (slot, &(start, end)) in slots.iter_mut().zip(ranges.iter()) {
+        if let Some(stash) = slot.spec_stash.as_deref_mut() {
+            let gs = stash.gdn_layers[layer_idx].get_or_insert_with(|| GdnSpecStash {
+                conv_in: Vec::new(),
+                k: Vec::new(),
+                v: Vec::new(),
+                betas: Vec::new(),
+                decays: Vec::new(),
+            });
+            gs.conv_in.clear();
+            gs.conv_in
+                .extend_from_slice(&qkv_all[start * conv_dim..end * conv_dim]);
+        }
+    }
+
     // Extract disjoint per-slot pointers and fuse SoA `conv1d + silu + l2norm` per head block
     // in ONE coalesced dispatch (eliminating the second barrier and the full `qkv_all` reload).
     let mut qkv_rest = qkv_all;
-    let mut conv_meta: Vec<(usize, SendMutPtr, SendMutPtr)> = Vec::with_capacity(slots.len());
-    let mut slot_meta: Vec<(usize, usize, SendMutPtr)> = Vec::with_capacity(slots.len());
+    let mut conv_meta: Vec<(usize, SendMutPtr, SendMutPtr, bool)> = Vec::with_capacity(slots.len());
+    let mut slot_meta: Vec<(usize, usize, SendMutPtr, bool)> = Vec::with_capacity(slots.len());
     for (slot, &(start, end)) in slots.iter_mut().zip(ranges.iter()) {
         let len = end - start;
         let (qkv_slot, rest) = qkv_rest.split_at_mut(len * conv_dim);
         qkv_rest = rest;
+        let commit_state = slot.spec_stash.is_none();
         let AttnState::Linear {
             conv_state,
             recurrent_state,
@@ -4523,8 +5135,14 @@ fn step_gdn_multi(
             len,
             SendMutPtr(qkv_slot.as_mut_ptr()),
             SendMutPtr(conv_state.as_mut_ptr()),
+            commit_state,
         ));
-        slot_meta.push((start, end, SendMutPtr(recurrent_state.as_mut_ptr())));
+        slot_meta.push((
+            start,
+            end,
+            SendMutPtr(recurrent_state.as_mut_ptr()),
+            commit_state,
+        ));
     }
 
     let n_slots_w = conv_meta.len();
@@ -4540,7 +5158,7 @@ fn step_gdn_multi(
     #[cfg(target_arch = "x86_64")]
     if use_conv_128_avx512 {
         let run_conv_block = |si: usize, bi: usize| {
-            let (len, qkv_p, st_p) = conv_meta[si];
+            let (len, qkv_p, st_p, commit_state) = conv_meta[si];
             let (ch0, kind) = if bi < n_kh {
                 (bi * 128, GdnBlockKind::Q)
             } else if bi < n_kh * 2 {
@@ -4551,16 +5169,29 @@ fn step_gdn_multi(
             // SAFETY: `use_conv_128_avx512` guarantees AVX-512F, `k_size == 4`, `block_len == 128`;
             // each `(si, bi)` owns disjoint head-block channels `[ch0..ch0 + 128]` across `qkv_p` & `st_p`.
             unsafe {
-                gdn_conv1d_silu_l2norm_block_128_avx512::<false>(
-                    qkv_p.0,
-                    st_p.0,
-                    gdn.conv1d_soa.as_ptr(),
-                    conv_dim,
-                    len,
-                    ch0,
-                    kind,
-                    q_scale,
-                );
+                if commit_state {
+                    gdn_conv1d_silu_l2norm_block_128_avx512::<false, true>(
+                        qkv_p.0,
+                        st_p.0,
+                        gdn.conv1d_soa.as_ptr(),
+                        conv_dim,
+                        len,
+                        ch0,
+                        kind,
+                        q_scale,
+                    );
+                } else {
+                    gdn_conv1d_silu_l2norm_block_128_avx512::<false, false>(
+                        qkv_p.0,
+                        st_p.0,
+                        gdn.conv1d_soa.as_ptr(),
+                        conv_dim,
+                        len,
+                        ch0,
+                        kind,
+                        q_scale,
+                    );
+                }
             }
         };
         if n_slots_w == 1 && t_total == 1 {
@@ -4583,20 +5214,34 @@ fn step_gdn_multi(
     } else {
         let state_len = k_size - 1;
         let run_slot = |si: usize| {
-            let (len, qkv_p, st_p) = conv_meta[si];
+            let (len, qkv_p, st_p, commit_state) = conv_meta[si];
             // SAFETY: Each `si` owns disjoint `qkv_slot` and `conv_state`.
             let qkv_slot = unsafe { std::slice::from_raw_parts_mut(qkv_p.0, len * conv_dim) };
             let st_slot = unsafe { std::slice::from_raw_parts_mut(st_p.0, conv_dim * state_len) };
-            gdn_conv1d_silu_l2norm_slot_scalar(
-                qkv_slot,
-                st_slot,
-                &gdn.conv1d_soa,
-                conv_dim,
-                k_size,
-                n_kh,
-                k_head_dim,
-                q_scale,
-            );
+            if commit_state {
+                gdn_conv1d_silu_l2norm_slot_scalar(
+                    qkv_slot,
+                    st_slot,
+                    &gdn.conv1d_soa,
+                    conv_dim,
+                    k_size,
+                    n_kh,
+                    k_head_dim,
+                    q_scale,
+                );
+            } else {
+                let mut local_st = st_slot.to_vec();
+                gdn_conv1d_silu_l2norm_slot_scalar(
+                    qkv_slot,
+                    &mut local_st,
+                    &gdn.conv1d_soa,
+                    conv_dim,
+                    k_size,
+                    n_kh,
+                    k_head_dim,
+                    q_scale,
+                );
+            }
         };
         if n_slots_w >= 2 {
             pool::parallel_for_dynamic(n_slots_w, run_slot);
@@ -4611,19 +5256,33 @@ fn step_gdn_multi(
         let _ = (n_blocks, use_conv_128_avx512);
         let state_len = k_size - 1;
         let run_slot = |si: usize| {
-            let (len, qkv_p, st_p) = conv_meta[si];
+            let (len, qkv_p, st_p, commit_state) = conv_meta[si];
             let qkv_slot = unsafe { std::slice::from_raw_parts_mut(qkv_p.0, len * conv_dim) };
             let st_slot = unsafe { std::slice::from_raw_parts_mut(st_p.0, conv_dim * state_len) };
-            gdn_conv1d_silu_l2norm_slot_scalar(
-                qkv_slot,
-                st_slot,
-                &gdn.conv1d_soa,
-                conv_dim,
-                k_size,
-                n_kh,
-                k_head_dim,
-                q_scale,
-            );
+            if commit_state {
+                gdn_conv1d_silu_l2norm_slot_scalar(
+                    qkv_slot,
+                    st_slot,
+                    &gdn.conv1d_soa,
+                    conv_dim,
+                    k_size,
+                    n_kh,
+                    k_head_dim,
+                    q_scale,
+                );
+            } else {
+                let mut local_st = st_slot.to_vec();
+                gdn_conv1d_silu_l2norm_slot_scalar(
+                    qkv_slot,
+                    &mut local_st,
+                    &gdn.conv1d_soa,
+                    conv_dim,
+                    k_size,
+                    n_kh,
+                    k_head_dim,
+                    q_scale,
+                );
+            }
         };
         if n_slots_w >= 2 {
             pool::parallel_for_dynamic(n_slots_w, run_slot);
@@ -4635,17 +5294,46 @@ fn step_gdn_multi(
     }
 
     let head_stride = k_head_dim * v_head_dim;
-    let v_per_k = nv / n_kh;
-    let eps = cfg.rms_norm_eps;
-    let gate_act = cfg.output_gate_act;
     let qkv_ro = &*b.gdn_qkv_all;
     let z_ro = &*z_all;
     let b_ro = &*b_all;
     let a_ro = &*a_all;
+    // Stash post-conv1d+silu+l2norm `(k, v, betas, decays)` for deferred speculative slots.
+    for (slot, &(start, end)) in slots.iter_mut().zip(ranges.iter()) {
+        if let Some(stash) = slot.spec_stash.as_deref_mut() {
+            let len = end - start;
+            let gs = stash.gdn_layers[layer_idx]
+                .as_mut()
+                .expect("GDN spec stash initialized before conv1d");
+            gs.k.resize(len * key_dim, 0.0);
+            gs.v.resize(len * val_dim, 0.0);
+            gs.betas.resize(len * nv, 0.0);
+            gs.decays.resize(len * nv, 0.0);
+            for local_t in 0..len {
+                let t = start + local_t;
+                let qkv_t = &qkv_ro[t * conv_dim..(t + 1) * conv_dim];
+                gs.k[local_t * key_dim..(local_t + 1) * key_dim]
+                    .copy_from_slice(&qkv_t[key_dim..key_dim * 2]);
+                gs.v[local_t * val_dim..(local_t + 1) * val_dim]
+                    .copy_from_slice(&qkv_t[key_dim * 2..key_dim * 2 + val_dim]);
+                for vh in 0..nv {
+                    let neg_exp_a = gdn.neg_exp_a[vh];
+                    let dt_b = gdn.dt_bias[vh];
+                    gs.betas[local_t * nv + vh] = sigmoid(b_ro[t * nv + vh]);
+                    gs.decays[local_t * nv + vh] =
+                        (neg_exp_a * softplus(a_ro[t * nv + vh] + dt_b)).exp();
+                }
+            }
+        }
+    }
+
+    let v_per_k = nv / n_kh;
+    let eps = cfg.rms_norm_eps;
+    let gate_act = cfg.output_gate_act;
     let heads_out_ptr = SendMutPtr(b.gdn_heads_out_all.as_mut_ptr());
 
     gdn_for_each_head(n_slots_w, nv, t_total == n_slots_w, |si, vh| {
-        let (start, end, rec_ptr) = slot_meta[si];
+        let (start, end, rec_ptr, commit_state) = slot_meta[si];
         // SAFETY: Each `(si, vh)` owns a disjoint `k_head_dim * v_head_dim` head slice.
         let s_mat = unsafe {
             std::slice::from_raw_parts_mut({ rec_ptr }.0.add(vh * head_stride), head_stride)
@@ -4657,35 +5345,63 @@ fn step_gdn_multi(
         let dt_b = gdn.dt_bias[vh];
 
         #[cfg(target_arch = "x86_64")]
-        if use_128_avx512 && len >= 2 {
+        if use_128_avx512 && (len >= 2 || !commit_state) {
             let mut betas = [0.0_f32; 256];
             let mut decays = [0.0_f32; 256];
-            let mut off = 0usize;
-            while off < len {
-                let ch = (len - off).min(256);
-                for j in 0..ch {
-                    let t = start + off + j;
+            if commit_state {
+                let mut off = 0usize;
+                while off < len {
+                    let ch = (len - off).min(256);
+                    for j in 0..ch {
+                        let t = start + off + j;
+                        betas[j] = sigmoid(b_ro[t * nv + vh]);
+                        decays[j] = (neg_exp_a * softplus(a_ro[t * nv + vh] + dt_b)).exp();
+                    }
+                    // SAFETY: `use_128_avx512` guarantees AVX-512F and `k_head_dim == v_head_dim == 128`;
+                    // each `(si, vh)` owns disjoint `s_mat` and `out_base` rows.
+                    unsafe {
+                        gdn_recurrence_head_128_tiled_avx512::<true>(
+                            s_mat,
+                            qkv_ro.as_ptr().add((start + off) * conv_dim),
+                            conv_dim,
+                            kh,
+                            vh,
+                            key_dim,
+                            { out_p }.0.add((start + off) * val_dim),
+                            val_dim,
+                            &betas[..ch],
+                            &decays[..ch],
+                            ch,
+                        );
+                    }
+                    off += ch;
+                }
+            } else {
+                assert!(
+                    len <= 256,
+                    "deferred speculative GDN verify len {len} exceeds 256"
+                );
+                for j in 0..len {
+                    let t = start + j;
                     betas[j] = sigmoid(b_ro[t * nv + vh]);
                     decays[j] = (neg_exp_a * softplus(a_ro[t * nv + vh] + dt_b)).exp();
                 }
-                // SAFETY: `use_128_avx512` guarantees AVX-512F and `k_head_dim == v_head_dim == 128`;
-                // each `(si, vh)` owns disjoint `s_mat` and `out_base` rows.
+                // SAFETY: `WRITE_BACK = false` reads `s_mat` into stack L1d tiles without mutating `s_mat`.
                 unsafe {
-                    gdn_recurrence_head_128_tiled_avx512(
+                    gdn_recurrence_head_128_tiled_avx512::<false>(
                         s_mat,
-                        qkv_ro.as_ptr().add((start + off) * conv_dim),
+                        qkv_ro.as_ptr().add(start * conv_dim),
                         conv_dim,
                         kh,
                         vh,
                         key_dim,
-                        { out_p }.0.add((start + off) * val_dim),
+                        { out_p }.0.add(start * val_dim),
                         val_dim,
-                        &betas[..ch],
-                        &decays[..ch],
-                        ch,
+                        &betas[..len],
+                        &decays[..len],
+                        len,
                     );
                 }
-                off += ch;
             }
             for local_t in 0..len {
                 let t = start + local_t;
@@ -4707,6 +5423,12 @@ fn step_gdn_multi(
             return;
         }
 
+        let mut s_local = if commit_state {
+            Vec::new()
+        } else {
+            s_mat.to_vec()
+        };
+        let s_work: &mut [f32] = if commit_state { s_mat } else { &mut s_local };
         for local_t in 0..len {
             let t = start + local_t;
             let qkv_t = &qkv_ro[t * conv_dim..(t + 1) * conv_dim];
@@ -4729,12 +5451,12 @@ fn step_gdn_multi(
                 #[cfg(target_arch = "x86_64")]
                 unsafe {
                     gdn_recurrence_head_128_avx512(
-                        s_mat, q_vec, k_vec, v_vec, out_head, beta, decay,
+                        s_work, q_vec, k_vec, v_vec, out_head, beta, decay,
                     );
                 }
             } else {
                 gdn_recurrence_head_scalar(
-                    s_mat, k_head_dim, v_head_dim, q_vec, k_vec, v_vec, out_head, beta, decay,
+                    s_work, k_head_dim, v_head_dim, q_vec, k_vec, v_vec, out_head, beta, decay,
                 );
             }
             rmsnorm_gated_in_place(
@@ -5161,7 +5883,7 @@ fn step_qsa_multi(
     rope_inv_freq: &[f32],
     qsa: &QsaWeights,
     layer_idx: usize,
-    slots: &mut [SlotForwardItem<'_>],
+    slots: &mut [SpecSlotForwardItem<'_>],
     ranges: &[(usize, usize)],
     t_total: usize,
     b: &mut BatchScratch,
@@ -5231,6 +5953,41 @@ fn step_qsa_multi(
     let cos_ro = &b.cos_all[..t_total * rope_half];
     let sin_ro = &b.sin_all[..t_total * rope_half];
 
+    // Snapshot pre-step QSA cache state and pre-size `ik` buffer for any deferred speculative slots
+    // before either Phase-A branch appends KV or updates compressed indexer keys.
+    for (slot, &(start, end)) in slots.iter_mut().zip(ranges.iter()) {
+        if let Some(stash) = slot.spec_stash.as_deref_mut() {
+            let len = end - start;
+            let AttnState::Full {
+                k_cache,
+                v_cache,
+                compressed_k,
+                tail_k,
+                tail_len,
+                tail_start_pos,
+            } = &slot.cache.attn_states[layer_idx]
+            else {
+                unreachable!("layer type mismatch between model and cache");
+            };
+            let qs = stash.qsa_layers[layer_idx].get_or_insert_with(|| QsaSpecStash {
+                orig_k_len: 0,
+                orig_v_len: 0,
+                orig_compressed_k_len: 0,
+                orig_tail_k: Vec::new(),
+                orig_tail_len: 0,
+                orig_tail_start_pos: 0,
+                ik: Vec::new(),
+            });
+            qs.orig_k_len = k_cache.len();
+            qs.orig_v_len = v_cache.len();
+            qs.orig_compressed_k_len = compressed_k.len();
+            qs.orig_tail_k.clone_from(tail_k);
+            qs.orig_tail_len = *tail_len;
+            qs.orig_tail_start_pos = *tail_start_pos;
+            qs.ik.resize(len * i_hd, 0.0);
+        }
+    }
+
     if slots.len() >= n_threads {
         type QsaSlotJob<'a> = (
             usize,
@@ -5242,6 +5999,7 @@ fn step_qsa_multi(
             &'a mut [f32],
             &'a mut [Vec<usize>],
             &'a mut [bool],
+            Option<&'a mut [f32]>,
         );
         let mut q_rest = &mut b.qsa_q_all[..t_total * o_in];
         let mut gate_rest = &mut b.qsa_gate_all[..t_total * o_in];
@@ -5260,6 +6018,10 @@ fn step_qsa_multi(
             sel_dense_rest = sdr;
             let base_pos = slot.cache.pos;
             let attn_state = &mut slot.cache.attn_states[layer_idx];
+            let qs_ik_slot: Option<&mut [f32]> = slot
+                .spec_stash
+                .as_deref_mut()
+                .map(|st| st.qsa_layers[layer_idx].as_mut().unwrap().ik.as_mut_slice());
             let s = &mut slot.cache.scratch;
             slot_jobs.push(Some((
                 start,
@@ -5271,11 +6033,22 @@ fn step_qsa_multi(
                 gate_slot,
                 sel_slot,
                 sel_dense_slot,
+                qs_ik_slot,
             )));
         }
         pool::par_chunks_mut(&mut slot_jobs, 1, |_, item| {
-            let (start, end, base_pos, attn_state, s, q_slot, gate_slot, sel_slot, sel_dense_slot) =
-                item[0].take().unwrap();
+            let (
+                start,
+                end,
+                base_pos,
+                attn_state,
+                s,
+                q_slot,
+                gate_slot,
+                sel_slot,
+                sel_dense_slot,
+                mut qs_ik_slot,
+            ) = item[0].take().unwrap();
             let AttnState::Full {
                 k_cache,
                 v_cache,
@@ -5334,6 +6107,9 @@ fn step_qsa_multi(
                     apply_partial_rope_in_place(iq_dst, cos, sin);
                 }
                 let ik = &iqk_t[iq_dim..iq_dim + i_hd];
+                if let Some(ik_dst) = qs_ik_slot.as_deref_mut() {
+                    ik_dst[local_t * i_hd..(local_t + 1) * i_hd].copy_from_slice(ik);
+                }
                 if *tail_len == 0 {
                     *tail_start_pos = pos;
                 }
@@ -5515,8 +6291,12 @@ fn step_qsa_multi(
 
     // Phase A.2: Fold per-slot `tail_k -> compressed_k` (1 mean+norm+RoPE per `compress_ratio` tokens).
     {
-        let update_comp = |(slot, &(start, end)): (&mut SlotForwardItem<'_>, &(usize, usize))| {
+        let update_comp = |(slot, &(start, end)): (&mut SpecSlotForwardItem<'_>, &(usize, usize))| {
             let base_pos = slot.cache.pos;
+            let mut qs_ik_slot: Option<&mut [f32]> = slot
+                .spec_stash
+                .as_deref_mut()
+                .map(|st| st.qsa_layers[layer_idx].as_mut().unwrap().ik.as_mut_slice());
             let s = &mut slot.cache.scratch;
             let AttnState::Full {
                 compressed_k,
@@ -5532,6 +6312,9 @@ fn step_qsa_multi(
             for (local_t, t) in (start..end).enumerate() {
                 let pos = base_pos + local_t;
                 let ik = &iqk_ro[t * i_qk_out + iq_dim..t * i_qk_out + iq_dim + i_hd];
+                if let Some(ik_dst) = qs_ik_slot.as_deref_mut() {
+                    ik_dst[local_t * i_hd..(local_t + 1) * i_hd].copy_from_slice(ik);
+                }
                 if *tail_len == 0 {
                     *tail_start_pos = pos;
                 }
@@ -5568,7 +6351,7 @@ fn step_qsa_multi(
             }
         };
         if slots.len() >= 4 && t_total >= 256 {
-            let mut pairs: Vec<Option<(&mut SlotForwardItem<'_>, &(usize, usize))>> =
+            let mut pairs: Vec<Option<(&mut SpecSlotForwardItem<'_>, &(usize, usize))>> =
                 slots.iter_mut().zip(ranges.iter()).map(Some).collect();
             pool::par_chunks_mut(&mut pairs, 1, |_, item| {
                 update_comp(item[0].take().unwrap());
@@ -7199,7 +7982,7 @@ fn step_gdn(
             };
             // SAFETY: `use_conv_128_avx512` guarantees AVX-512F, `k_size == 4`, `block_len == 128`.
             unsafe {
-                gdn_conv1d_silu_l2norm_block_128_avx512::<true>(
+                gdn_conv1d_silu_l2norm_block_128_avx512::<true, true>(
                     qkv_ptr,
                     st_ptr,
                     gdn.conv1d_soa.as_ptr(),
@@ -7805,7 +8588,8 @@ mod tests {
             let mut betas = vec![0.0_f32; len];
             let mut decays = vec![0.0_f32; len];
             let mut s_ref = s_init.clone();
-            let mut s_got = gdn_state_row_major_to_tiled_128(&s_init, 1);
+            let s_init_tiled = gdn_state_row_major_to_tiled_128(&s_init, 1);
+            let mut s_got = s_init_tiled.clone();
             let mut out_ref = vec![0.0_f32; len * VAL_DIM];
             let mut out_got = vec![0.0_f32; len * VAL_DIM];
             for t in 0..len {
@@ -7848,7 +8632,7 @@ mod tests {
                     }
                 } else {
                     unsafe {
-                        gdn_recurrence_head_128_tiled_avx512(
+                        gdn_recurrence_head_128_tiled_avx512::<true>(
                             &mut s_got,
                             qkv.as_ptr().add(off * CONV_DIM),
                             CONV_DIM,
@@ -7880,6 +8664,105 @@ mod tests {
                 max_o < 1e-5 && max_s < 1e-5,
                 "tiled GDN len={len} diff: out={max_o} state={max_s}"
             );
+
+            // Deferred (`WRITE_BACK = false`) must leave tiled `s_mat` untouched, produce bit-exact
+            // outputs, and `gdn_commit_head_128_tiled_avx512` / `gdn_commit_head_scalar` must commit
+            // any prefix accurately.
+            if len <= 256 {
+                let mut s_deferred = s_init_tiled.clone();
+                let mut out_deferred = vec![0.0_f32; len * VAL_DIM];
+                unsafe {
+                    gdn_recurrence_head_128_tiled_avx512::<false>(
+                        &mut s_deferred,
+                        qkv.as_ptr(),
+                        CONV_DIM,
+                        kh,
+                        vh,
+                        KEY_DIM,
+                        out_deferred.as_mut_ptr(),
+                        VAL_DIM,
+                        &betas,
+                        &decays,
+                        len,
+                    );
+                }
+                assert_eq!(s_deferred, s_init_tiled, "deferred tiled GDN must not mutate s_mat");
+                assert_eq!(out_deferred, out_got, "deferred tiled GDN output must be bit-exact");
+
+                let nv = 2usize;
+                let mut k_stash = vec![0.0_f32; len * KEY_DIM];
+                let mut v_stash = vec![0.0_f32; len * VAL_DIM];
+                let mut b_stash = vec![0.0_f32; len * nv];
+                let mut d_stash = vec![0.0_f32; len * nv];
+                for t in 0..len {
+                    k_stash[t * KEY_DIM..(t + 1) * KEY_DIM]
+                        .copy_from_slice(&qkv[t * CONV_DIM + KEY_DIM..t * CONV_DIM + KEY_DIM * 2]);
+                    v_stash[t * VAL_DIM..(t + 1) * VAL_DIM]
+                        .copy_from_slice(&qkv[t * CONV_DIM + KEY_DIM * 2..t * CONV_DIM + CONV_DIM]);
+                    b_stash[t * nv + vh] = betas[t];
+                    d_stash[t * nv + vh] = decays[t];
+                }
+                for &commit_len in &[1usize, 2.min(len), len] {
+                    let mut s_commit = s_init_tiled.clone();
+                    unsafe {
+                        gdn_commit_head_128_tiled_avx512(
+                            &mut s_commit,
+                            k_stash.as_ptr(),
+                            KEY_DIM,
+                            v_stash.as_ptr(),
+                            VAL_DIM,
+                            kh,
+                            vh,
+                            &b_stash,
+                            &d_stash,
+                            nv,
+                            commit_len,
+                        );
+                    }
+                    let mut s_commit_sca = s_init_tiled.clone();
+                    for t in 0..commit_len {
+                        gdn_commit_head_scalar(
+                            &mut s_commit_sca,
+                            128,
+                            128,
+                            &k_stash[t * KEY_DIM + kh * 128..t * KEY_DIM + (kh + 1) * 128],
+                            &v_stash[t * VAL_DIM + vh * 128..t * VAL_DIM + (vh + 1) * 128],
+                            b_stash[t * nv + vh],
+                            d_stash[t * nv + vh],
+                        );
+                    }
+                    let mut s_expect = s_init_tiled.clone();
+                    let mut dummy_out = vec![0.0_f32; commit_len * VAL_DIM];
+                    unsafe {
+                        gdn_recurrence_head_128_tiled_avx512::<true>(
+                            &mut s_expect,
+                            qkv.as_ptr(),
+                            CONV_DIM,
+                            kh,
+                            vh,
+                            KEY_DIM,
+                            dummy_out.as_mut_ptr(),
+                            VAL_DIM,
+                            &betas[..commit_len],
+                            &decays[..commit_len],
+                            commit_len,
+                        );
+                    }
+                    assert_eq!(
+                        s_commit, s_expect,
+                        "gdn_commit_head_128_tiled_avx512 mismatch len={len} commit_len={commit_len}"
+                    );
+                    let max_sca = s_commit_sca
+                        .iter()
+                        .zip(&s_expect)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0_f32, f32::max);
+                    assert!(
+                        max_sca < 1e-5,
+                        "gdn_commit_head_scalar tiled mismatch len={len} commit_len={commit_len}: {max_sca}"
+                    );
+                }
+            }
         }
     }
 
@@ -8540,7 +9423,10 @@ mod tests {
             #[cfg(target_arch = "x86_64")]
             if std::arch::is_x86_feature_detected!("avx512f") {
                 let mut qkv_avx = qkv_init.clone();
-                let mut st_avx = gdn_conv_aos_to_soa(&st_init_aos, CONV_DIM, STATE_LEN);
+                let mut qkv_avx_def = qkv_init.clone();
+                let st_avx_init = gdn_conv_aos_to_soa(&st_init_aos, CONV_DIM, STATE_LEN);
+                let mut st_avx = st_avx_init.clone();
+                let mut st_avx_def = st_avx_init.clone();
                 for bi in 0..n_blocks {
                     let (ch0, kind) = if bi < N_KH {
                         (bi * K_HD, GdnBlockKind::Q)
@@ -8550,7 +9436,7 @@ mod tests {
                         (KEY_DIM * 2 + (bi - N_KH * 2) * V_HD, GdnBlockKind::V)
                     };
                     unsafe {
-                        gdn_conv1d_silu_l2norm_block_128_avx512::<false>(
+                        gdn_conv1d_silu_l2norm_block_128_avx512::<false, true>(
                             qkv_avx.as_mut_ptr(),
                             st_avx.as_mut_ptr(),
                             conv1d_soa.as_ptr(),
@@ -8560,8 +9446,26 @@ mod tests {
                             kind,
                             q_scale,
                         );
+                        gdn_conv1d_silu_l2norm_block_128_avx512::<false, false>(
+                            qkv_avx_def.as_mut_ptr(),
+                            st_avx_def.as_mut_ptr(),
+                            conv1d_soa.as_ptr(),
+                            CONV_DIM,
+                            len,
+                            ch0,
+                            kind,
+                            q_scale,
+                        );
                     }
                 }
+                assert_eq!(
+                    st_avx_def, st_avx_init,
+                    "deferred AVX-512 SoA conv must not mutate conv_state len={len}"
+                );
+                assert_eq!(
+                    qkv_avx_def, qkv_avx,
+                    "deferred AVX-512 SoA conv output must be bit-exact len={len}"
+                );
                 let st_avx_aos = gdn_conv_soa_to_aos(&st_avx, CONV_DIM, STATE_LEN);
                 let max_qkv_avx = qkv_ref
                     .iter()
@@ -9005,10 +9909,11 @@ mod tests {
                 );
             }
             let dummy_toks = vec![1u32; n_tok];
-            let mut slots = [SlotForwardItem {
+            let mut slots = [SpecSlotForwardItem {
                 cache: &mut cache_bat,
                 tokens: &dummy_toks,
                 logits_start: 0,
+                spec_stash: None,
             }];
             step_qsa_multi(
                 &cfg,
@@ -9060,12 +9965,13 @@ mod tests {
             );
         }
         let one_tok = [1u32];
-        let mut slot_items: Vec<SlotForwardItem<'_>> = caches
+        let mut slot_items: Vec<SpecSlotForwardItem<'_>> = caches
             .iter_mut()
-            .map(|cache| SlotForwardItem {
+            .map(|cache| SpecSlotForwardItem {
                 cache,
                 tokens: &one_tok,
                 logits_start: 0,
+                spec_stash: None,
             })
             .collect();
         let ranges: Vec<(usize, usize)> = (0..n_slots).map(|i| (i, i + 1)).collect();
