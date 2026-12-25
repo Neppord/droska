@@ -10,11 +10,81 @@ use crate::pool;
 
 thread_local! {
     static QSA_SCORES_TLS: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+    #[cfg(target_arch = "x86_64")]
+    static GDN_QK_PACK_TLS: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+}
+
+const GDN_V_TILE: usize = 32;
+
+/// Whether GDN `recurrent_state` uses the permanent L1d-tiled `[4][128][32]` layout per head.
+#[inline]
+pub(crate) fn gdn_uses_tiled_state(k_head_dim: usize, v_head_dim: usize) -> bool {
+    k_head_dim == 128 && v_head_dim == 128
+}
+
+fn gdn_conv_aos_to_soa(aos: &[f32], conv_dim: usize, state_len: usize) -> Vec<f32> {
+    let mut soa = vec![0.0_f32; conv_dim * state_len];
+    for ch in 0..conv_dim {
+        for j in 0..state_len {
+            soa[j * conv_dim + ch] = aos[ch * state_len + j];
+        }
+    }
+    soa
+}
+
+fn gdn_conv_soa_to_aos(soa: &[f32], conv_dim: usize, state_len: usize) -> Vec<f32> {
+    let mut aos = vec![0.0_f32; conv_dim * state_len];
+    for ch in 0..conv_dim {
+        for j in 0..state_len {
+            aos[ch * state_len + j] = soa[j * conv_dim + ch];
+        }
+    }
+    aos
+}
+
+fn gdn_state_row_major_to_tiled_128(row_major: &[f32], n_vh: usize) -> Vec<f32> {
+    let head_stride = 128 * 128;
+    debug_assert_eq!(row_major.len(), n_vh * head_stride);
+    let mut tiled = vec![0.0_f32; row_major.len()];
+    for vh in 0..n_vh {
+        let src = &row_major[vh * head_stride..(vh + 1) * head_stride];
+        let dst = &mut tiled[vh * head_stride..(vh + 1) * head_stride];
+        for tile_idx in 0..4 {
+            let vc = tile_idx * GDN_V_TILE;
+            let dst_tile = &mut dst[tile_idx * 4096..(tile_idx + 1) * 4096];
+            for k_i in 0..128 {
+                dst_tile[k_i * GDN_V_TILE..(k_i + 1) * GDN_V_TILE]
+                    .copy_from_slice(&src[k_i * 128 + vc..k_i * 128 + vc + GDN_V_TILE]);
+            }
+        }
+    }
+    tiled
+}
+
+fn gdn_state_tiled_to_row_major_128(tiled: &[f32], n_vh: usize) -> Vec<f32> {
+    let head_stride = 128 * 128;
+    debug_assert_eq!(tiled.len(), n_vh * head_stride);
+    let mut row_major = vec![0.0_f32; tiled.len()];
+    for vh in 0..n_vh {
+        let src = &tiled[vh * head_stride..(vh + 1) * head_stride];
+        let dst = &mut row_major[vh * head_stride..(vh + 1) * head_stride];
+        for tile_idx in 0..4 {
+            let vc = tile_idx * GDN_V_TILE;
+            let src_tile = &src[tile_idx * 4096..(tile_idx + 1) * 4096];
+            for k_i in 0..128 {
+                dst[k_i * 128 + vc..k_i * 128 + vc + GDN_V_TILE]
+                    .copy_from_slice(&src_tile[k_i * GDN_V_TILE..(k_i + 1) * GDN_V_TILE]);
+            }
+        }
+    }
+    row_major
 }
 
 use crate::config::{GenerationConfig, LayerType, Qwen4Config};
 use crate::error::InferError;
 use crate::hebbian::HebbianDownAdapter;
+#[cfg(target_arch = "x86_64")]
+use crate::ops::silu_f32x16_avx512;
 use crate::ops::{
     apply_partial_rope_in_place, axpy_and_rmsnorm_one_centered_in_place, axpy_bf16_f32,
     axpy_f16_f32, axpy_f16_f32_8q, axpy_f32, compute_rope_cos_sin, compute_rope_inv_freq,
@@ -70,7 +140,9 @@ pub(crate) struct GatedDeltaNetWeights {
     pub(crate) in_proj_b: LinearWeight,
     pub(crate) in_proj_a: LinearWeight,
     pub(crate) conv1d: Vec<f32>,
+    pub(crate) conv1d_soa: Vec<f32>,
     pub(crate) a_log: Vec<f32>,
+    pub(crate) neg_exp_a: Vec<f32>,
     pub(crate) dt_bias: Vec<f32>,
     pub(crate) norm: Vec<f32>,
     pub(crate) out_proj: LinearWeight,
@@ -332,6 +404,11 @@ pub struct DecodeCache {
     pub(crate) fed_tokens: Vec<u32>,
     pub(crate) ple_states: Vec<Option<PleState>>,
     pub(crate) attn_states: Vec<AttnState>,
+    gdn_num_vh: usize,
+    gdn_k_head_dim: usize,
+    gdn_v_head_dim: usize,
+    gdn_conv_dim: usize,
+    gdn_conv_state_len: usize,
     scratch: Scratch,
     spec_scratch: Option<BatchScratch>,
 }
@@ -510,6 +587,7 @@ impl DecodeCache {
         }
 
         write_u64(&mut w, self.attn_states.len() as u64)?;
+        let gdn_tiled = gdn_uses_tiled_state(self.gdn_k_head_dim, self.gdn_v_head_dim);
         for attn in &self.attn_states {
             match attn {
                 AttnState::Linear {
@@ -517,8 +595,16 @@ impl DecodeCache {
                     recurrent_state,
                 } => {
                     w.write_all(&[0u8])?;
-                    write_f32_slice(&mut w, conv_state)?;
-                    write_f32_slice(&mut w, recurrent_state)?;
+                    let conv_aos =
+                        gdn_conv_soa_to_aos(conv_state, self.gdn_conv_dim, self.gdn_conv_state_len);
+                    write_f32_slice(&mut w, &conv_aos)?;
+                    if gdn_tiled {
+                        let rec_rm =
+                            gdn_state_tiled_to_row_major_128(recurrent_state, self.gdn_num_vh);
+                        write_f32_slice(&mut w, &rec_rm)?;
+                    } else {
+                        write_f32_slice(&mut w, recurrent_state)?;
+                    }
                 }
                 AttnState::Full {
                     k_cache,
@@ -1210,6 +1296,15 @@ fn load_gdn_weights(
     let conv_dim = key_dim * 2 + val_dim;
     let p = format!("{layer_prefix}.linear_attn");
 
+    let conv1d = store
+        .bf16_tensor(&format!("{p}.conv1d.weight"), &[conv_dim, 1, cfg.linear_conv_kernel_dim])?
+        .to_f32_vec();
+    let conv1d_soa = gdn_conv_aos_to_soa(&conv1d, conv_dim, cfg.linear_conv_kernel_dim);
+    let a_log = store
+        .bf16_tensor(&format!("{p}.A_log"), &[cfg.linear_num_value_heads])?
+        .to_f32_vec();
+    let neg_exp_a = a_log.iter().map(|&a| -a.exp()).collect();
+
     Ok(GatedDeltaNetWeights {
         in_proj_qkv: load_linear_weight(
             store,
@@ -1229,10 +1324,10 @@ fn load_gdn_weights(
         )?,
         in_proj_b: LinearWeight::Bf16(store.bf16_tensor(&format!("{p}.in_proj_b.weight"), &[cfg.linear_num_value_heads, cfg.hidden_size])?),
         in_proj_a: LinearWeight::Bf16(store.bf16_tensor(&format!("{p}.in_proj_a.weight"), &[cfg.linear_num_value_heads, cfg.hidden_size])?),
-        conv1d: store
-            .bf16_tensor(&format!("{p}.conv1d.weight"), &[conv_dim, 1, cfg.linear_conv_kernel_dim])?
-            .to_f32_vec(),
-        a_log: store.bf16_tensor(&format!("{p}.A_log"), &[cfg.linear_num_value_heads])?.to_f32_vec(),
+        conv1d,
+        conv1d_soa,
+        a_log,
+        neg_exp_a,
         dt_bias: store.bf16_tensor(&format!("{p}.dt_bias"), &[cfg.linear_num_value_heads])?.to_f32_vec(),
         norm: store.bf16_tensor(&format!("{p}.norm.weight"), &[cfg.linear_value_head_dim])?.to_f32_vec(),
         out_proj: load_linear_weight(
@@ -1651,6 +1746,11 @@ impl Qwen4Model {
             fed_tokens: Vec::new(),
             ple_states,
             attn_states,
+            gdn_num_vh: cfg.linear_num_value_heads,
+            gdn_k_head_dim: cfg.linear_key_head_dim,
+            gdn_v_head_dim: cfg.linear_value_head_dim,
+            gdn_conv_dim,
+            gdn_conv_state_len: gdn_state_len,
             scratch: Scratch {
                 h_buf: vec![0.0; hc_hidden],
                 hc_norm_buf: vec![0.0; hc_hidden],
@@ -1835,6 +1935,9 @@ impl Qwen4Model {
         let expected_tail_len = cache.pos % cfg.indexer_compress_ratio;
         let expected_tail_start_pos = expected_complete_groups * cfg.indexer_compress_ratio;
 
+        let gdn_conv_dim = gdn_key_dim * 2 + gdn_val_dim;
+        let gdn_state_len = cfg.linear_conv_kernel_dim - 1;
+        let gdn_tiled = gdn_uses_tiled_state(cfg.linear_key_head_dim, cfg.linear_value_head_dim);
         for attn_slot in &mut cache.attn_states {
             let mut tag = [0u8; 1];
             r.read_exact_bounded(&mut tag)?;
@@ -1846,20 +1949,26 @@ impl Qwen4Model {
                         recurrent_state,
                     },
                 ) => {
-                    *conv_state = read_f32_vec(&mut r)?;
-                    *recurrent_state = read_f32_vec(&mut r)?;
-                    if conv_state.len() != gdn_conv_expected {
+                    let conv_aos = read_f32_vec(&mut r)?;
+                    let rec_rm = read_f32_vec(&mut r)?;
+                    if conv_aos.len() != gdn_conv_expected {
                         return Err(InferError::ShapeMismatch(format!(
                             "KV cache GDN conv_state len {} != expected {gdn_conv_expected}",
-                            conv_state.len()
+                            conv_aos.len()
                         )));
                     }
-                    if recurrent_state.len() != gdn_rec_expected {
+                    if rec_rm.len() != gdn_rec_expected {
                         return Err(InferError::ShapeMismatch(format!(
                             "KV cache GDN recurrent_state len {} != expected {gdn_rec_expected}",
-                            recurrent_state.len()
+                            rec_rm.len()
                         )));
                     }
+                    *conv_state = gdn_conv_aos_to_soa(&conv_aos, gdn_conv_dim, gdn_state_len);
+                    *recurrent_state = if gdn_tiled {
+                        gdn_state_row_major_to_tiled_128(&rec_rm, cfg.linear_num_value_heads)
+                    } else {
+                        rec_rm
+                    };
                 }
                 (
                     1,
@@ -2013,7 +2122,13 @@ impl Qwen4Model {
                 );
 
                 match (&layer.attn, &mut cache.attn_states[l_idx]) {
-                    (LayerAttn::Linear(gdn), AttnState::Linear { conv_state, recurrent_state }) => {
+                    (
+                        LayerAttn::Linear(gdn),
+                        AttnState::Linear {
+                            conv_state,
+                            recurrent_state,
+                        },
+                    ) => {
                         step_gdn(cfg, gdn, conv_state, recurrent_state, s);
                     }
                     (LayerAttn::Full(qsa), state @ AttnState::Full { .. }) => {
@@ -3039,6 +3154,269 @@ fn step_ple_multi(
 }
 
 #[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GdnBlockKind {
+    Q,
+    K,
+    V,
+}
+
+/// Fused SoA `conv1d (k=4) + silu + (l2norm [* q_scale])` for one 128-channel head block
+/// across `len` sequential tokens of a slot. Keeps `y0..y7` in ZMM registers for Q/K so `qkv`
+/// is read once and written once with zero intermediate reload passes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn gdn_conv1d_silu_l2norm_block_128_avx512<const X_FIRST: bool>(
+    qkv_slot: *mut f32,
+    conv_state: *mut f32,
+    conv1d_soa: *const f32,
+    conv_dim: usize,
+    len: usize,
+    ch0: usize,
+    kind: GdnBlockKind,
+    q_scale: f32,
+) {
+    use std::arch::x86_64::*;
+
+    let w0p = unsafe { conv1d_soa.add(ch0) };
+    let w1p = unsafe { conv1d_soa.add(conv_dim + ch0) };
+    let w2p = unsafe { conv1d_soa.add(conv_dim * 2 + ch0) };
+    let w3p = unsafe { conv1d_soa.add(conv_dim * 3 + ch0) };
+    let st0 = unsafe { conv_state.add(ch0) };
+    let st1 = unsafe { conv_state.add(conv_dim + ch0) };
+    let st2 = unsafe { conv_state.add(conv_dim * 2 + ch0) };
+
+    if len == 1 {
+        let row = unsafe { qkv_slot.add(ch0) };
+        let mut ys = [_mm512_setzero_ps(); 8];
+        let mut sq0 = _mm512_setzero_ps();
+        let mut sq1 = _mm512_setzero_ps();
+        for p in 0..4 {
+            let off0 = p * 32;
+            let off1 = off0 + 16;
+            unsafe {
+                let s0_0 = _mm512_loadu_ps(st0.add(off0));
+                let s1_0 = _mm512_loadu_ps(st1.add(off0));
+                let s2_0 = _mm512_loadu_ps(st2.add(off0));
+                let x0 = _mm512_loadu_ps(row.add(off0));
+                _mm512_storeu_ps(st0.add(off0), s1_0);
+                _mm512_storeu_ps(st1.add(off0), s2_0);
+                _mm512_storeu_ps(st2.add(off0), x0);
+
+                let s0_1 = _mm512_loadu_ps(st0.add(off1));
+                let s1_1 = _mm512_loadu_ps(st1.add(off1));
+                let s2_1 = _mm512_loadu_ps(st2.add(off1));
+                let x1 = _mm512_loadu_ps(row.add(off1));
+                _mm512_storeu_ps(st0.add(off1), s1_1);
+                _mm512_storeu_ps(st1.add(off1), s2_1);
+                _mm512_storeu_ps(st2.add(off1), x1);
+
+                let p0_0 = _mm512_mul_ps(_mm512_loadu_ps(w0p.add(off0)), s0_0);
+                let p1_0 = _mm512_mul_ps(_mm512_loadu_ps(w1p.add(off0)), s1_0);
+                let p2_0 = _mm512_mul_ps(_mm512_loadu_ps(w2p.add(off0)), s2_0);
+                let p3_0 = _mm512_mul_ps(_mm512_loadu_ps(w3p.add(off0)), x0);
+                let acc0 = if X_FIRST {
+                    _mm512_add_ps(_mm512_add_ps(_mm512_add_ps(p3_0, p0_0), p1_0), p2_0)
+                } else {
+                    _mm512_add_ps(_mm512_add_ps(_mm512_add_ps(p0_0, p1_0), p2_0), p3_0)
+                };
+
+                let p0_1 = _mm512_mul_ps(_mm512_loadu_ps(w0p.add(off1)), s0_1);
+                let p1_1 = _mm512_mul_ps(_mm512_loadu_ps(w1p.add(off1)), s1_1);
+                let p2_1 = _mm512_mul_ps(_mm512_loadu_ps(w2p.add(off1)), s2_1);
+                let p3_1 = _mm512_mul_ps(_mm512_loadu_ps(w3p.add(off1)), x1);
+                let acc1 = if X_FIRST {
+                    _mm512_add_ps(_mm512_add_ps(_mm512_add_ps(p3_1, p0_1), p1_1), p2_1)
+                } else {
+                    _mm512_add_ps(_mm512_add_ps(_mm512_add_ps(p0_1, p1_1), p2_1), p3_1)
+                };
+                let y0 = silu_f32x16_avx512(acc0);
+                let y1 = silu_f32x16_avx512(acc1);
+                if kind == GdnBlockKind::V {
+                    _mm512_storeu_ps(row.add(off0), y0);
+                    _mm512_storeu_ps(row.add(off1), y1);
+                } else {
+                    sq0 = _mm512_fmadd_ps(y0, y0, sq0);
+                    sq1 = _mm512_fmadd_ps(y1, y1, sq1);
+                    ys[p * 2] = y0;
+                    ys[p * 2 + 1] = y1;
+                }
+            }
+        }
+        if kind != GdnBlockKind::V {
+            let sum_sq = _mm512_reduce_add_ps(_mm512_add_ps(sq0, sq1));
+            let inv_v = _mm512_set1_ps((sum_sq + 1e-6).sqrt().recip());
+            if kind == GdnBlockKind::Q {
+                let qs_v = _mm512_set1_ps(q_scale);
+                for (j, &yv) in ys.iter().enumerate() {
+                    unsafe {
+                        _mm512_storeu_ps(
+                            row.add(j * 16),
+                            _mm512_mul_ps(_mm512_mul_ps(yv, inv_v), qs_v),
+                        );
+                    }
+                }
+            } else {
+                for (j, &yv) in ys.iter().enumerate() {
+                    unsafe {
+                        _mm512_storeu_ps(row.add(j * 16), _mm512_mul_ps(yv, inv_v));
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    // Multi-token path (`len >= 2`): 3-tap L1d ring buffer (`1.5 KiB`) avoids 2/3 state shifts per token.
+    let mut s_ring = [[0.0_f32; 128]; 3];
+    unsafe {
+        std::ptr::copy_nonoverlapping(st0, s_ring[0].as_mut_ptr(), 128);
+        std::ptr::copy_nonoverlapping(st1, s_ring[1].as_mut_ptr(), 128);
+        std::ptr::copy_nonoverlapping(st2, s_ring[2].as_mut_ptr(), 128);
+    }
+    let mut r0 = 0usize;
+    let mut r1 = 1usize;
+    let mut r2 = 2usize;
+
+    for lt in 0..len {
+        let row = unsafe { qkv_slot.add(lt * conv_dim + ch0) };
+        let s0p = s_ring[r0].as_mut_ptr();
+        let s1p = s_ring[r1].as_ptr();
+        let s2p = s_ring[r2].as_ptr();
+        let mut ys = [_mm512_setzero_ps(); 8];
+        let mut sq0 = _mm512_setzero_ps();
+        let mut sq1 = _mm512_setzero_ps();
+        for p in 0..4 {
+            let off0 = p * 32;
+            let off1 = off0 + 16;
+            unsafe {
+                let s0_0 = _mm512_loadu_ps(s0p.add(off0));
+                let s1_0 = _mm512_loadu_ps(s1p.add(off0));
+                let s2_0 = _mm512_loadu_ps(s2p.add(off0));
+                let x0 = _mm512_loadu_ps(row.add(off0));
+                _mm512_storeu_ps(s0p.add(off0), x0);
+
+                let s0_1 = _mm512_loadu_ps(s0p.add(off1));
+                let s1_1 = _mm512_loadu_ps(s1p.add(off1));
+                let s2_1 = _mm512_loadu_ps(s2p.add(off1));
+                let x1 = _mm512_loadu_ps(row.add(off1));
+                _mm512_storeu_ps(s0p.add(off1), x1);
+
+                let acc0 = _mm512_add_ps(
+                    _mm512_add_ps(
+                        _mm512_add_ps(
+                            _mm512_mul_ps(_mm512_loadu_ps(w0p.add(off0)), s0_0),
+                            _mm512_mul_ps(_mm512_loadu_ps(w1p.add(off0)), s1_0),
+                        ),
+                        _mm512_mul_ps(_mm512_loadu_ps(w2p.add(off0)), s2_0),
+                    ),
+                    _mm512_mul_ps(_mm512_loadu_ps(w3p.add(off0)), x0),
+                );
+                let acc1 = _mm512_add_ps(
+                    _mm512_add_ps(
+                        _mm512_add_ps(
+                            _mm512_mul_ps(_mm512_loadu_ps(w0p.add(off1)), s0_1),
+                            _mm512_mul_ps(_mm512_loadu_ps(w1p.add(off1)), s1_1),
+                        ),
+                        _mm512_mul_ps(_mm512_loadu_ps(w2p.add(off1)), s2_1),
+                    ),
+                    _mm512_mul_ps(_mm512_loadu_ps(w3p.add(off1)), x1),
+                );
+                let y0 = silu_f32x16_avx512(acc0);
+                let y1 = silu_f32x16_avx512(acc1);
+                if kind == GdnBlockKind::V {
+                    _mm512_storeu_ps(row.add(off0), y0);
+                    _mm512_storeu_ps(row.add(off1), y1);
+                } else {
+                    sq0 = _mm512_fmadd_ps(y0, y0, sq0);
+                    sq1 = _mm512_fmadd_ps(y1, y1, sq1);
+                    ys[p * 2] = y0;
+                    ys[p * 2 + 1] = y1;
+                }
+            }
+        }
+        if kind != GdnBlockKind::V {
+            let sum_sq = _mm512_reduce_add_ps(_mm512_add_ps(sq0, sq1));
+            let inv_v = _mm512_set1_ps((sum_sq + 1e-6).sqrt().recip());
+            if kind == GdnBlockKind::Q {
+                let qs_v = _mm512_set1_ps(q_scale);
+                for (j, &yv) in ys.iter().enumerate() {
+                    unsafe {
+                        _mm512_storeu_ps(
+                            row.add(j * 16),
+                            _mm512_mul_ps(_mm512_mul_ps(yv, inv_v), qs_v),
+                        );
+                    }
+                }
+            } else {
+                for (j, &yv) in ys.iter().enumerate() {
+                    unsafe {
+                        _mm512_storeu_ps(row.add(j * 16), _mm512_mul_ps(yv, inv_v));
+                    }
+                }
+            }
+        }
+        let prev_r0 = r0;
+        r0 = r1;
+        r1 = r2;
+        r2 = prev_r0;
+    }
+
+    unsafe {
+        std::ptr::copy_nonoverlapping(s_ring[r0].as_ptr(), st0, 128);
+        std::ptr::copy_nonoverlapping(s_ring[r1].as_ptr(), st1, 128);
+        std::ptr::copy_nonoverlapping(s_ring[r2].as_ptr(), st2, 128);
+    }
+}
+
+/// General SoA `conv1d + silu + l2norm` for arbitrary `k_size >= 2` and head dims (`!use_conv_128_avx512`).
+#[allow(clippy::too_many_arguments)]
+fn gdn_conv1d_silu_l2norm_slot_scalar(
+    qkv_slot: &mut [f32],
+    conv_state: &mut [f32],
+    conv1d_soa: &[f32],
+    conv_dim: usize,
+    k_size: usize,
+    n_kh: usize,
+    k_head_dim: usize,
+    q_scale: f32,
+) {
+    let state_len = k_size - 1;
+    let key_dim = n_kh * k_head_dim;
+    let len = qkv_slot.len() / conv_dim;
+    for lt in 0..len {
+        let qkv_t = &mut qkv_slot[lt * conv_dim..(lt + 1) * conv_dim];
+        for (ch, val) in qkv_t.iter_mut().enumerate() {
+            let x_cur = *val;
+            let mut acc = conv1d_soa[state_len * conv_dim + ch] * x_cur;
+            for j in 0..state_len {
+                acc += conv1d_soa[j * conv_dim + ch] * conv_state[j * conv_dim + ch];
+            }
+            for j in 0..(state_len - 1) {
+                conv_state[j * conv_dim + ch] = conv_state[(j + 1) * conv_dim + ch];
+            }
+            conv_state[(state_len - 1) * conv_dim + ch] = x_cur;
+            *val = acc;
+        }
+        silu_slice_in_place(qkv_t);
+        let (q_all, rest) = qkv_t.split_at_mut(key_dim);
+        let (k_all, _) = rest.split_at_mut(key_dim);
+        for kh in 0..n_kh {
+            let qh = &mut q_all[kh * k_head_dim..(kh + 1) * k_head_dim];
+            l2norm_in_place(qh, 1e-6);
+            for v in qh.iter_mut() {
+                *v *= q_scale;
+            }
+            l2norm_in_place(&mut k_all[kh * k_head_dim..(kh + 1) * k_head_dim], 1e-6);
+        }
+    }
+}
+
+/// Permanently L1d-tiled `[4][128][32]` 1-token GDN recurrence with exact decay.
+/// Each `128 × 32` tile (`16 KiB`) fits inside half of Zen 4's `32 KiB` L1d, keeping Pass 1 -> Pass 2
+/// 100% L1d-resident while prefetching the next tile into L2 during Pass 2 (bit-exact with row-major).
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
 unsafe fn gdn_recurrence_head_128_avx512(
     s_mat: &mut [f32],
@@ -3052,110 +3430,76 @@ unsafe fn gdn_recurrence_head_128_avx512(
     use std::arch::x86_64::*;
 
     let sp = s_mat.as_mut_ptr();
+    let qp = q_vec.as_ptr();
+    let kp = k_vec.as_ptr();
     let vp = v_vec.as_ptr();
     let op = out_head.as_mut_ptr();
     let dec_v = _mm512_set1_ps(decay);
     let beta_v = _mm512_set1_ps(beta);
 
-    let mut kv0 = _mm512_setzero_ps();
-    let mut kv1 = _mm512_setzero_ps();
-    let mut kv2 = _mm512_setzero_ps();
-    let mut kv3 = _mm512_setzero_ps();
-    let mut kv4 = _mm512_setzero_ps();
-    let mut kv5 = _mm512_setzero_ps();
-    let mut kv6 = _mm512_setzero_ps();
-    let mut kv7 = _mm512_setzero_ps();
+    for tile_idx in 0..4 {
+        let vc = tile_idx * GDN_V_TILE;
+        let tp = unsafe { sp.add(tile_idx * 4096) };
 
-    // Read-only Pass 1 over `s_mat`; apply `decay` once after the reduction.
-    for (k_i, &k_val) in k_vec.iter().enumerate() {
-        let kv = _mm512_set1_ps(k_val);
-        let rp = unsafe { sp.add(k_i * 128) };
-        unsafe {
-            kv0 = _mm512_fmadd_ps(_mm512_loadu_ps(rp), kv, kv0);
-            kv1 = _mm512_fmadd_ps(_mm512_loadu_ps(rp.add(16)), kv, kv1);
-            kv2 = _mm512_fmadd_ps(_mm512_loadu_ps(rp.add(32)), kv, kv2);
-            kv3 = _mm512_fmadd_ps(_mm512_loadu_ps(rp.add(48)), kv, kv3);
-            kv4 = _mm512_fmadd_ps(_mm512_loadu_ps(rp.add(64)), kv, kv4);
-            kv5 = _mm512_fmadd_ps(_mm512_loadu_ps(rp.add(80)), kv, kv5);
-            kv6 = _mm512_fmadd_ps(_mm512_loadu_ps(rp.add(96)), kv, kv6);
-            kv7 = _mm512_fmadd_ps(_mm512_loadu_ps(rp.add(112)), kv, kv7);
+        let mut kv0 = _mm512_setzero_ps();
+        let mut kv1 = _mm512_setzero_ps();
+        for k_i in 0..128 {
+            let kv = _mm512_set1_ps(unsafe { *kp.add(k_i) });
+            let rp = unsafe { tp.add(k_i * GDN_V_TILE) };
+            unsafe {
+                kv0 = _mm512_fmadd_ps(_mm512_loadu_ps(rp), kv, kv0);
+                kv1 = _mm512_fmadd_ps(_mm512_loadu_ps(rp.add(16)), kv, kv1);
+            }
         }
-    }
 
-    let (d0, d1, d2, d3, d4, d5, d6, d7) = unsafe {
-        (
-            _mm512_mul_ps(_mm512_sub_ps(_mm512_loadu_ps(vp), _mm512_mul_ps(kv0, dec_v)), beta_v),
-            _mm512_mul_ps(_mm512_sub_ps(_mm512_loadu_ps(vp.add(16)), _mm512_mul_ps(kv1, dec_v)), beta_v),
-            _mm512_mul_ps(_mm512_sub_ps(_mm512_loadu_ps(vp.add(32)), _mm512_mul_ps(kv2, dec_v)), beta_v),
-            _mm512_mul_ps(_mm512_sub_ps(_mm512_loadu_ps(vp.add(48)), _mm512_mul_ps(kv3, dec_v)), beta_v),
-            _mm512_mul_ps(_mm512_sub_ps(_mm512_loadu_ps(vp.add(64)), _mm512_mul_ps(kv4, dec_v)), beta_v),
-            _mm512_mul_ps(_mm512_sub_ps(_mm512_loadu_ps(vp.add(80)), _mm512_mul_ps(kv5, dec_v)), beta_v),
-            _mm512_mul_ps(_mm512_sub_ps(_mm512_loadu_ps(vp.add(96)), _mm512_mul_ps(kv6, dec_v)), beta_v),
-            _mm512_mul_ps(_mm512_sub_ps(_mm512_loadu_ps(vp.add(112)), _mm512_mul_ps(kv7, dec_v)), beta_v),
-        )
-    };
+        let (d0, d1) = unsafe {
+            (
+                _mm512_mul_ps(
+                    _mm512_sub_ps(_mm512_loadu_ps(vp.add(vc)), _mm512_mul_ps(kv0, dec_v)),
+                    beta_v,
+                ),
+                _mm512_mul_ps(
+                    _mm512_sub_ps(_mm512_loadu_ps(vp.add(vc + 16)), _mm512_mul_ps(kv1, dec_v)),
+                    beta_v,
+                ),
+            )
+        };
 
-    let mut o0 = _mm512_setzero_ps();
-    let mut o1 = _mm512_setzero_ps();
-    let mut o2 = _mm512_setzero_ps();
-    let mut o3 = _mm512_setzero_ps();
-    let mut o4 = _mm512_setzero_ps();
-    let mut o5 = _mm512_setzero_ps();
-    let mut o6 = _mm512_setzero_ps();
-    let mut o7 = _mm512_setzero_ps();
-
-    for (k_i, (&k_val, &q_val)) in k_vec.iter().zip(q_vec.iter()).enumerate() {
-        let kv = _mm512_set1_ps(k_val);
-        let qv = _mm512_set1_ps(q_val);
-        let rp = unsafe { sp.add(k_i * 128) };
-        unsafe {
-            let r0 = _mm512_fmadd_ps(kv, d0, _mm512_mul_ps(_mm512_loadu_ps(rp), dec_v));
-            let r1 = _mm512_fmadd_ps(kv, d1, _mm512_mul_ps(_mm512_loadu_ps(rp.add(16)), dec_v));
-            let r2 = _mm512_fmadd_ps(kv, d2, _mm512_mul_ps(_mm512_loadu_ps(rp.add(32)), dec_v));
-            let r3 = _mm512_fmadd_ps(kv, d3, _mm512_mul_ps(_mm512_loadu_ps(rp.add(48)), dec_v));
-            let r4 = _mm512_fmadd_ps(kv, d4, _mm512_mul_ps(_mm512_loadu_ps(rp.add(64)), dec_v));
-            let r5 = _mm512_fmadd_ps(kv, d5, _mm512_mul_ps(_mm512_loadu_ps(rp.add(80)), dec_v));
-            let r6 = _mm512_fmadd_ps(kv, d6, _mm512_mul_ps(_mm512_loadu_ps(rp.add(96)), dec_v));
-            let r7 = _mm512_fmadd_ps(kv, d7, _mm512_mul_ps(_mm512_loadu_ps(rp.add(112)), dec_v));
-            _mm512_storeu_ps(rp, r0);
-            _mm512_storeu_ps(rp.add(16), r1);
-            _mm512_storeu_ps(rp.add(32), r2);
-            _mm512_storeu_ps(rp.add(48), r3);
-            _mm512_storeu_ps(rp.add(64), r4);
-            _mm512_storeu_ps(rp.add(80), r5);
-            _mm512_storeu_ps(rp.add(96), r6);
-            _mm512_storeu_ps(rp.add(112), r7);
-            o0 = _mm512_fmadd_ps(r0, qv, o0);
-            o1 = _mm512_fmadd_ps(r1, qv, o1);
-            o2 = _mm512_fmadd_ps(r2, qv, o2);
-            o3 = _mm512_fmadd_ps(r3, qv, o3);
-            o4 = _mm512_fmadd_ps(r4, qv, o4);
-            o5 = _mm512_fmadd_ps(r5, qv, o5);
-            o6 = _mm512_fmadd_ps(r6, qv, o6);
-            o7 = _mm512_fmadd_ps(r7, qv, o7);
+        let mut o0 = _mm512_setzero_ps();
+        let mut o1 = _mm512_setzero_ps();
+        for k_i in 0..128 {
+            let kv = _mm512_set1_ps(unsafe { *kp.add(k_i) });
+            let qv = _mm512_set1_ps(unsafe { *qp.add(k_i) });
+            let rp = unsafe { tp.add(k_i * GDN_V_TILE) };
+            unsafe {
+                if tile_idx < 3 {
+                    let np = rp.add(4096);
+                    _mm_prefetch::<_MM_HINT_T1>(np as *const i8);
+                    _mm_prefetch::<_MM_HINT_T1>(np.add(16) as *const i8);
+                }
+                let r0 = _mm512_fmadd_ps(kv, d0, _mm512_mul_ps(_mm512_loadu_ps(rp), dec_v));
+                let r1 = _mm512_fmadd_ps(kv, d1, _mm512_mul_ps(_mm512_loadu_ps(rp.add(16)), dec_v));
+                _mm512_storeu_ps(rp, r0);
+                _mm512_storeu_ps(rp.add(16), r1);
+                o0 = _mm512_fmadd_ps(r0, qv, o0);
+                o1 = _mm512_fmadd_ps(r1, qv, o1);
+            }
         }
-    }
-
-    unsafe {
-        _mm512_storeu_ps(op, o0);
-        _mm512_storeu_ps(op.add(16), o1);
-        _mm512_storeu_ps(op.add(32), o2);
-        _mm512_storeu_ps(op.add(48), o3);
-        _mm512_storeu_ps(op.add(64), o4);
-        _mm512_storeu_ps(op.add(80), o5);
-        _mm512_storeu_ps(op.add(96), o6);
-        _mm512_storeu_ps(op.add(112), o7);
+        unsafe {
+            _mm512_storeu_ps(op.add(vc), o0);
+            _mm512_storeu_ps(op.add(vc + 16), o1);
+        }
     }
 }
 
-/// L1d-tiled multi-token GDN recurrence (`k_head_dim == v_head_dim == 128`).
-/// Keeps a `128 × 32` column tile (`16 KiB`) hot inside L1d across all `len` tokens,
-/// uses a read-only Pass 1, and scatters each tile back to `s_mat` once.
+/// Inner AVX-512F tile loop for [`gdn_recurrence_head_128_tiled_avx512`].
+/// Standalone function (not a closure) so `#[target_feature(enable = "avx512f")]` is always
+/// preserved even on generic `x86_64` builds without `-C target-cpu=native`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn gdn_recurrence_head_128_tiled_avx512(
-    s_mat: &mut [f32],
+unsafe fn gdn_recurrence_head_128_tiled_inner(
+    sp: *mut f32,
     qkv_base: *const f32,
     conv_dim: usize,
     kh: usize,
@@ -3166,28 +3510,19 @@ unsafe fn gdn_recurrence_head_128_tiled_avx512(
     betas: &[f32],
     decays: &[f32],
     len: usize,
+    q_packed: Option<(*const f32, *const f32)>,
 ) {
     use std::arch::x86_64::*;
-    use std::mem::MaybeUninit;
-
-    let sp = s_mat.as_mut_ptr();
-    let mut tile_uninit = MaybeUninit::<[[f32; 32]; 128]>::uninit();
-    let tp = tile_uninit.as_mut_ptr() as *mut f32;
 
     for tile_idx in 0..4 {
-        let vc = tile_idx * 32;
-        for k_i in 0..128 {
-            unsafe {
-                let src = sp.add(k_i * 128 + vc);
-                let dst = tp.add(k_i * 32);
-                _mm512_storeu_ps(dst, _mm512_loadu_ps(src));
-                _mm512_storeu_ps(dst.add(16), _mm512_loadu_ps(src.add(16)));
-            }
-        }
+        let vc = tile_idx * GDN_V_TILE;
+        let tp = unsafe { sp.add(tile_idx * 4096) };
         for local_t in 0..len {
             let row_t = unsafe { qkv_base.add(local_t * conv_dim) };
-            let q_ptr = unsafe { row_t.add(kh * 128) };
-            let k_ptr = unsafe { row_t.add(key_dim + kh * 128) };
+            let (q_ptr, k_ptr) = match q_packed {
+                Some((qp, kp)) => unsafe { (qp.add(local_t * 128), kp.add(local_t * 128)) },
+                None => unsafe { (row_t.add(kh * 128), row_t.add(key_dim + kh * 128)) },
+            };
             let v_ptr = unsafe { row_t.add(key_dim * 2 + vh * 128 + vc) };
             let dec_v = _mm512_set1_ps(decays[local_t]);
             let beta_v = _mm512_set1_ps(betas[local_t]);
@@ -3196,7 +3531,7 @@ unsafe fn gdn_recurrence_head_128_tiled_avx512(
             let mut kv1 = _mm512_setzero_ps();
             for k_i in 0..128 {
                 let kv = _mm512_set1_ps(unsafe { *k_ptr.add(k_i) });
-                let rp = unsafe { tp.add(k_i * 32) };
+                let rp = unsafe { tp.add(k_i * GDN_V_TILE) };
                 unsafe {
                     kv0 = _mm512_fmadd_ps(_mm512_loadu_ps(rp), kv, kv0);
                     kv1 = _mm512_fmadd_ps(_mm512_loadu_ps(rp.add(16)), kv, kv1);
@@ -3220,7 +3555,7 @@ unsafe fn gdn_recurrence_head_128_tiled_avx512(
             for k_i in 0..128 {
                 let kv = _mm512_set1_ps(unsafe { *k_ptr.add(k_i) });
                 let qv = _mm512_set1_ps(unsafe { *q_ptr.add(k_i) });
-                let rp = unsafe { tp.add(k_i * 32) };
+                let rp = unsafe { tp.add(k_i * GDN_V_TILE) };
                 unsafe {
                     let r0 = _mm512_fmadd_ps(kv, d0, _mm512_mul_ps(_mm512_loadu_ps(rp), dec_v));
                     let r1 =
@@ -3237,13 +3572,154 @@ unsafe fn gdn_recurrence_head_128_tiled_avx512(
                 _mm512_storeu_ps(op.add(16), o1);
             }
         }
-        for k_i in 0..128 {
-            unsafe {
-                let src = tp.add(k_i * 32);
-                let dst = sp.add(k_i * 128 + vc);
-                _mm512_storeu_ps(dst, _mm512_loadu_ps(src));
-                _mm512_storeu_ps(dst.add(16), _mm512_loadu_ps(src.add(16)));
+    }
+}
+
+/// Permanently L1d-tiled `[4][128][32]` multi-token GDN recurrence (`k_head_dim == v_head_dim == 128`).
+/// Operates directly in-place on `s_mat`'s four `16 KiB` tiles with zero stack copy/gather/scatter,
+/// and packs `q`/`k` into a contiguous TLS buffer for `len >= 8` to eliminate 32 KiB L2 set-aliasing
+/// across the 4 tiles (100% bit-exact with exact decay).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn gdn_recurrence_head_128_tiled_avx512(
+    s_mat: &mut [f32],
+    qkv_base: *const f32,
+    conv_dim: usize,
+    kh: usize,
+    vh: usize,
+    key_dim: usize,
+    out_base: *mut f32,
+    val_dim: usize,
+    betas: &[f32],
+    decays: &[f32],
+    len: usize,
+) {
+    let sp = s_mat.as_mut_ptr();
+    if len >= 8 {
+        GDN_QK_PACK_TLS.with(|cell| {
+            let mut pack = cell.borrow_mut();
+            let half = len * 128;
+            if pack.len() < half * 2 {
+                pack.resize(half * 2, 0.0);
             }
+            let qp = pack.as_mut_ptr();
+            let kp = unsafe { qp.add(half) };
+            for local_t in 0..len {
+                unsafe {
+                    let row_t = qkv_base.add(local_t * conv_dim);
+                    std::ptr::copy_nonoverlapping(row_t.add(kh * 128), qp.add(local_t * 128), 128);
+                    std::ptr::copy_nonoverlapping(
+                        row_t.add(key_dim + kh * 128),
+                        kp.add(local_t * 128),
+                        128,
+                    );
+                }
+            }
+            // SAFETY: Caller verified AVX-512F and disjoint `s_mat`/`out_base`; `pack` stays borrowed
+            // and live across the call.
+            unsafe {
+                gdn_recurrence_head_128_tiled_inner(
+                    sp,
+                    qkv_base,
+                    conv_dim,
+                    kh,
+                    vh,
+                    key_dim,
+                    out_base,
+                    val_dim,
+                    betas,
+                    decays,
+                    len,
+                    Some((qp as *const f32, kp as *const f32)),
+                );
+            }
+        });
+    } else {
+        // SAFETY: Caller verified AVX-512F and disjoint `s_mat`/`out_base`.
+        unsafe {
+            gdn_recurrence_head_128_tiled_inner(
+                sp, qkv_base, conv_dim, kh, vh, key_dim, out_base, val_dim, betas, decays, len,
+                None,
+            );
+        }
+    }
+}
+
+/// Scalar GDN recurrence step supporting both permanently tiled `[4][128][32]` and general
+/// row-major `[k_head_dim][v_head_dim]` state layouts with exact decay.
+#[allow(clippy::too_many_arguments)]
+fn gdn_recurrence_head_scalar(
+    s_mat: &mut [f32],
+    k_head_dim: usize,
+    v_head_dim: usize,
+    q_vec: &[f32],
+    k_vec: &[f32],
+    v_vec: &[f32],
+    out_head: &mut [f32],
+    beta: f32,
+    decay: f32,
+) {
+    if gdn_uses_tiled_state(k_head_dim, v_head_dim) {
+        let mut kv_tile = [0.0_f32; GDN_V_TILE];
+        let mut d_tile = [0.0_f32; GDN_V_TILE];
+        for tile_idx in 0..4 {
+            let vc = tile_idx * GDN_V_TILE;
+            let tile = &mut s_mat[tile_idx * 4096..(tile_idx + 1) * 4096];
+            kv_tile.fill(0.0);
+            for k_i in 0..128 {
+                let row = &mut tile[k_i * GDN_V_TILE..(k_i + 1) * GDN_V_TILE];
+                let k_val = k_vec[k_i];
+                for j in 0..GDN_V_TILE {
+                    let decayed = row[j] * decay;
+                    row[j] = decayed;
+                    kv_tile[j] += decayed * k_val;
+                }
+            }
+            for j in 0..GDN_V_TILE {
+                d_tile[j] = (v_vec[vc + j] - kv_tile[j]) * beta;
+            }
+            let out_t = &mut out_head[vc..vc + GDN_V_TILE];
+            out_t.fill(0.0);
+            for k_i in 0..128 {
+                let row = &mut tile[k_i * GDN_V_TILE..(k_i + 1) * GDN_V_TILE];
+                let k_val = k_vec[k_i];
+                let q_val = q_vec[k_i];
+                for j in 0..GDN_V_TILE {
+                    let upd = row[j] + k_val * d_tile[j];
+                    row[j] = upd;
+                    out_t[j] += upd * q_val;
+                }
+            }
+        }
+        return;
+    }
+
+    let mut kv_mem = [0.0_f32; 256];
+    let mut delta = [0.0_f32; 256];
+    let kv_s = &mut kv_mem[..v_head_dim];
+    for k_i in 0..k_head_dim {
+        let row = &mut s_mat[k_i * v_head_dim..(k_i + 1) * v_head_dim];
+        let k_val = k_vec[k_i];
+        for v_j in 0..v_head_dim {
+            let decayed = row[v_j] * decay;
+            row[v_j] = decayed;
+            kv_s[v_j] += decayed * k_val;
+        }
+    }
+    let d_s = &mut delta[..v_head_dim];
+    for v_j in 0..v_head_dim {
+        d_s[v_j] = (v_vec[v_j] - kv_s[v_j]) * beta;
+    }
+    out_head.fill(0.0);
+    for k_i in 0..k_head_dim {
+        let row = &mut s_mat[k_i * v_head_dim..(k_i + 1) * v_head_dim];
+        let k_val = k_vec[k_i];
+        let q_val = q_vec[k_i];
+        for v_j in 0..v_head_dim {
+            let updated = row[v_j] + k_val * d_s[v_j];
+            row[v_j] = updated;
+            out_head[v_j] += updated * q_val;
         }
     }
 }
@@ -3295,16 +3771,16 @@ fn step_gdn_multi(
     );
 
     let k_size = cfg.linear_conv_kernel_dim;
-    let state_len = k_size - 1;
     let k_head_dim = cfg.linear_key_head_dim;
     let v_head_dim = cfg.linear_value_head_dim;
     let n_kh = cfg.linear_num_key_heads;
     let q_scale = (k_head_dim as f32).sqrt().recip();
 
-    // Extract disjoint per-slot slices, run conv1d + silu + l2norm in parallel across slots.
+    // Extract disjoint per-slot pointers and fuse SoA `conv1d + silu + l2norm` per head block
+    // in ONE coalesced dispatch (eliminating the second barrier and the full `qkv_all` reload).
     let mut qkv_rest = qkv_all;
-    type GdnSlotWork<'q, 'c, 'r> = (usize, usize, &'q mut [f32], &'c mut [f32], &'r mut [f32]);
-    let mut slot_work: Vec<GdnSlotWork<'_, '_, '_>> = Vec::with_capacity(slots.len());
+    let mut conv_meta: Vec<(usize, SendMutPtr, SendMutPtr)> = Vec::with_capacity(slots.len());
+    let mut slot_meta: Vec<(usize, usize, SendMutPtr)> = Vec::with_capacity(slots.len());
     for (slot, &(start, end)) in slots.iter_mut().zip(ranges.iter()) {
         let len = end - start;
         let (qkv_slot, rest) = qkv_rest.split_at_mut(len * conv_dim);
@@ -3316,148 +3792,122 @@ fn step_gdn_multi(
         else {
             unreachable!("layer type mismatch between model and cache");
         };
-        slot_work.push((start, end, qkv_slot, conv_state, recurrent_state));
+        conv_meta.push((
+            len,
+            SendMutPtr(qkv_slot.as_mut_ptr()),
+            SendMutPtr(conv_state.as_mut_ptr()),
+        ));
+        slot_meta.push((start, end, SendMutPtr(recurrent_state.as_mut_ptr())));
     }
-    let n_slots_w = slot_work.len();
-    if k_size == 4 && state_len == 3 {
-        let conv_meta: Vec<(usize, SendMutPtr, SendMutPtr)> = slot_work
-            .iter_mut()
-            .map(|(start, end, qkv_slot, conv_state, _)| {
-                (
-                    *end - *start,
-                    SendMutPtr(qkv_slot.as_mut_ptr()),
-                    SendMutPtr(conv_state.as_mut_ptr()),
-                )
-            })
-            .collect();
-        let ch_chunks = conv_dim.div_ceil(64);
-        let total_units = n_slots_w * ch_chunks;
-        let target_tasks = (pool::num_threads() * 2).min(64);
-        let units_per_task = total_units.div_ceil(target_tasks).max(1);
-        let n_tasks = total_units.div_ceil(units_per_task);
-        pool::parallel_for_dynamic(n_tasks, |task| {
-            let unit_start = task * units_per_task;
-            let unit_end = (unit_start + units_per_task).min(total_units);
-            let mut s0 = [0.0_f32; 64];
-            let mut s1 = [0.0_f32; 64];
-            let mut s2 = [0.0_f32; 64];
-            let mut w0 = [0.0_f32; 64];
-            let mut w1 = [0.0_f32; 64];
-            let mut w2 = [0.0_f32; 64];
-            let mut w3 = [0.0_f32; 64];
-            for unit in unit_start..unit_end {
-                let si = unit / ch_chunks;
-                let ci = unit % ch_chunks;
-                let (len, qkv_p, st_p) = conv_meta[si];
-                let ch0 = ci * 64;
-                let n_ch = (conv_dim - ch0).min(64);
-                for k in 0..n_ch {
-                    let ch = ch0 + k;
-                    let w = &gdn.conv1d[ch * 4..(ch + 1) * 4];
-                    w0[k] = w[0];
-                    w1[k] = w[1];
-                    w2[k] = w[2];
-                    w3[k] = w[3];
-                    // SAFETY: Each `(si, ch)` owns disjoint `conv_state[ch * 3..+3]`.
-                    unsafe {
-                        let st = st_p.0.add(ch * 3);
-                        s0[k] = *st;
-                        s1[k] = *st.add(1);
-                        s2[k] = *st.add(2);
-                    }
-                }
-                // Iterate `lt` outer and contiguous `k = 0..n_ch` inner to eliminate 32 KiB L1d stride conflicts.
-                for lt in 0..len {
-                    // SAFETY: Each `(si, ch0..ch0+n_ch)` owns disjoint contiguous slice within row `lt`.
-                    let row = unsafe {
-                        std::slice::from_raw_parts_mut(qkv_p.0.add(lt * conv_dim + ch0), n_ch)
-                    };
-                    for k in 0..n_ch {
-                        let x_cur = row[k];
-                        let acc = w0[k] * s0[k] + w1[k] * s1[k] + w2[k] * s2[k] + w3[k] * x_cur;
-                        s0[k] = s1[k];
-                        s1[k] = s2[k];
-                        s2[k] = x_cur;
-                        row[k] = acc;
-                    }
-                }
-                for k in 0..n_ch {
-                    let ch = ch0 + k;
-                    // SAFETY: Each `(si, ch)` owns disjoint `conv_state[ch * 3..+3]`.
-                    unsafe {
-                        let st = st_p.0.add(ch * 3);
-                        *st = s0[k];
-                        *st.add(1) = s1[k];
-                        *st.add(2) = s2[k];
-                    }
-                }
-            }
-        });
-        let qkv_base = conv_meta[0].1;
-        pool::parallel_for_dynamic(t_total, |t| {
-            // SAFETY: `conv_meta` chunks are contiguous from `qkv_base`; each `t` owns disjoint `conv_dim`.
-            let qkv_t = unsafe {
-                std::slice::from_raw_parts_mut({ qkv_base }.0.add(t * conv_dim), conv_dim)
+
+    let n_slots_w = conv_meta.len();
+    let n_blocks = n_kh * 2 + nv;
+    #[cfg(target_arch = "x86_64")]
+    let use_128_avx512 = k_head_dim == 128
+        && v_head_dim == 128
+        && std::arch::is_x86_feature_detected!("avx512f");
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_128_avx512 = false;
+    let use_conv_128_avx512 = use_128_avx512 && k_size == 4;
+
+    #[cfg(target_arch = "x86_64")]
+    if use_conv_128_avx512 {
+        let run_conv_block = |si: usize, bi: usize| {
+            let (len, qkv_p, st_p) = conv_meta[si];
+            let (ch0, kind) = if bi < n_kh {
+                (bi * 128, GdnBlockKind::Q)
+            } else if bi < n_kh * 2 {
+                (key_dim + (bi - n_kh) * 128, GdnBlockKind::K)
+            } else {
+                (key_dim * 2 + (bi - n_kh * 2) * 128, GdnBlockKind::V)
             };
-            silu_slice_in_place(qkv_t);
-            let (q_all, rest) = qkv_t.split_at_mut(key_dim);
-            let (k_all, _) = rest.split_at_mut(key_dim);
-            for kh in 0..n_kh {
-                let qh = &mut q_all[kh * k_head_dim..(kh + 1) * k_head_dim];
-                l2norm_in_place(qh, 1e-6);
-                for v in qh.iter_mut() {
-                    *v *= q_scale;
-                }
-                let kh_vec = &mut k_all[kh * k_head_dim..(kh + 1) * k_head_dim];
-                l2norm_in_place(kh_vec, 1e-6);
-            }
-        });
-    } else {
-        let conv_and_norm = |(_, _, qkv_slot, conv_state, _): &mut GdnSlotWork<'_, '_, '_>| {
-            let len = qkv_slot.len() / conv_dim;
-            for lt in 0..len {
-                let qkv_t = &mut qkv_slot[lt * conv_dim..(lt + 1) * conv_dim];
-                for (ch, qkv_val) in qkv_t.iter_mut().enumerate() {
-                    let w = &gdn.conv1d[ch * k_size..(ch + 1) * k_size];
-                    let st = &mut conv_state[ch * state_len..(ch + 1) * state_len];
-                    let x_cur = *qkv_val;
-                    let mut acc = w[k_size - 1] * x_cur;
-                    for j in 0..state_len {
-                        acc += w[j] * st[j];
-                    }
-                    st.copy_within(1..state_len, 0);
-                    st[state_len - 1] = x_cur;
-                    *qkv_val = acc;
-                }
-                silu_slice_in_place(qkv_t);
-                let (q_all, rest) = qkv_t.split_at_mut(key_dim);
-                let (k_all, _) = rest.split_at_mut(key_dim);
-                for kh in 0..n_kh {
-                    let qh = &mut q_all[kh * k_head_dim..(kh + 1) * k_head_dim];
-                    l2norm_in_place(qh, 1e-6);
-                    for v in qh.iter_mut() {
-                        *v *= q_scale;
-                    }
-                    let kh_vec = &mut k_all[kh * k_head_dim..(kh + 1) * k_head_dim];
-                    l2norm_in_place(kh_vec, 1e-6);
-                }
+            // SAFETY: `use_conv_128_avx512` guarantees AVX-512F, `k_size == 4`, `block_len == 128`;
+            // each `(si, bi)` owns disjoint head-block channels `[ch0..ch0 + 128]` across `qkv_p` & `st_p`.
+            unsafe {
+                gdn_conv1d_silu_l2norm_block_128_avx512::<false>(
+                    qkv_p.0,
+                    st_p.0,
+                    gdn.conv1d_soa.as_ptr(),
+                    conv_dim,
+                    len,
+                    ch0,
+                    kind,
+                    q_scale,
+                );
             }
         };
-        if slot_work.len() >= 2 {
-            pool::par_chunks_mut(&mut slot_work, 1, |_, s| conv_and_norm(&mut s[0]));
+        if n_slots_w == 1 && t_total == 1 {
+            for bi in 0..n_blocks {
+                run_conv_block(0, bi);
+            }
         } else {
-            for item in &mut slot_work {
-                conv_and_norm(item);
+            let total_units = n_slots_w * n_blocks;
+            let target_tasks = (pool::num_threads() * 2).min(64).min(total_units);
+            let units_per_task = total_units.div_ceil(target_tasks).max(1);
+            let n_tasks = total_units.div_ceil(units_per_task);
+            pool::parallel_for_dynamic(n_tasks, |task| {
+                let unit_start = task * units_per_task;
+                let unit_end = (unit_start + units_per_task).min(total_units);
+                for unit in unit_start..unit_end {
+                    run_conv_block(unit / n_blocks, unit % n_blocks);
+                }
+            });
+        }
+    } else {
+        let state_len = k_size - 1;
+        let run_slot = |si: usize| {
+            let (len, qkv_p, st_p) = conv_meta[si];
+            // SAFETY: Each `si` owns disjoint `qkv_slot` and `conv_state`.
+            let qkv_slot = unsafe { std::slice::from_raw_parts_mut(qkv_p.0, len * conv_dim) };
+            let st_slot = unsafe { std::slice::from_raw_parts_mut(st_p.0, conv_dim * state_len) };
+            gdn_conv1d_silu_l2norm_slot_scalar(
+                qkv_slot,
+                st_slot,
+                &gdn.conv1d_soa,
+                conv_dim,
+                k_size,
+                n_kh,
+                k_head_dim,
+                q_scale,
+            );
+        };
+        if n_slots_w >= 2 {
+            pool::parallel_for_dynamic(n_slots_w, run_slot);
+        } else {
+            for si in 0..n_slots_w {
+                run_slot(si);
+            }
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (n_blocks, use_conv_128_avx512);
+        let state_len = k_size - 1;
+        let run_slot = |si: usize| {
+            let (len, qkv_p, st_p) = conv_meta[si];
+            let qkv_slot = unsafe { std::slice::from_raw_parts_mut(qkv_p.0, len * conv_dim) };
+            let st_slot = unsafe { std::slice::from_raw_parts_mut(st_p.0, conv_dim * state_len) };
+            gdn_conv1d_silu_l2norm_slot_scalar(
+                qkv_slot,
+                st_slot,
+                &gdn.conv1d_soa,
+                conv_dim,
+                k_size,
+                n_kh,
+                k_head_dim,
+                q_scale,
+            );
+        };
+        if n_slots_w >= 2 {
+            pool::parallel_for_dynamic(n_slots_w, run_slot);
+        } else {
+            for si in 0..n_slots_w {
+                run_slot(si);
             }
         }
     }
 
     let head_stride = k_head_dim * v_head_dim;
-    let slot_meta: Vec<(usize, usize, SendMutPtr)> = slot_work
-        .into_iter()
-        .map(|(start, end, _, _, rec)| (start, end, SendMutPtr(rec.as_mut_ptr())))
-        .collect();
-
     let v_per_k = nv / n_kh;
     let eps = cfg.rms_norm_eps;
     let gate_act = cfg.output_gate_act;
@@ -3466,12 +3916,6 @@ fn step_gdn_multi(
     let b_ro = &*b_all;
     let a_ro = &*a_all;
     let heads_out_ptr = SendMutPtr(b.gdn_heads_out_all.as_mut_ptr());
-    #[cfg(target_arch = "x86_64")]
-    let use_128_avx512 = k_head_dim == 128
-        && v_head_dim == 128
-        && std::arch::is_x86_feature_detected!("avx512f");
-    #[cfg(not(target_arch = "x86_64"))]
-    let use_128_avx512 = false;
 
     pool::parallel_for_dynamic(n_slots_w * nv, |task_idx| {
         let si = task_idx / nv;
@@ -3481,118 +3925,52 @@ fn step_gdn_multi(
         let s_mat = unsafe {
             std::slice::from_raw_parts_mut({ rec_ptr }.0.add(vh * head_stride), head_stride)
         };
-        {
-            let kh = vh / v_per_k;
-            let len = end - start;
-            let out_p = heads_out_ptr;
-            #[cfg(target_arch = "x86_64")]
-            if use_128_avx512 && len >= 2 {
-                let neg_exp_a = -gdn.a_log[vh].exp();
-                let dt_b = gdn.dt_bias[vh];
-                let mut betas = [0.0_f32; 256];
-                let mut decays = [0.0_f32; 256];
-                let mut off = 0usize;
-                while off < len {
-                    let ch = (len - off).min(256);
-                    for j in 0..ch {
-                        let t = start + off + j;
-                        betas[j] = sigmoid(b_ro[t * nv + vh]);
-                        decays[j] = (neg_exp_a * softplus(a_ro[t * nv + vh] + dt_b)).exp();
-                    }
-                    // SAFETY: `use_128_avx512` guarantees AVX-512F and `k_head_dim == v_head_dim == 128`;
-                    // each `(si, vh)` owns disjoint `s_mat` and `out_base` rows.
-                    unsafe {
-                        gdn_recurrence_head_128_tiled_avx512(
-                            s_mat,
-                            qkv_ro.as_ptr().add((start + off) * conv_dim),
-                            conv_dim,
-                            kh,
-                            vh,
-                            key_dim,
-                            { out_p }.0.add((start + off) * val_dim),
-                            val_dim,
-                            &betas[..ch],
-                            &decays[..ch],
-                            ch,
-                        );
-                    }
-                    off += ch;
+        let kh = vh / v_per_k;
+        let len = end - start;
+        let out_p = heads_out_ptr;
+        let neg_exp_a = gdn.neg_exp_a[vh];
+        let dt_b = gdn.dt_bias[vh];
+
+        #[cfg(target_arch = "x86_64")]
+        if use_128_avx512 && len >= 2 {
+            let mut betas = [0.0_f32; 256];
+            let mut decays = [0.0_f32; 256];
+            let mut off = 0usize;
+            while off < len {
+                let ch = (len - off).min(256);
+                for j in 0..ch {
+                    let t = start + off + j;
+                    betas[j] = sigmoid(b_ro[t * nv + vh]);
+                    decays[j] = (neg_exp_a * softplus(a_ro[t * nv + vh] + dt_b)).exp();
                 }
-                for local_t in 0..len {
-                    let t = start + local_t;
-                    // SAFETY: Each `(si, vh)` owns strictly disjoint output slices.
-                    let out_head = unsafe {
-                        std::slice::from_raw_parts_mut(
-                            { out_p }.0.add(t * val_dim + vh * v_head_dim),
-                            v_head_dim,
-                        )
-                    };
-                    rmsnorm_gated_in_place(
-                        out_head,
-                        &z_ro[t * val_dim + vh * v_head_dim..t * val_dim + (vh + 1) * v_head_dim],
-                        &gdn.norm,
-                        eps,
-                        gate_act,
+                // SAFETY: `use_128_avx512` guarantees AVX-512F and `k_head_dim == v_head_dim == 128`;
+                // each `(si, vh)` owns disjoint `s_mat` and `out_base` rows.
+                unsafe {
+                    gdn_recurrence_head_128_tiled_avx512(
+                        s_mat,
+                        qkv_ro.as_ptr().add((start + off) * conv_dim),
+                        conv_dim,
+                        kh,
+                        vh,
+                        key_dim,
+                        { out_p }.0.add((start + off) * val_dim),
+                        val_dim,
+                        &betas[..ch],
+                        &decays[..ch],
+                        ch,
                     );
                 }
-                return;
+                off += ch;
             }
-            let mut kv_mem = [0.0_f32; 256];
-            let mut delta = [0.0_f32; 256];
             for local_t in 0..len {
                 let t = start + local_t;
-                let qkv_t = &qkv_ro[t * conv_dim..(t + 1) * conv_dim];
-                let q_vec = &qkv_t[kh * k_head_dim..(kh + 1) * k_head_dim];
-                let k_vec = &qkv_t[key_dim + kh * k_head_dim..key_dim + (kh + 1) * k_head_dim];
-                let v_vec =
-                    &qkv_t[key_dim * 2 + vh * v_head_dim..key_dim * 2 + (vh + 1) * v_head_dim];
-
-                let beta = sigmoid(b_ro[t * nv + vh]);
-                let decay =
-                    (-gdn.a_log[vh].exp() * softplus(a_ro[t * nv + vh] + gdn.dt_bias[vh])).exp();
-
-                // SAFETY: Each `(start..end, vh)` task owns strictly disjoint output slices `[t * val_dim + vh * v_head_dim .. + v_head_dim]`.
+                // SAFETY: Each `(si, vh)` owns strictly disjoint output slices.
                 let out_head = unsafe {
                     std::slice::from_raw_parts_mut(
                         { out_p }.0.add(t * val_dim + vh * v_head_dim),
                         v_head_dim,
                     )
                 };
-                if use_128_avx512 {
-                    #[cfg(target_arch = "x86_64")]
-                    unsafe {
-                        gdn_recurrence_head_128_avx512(
-                            s_mat, q_vec, k_vec, v_vec, out_head, beta, decay,
-                        );
-                    }
-                } else {
-                    let kv_s = &mut kv_mem[..v_head_dim];
-                    kv_s.fill(0.0);
-                    for k_i in 0..k_head_dim {
-                        let row = &mut s_mat[k_i * v_head_dim..(k_i + 1) * v_head_dim];
-                        let k_val = k_vec[k_i];
-                        for v_j in 0..v_head_dim {
-                            let decayed = row[v_j] * decay;
-                            row[v_j] = decayed;
-                            kv_s[v_j] += decayed * k_val;
-                        }
-                    }
-                    let d_s = &mut delta[..v_head_dim];
-                    for v_j in 0..v_head_dim {
-                        d_s[v_j] = (v_vec[v_j] - kv_s[v_j]) * beta;
-                    }
-                    out_head.fill(0.0);
-                    for k_i in 0..k_head_dim {
-                        let row = &mut s_mat[k_i * v_head_dim..(k_i + 1) * v_head_dim];
-                        let k_val = k_vec[k_i];
-                        let q_val = q_vec[k_i];
-                        for v_j in 0..v_head_dim {
-                            let updated = row[v_j] + k_val * d_s[v_j];
-                            row[v_j] = updated;
-                            out_head[v_j] += updated * q_val;
-                        }
-                    }
-                }
                 rmsnorm_gated_in_place(
                     out_head,
                     &z_ro[t * val_dim + vh * v_head_dim..t * val_dim + (vh + 1) * v_head_dim],
@@ -3601,6 +3979,46 @@ fn step_gdn_multi(
                     gate_act,
                 );
             }
+            return;
+        }
+
+        for local_t in 0..len {
+            let t = start + local_t;
+            let qkv_t = &qkv_ro[t * conv_dim..(t + 1) * conv_dim];
+            let q_vec = &qkv_t[kh * k_head_dim..(kh + 1) * k_head_dim];
+            let k_vec = &qkv_t[key_dim + kh * k_head_dim..key_dim + (kh + 1) * k_head_dim];
+            let v_vec =
+                &qkv_t[key_dim * 2 + vh * v_head_dim..key_dim * 2 + (vh + 1) * v_head_dim];
+
+            let beta = sigmoid(b_ro[t * nv + vh]);
+            let decay = (neg_exp_a * softplus(a_ro[t * nv + vh] + dt_b)).exp();
+
+            // SAFETY: Each `(start..end, vh)` task owns strictly disjoint output slices.
+            let out_head = unsafe {
+                std::slice::from_raw_parts_mut(
+                    { out_p }.0.add(t * val_dim + vh * v_head_dim),
+                    v_head_dim,
+                )
+            };
+            if use_128_avx512 {
+                #[cfg(target_arch = "x86_64")]
+                unsafe {
+                    gdn_recurrence_head_128_avx512(
+                        s_mat, q_vec, k_vec, v_vec, out_head, beta, decay,
+                    );
+                }
+            } else {
+                gdn_recurrence_head_scalar(
+                    s_mat, k_head_dim, v_head_dim, q_vec, k_vec, v_vec, out_head, beta, decay,
+                );
+            }
+            rmsnorm_gated_in_place(
+                out_head,
+                &z_ro[t * val_dim + vh * v_head_dim..t * val_dim + (vh + 1) * v_head_dim],
+                &gdn.norm,
+                eps,
+                gate_act,
+            );
         }
     });
 
@@ -4886,43 +5304,81 @@ fn step_gdn(
         ),
     ]);
 
-    let key_dim = cfg.linear_num_key_heads * cfg.linear_key_head_dim;
-    let val_dim = cfg.linear_num_value_heads * cfg.linear_value_head_dim;
-    let conv_dim = key_dim * 2 + val_dim;
-    let k_size = cfg.linear_conv_kernel_dim;
-    let state_len = k_size - 1;
-
-    for ch in 0..conv_dim {
-        let w = &gdn.conv1d[ch * k_size..(ch + 1) * k_size];
-        let st = &mut conv_state[ch * state_len..(ch + 1) * state_len];
-        let x_cur = s.gdn_qkv_buf[ch];
-        let mut acc = w[k_size - 1] * x_cur;
-        for j in 0..state_len {
-            acc += w[j] * st[j];
-        }
-        st.copy_within(1..state_len, 0);
-        st[state_len - 1] = x_cur;
-        s.gdn_qkv_buf[ch] = acc;
-    }
-    silu_slice_in_place(&mut s.gdn_qkv_buf[..conv_dim]);
-
-    let (q_all, rest) = s.gdn_qkv_buf.split_at_mut(key_dim);
-    let (k_all, v_all) = rest.split_at_mut(key_dim);
+    let n_kh = cfg.linear_num_key_heads;
+    let nv = cfg.linear_num_value_heads;
     let k_head_dim = cfg.linear_key_head_dim;
     let v_head_dim = cfg.linear_value_head_dim;
+    let key_dim = n_kh * k_head_dim;
+    let val_dim = nv * v_head_dim;
+    let conv_dim = key_dim * 2 + val_dim;
+    let k_size = cfg.linear_conv_kernel_dim;
     let q_scale = (k_head_dim as f32).sqrt().recip();
 
-    for kh in 0..cfg.linear_num_key_heads {
-        let qh = &mut q_all[kh * k_head_dim..(kh + 1) * k_head_dim];
-        l2norm_in_place(qh, 1e-6);
-        for v in qh.iter_mut() {
-            *v *= q_scale;
+    #[cfg(target_arch = "x86_64")]
+    let use_128_avx512 = k_head_dim == 128
+        && v_head_dim == 128
+        && std::arch::is_x86_feature_detected!("avx512f");
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_128_avx512 = false;
+    let use_conv_128_avx512 = use_128_avx512 && k_size == 4;
+
+    #[cfg(target_arch = "x86_64")]
+    if use_conv_128_avx512 {
+        let qkv_ptr = s.gdn_qkv_buf.as_mut_ptr();
+        let st_ptr = conv_state.as_mut_ptr();
+        let n_blocks = n_kh * 2 + nv;
+        for bi in 0..n_blocks {
+            let (ch0, kind) = if bi < n_kh {
+                (bi * 128, GdnBlockKind::Q)
+            } else if bi < n_kh * 2 {
+                (key_dim + (bi - n_kh) * 128, GdnBlockKind::K)
+            } else {
+                (key_dim * 2 + (bi - n_kh * 2) * 128, GdnBlockKind::V)
+            };
+            // SAFETY: `use_conv_128_avx512` guarantees AVX-512F, `k_size == 4`, `block_len == 128`.
+            unsafe {
+                gdn_conv1d_silu_l2norm_block_128_avx512::<true>(
+                    qkv_ptr,
+                    st_ptr,
+                    gdn.conv1d_soa.as_ptr(),
+                    conv_dim,
+                    1,
+                    ch0,
+                    kind,
+                    q_scale,
+                );
+            }
         }
-        let kh_vec = &mut k_all[kh * k_head_dim..(kh + 1) * k_head_dim];
-        l2norm_in_place(kh_vec, 1e-6);
+    } else {
+        gdn_conv1d_silu_l2norm_slot_scalar(
+            &mut s.gdn_qkv_buf[..conv_dim],
+            conv_state,
+            &gdn.conv1d_soa,
+            conv_dim,
+            k_size,
+            n_kh,
+            k_head_dim,
+            q_scale,
+        );
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = use_conv_128_avx512;
+        gdn_conv1d_silu_l2norm_slot_scalar(
+            &mut s.gdn_qkv_buf[..conv_dim],
+            conv_state,
+            &gdn.conv1d_soa,
+            conv_dim,
+            k_size,
+            n_kh,
+            k_head_dim,
+            q_scale,
+        );
     }
 
-    let v_per_k = cfg.linear_num_value_heads / cfg.linear_num_key_heads;
+    let (q_all, rest) = s.gdn_qkv_buf.split_at(key_dim);
+    let (k_all, v_all) = rest.split_at(key_dim);
+    let v_per_k = nv / n_kh;
     let gdn_b = &s.gdn_b_buf;
     let gdn_a = &s.gdn_a_buf;
     let gdn_z = &s.gdn_z_buf;
@@ -4936,97 +5392,32 @@ fn step_gdn(
             std::slice::from_raw_parts_mut({ heads_out_ptr }.0.add(vh * v_head_dim), v_head_dim)
         };
         let kh = vh / v_per_k;
-            let q_vec = &q_all[kh * k_head_dim..(kh + 1) * k_head_dim];
-            let k_vec = &k_all[kh * k_head_dim..(kh + 1) * k_head_dim];
-            let v_vec = &v_all[vh * v_head_dim..(vh + 1) * v_head_dim];
+        let q_vec = &q_all[kh * k_head_dim..(kh + 1) * k_head_dim];
+        let k_vec = &k_all[kh * k_head_dim..(kh + 1) * k_head_dim];
+        let v_vec = &v_all[vh * v_head_dim..(vh + 1) * v_head_dim];
 
-            let beta = sigmoid(gdn_b[vh]);
-            let decay = (-gdn.a_log[vh].exp() * softplus(gdn_a[vh] + gdn.dt_bias[vh])).exp();
+        let beta = sigmoid(gdn_b[vh]);
+        let decay = (gdn.neg_exp_a[vh] * softplus(gdn_a[vh] + gdn.dt_bias[vh])).exp();
 
+        if use_128_avx512 {
             #[cfg(target_arch = "x86_64")]
-            if k_head_dim == 128
-                && v_head_dim == 128
-                && std::arch::is_x86_feature_detected!("avx512f")
-            {
-                unsafe {
-                    gdn_recurrence_head_128_avx512(
-                        s_mat, q_vec, k_vec, v_vec, out_head, beta, decay,
-                    );
-                }
-            } else {
-                let mut kv_mem = [0.0_f32; 256];
-                let kv_mem = &mut kv_mem[..v_head_dim];
-
-                for k_i in 0..k_head_dim {
-                    let row = &mut s_mat[k_i * v_head_dim..(k_i + 1) * v_head_dim];
-                    let k_val = k_vec[k_i];
-                    for v_j in 0..v_head_dim {
-                        let decayed = row[v_j] * decay;
-                        row[v_j] = decayed;
-                        kv_mem[v_j] += decayed * k_val;
-                    }
-                }
-
-                let mut delta = [0.0_f32; 256];
-                let delta = &mut delta[..v_head_dim];
-                for v_j in 0..v_head_dim {
-                    delta[v_j] = (v_vec[v_j] - kv_mem[v_j]) * beta;
-                }
-
-                out_head.fill(0.0);
-                for k_i in 0..k_head_dim {
-                    let row = &mut s_mat[k_i * v_head_dim..(k_i + 1) * v_head_dim];
-                    let k_val = k_vec[k_i];
-                    let q_val = q_vec[k_i];
-                    for v_j in 0..v_head_dim {
-                        let updated = row[v_j] + k_val * delta[v_j];
-                        row[v_j] = updated;
-                        out_head[v_j] += updated * q_val;
-                    }
-                }
+            unsafe {
+                gdn_recurrence_head_128_avx512(s_mat, q_vec, k_vec, v_vec, out_head, beta, decay);
             }
-            #[cfg(not(target_arch = "x86_64"))]
-            {
-                let mut kv_mem = [0.0_f32; 256];
-                let kv_mem = &mut kv_mem[..v_head_dim];
-
-                for k_i in 0..k_head_dim {
-                    let row = &mut s_mat[k_i * v_head_dim..(k_i + 1) * v_head_dim];
-                    let k_val = k_vec[k_i];
-                    for v_j in 0..v_head_dim {
-                        let decayed = row[v_j] * decay;
-                        row[v_j] = decayed;
-                        kv_mem[v_j] += decayed * k_val;
-                    }
-                }
-
-                let mut delta = [0.0_f32; 256];
-                let delta = &mut delta[..v_head_dim];
-                for v_j in 0..v_head_dim {
-                    delta[v_j] = (v_vec[v_j] - kv_mem[v_j]) * beta;
-                }
-
-                out_head.fill(0.0);
-                for k_i in 0..k_head_dim {
-                    let row = &mut s_mat[k_i * v_head_dim..(k_i + 1) * v_head_dim];
-                    let k_val = k_vec[k_i];
-                    let q_val = q_vec[k_i];
-                    for v_j in 0..v_head_dim {
-                        let updated = row[v_j] + k_val * delta[v_j];
-                        row[v_j] = updated;
-                        out_head[v_j] += updated * q_val;
-                    }
-                }
-            }
-
-            rmsnorm_gated_in_place(
-                out_head,
-                &gdn_z[vh * v_head_dim..(vh + 1) * v_head_dim],
-                &gdn.norm,
-                eps,
-                gate_act,
+        } else {
+            gdn_recurrence_head_scalar(
+                s_mat, k_head_dim, v_head_dim, q_vec, k_vec, v_vec, out_head, beta, decay,
             );
-        });
+        }
+
+        rmsnorm_gated_in_place(
+            out_head,
+            &gdn_z[vh * v_head_dim..(vh + 1) * v_head_dim],
+            &gdn.norm,
+            eps,
+            gate_act,
+        );
+    });
 
     if gdn.out_proj.is_fwht() {
         fwht_f32(&s.gdn_heads_out_buf, &mut s.gdn_out_rot_buf);
@@ -5428,42 +5819,62 @@ mod tests {
                 .collect()
         };
 
-        // 1-token read-only Pass 1 kernel
-        let mut s_ref = s_init.clone();
-        let mut s_got = s_init.clone();
-        let q = make_vec(1, 0.01);
-        let k = make_vec(2, 0.01);
-        let v = make_vec(3, 0.02);
-        let mut o_ref = [0.0_f32; 128];
-        let mut o_got = [0.0_f32; 128];
-        gdn_scalar_step(&mut s_ref, &q, &k, &v, &mut o_ref, 0.37, 0.91);
-        unsafe {
-            gdn_recurrence_head_128_avx512(&mut s_got, &q, &k, &v, &mut o_got, 0.37, 0.91);
+        // 1-token permanently tiled [4][128][32] kernel (exact decay, normal/small/zero decay)
+        for &decay in &[0.91_f32, 0.04_f32, 0.0_f32] {
+            let mut s_ref = s_init.clone();
+            let mut s_got = gdn_state_row_major_to_tiled_128(&s_init, 1);
+            let mut s_sca = gdn_state_row_major_to_tiled_128(&s_init, 1);
+            let q = make_vec(1, 0.01);
+            let k = make_vec(2, 0.01);
+            let v = make_vec(3, 0.02);
+            let mut o_ref = [0.0_f32; 128];
+            let mut o_got = [0.0_f32; 128];
+            let mut o_sca = [0.0_f32; 128];
+            gdn_scalar_step(&mut s_ref, &q, &k, &v, &mut o_ref, 0.37, decay);
+            unsafe {
+                gdn_recurrence_head_128_avx512(&mut s_got, &q, &k, &v, &mut o_got, 0.37, decay);
+            }
+            gdn_recurrence_head_scalar(&mut s_sca, 128, 128, &q, &k, &v, &mut o_sca, 0.37, decay);
+            let s_got_rm = gdn_state_tiled_to_row_major_128(&s_got, 1);
+            let s_sca_rm = gdn_state_tiled_to_row_major_128(&s_sca, 1);
+            let max_o = o_ref
+                .iter()
+                .zip(&o_got)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            let max_s = s_ref
+                .iter()
+                .zip(&s_got_rm)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            let max_sca_o = o_ref
+                .iter()
+                .zip(&o_sca)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            let max_sca_s = s_ref
+                .iter()
+                .zip(&s_sca_rm)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_o < 1e-5 && max_s < 1e-5 && max_sca_o < 1e-5 && max_sca_s < 1e-5,
+                "1-tok tiled GDN decay={decay} diff: out={max_o} state={max_s} sca_out={max_sca_o} sca_state={max_sca_s}"
+            );
         }
-        let max_o = o_ref
-            .iter()
-            .zip(&o_got)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0_f32, f32::max);
-        let max_s = s_ref
-            .iter()
-            .zip(&s_got)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0_f32, f32::max);
-        assert!(max_o < 1e-5 && max_s < 1e-5, "1-tok GDN diff: out={max_o} state={max_s}");
 
-        // Multi-token tiled kernel (len = 5 and len = 37)
+        // Multi-token permanently tiled kernel across len = 1, 5, 7, 64, 256, 2048
         const KEY_DIM: usize = 256;
         const VAL_DIM: usize = 256;
         const CONV_DIM: usize = KEY_DIM * 2 + VAL_DIM;
         let kh = 1usize;
         let vh = 1usize;
-        for &len in &[5usize, 37usize] {
+        for &len in &[1usize, 5, 7, 64, 256, 2048] {
             let mut qkv = vec![0.0_f32; len * CONV_DIM];
             let mut betas = vec![0.0_f32; len];
             let mut decays = vec![0.0_f32; len];
             let mut s_ref = s_init.clone();
-            let mut s_got = s_init.clone();
+            let mut s_got = gdn_state_row_major_to_tiled_128(&s_init, 1);
             let mut out_ref = vec![0.0_f32; len * VAL_DIM];
             let mut out_got = vec![0.0_f32; len * VAL_DIM];
             for t in 0..len {
@@ -5488,21 +5899,42 @@ mod tests {
                     decays[t],
                 );
             }
-            unsafe {
-                gdn_recurrence_head_128_tiled_avx512(
-                    &mut s_got,
-                    qkv.as_ptr(),
-                    CONV_DIM,
-                    kh,
-                    vh,
-                    KEY_DIM,
-                    out_got.as_mut_ptr(),
-                    VAL_DIM,
-                    &betas,
-                    &decays,
-                    len,
-                );
+            let mut off = 0usize;
+            while off < len {
+                let ch = (len - off).min(256);
+                if ch == 1 {
+                    let row = &qkv[off * CONV_DIM..(off + 1) * CONV_DIM];
+                    unsafe {
+                        gdn_recurrence_head_128_avx512(
+                            &mut s_got,
+                            &row[kh * 128..(kh + 1) * 128],
+                            &row[KEY_DIM + kh * 128..KEY_DIM + (kh + 1) * 128],
+                            &row[KEY_DIM * 2 + vh * 128..KEY_DIM * 2 + (vh + 1) * 128],
+                            &mut out_got[off * VAL_DIM + vh * 128..off * VAL_DIM + (vh + 1) * 128],
+                            betas[off],
+                            decays[off],
+                        );
+                    }
+                } else {
+                    unsafe {
+                        gdn_recurrence_head_128_tiled_avx512(
+                            &mut s_got,
+                            qkv.as_ptr().add(off * CONV_DIM),
+                            CONV_DIM,
+                            kh,
+                            vh,
+                            KEY_DIM,
+                            out_got.as_mut_ptr().add(off * VAL_DIM),
+                            VAL_DIM,
+                            &betas[off..off + ch],
+                            &decays[off..off + ch],
+                            ch,
+                        );
+                    }
+                }
+                off += ch;
             }
+            let s_got_rm = gdn_state_tiled_to_row_major_128(&s_got, 1);
             let max_o = out_ref
                 .iter()
                 .zip(&out_got)
@@ -5510,7 +5942,7 @@ mod tests {
                 .fold(0.0_f32, f32::max);
             let max_s = s_ref
                 .iter()
-                .zip(&s_got)
+                .zip(&s_got_rm)
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0_f32, f32::max);
             assert!(
@@ -6081,6 +6513,134 @@ mod tests {
                 assert!(
                     d_m0 < 1e-5 && d_h < 1e-5 && d_m1 < 1e-5,
                     "{label} B={b_sz} HC fused diff: m0={d_m0} h={d_h} m1={d_m1}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gdn_conv1d_silu_l2norm_soa_fused_matches_reference() {
+        const N_KH: usize = 2;
+        const N_VH: usize = 4;
+        const K_HD: usize = 128;
+        const V_HD: usize = 128;
+        const KEY_DIM: usize = N_KH * K_HD;
+        const VAL_DIM: usize = N_VH * V_HD;
+        const CONV_DIM: usize = KEY_DIM * 2 + VAL_DIM;
+        const K_SIZE: usize = 4;
+        const STATE_LEN: usize = K_SIZE - 1;
+        let q_scale = (K_HD as f32).sqrt().recip();
+
+        let conv1d_aos: Vec<f32> = (0..CONV_DIM * K_SIZE)
+            .map(|i| (((i * 29 + 7) % 89) as f32 - 44.0) * 0.015)
+            .collect();
+        let conv1d_soa = gdn_conv_aos_to_soa(&conv1d_aos, CONV_DIM, K_SIZE);
+        let st_init_aos: Vec<f32> = (0..CONV_DIM * STATE_LEN)
+            .map(|i| (((i * 41 + 11) % 73) as f32 - 36.0) * 0.02)
+            .collect();
+
+        for &len in &[1usize, 5, 64, 256] {
+            let qkv_init: Vec<f32> = (0..len * CONV_DIM)
+                .map(|i| (((i * 17 + len * 31 + 3) % 97) as f32 - 48.0) * 0.03)
+                .collect();
+
+            // Naive AoS reference
+            let mut qkv_ref = qkv_init.clone();
+            let mut st_ref = st_init_aos.clone();
+            for t in 0..len {
+                let row = &mut qkv_ref[t * CONV_DIM..(t + 1) * CONV_DIM];
+                for ch in 0..CONV_DIM {
+                    let w = &conv1d_aos[ch * K_SIZE..(ch + 1) * K_SIZE];
+                    let st = &mut st_ref[ch * STATE_LEN..(ch + 1) * STATE_LEN];
+                    let x_cur = row[ch];
+                    let acc = w[0] * st[0] + w[1] * st[1] + w[2] * st[2] + w[3] * x_cur;
+                    st[0] = st[1];
+                    st[1] = st[2];
+                    st[2] = x_cur;
+                    row[ch] = silu(acc);
+                }
+                let (q_all, rest) = row.split_at_mut(KEY_DIM);
+                let (k_all, _) = rest.split_at_mut(KEY_DIM);
+                for kh in 0..N_KH {
+                    let qh = &mut q_all[kh * K_HD..(kh + 1) * K_HD];
+                    l2norm_in_place(qh, 1e-6);
+                    for v in qh.iter_mut() {
+                        *v *= q_scale;
+                    }
+                    l2norm_in_place(&mut k_all[kh * K_HD..(kh + 1) * K_HD], 1e-6);
+                }
+            }
+
+            // Scalar SoA path
+            let mut qkv_sca = qkv_init.clone();
+            let mut st_sca = gdn_conv_aos_to_soa(&st_init_aos, CONV_DIM, STATE_LEN);
+            gdn_conv1d_silu_l2norm_slot_scalar(
+                &mut qkv_sca,
+                &mut st_sca,
+                &conv1d_soa,
+                CONV_DIM,
+                K_SIZE,
+                N_KH,
+                K_HD,
+                q_scale,
+            );
+            let n_blocks = N_KH * 2 + N_VH;
+            let st_sca_aos = gdn_conv_soa_to_aos(&st_sca, CONV_DIM, STATE_LEN);
+            let max_qkv_sca = qkv_ref
+                .iter()
+                .zip(&qkv_sca)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            let max_st_sca = st_ref
+                .iter()
+                .zip(&st_sca_aos)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_qkv_sca < 1e-5 && max_st_sca == 0.0,
+                "scalar SoA conv+silu+l2norm len={len}: qkv={max_qkv_sca} st={max_st_sca}"
+            );
+
+            // AVX-512 SoA fused path
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx512f") {
+                let mut qkv_avx = qkv_init.clone();
+                let mut st_avx = gdn_conv_aos_to_soa(&st_init_aos, CONV_DIM, STATE_LEN);
+                for bi in 0..n_blocks {
+                    let (ch0, kind) = if bi < N_KH {
+                        (bi * K_HD, GdnBlockKind::Q)
+                    } else if bi < N_KH * 2 {
+                        (KEY_DIM + (bi - N_KH) * K_HD, GdnBlockKind::K)
+                    } else {
+                        (KEY_DIM * 2 + (bi - N_KH * 2) * V_HD, GdnBlockKind::V)
+                    };
+                    unsafe {
+                        gdn_conv1d_silu_l2norm_block_128_avx512::<false>(
+                            qkv_avx.as_mut_ptr(),
+                            st_avx.as_mut_ptr(),
+                            conv1d_soa.as_ptr(),
+                            CONV_DIM,
+                            len,
+                            ch0,
+                            kind,
+                            q_scale,
+                        );
+                    }
+                }
+                let st_avx_aos = gdn_conv_soa_to_aos(&st_avx, CONV_DIM, STATE_LEN);
+                let max_qkv_avx = qkv_ref
+                    .iter()
+                    .zip(&qkv_avx)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0_f32, f32::max);
+                let max_st_avx = st_ref
+                    .iter()
+                    .zip(&st_avx_aos)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0_f32, f32::max);
+                assert!(
+                    max_qkv_avx < 1e-5 && max_st_avx == 0.0,
+                    "AVX-512 SoA conv+silu+l2norm len={len}: qkv={max_qkv_avx} st={max_st_avx}"
                 );
             }
         }

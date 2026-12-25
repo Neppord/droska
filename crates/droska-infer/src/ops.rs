@@ -2239,6 +2239,25 @@ pub fn silu_slice_in_place(x: &mut [f32]) {
     }
 }
 
+/// Apply `silu` to one 16-lane AVX-512 vector (exact match to `silu_slice_in_place_avx512`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[inline]
+pub(crate) unsafe fn silu_f32x16_avx512(
+    v: std::arch::x86_64::__m512,
+) -> std::arch::x86_64::__m512 {
+    use std::arch::x86_64::*;
+    let one = _mm512_set1_ps(1.0);
+    let neg_v = _mm512_castsi512_ps(_mm512_xor_epi32(
+        _mm512_castps_si512(v),
+        _mm512_set1_epi32(i32::MIN),
+    ));
+    unsafe {
+        let e = exp_f32x16_avx512(neg_v);
+        div_nr_f32x16_avx512(v, _mm512_add_ps(one, e))
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
 unsafe fn silu_slice_in_place_avx512(x: &mut [f32]) {

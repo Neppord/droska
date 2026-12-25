@@ -11,7 +11,7 @@ use crate::config::{GateActivation, LayerType, Qwen4Config};
 use crate::error::InferError;
 use crate::model::{
     AttnState, DecodeCache, GatedDeltaNetWeights, HyperConnectionWeights, LayerAttn, MoeWeights,
-    PleState, PleWeights, Qwen4Model, QsaWeights, SlotForwardItem,
+    PleState, PleWeights, Qwen4Model, QsaWeights, SlotForwardItem, gdn_uses_tiled_state,
 };
 use crate::opd::{OpdLossMode, OpdTarget, opd_scalar_rkl_step_into, opd_topk_hybrid_kl_step_into};
 use crate::ops::{
@@ -3806,19 +3806,20 @@ fn gdn_recurrence_slot_incremental(
     let v_per_k = n_vh / n_kh;
     let q_scale = (k_hd as f32).sqrt().recip();
     let head_stride = k_hd * v_hd;
+    let tiled = gdn_uses_tiled_state(k_hd, v_hd);
 
     for t in 0..t_len {
         let qkv_t = &mut qkv_raws[t * conv_dim..(t + 1) * conv_dim];
         for ch in 0..conv_dim {
-            let w = &gdn.conv1d[ch * k_size..(ch + 1) * k_size];
-            let st = &mut conv_state[ch * conv_state_len..(ch + 1) * conv_state_len];
             let x_cur = qkv_t[ch];
-            let mut acc = w[k_size - 1] * x_cur;
-            for (j, &wj) in w.iter().enumerate().take(conv_state_len) {
-                acc += wj * st[j];
+            let mut acc = gdn.conv1d_soa[conv_state_len * conv_dim + ch] * x_cur;
+            for j in 0..conv_state_len {
+                acc += gdn.conv1d_soa[j * conv_dim + ch] * conv_state[j * conv_dim + ch];
             }
-            st.copy_within(1..conv_state_len, 0);
-            st[conv_state_len - 1] = x_cur;
+            for j in 0..(conv_state_len - 1) {
+                conv_state[j * conv_dim + ch] = conv_state[(j + 1) * conv_dim + ch];
+            }
+            conv_state[(conv_state_len - 1) * conv_dim + ch] = x_cur;
             qkv_t[ch] = silu(acc);
         }
         for kh in 0..n_kh {
@@ -3842,34 +3843,65 @@ fn gdn_recurrence_slot_incremental(
             let k_vec = &qkv_t[key_dim + kh * k_hd..key_dim + (kh + 1) * k_hd];
             let v_vec = &qkv_t[key_dim * 2 + vh * v_hd..key_dim * 2 + (vh + 1) * v_hd];
             let beta = sigmoid(b_seq[t * n_vh + vh]);
-            let decay = (-gdn.a_log[vh].exp() * softplus(a_seq[t * n_vh + vh] + gdn.dt_bias[vh])).exp();
+            let decay = (gdn.neg_exp_a[vh] * softplus(a_seq[t * n_vh + vh] + gdn.dt_bias[vh])).exp();
 
-            kv_mem.fill(0.0);
-            for k_i in 0..k_hd {
-                let row = &mut s_mat[k_i * v_hd..(k_i + 1) * v_hd];
-                let k_val = k_vec[k_i];
-                for v_j in 0..v_hd {
-                    let dec = row[v_j] * decay;
-                    row[v_j] = dec;
-                    kv_mem[v_j] += dec * k_val;
-                }
-            }
-            for v_j in 0..v_hd {
-                delta[v_j] = (v_vec[v_j] - kv_mem[v_j]) * beta;
-            }
             // SAFETY: Each `vh` writes strictly disjoint `[vh * v_hd..(vh + 1) * v_hd]` per token `t`.
             let out_h = unsafe {
                 std::slice::from_raw_parts_mut({ heads_out_ptr }.0.add(t * val_dim + vh * v_hd), v_hd)
             };
-            out_h.fill(0.0);
-            for k_i in 0..k_hd {
-                let row = &mut s_mat[k_i * v_hd..(k_i + 1) * v_hd];
-                let k_val = k_vec[k_i];
-                let q_val = q_vec[k_i];
+            if tiled {
+                for tile_idx in 0..4 {
+                    let vc = tile_idx * 32;
+                    let tile = &mut s_mat[tile_idx * 4096..(tile_idx + 1) * 4096];
+                    kv_mem[vc..vc + 32].fill(0.0);
+                    for k_i in 0..128 {
+                        let row = &mut tile[k_i * 32..(k_i + 1) * 32];
+                        let k_val = k_vec[k_i];
+                        for j in 0..32 {
+                            let dec = row[j] * decay;
+                            row[j] = dec;
+                            kv_mem[vc + j] += dec * k_val;
+                        }
+                    }
+                    for j in 0..32 {
+                        delta[vc + j] = (v_vec[vc + j] - kv_mem[vc + j]) * beta;
+                    }
+                    out_h[vc..vc + 32].fill(0.0);
+                    for k_i in 0..128 {
+                        let row = &mut tile[k_i * 32..(k_i + 1) * 32];
+                        let k_val = k_vec[k_i];
+                        let q_val = q_vec[k_i];
+                        for j in 0..32 {
+                            let upd = row[j] + k_val * delta[vc + j];
+                            row[j] = upd;
+                            out_h[vc + j] += upd * q_val;
+                        }
+                    }
+                }
+            } else {
+                kv_mem.fill(0.0);
+                for k_i in 0..k_hd {
+                    let row = &mut s_mat[k_i * v_hd..(k_i + 1) * v_hd];
+                    let k_val = k_vec[k_i];
+                    for v_j in 0..v_hd {
+                        let dec = row[v_j] * decay;
+                        row[v_j] = dec;
+                        kv_mem[v_j] += dec * k_val;
+                    }
+                }
                 for v_j in 0..v_hd {
-                    let upd = row[v_j] + k_val * delta[v_j];
-                    row[v_j] = upd;
-                    out_h[v_j] += upd * q_val;
+                    delta[v_j] = (v_vec[v_j] - kv_mem[v_j]) * beta;
+                }
+                out_h.fill(0.0);
+                for k_i in 0..k_hd {
+                    let row = &mut s_mat[k_i * v_hd..(k_i + 1) * v_hd];
+                    let k_val = k_vec[k_i];
+                    let q_val = q_vec[k_i];
+                    for v_j in 0..v_hd {
+                        let upd = row[v_j] + k_val * delta[v_j];
+                        row[v_j] = upd;
+                        out_h[v_j] += upd * q_val;
+                    }
                 }
             }
             rmsnorm_gated_in_place(
