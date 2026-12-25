@@ -13,7 +13,7 @@ use crate::mikado_view::MikadoView;
 use crate::ticket_view::TicketView;
 use crate::tools_view::ToolsView;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ActiveTab {
     Chat,
     Files,
@@ -21,6 +21,60 @@ enum ActiveTab {
     Mikado,
     Tickets,
     Eval,
+}
+
+impl ActiveTab {
+    fn as_hash(self) -> &'static str {
+        match self {
+            Self::Chat => "#chat",
+            Self::Files => "#files",
+            Self::Tools => "#tools",
+            Self::Mikado => "#mikado",
+            Self::Tickets => "#tickets",
+            Self::Eval => "#eval",
+        }
+    }
+
+    fn from_hash(hash: &str) -> Self {
+        match hash.trim().trim_start_matches('#').to_ascii_lowercase().as_str() {
+            "files" => Self::Files,
+            "tools" => Self::Tools,
+            "mikado" => Self::Mikado,
+            "tickets" => Self::Tickets,
+            "eval" => Self::Eval,
+            _ => Self::Chat,
+        }
+    }
+}
+
+fn initial_tab_from_url() -> ActiveTab {
+    #[cfg(target_arch = "wasm32")]
+    {
+        window()
+            .location()
+            .hash()
+            .map(|h| ActiveTab::from_hash(&h))
+            .unwrap_or(ActiveTab::Chat)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        ActiveTab::Chat
+    }
+}
+
+fn sync_tab_to_url(tab: ActiveTab) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let target = tab.as_hash();
+        let location = window().location();
+        if location.hash().ok().as_deref() != Some(target) {
+            let _ = location.set_hash(target);
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = tab;
+    }
 }
 
 #[derive(Clone)]
@@ -41,13 +95,16 @@ enum FileState {
 #[component]
 pub fn App() -> impl IntoView {
     AppWithInitialTab(AppWithInitialTabProps {
-        initial_tab: ActiveTab::Chat,
+        initial_tab: initial_tab_from_url(),
     })
 }
 
 #[component]
 fn AppWithInitialTab(initial_tab: ActiveTab) -> impl IntoView {
     let active_tab = RwSignal::new(initial_tab);
+    Effect::new(move || {
+        sync_tab_to_url(active_tab.get());
+    });
     let ticket_root = RwSignal::new(String::new());
 
     let root_dir = RwSignal::new(String::new());
@@ -908,5 +965,21 @@ mod tests {
         assert!(text.contains("Mikado"), "missing Mikado tab: {text}");
         assert!(text.contains("Tickets"), "missing Tickets tab: {text}");
         assert!(text.contains("Eval"), "missing Eval tab: {text}");
+    }
+
+    #[test]
+    fn active_tab_hash_roundtrip() {
+        for tab in [
+            ActiveTab::Chat,
+            ActiveTab::Files,
+            ActiveTab::Tools,
+            ActiveTab::Mikado,
+            ActiveTab::Tickets,
+            ActiveTab::Eval,
+        ] {
+            assert_eq!(ActiveTab::from_hash(tab.as_hash()), tab);
+        }
+        assert_eq!(ActiveTab::from_hash(""), ActiveTab::Chat);
+        assert_eq!(ActiveTab::from_hash("#unknown"), ActiveTab::Chat);
     }
 }
