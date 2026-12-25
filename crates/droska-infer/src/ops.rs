@@ -3,6 +3,20 @@ use crate::pool;
 use crate::config::GateActivation;
 use crate::safetensors::Bf16Tensor;
 
+/// Returns `true` when the host CPU supports AVX-512 BF16 (`vdpbf16ps` / `vcvtne2ps2bf16`).
+#[inline]
+pub fn has_avx512_bf16() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+            && std::arch::is_x86_feature_detected!("avx512vl")
+            && std::arch::is_x86_feature_detected!("avx512bf16")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    false
+}
+
 /// Decode a single IEEE-754 BF16 value stored as `u16` into `f32`.
 #[inline(always)]
 pub fn bf16_to_f32(bits: u16) -> f32 {
@@ -323,9 +337,60 @@ const BF16_PF_DIST: usize = 256;
 #[inline]
 pub fn decode_bf16_slice(bytes: &[u8], out: &mut [f32]) {
     assert_eq!(bytes.len(), out.len() * 2);
+    #[cfg(target_arch = "x86_64")]
+    {
+        if out.len() >= 16
+            && std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+        {
+            // SAFETY: Runtime check above guarantees AVX-512F + AVX-512BW.
+            unsafe { decode_bf16_slice_avx512(bytes, out) };
+            return;
+        }
+    }
     let (chunks, _) = bytes.as_chunks::<2>();
     for (src, dst) in chunks.iter().zip(out.iter_mut()) {
         *dst = bf16_to_f32(u16::from_le_bytes(*src));
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw")]
+unsafe fn decode_bf16_slice_avx512(bytes: &[u8], out: &mut [f32]) {
+    use std::arch::x86_64::*;
+
+    let len = out.len();
+    let s_ptr = bytes.as_ptr();
+    let d_ptr = out.as_mut_ptr();
+    let mut i = 0usize;
+    while i + 32 <= len {
+        unsafe {
+            let v0 = _mm512_castsi512_ps(_mm512_slli_epi32::<16>(_mm512_cvtepu16_epi32(
+                _mm256_loadu_si256(s_ptr.add(i * 2) as *const __m256i),
+            )));
+            let v1 = _mm512_castsi512_ps(_mm512_slli_epi32::<16>(_mm512_cvtepu16_epi32(
+                _mm256_loadu_si256(s_ptr.add((i + 16) * 2) as *const __m256i),
+            )));
+            _mm512_storeu_ps(d_ptr.add(i), v0);
+            _mm512_storeu_ps(d_ptr.add(i + 16), v1);
+        }
+        i += 32;
+    }
+    if i + 16 <= len {
+        unsafe {
+            let v0 = _mm512_castsi512_ps(_mm512_slli_epi32::<16>(_mm512_cvtepu16_epi32(
+                _mm256_loadu_si256(s_ptr.add(i * 2) as *const __m256i),
+            )));
+            _mm512_storeu_ps(d_ptr.add(i), v0);
+        }
+        i += 16;
+    }
+    while i < len {
+        unsafe {
+            let bits = u16::from_le_bytes([*s_ptr.add(i * 2), *s_ptr.add(i * 2 + 1)]);
+            *d_ptr.add(i) = bf16_to_f32(bits);
+        }
+        i += 1;
     }
 }
 
