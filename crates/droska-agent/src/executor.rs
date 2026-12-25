@@ -980,26 +980,35 @@ fn execute_bash_prompt_and_mark_executed(
         .with_tools(vec![single_shot_wizard_bash_tool_schema()]);
     recorder.push_system(SINGLE_SHOT_WIZARD_SYSTEM_PROMPT);
     recorder.push_user(user_prompt);
-    let command = match generate_single_bash_command(SINGLE_SHOT_WIZARD_SYSTEM_PROMPT, user_prompt, backend, on_chunk) {
-        Ok(cmd) => {
-            recorder.push_assistant_parsed(&ParsedAssistantResponse {
-                reasoning_content: None,
-                content: None,
-                tool_calls: vec![droska_infer_proto::tokenizer::ToolCall {
-                    id: None,
-                    name: "bash".to_owned(),
-                    arguments: serde_json::json!({ "command": cmd }),
-                }],
-            });
-            cmd
-        }
-        Err(err) => {
-            recorder.finish_and_record(
-                repo_root,
-                droska_protocol::TranscriptOutcome::Failed,
-                Some(err.to_string()),
-            );
-            return Err(err);
+    let command = {
+        let cmd_res = generate_single_bash_command(
+            SINGLE_SHOT_WIZARD_SYSTEM_PROMPT,
+            user_prompt,
+            backend,
+            on_chunk,
+        );
+        recorder.set_token_trace(backend.take_token_trace());
+        match cmd_res {
+            Ok(cmd) => {
+                recorder.push_assistant_parsed(&ParsedAssistantResponse {
+                    reasoning_content: None,
+                    content: None,
+                    tool_calls: vec![droska_infer_proto::tokenizer::ToolCall {
+                        id: None,
+                        name: "bash".to_owned(),
+                        arguments: serde_json::json!({ "command": cmd }),
+                    }],
+                });
+                cmd
+            }
+            Err(err) => {
+                recorder.finish_and_record(
+                    repo_root,
+                    droska_protocol::TranscriptOutcome::Failed,
+                    Some(err.to_string()),
+                );
+                return Err(err);
+            }
         }
     };
 

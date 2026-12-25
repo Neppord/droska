@@ -16,6 +16,27 @@ use droska_tools::ToolRegistry;
 pub const DEFAULT_QWEN4_REASONING_EFFORT: ReasoningEffort = ReasoningEffort::High;
 const DEFAULT_QWEN4_MAX_TOKENS: usize = 16384;
 
+fn parse_max_tokens_value(raw: &str) -> usize {
+    let trimmed = raw.trim();
+    let val: usize = trimmed
+        .parse()
+        .unwrap_or_else(|err| panic!("invalid DROSKA_MAX_TOKENS='{raw}': {err}"));
+    assert!(val >= 1, "invalid DROSKA_MAX_TOKENS={val}: must be >= 1");
+    val
+}
+
+fn qwen4_max_tokens_from_env() -> usize {
+    match std::env::var_os("DROSKA_MAX_TOKENS") {
+        None => DEFAULT_QWEN4_MAX_TOKENS,
+        Some(os) => {
+            let raw = os
+                .to_str()
+                .unwrap_or_else(|| panic!("invalid DROSKA_MAX_TOKENS: non-UTF-8 value {os:?}"));
+            parse_max_tokens_value(raw)
+        }
+    }
+}
+
 /// Shared tool registry, verifier, requester, and backend provider runtime.
 pub struct AgentRuntime {
     pub registry: Arc<ToolRegistry>,
@@ -78,7 +99,7 @@ pub fn build_local_qwen4_runtime(
         BackendProvider::Qwen4 {
             model: Arc::new(SharedQwen4::new(model_dir)),
             reasoning_effort: DEFAULT_QWEN4_REASONING_EFFORT,
-            max_tokens: DEFAULT_QWEN4_MAX_TOKENS,
+            max_tokens: qwen4_max_tokens_from_env(),
             temperature: None,
         },
     )
@@ -91,7 +112,7 @@ pub fn build_remote_qwen4_runtime(initial_dir: PathBuf, addr: String) -> AgentRu
         BackendProvider::Qwen4Remote {
             addr,
             reasoning_effort: DEFAULT_QWEN4_REASONING_EFFORT,
-            max_tokens: DEFAULT_QWEN4_MAX_TOKENS,
+            max_tokens: qwen4_max_tokens_from_env(),
             temperature: None,
         },
     )
@@ -109,5 +130,35 @@ pub fn build_agent_runtime(initial_dir: PathBuf, openai: Option<OpenAiConfig>) -
             },
         ),
         None => build_local_qwen4_runtime(initial_dir, None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_max_tokens_value_accepts_positive_integers() {
+        assert_eq!(parse_max_tokens_value("1"), 1);
+        assert_eq!(parse_max_tokens_value(" 4096 "), 4096);
+        assert_eq!(parse_max_tokens_value("16384"), DEFAULT_QWEN4_MAX_TOKENS);
+    }
+
+    #[test]
+    #[should_panic(expected = "must be >= 1")]
+    fn parse_max_tokens_value_rejects_zero() {
+        let _ = parse_max_tokens_value("0");
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid DROSKA_MAX_TOKENS")]
+    fn parse_max_tokens_value_rejects_non_numeric() {
+        let _ = parse_max_tokens_value("abc");
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid DROSKA_MAX_TOKENS")]
+    fn parse_max_tokens_value_rejects_empty() {
+        let _ = parse_max_tokens_value("   ");
     }
 }

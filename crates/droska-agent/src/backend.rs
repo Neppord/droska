@@ -3,7 +3,9 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use droska_infer_proto::serve::{ClientRequest, ServerEvent, TurnErrorKind, TurnStats};
+use droska_infer_proto::serve::{
+    ClientRequest, ServerEvent, TurnErrorKind, TurnStats, TurnTokenTrace,
+};
 use droska_infer_proto::tokenizer::{ChatMessage, ParsedAssistantResponse, ReasoningEffort};
 use droska_protocol::{
     MikadoStartExperimentOutput, RolloutTokenTrace, ToolBackendKind, ToolDescriptor, ToolError,
@@ -820,12 +822,37 @@ impl RemoteQwen4ChatBackend {
         })
     }
 
+    fn append_turn_trace(
+        trace_buf: &mut Option<RolloutTokenTrace>,
+        token_trace: Option<TurnTokenTrace>,
+    ) -> Result<(), AgentError> {
+        if let (Some(buf), Some(trace)) = (trace_buf, token_trace) {
+            if trace.generated_logprobs.len() != trace.generated_ids.len() {
+                return Err(AgentError::ContractViolation(format!(
+                    "token_trace generated_logprobs len ({}) != generated_ids len ({})",
+                    trace.generated_logprobs.len(),
+                    trace.generated_ids.len(),
+                )));
+            }
+            buf.token_ids.extend_from_slice(&trace.prompt_ids);
+            buf.assistant_mask
+                .resize(buf.assistant_mask.len() + trace.prompt_ids.len(), false);
+            buf.token_ids.extend_from_slice(&trace.generated_ids);
+            buf.assistant_mask
+                .resize(buf.assistant_mask.len() + trace.generated_ids.len(), true);
+            buf.student_logprobs
+                .extend_from_slice(&trace.generated_logprobs);
+        }
+        Ok(())
+    }
+
     fn run_turn_with_retry(
         &mut self,
         initial_req: ClientRequest,
         on_chunk: &mut dyn FnMut(&str),
     ) -> Result<ParsedAssistantResponse, AgentError> {
         let mut next_req = initial_req;
+        let mut last_failed_trace: Option<TurnTokenTrace> = None;
         for attempt in 0..=MAX_PARSE_RETRIES {
             let outcome: Result<ParsedAssistantResponse, (TurnErrorKind, String, TurnStats)> = {
                 self.ensure_conn()?;
@@ -891,23 +918,11 @@ impl RemoteQwen4ChatBackend {
                                     stats.draft_accepted,
                                 );
                             }
-                            if let (Some(buf), Some(trace)) = (&mut self.trace_buf, token_trace) {
-                                if trace.generated_logprobs.len() != trace.generated_ids.len() {
-                                    live_stats.clear();
-                                    return Err(AgentError::ContractViolation(format!(
-                                        "token_trace generated_logprobs len ({}) != generated_ids len ({})",
-                                        trace.generated_logprobs.len(),
-                                        trace.generated_ids.len(),
-                                    )));
-                                }
-                                buf.token_ids.extend_from_slice(&trace.prompt_ids);
-                                buf.assistant_mask
-                                    .resize(buf.assistant_mask.len() + trace.prompt_ids.len(), false);
-                                buf.token_ids.extend_from_slice(&trace.generated_ids);
-                                buf.assistant_mask
-                                    .resize(buf.assistant_mask.len() + trace.generated_ids.len(), true);
-                                buf.student_logprobs
-                                    .extend_from_slice(&trace.generated_logprobs);
+                            last_failed_trace = None;
+                            if let Err(err) = Self::append_turn_trace(&mut self.trace_buf, token_trace)
+                            {
+                                live_stats.clear();
+                                return Err(err);
                             }
                             live_stats.clear();
                             break Ok(parsed);
@@ -923,6 +938,7 @@ impl RemoteQwen4ChatBackend {
                             kind,
                             message,
                             stats,
+                            token_trace,
                         } => {
                             if stats.pp_tokens > 0 || stats.tg_tokens > 0 {
                                 print_qwen4_turn_summary(
@@ -935,6 +951,11 @@ impl RemoteQwen4ChatBackend {
                                     stats.draft_proposed,
                                     stats.draft_accepted,
                                 );
+                            }
+                            if let Some(trace) = token_trace
+                                && !trace.generated_ids.is_empty()
+                            {
+                                last_failed_trace = Some(trace);
                             }
                             live_stats.clear();
                             break Err((kind, message, stats));
@@ -952,6 +973,7 @@ impl RemoteQwen4ChatBackend {
             match outcome {
                 Ok(parsed) => return Ok(parsed),
                 Err((TurnErrorKind::MaxTokens, msg, _)) => {
+                    Self::append_turn_trace(&mut self.trace_buf, last_failed_trace.take())?;
                     return Err(AgentError::ContractViolation(msg));
                 }
                 Err((TurnErrorKind::AbortedLoop, msg, _)) if attempt < MAX_PARSE_RETRIES => {
@@ -976,7 +998,10 @@ impl RemoteQwen4ChatBackend {
                         message: correction,
                     };
                 }
-                Err((_, msg, _)) => return Err(AgentError::ContractViolation(msg)),
+                Err((_, msg, _)) => {
+                    Self::append_turn_trace(&mut self.trace_buf, last_failed_trace.take())?;
+                    return Err(AgentError::ContractViolation(msg));
+                }
             }
         }
         unreachable!("loop returns on final attempt")
@@ -1072,7 +1097,9 @@ impl ChatBackend for RemoteQwen4ChatBackend {
     }
 
     fn take_token_trace(&mut self) -> Option<RolloutTokenTrace> {
-        self.trace_buf.take().filter(|t| !t.token_ids.is_empty())
+        self.trace_buf
+            .take()
+            .filter(|t| t.assistant_mask.iter().any(|&m| m))
     }
 }
 
@@ -1712,6 +1739,7 @@ mod tests {
                 kind: TurnErrorKind::Malformed,
                 message: "bad xml".to_owned(),
                 stats: TurnStats::default(),
+                token_trace: None,
             }],
             vec![ServerEvent::Done {
                 parsed: ParsedAssistantResponse {
@@ -1946,6 +1974,7 @@ mod tests {
                     kind: TurnErrorKind::Malformed,
                     message: "still bad".to_owned(),
                     stats: TurnStats::default(),
+                    token_trace: None,
                 }]
             })
             .collect();
@@ -1974,6 +2003,7 @@ mod tests {
                 kind: TurnErrorKind::MaxTokens,
                 message: "hit max_tokens".to_owned(),
                 stats: TurnStats::default(),
+                token_trace: None,
             },
         ]]);
         let mut backend = RemoteQwen4ChatBackend::new(
@@ -2014,6 +2044,7 @@ mod tests {
                 kind: TurnErrorKind::AbortedLoop,
                 message: "looped".to_owned(),
                 stats: TurnStats::default(),
+                token_trace: None,
             }],
             vec![ServerEvent::Done {
                 parsed: ParsedAssistantResponse {
@@ -2138,6 +2169,7 @@ mod tests {
                 kind: TurnErrorKind::Malformed,
                 message: "incomplete assistant block: missing </think>".to_owned(),
                 stats: TurnStats::default(),
+                token_trace: None,
             }],
             vec![ServerEvent::Done {
                 parsed: ParsedAssistantResponse {
@@ -2185,6 +2217,7 @@ mod tests {
                 kind: TurnErrorKind::AbortedLoop,
                 message: "repetition loop".to_owned(),
                 stats: TurnStats::default(),
+                token_trace: None,
             }],
             vec![ServerEvent::Done {
                 parsed: ParsedAssistantResponse {
@@ -2321,6 +2354,7 @@ mod tests {
                 kind: TurnErrorKind::Malformed,
                 message: "missing </think>".to_owned(),
                 stats: TurnStats::default(),
+                token_trace: None,
             }],
             // Turn 2 retry succeeds; prompt_ids includes the rolled-back turn's prompt + close tokens + retry suffix
             vec![ServerEvent::Done {
@@ -2443,5 +2477,114 @@ mod tests {
         assert_eq!(trs_off[0].token_trace, None);
         assert!(serde_json::to_value(&trs_off[0]).unwrap().get("token_trace").is_none());
         let _ = std::fs::remove_dir_all(&repo_off);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_backend_preserves_failed_trace_on_max_tokens_and_exhausted_retries() {
+        use droska_infer_proto::serve::TurnTokenTrace;
+
+        // 1. MaxTokens with generated tokens flushes trace into take_token_trace().
+        let (sock_mt, _, handle_mt) = spawn_mock_infer_server(vec![vec![ServerEvent::TurnError {
+            kind: TurnErrorKind::MaxTokens,
+            message: "max".to_owned(),
+            stats: TurnStats::default(),
+            token_trace: Some(TurnTokenTrace {
+                prompt_ids: vec![1, 2],
+                generated_ids: vec![3, 4],
+                generated_logprobs: vec![-0.2, -0.4],
+            }),
+        }]]);
+        let mut b_mt = RemoteQwen4ChatBackend::new(
+            format!("unix:{}", sock_mt.display()),
+            ReasoningEffort::High,
+            8,
+            Some(0.0),
+        )
+        .with_record_token_trace(true);
+        assert!(b_mt.start_turn("sys", "u", &[], &mut |_| {}).is_err());
+        let tr_mt = b_mt.take_token_trace().expect("max_tokens trace preserved");
+        assert_eq!(tr_mt.token_ids, vec![1, 2, 3, 4]);
+        assert_eq!(tr_mt.assistant_mask, vec![false, false, true, true]);
+        assert_eq!(tr_mt.student_logprobs, vec![-0.2, -0.4]);
+        drop(b_mt);
+        handle_mt.join().unwrap();
+        let _ = std::fs::remove_file(&sock_mt);
+
+        // 2. MaxTokens with zero generated tokens is filtered out by assistant_mask check.
+        let (sock_empty, _, handle_empty) =
+            spawn_mock_infer_server(vec![vec![ServerEvent::TurnError {
+                kind: TurnErrorKind::MaxTokens,
+                message: "max0".to_owned(),
+                stats: TurnStats::default(),
+                token_trace: Some(TurnTokenTrace {
+                    prompt_ids: vec![1, 2],
+                    generated_ids: Vec::new(),
+                    generated_logprobs: Vec::new(),
+                }),
+            }]]);
+        let mut b_empty = RemoteQwen4ChatBackend::new(
+            format!("unix:{}", sock_empty.display()),
+            ReasoningEffort::High,
+            0,
+            Some(0.0),
+        )
+        .with_record_token_trace(true);
+        assert!(b_empty.start_turn("sys", "u", &[], &mut |_| {}).is_err());
+        assert_eq!(b_empty.take_token_trace(), None);
+        drop(b_empty);
+        handle_empty.join().unwrap();
+        let _ = std::fs::remove_file(&sock_empty);
+
+        // 3. Exhausted retries keep the last non-empty failed trace even if final attempt had empty generated_ids.
+        let (sock_exh, _, handle_exh) = spawn_mock_infer_server(vec![
+            vec![ServerEvent::TurnError {
+                kind: TurnErrorKind::Malformed,
+                message: "bad1".to_owned(),
+                stats: TurnStats::default(),
+                token_trace: Some(TurnTokenTrace {
+                    prompt_ids: vec![5, 6],
+                    generated_ids: vec![7, 8],
+                    generated_logprobs: vec![-0.5, -0.6],
+                }),
+            }],
+            vec![ServerEvent::TurnError {
+                kind: TurnErrorKind::AbortedLoop,
+                message: "loop2".to_owned(),
+                stats: TurnStats::default(),
+                token_trace: Some(TurnTokenTrace {
+                    prompt_ids: vec![5, 6, 9],
+                    generated_ids: vec![10],
+                    generated_logprobs: vec![-0.9],
+                }),
+            }],
+            vec![ServerEvent::TurnError {
+                kind: TurnErrorKind::Malformed,
+                message: "empty3".to_owned(),
+                stats: TurnStats::default(),
+                token_trace: Some(TurnTokenTrace {
+                    prompt_ids: vec![5, 6, 9, 11],
+                    generated_ids: Vec::new(),
+                    generated_logprobs: Vec::new(),
+                }),
+            }],
+        ]);
+        let mut b_exh = RemoteQwen4ChatBackend::new(
+            format!("unix:{}", sock_exh.display()),
+            ReasoningEffort::High,
+            16,
+            Some(0.0),
+        )
+        .with_record_token_trace(true);
+        assert!(b_exh.start_turn("sys", "u", &[], &mut |_| {}).is_err());
+        let tr_exh = b_exh
+            .take_token_trace()
+            .expect("last non-empty failed trace preserved");
+        assert_eq!(tr_exh.token_ids, vec![5, 6, 9, 10]);
+        assert_eq!(tr_exh.assistant_mask, vec![false, false, false, true]);
+        assert_eq!(tr_exh.student_logprobs, vec![-0.9]);
+        drop(b_exh);
+        handle_exh.join().unwrap();
+        let _ = std::fs::remove_file(&sock_exh);
     }
 }
