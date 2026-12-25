@@ -547,7 +547,16 @@ struct ShardWriter {
     pending: Vec<PendingTensor>,
     pending_bytes: u64,
     shard_paths: Vec<(PathBuf, Vec<String>)>,
+    tmp_paths: Vec<PathBuf>,
     total_bytes: u64,
+}
+
+impl Drop for ShardWriter {
+    fn drop(&mut self) {
+        for tmp in &self.tmp_paths {
+            let _ = fs::remove_file(tmp);
+        }
+    }
 }
 
 impl ShardWriter {
@@ -557,6 +566,7 @@ impl ShardWriter {
             pending: Vec::new(),
             pending_bytes: 0,
             shard_paths: Vec::new(),
+            tmp_paths: Vec::new(),
             total_bytes: 0,
         }
     }
@@ -616,6 +626,7 @@ impl ShardWriter {
         while !hdr_bytes.len().is_multiple_of(8) {
             hdr_bytes.push(b' ');
         }
+        self.tmp_paths.push(tmp_path.clone());
         let mut w = BufWriter::new(File::create(&tmp_path)?);
         w.write_all(&(hdr_bytes.len() as u64).to_le_bytes())?;
         w.write_all(&hdr_bytes)?;
@@ -640,15 +651,19 @@ impl ShardWriter {
                 "merge produced zero output tensors".into(),
             ));
         }
+        clean_stale_output_files(&self.out_dir)?;
         if n == 1 {
             let (tmp, _) = &self.shard_paths[0];
             fs::rename(tmp, self.out_dir.join("model.safetensors"))?;
+            self.tmp_paths.retain(|p| p != tmp);
             return Ok((1, self.total_bytes));
         }
         let mut weight_map = BTreeMap::new();
-        for (i, (tmp, names)) in self.shard_paths.into_iter().enumerate() {
+        let shard_paths = std::mem::take(&mut self.shard_paths);
+        for (i, (tmp, names)) in shard_paths.into_iter().enumerate() {
             let final_name = format!("model-{:05}-of-{n:05}.safetensors", i + 1);
-            fs::rename(tmp, self.out_dir.join(&final_name))?;
+            fs::rename(&tmp, self.out_dir.join(&final_name))?;
+            self.tmp_paths.retain(|p| p != &tmp);
             for name in names {
                 weight_map.insert(name, final_name.clone());
             }
@@ -729,8 +744,7 @@ fn clean_stale_output_files(out_dir: &Path) -> Result<(), InferError> {
         let Some(name) = file_name.to_str() else {
             continue;
         };
-        let is_stale_model =
-            name.starts_with("model") && (name.contains(".safetensors") || name.ends_with(".tmp"));
+        let is_stale_model = name.starts_with("model") && name.contains(".safetensors");
         let ft = entry.file_type()?;
         if is_stale_model && (ft.is_file() || ft.is_symlink()) {
             fs::remove_file(entry.path())?;
@@ -744,6 +758,17 @@ fn validate_w8_passthrough_len(
     shape: &[usize],
     actual_len: usize,
 ) -> Result<(), InferError> {
+    if shape.is_empty() {
+        return Err(InferError::ShapeMismatch(format!(
+            "w8_g64 tensor '{name}' must have non-empty shape"
+        )));
+    }
+    let last_dim = shape[shape.len() - 1];
+    if !last_dim.is_multiple_of(W8_BLOCK_BYTES) {
+        return Err(InferError::ShapeMismatch(format!(
+            "w8_g64 tensor '{name}' row bytes {last_dim} not divisible by {W8_BLOCK_BYTES}"
+        )));
+    }
     let expected = shape
         .iter()
         .try_fold(1usize, |acc, &d| acc.checked_mul(d))
@@ -753,6 +778,28 @@ fn validate_w8_passthrough_len(
     if actual_len != expected {
         return Err(InferError::InvalidWeights(format!(
             "w8_g64 tensor '{name}' byte length {actual_len} != expected {expected} for shape {shape:?}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_bf16_passthrough_len(
+    name: &str,
+    shape: &[usize],
+    actual_len: usize,
+) -> Result<(), InferError> {
+    let numel = shape
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| {
+            InferError::InvalidWeights(format!("byte length overflow for tensor '{name}'"))
+        })?;
+    let expected = numel.checked_mul(2).ok_or_else(|| {
+        InferError::InvalidWeights(format!("byte length overflow for tensor '{name}'"))
+    })?;
+    if actual_len != expected {
+        return Err(InferError::InvalidWeights(format!(
+            "BF16 tensor '{name}' byte length {actual_len} != expected {expected} for shape {shape:?}"
         )));
     }
     Ok(())
@@ -797,7 +844,6 @@ pub fn merge_adapter_into_checkpoint(
         .map(str::to_owned);
 
     fs::create_dir_all(out_dir)?;
-    clean_stale_output_files(out_dir)?;
     let mut writer = ShardWriter::new(out_dir);
     let mut matched_targets: HashSet<String> = HashSet::new();
     let mut saw_ngram_shard = false;
@@ -911,8 +957,14 @@ pub fn merge_adapter_into_checkpoint(
                 }
             {
                 if src_enc == out_enc {
-                    if src_enc == SourceEncoding::W8G64 {
-                        validate_w8_passthrough_len(&name, &meta.shape, src_bytes.len())?;
+                    match src_enc {
+                        SourceEncoding::W8G64 => {
+                            validate_w8_passthrough_len(&name, &meta.shape, src_bytes.len())?;
+                        }
+                        SourceEncoding::Bf16 => {
+                            validate_bf16_passthrough_len(&name, &meta.shape, src_bytes.len())?;
+                        }
+                        SourceEncoding::Fwht | SourceEncoding::Other => {}
                     }
                     writer.maybe_flush_for(src_bytes.len() as u64)?;
                     writer.push(name, meta.dtype, meta.shape, src_bytes.to_vec())?;
@@ -937,8 +989,14 @@ pub fn merge_adapter_into_checkpoint(
                     tensors_copied += 1;
                 }
             } else {
-                if src_enc == SourceEncoding::W8G64 {
-                    validate_w8_passthrough_len(&name, &meta.shape, src_bytes.len())?;
+                match src_enc {
+                    SourceEncoding::W8G64 => {
+                        validate_w8_passthrough_len(&name, &meta.shape, src_bytes.len())?;
+                    }
+                    SourceEncoding::Bf16 => {
+                        validate_bf16_passthrough_len(&name, &meta.shape, src_bytes.len())?;
+                    }
+                    SourceEncoding::Fwht | SourceEncoding::Other => {}
                 }
                 writer.maybe_flush_for(src_bytes.len() as u64)?;
                 writer.push(name, meta.dtype, meta.shape, src_bytes.to_vec())?;
@@ -1285,6 +1343,159 @@ mod tests {
         ));
 
         for d in [dir1, out1, dir2, out2, dir3, out3, dir4, out4] {
+            let _ = fs::remove_dir_all(&d);
+        }
+    }
+
+    #[test]
+    fn mid_merge_error_preserves_existing_shards_and_cleans_tmp_files() {
+        let base_dir = make_temp_dir("rollback_base");
+        let out_dir = make_temp_dir("rollback_out");
+        let hidden = 64usize;
+        let vocab = 4usize;
+        let adapter_path = write_minimal_config_and_v1_adapter(&base_dir, hidden, vocab);
+
+        // Pre-populate valid prior output shards that must stay intact on merge failure.
+        let prev_model = b"previous-model-bytes";
+        let prev_index = br#"{"weight_map":{}}"#;
+        fs::write(out_dir.join("model.safetensors"), prev_model).unwrap();
+        fs::write(out_dir.join("model.safetensors.index.json"), prev_index).unwrap();
+
+        // Also confirm ShardWriter::drop unlinks flushed .tmp files without touching prior shards.
+        {
+            let mut sw = ShardWriter::new(&out_dir);
+            sw.push("t".to_owned(), "BF16".to_owned(), vec![2], vec![0u8; 4])
+                .unwrap();
+            sw.flush_shard().unwrap();
+            assert!(out_dir.join("model-00001.tmp").exists());
+        }
+        assert!(!out_dir.join("model-00001.tmp").exists());
+        assert_eq!(fs::read(out_dir.join("model.safetensors")).unwrap(), prev_model);
+        assert_eq!(
+            fs::read(out_dir.join("model.safetensors.index.json")).unwrap(),
+            prev_index
+        );
+
+        // Fail mid-merge on second tensor after first tensor succeeded.
+        write_safetensors(
+            &base_dir.join("model.safetensors"),
+            &[
+                (
+                    "lm_head.weight",
+                    "BF16",
+                    vec![vocab, hidden],
+                    vec![0u8; vocab * hidden * 2],
+                ),
+                (
+                    "model.language_model.layers.0.self_attn.q_proj.weight",
+                    "BF16",
+                    vec![2, hidden],
+                    vec![0u8; 2 * hidden * 2 - 2],
+                ),
+            ],
+        );
+        assert!(
+            merge_adapter_into_checkpoint(
+                &base_dir,
+                &adapter_path,
+                &out_dir,
+                MergeOutputFormat::Preserve,
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(out_dir.join("model.safetensors")).unwrap(), prev_model);
+        assert_eq!(
+            fs::read(out_dir.join("model.safetensors.index.json")).unwrap(),
+            prev_index
+        );
+        let leftovers: Vec<_> = fs::read_dir(&out_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            leftovers.iter().all(|n| !n.ends_with(".tmp")),
+            "leftover tmp files: {leftovers:?}"
+        );
+
+        let _ = fs::remove_dir_all(&base_dir);
+        let _ = fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn merge_rejects_malformed_w8_alignment_and_bf16_passthrough_len() {
+        // Direct helper checks for W8 empty shape / misaligned block width and BF16 overflow/mismatch.
+        assert!(matches!(
+            validate_w8_passthrough_len("t.w8_g64", &[], 0),
+            Err(InferError::ShapeMismatch(msg)) if msg.contains("non-empty shape")
+        ));
+        assert!(matches!(
+            validate_w8_passthrough_len("t.w8_g64", &[2, W8_BLOCK_BYTES - 1], 2 * (W8_BLOCK_BYTES - 1)),
+            Err(InferError::ShapeMismatch(msg)) if msg.contains("not divisible")
+        ));
+        assert!(matches!(
+            validate_bf16_passthrough_len("t", &[usize::MAX, 2], 0),
+            Err(InferError::InvalidWeights(msg)) if msg.contains("overflow")
+        ));
+        assert!(matches!(
+            validate_bf16_passthrough_len("t", &[2, 4], 14),
+            Err(InferError::InvalidWeights(msg)) if msg.contains("byte length")
+        ));
+
+        // End-to-end merge rejection for both passthrough cases.
+        let hidden = 64usize;
+        let vocab = 4usize;
+
+        let dir_w8 = make_temp_dir("bad_w8_align");
+        let out_w8 = make_temp_dir("bad_w8_align_out");
+        let a_w8 = write_minimal_config_and_v1_adapter(&dir_w8, hidden, vocab);
+        write_safetensors(
+            &dir_w8.join("model.safetensors"),
+            &[
+                (
+                    "lm_head.weight",
+                    "BF16",
+                    vec![vocab, hidden],
+                    vec![0u8; vocab * hidden * 2],
+                ),
+                (
+                    "model.language_model.layers.0.self_attn.q_proj.weight.w8_g64",
+                    "U8",
+                    vec![2, W8_BLOCK_BYTES + 1],
+                    vec![0u8; 2 * (W8_BLOCK_BYTES + 1)],
+                ),
+            ],
+        );
+        assert!(matches!(
+            merge_adapter_into_checkpoint(&dir_w8, &a_w8, &out_w8, MergeOutputFormat::Preserve),
+            Err(InferError::ShapeMismatch(msg)) if msg.contains("not divisible")
+        ));
+
+        let dir_bf16 = make_temp_dir("bad_bf16_pass");
+        let out_bf16 = make_temp_dir("bad_bf16_pass_out");
+        let a_bf16 = write_minimal_config_and_v1_adapter(&dir_bf16, hidden, vocab);
+        write_safetensors(
+            &dir_bf16.join("model.safetensors"),
+            &[
+                (
+                    "lm_head.weight",
+                    "BF16",
+                    vec![vocab, hidden],
+                    vec![0u8; vocab * hidden * 2],
+                ),
+                (
+                    "other.embed.weight",
+                    "BF16",
+                    vec![2, 4],
+                    vec![0u8; 2 * 4 * 2 + 2],
+                ),
+            ],
+        );
+        assert!(matches!(
+            merge_adapter_into_checkpoint(&dir_bf16, &a_bf16, &out_bf16, MergeOutputFormat::Preserve),
+            Err(InferError::InvalidWeights(msg)) if msg.contains("BF16 tensor")
+        ));
+
+        for d in [dir_w8, out_w8, dir_bf16, out_bf16] {
             let _ = fs::remove_dir_all(&d);
         }
     }

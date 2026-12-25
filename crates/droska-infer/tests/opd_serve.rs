@@ -721,7 +721,7 @@ fn score_sequence_matches_direct_model_full_and_dropped_attn() {
         Case {
             label: "dropped_kept",
             dropped: &[3],
-            kept: Some(&[0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 31]),
+            kept: Some(&[0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30]),
         },
     ];
 
@@ -1372,9 +1372,37 @@ fn turn_error_trace_eos_rollback_parity_and_stale_epoch_rejection() {
         .expect("found prompt with non-im_end greedy first token");
     assert_ne!(first_tok, im_end);
 
+    let (user_off_eos, prompt_off_eos, off_eos_tok, off_eos_logits) = (0..32)
+        .find_map(|i| {
+            let u = format!("off_eos{i}");
+            let prompt = tok
+                .encode_chat(
+                    &[ChatMessage::system("sys"), ChatMessage::user(u.clone())],
+                    &[],
+                    true,
+                    ReasoningEffort::Off,
+                    true,
+                )
+                .unwrap();
+            let mut p_cache = probe_model.new_cache();
+            let mut p_h = vec![0.0_f32; probe_model.config.hidden_size];
+            let mut p_logits = vec![0.0_f32; probe_model.config.lm_head_vocab_size];
+            probe_model.prefill_tokens_into(&mut p_cache, &prompt, &mut p_h);
+            probe_model.logits_into(&p_h, &mut p_logits);
+            let tok_id =
+                probe_model.map_local_to_global(droska_infer::generate::argmax_first(&p_logits));
+            (tok_id != im_end).then_some((u, prompt, tok_id, p_logits))
+        })
+        .expect("found Off prompt with non-im_end greedy first token");
+    assert_ne!(off_eos_tok, im_end);
+
+    let mut eos_ids = vec![im_end, first_tok];
+    if off_eos_tok != first_tok {
+        eos_ids.push(off_eos_tok);
+    }
     fs::write(
         dir.join("generation_config.json"),
-        serde_json::json!({ "eos_token_id": [im_end, first_tok] }).to_string(),
+        serde_json::json!({ "eos_token_id": eos_ids }).to_string(),
     )
     .unwrap();
 
@@ -1442,46 +1470,16 @@ fn turn_error_trace_eos_rollback_parity_and_stale_epoch_rejection() {
         retry_trace.generated_logprobs.len()
     );
 
-    // 3. Dedicated MaxTokens TurnError check (force max_tokens=2 on Off effort).
+    // 3a. Dedicated secondary-EOS-on-Done check (Off effort emits off_eos_tok != im_end, mapped to im_end logprob).
     let mut s2 = TcpStream::connect(addr).unwrap();
     let mut r2 = BufReader::new(s2.try_clone().unwrap());
-    let prompt_off = tok
-        .encode_chat(
-            &[ChatMessage::system("sys"), ChatMessage::user("off")],
-            &[],
-            true,
-            ReasoningEffort::Off,
-            true,
-        )
-        .unwrap();
-    let mut off_cache = model.new_cache();
-    let mut off_h = vec![0.0_f32; model.config.hidden_size];
-    let mut off_logits = vec![0.0_f32; model.config.lm_head_vocab_size];
-    model.prefill_tokens_into(&mut off_cache, &prompt_off, &mut off_h);
-    model.logits_into(&off_h, &mut off_logits);
-    let mut adapter = Qwen4LoraAdapter::new(
-        &model,
-        LoraConfig {
-            rank: 2,
-            alpha: 4.0,
-            seed: 5,
-        },
-    );
-    for (i, b) in adapter.lm_head.b.iter_mut().enumerate() {
-        *b = if i < 2 { -10.0 } else { 0.0 };
-    }
-    let lora_path = dir.join("push_away_eos.lora");
-    adapter.save_to_file(&lora_path).unwrap();
-    // Run StartTurn with max_tokens=1 on Off effort after reload so we verify non-EOS EOS or MaxTokens.
-    let mut s3 = TcpStream::connect(addr).unwrap();
-    let mut r3 = BufReader::new(s3.try_clone().unwrap());
-    let ev_mt = send_recv(
+    let ev_eos_done = send_recv(
         &mut s2,
         &mut r2,
         &ClientRequest::StartTurn {
             system: "sys".to_owned(),
             history: Vec::new(),
-            user: "off".to_owned(),
+            user: user_off_eos,
             tools: Vec::new(),
             effort: "off".to_owned(),
             max_tokens: 1,
@@ -1490,35 +1488,56 @@ fn turn_error_trace_eos_rollback_parity_and_stale_epoch_rejection() {
             include_logprobs: true,
         },
     );
-    match ev_mt {
+    match ev_eos_done {
         ServerEvent::Done { token_trace, .. } => {
-            let tr = token_trace.expect("off done trace");
-            assert_eq!(tr.prompt_ids, prompt_off);
+            let tr = token_trace.expect("off secondary-EOS done trace");
+            assert_eq!(tr.prompt_ids, prompt_off_eos);
             assert_eq!(tr.generated_ids, vec![im_end]);
             let im_end_local = model.map_global_to_local(im_end).unwrap() as usize;
-            let ref_lp = log_softmax_at(&off_logits, im_end_local);
+            let ref_lp = log_softmax_at(&off_eos_logits, im_end_local);
             assert!(
                 (tr.generated_logprobs[0] - ref_lp).abs() < 1e-4,
                 "secondary EOS mapped to im_end logprob mismatch: got={} ref={ref_lp}",
                 tr.generated_logprobs[0]
             );
         }
-        ServerEvent::TurnError {
-            kind: TurnErrorKind::MaxTokens,
-            token_trace,
-            ..
-        } => {
-            let tr = token_trace.expect("max_tokens trace");
-            assert_eq!(tr.prompt_ids, prompt_off);
-            assert_eq!(tr.generated_ids.len(), 1);
-            let local = model.map_global_to_local(tr.generated_ids[0]).unwrap() as usize;
-            let ref_lp = log_softmax_at(&off_logits, local);
-            assert!((tr.generated_logprobs[0] - ref_lp).abs() < 1e-4);
-        }
-        other => panic!("expected Done or MaxTokens, got {other:?}"),
+        other => panic!("expected Done on secondary EOS, got {other:?}"),
     }
 
-    // 4. ReloadAdapter increments adapter_epoch and rejects stale ContinueUser on s1 and s2.
+    // Build an adapter that deterministically forces `non_eos_tok` for the MaxTokens test.
+    let non_eos_tok = (0u32..256).find(|t| !eos_ids.contains(t)).unwrap();
+    let prompt_mt = tok
+        .encode_chat(
+            &[ChatMessage::system("sys"), ChatMessage::user("off_mt")],
+            &[],
+            true,
+            ReasoningEffort::Off,
+            true,
+        )
+        .unwrap();
+    let mut mt_cache = model.new_cache();
+    let mut mt_h = vec![0.0_f32; model.config.hidden_size];
+    let mut mt_logits = vec![0.0_f32; model.config.lm_head_vocab_size];
+    model.prefill_tokens_into(&mut mt_cache, &prompt_mt, &mut mt_h);
+    model.logits_into(&mt_h, &mut mt_logits);
+    let mut adapter = Qwen4LoraAdapter::new(
+        &model,
+        LoraConfig {
+            rank: 1,
+            alpha: 1.0,
+            seed: 5,
+        },
+    );
+    adapter.lm_head.a.copy_from_slice(&mt_h);
+    adapter.lm_head.b.fill(0.0);
+    adapter.lm_head.b[non_eos_tok as usize] = 50.0;
+    let lora_path = dir.join("push_away_eos.lora");
+    adapter.save_to_file(&lora_path).unwrap();
+    let _ = adapter.lm_head.forward_add(&mt_h, &mut mt_logits);
+
+    // 4. ReloadAdapter increments adapter_epoch and rejects stale ContinueUser on s2.
+    let mut s3 = TcpStream::connect(addr).unwrap();
+    let mut r3 = BufReader::new(s3.try_clone().unwrap());
     assert!(matches!(
         send_recv(
             &mut s3,
@@ -1540,6 +1559,42 @@ fn turn_error_trace_eos_rollback_parity_and_stale_epoch_rejection() {
             assert!(message.contains("adapter reloaded"), "unexpected: {message}");
         }
         other => panic!("expected stale-epoch Error, got {other:?}"),
+    }
+
+    // 3b. Dedicated MaxTokens TurnError check (start fresh turn on s2 after reload; adapter emits non_eos_tok).
+    let ev_mt = send_recv(
+        &mut s2,
+        &mut r2,
+        &ClientRequest::StartTurn {
+            system: "sys".to_owned(),
+            history: Vec::new(),
+            user: "off_mt".to_owned(),
+            tools: Vec::new(),
+            effort: "off".to_owned(),
+            max_tokens: 1,
+            temperature: Some(0.0),
+            return_token_trace: true,
+            include_logprobs: true,
+        },
+    );
+    match ev_mt {
+        ServerEvent::TurnError {
+            kind: TurnErrorKind::MaxTokens,
+            token_trace,
+            ..
+        } => {
+            let tr = token_trace.expect("max_tokens trace");
+            assert_eq!(tr.prompt_ids, prompt_mt);
+            assert_eq!(tr.generated_ids, vec![non_eos_tok]);
+            let local = model.map_global_to_local(non_eos_tok).unwrap() as usize;
+            let ref_lp = log_softmax_at(&mt_logits, local);
+            assert!(
+                (tr.generated_logprobs[0] - ref_lp).abs() < 1e-4,
+                "max_tokens logprob mismatch: got={} ref={ref_lp}",
+                tr.generated_logprobs[0]
+            );
+        }
+        other => panic!("expected MaxTokens TurnError, got {other:?}"),
     }
 
     send_close(&mut s1);

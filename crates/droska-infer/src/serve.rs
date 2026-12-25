@@ -891,26 +891,50 @@ fn drop_slot(
     pool.release(slot_id);
 }
 
+fn validate_serve_eos_vocab(model: &Qwen4Model) -> Result<(), InferError> {
+    let Some(&primary_eos) = model.gen_config.eos_token_ids.first() else {
+        return Err(InferError::InvalidConfig(
+            "generation_config.json eos_token_ids must be non-empty".into(),
+        ));
+    };
+    if model.map_global_to_local(primary_eos).is_none() {
+        return Err(InferError::InvalidConfig(format!(
+            "primary EOS token {primary_eos} (eos_token_ids[0]) is missing from compacted lm_head kept_ids"
+        )));
+    }
+    Ok(())
+}
+
+type ScoredLogitsRow = (f32, f64, Option<f64>, Vec<u32>, Vec<f32>);
+
 fn score_logits_row(
     logits: &[f32],
     target_local: usize,
     top_k: usize,
     model: &Qwen4Model,
     cands: &mut Vec<(u32, f32)>,
-) -> (f32, f64, Option<f64>, Vec<u32>, Vec<f32>) {
-    let max_v = logits
-        .iter()
-        .copied()
-        .fold(f64::NEG_INFINITY, |m, v| m.max(v as f64));
+) -> Result<ScoredLogitsRow, String> {
+    let mut max_v = f64::NEG_INFINITY;
+    for (local_i, &v) in logits.iter().enumerate() {
+        if v.is_nan() || v == f32::INFINITY {
+            return Err(format!("non-finite logit {v} at local index {local_i}"));
+        }
+        max_v = max_v.max(v as f64);
+    }
     let sum_exp: f64 = logits.iter().map(|&v| ((v as f64) - max_v).exp()).sum();
     let ln_sum_exp = sum_exp.ln();
     let log_z = max_v + ln_sum_exp;
     let target_logprob = ((logits[target_local] as f64 - max_v) - ln_sum_exp) as f32;
+    if !log_z.is_finite() || !target_logprob.is_finite() {
+        return Err(format!(
+            "non-finite score values (log_z={log_z}, target_logprob={target_logprob})"
+        ));
+    }
     if top_k == 0 {
-        return (target_logprob, log_z, None, Vec::new(), Vec::new());
+        return Ok((target_logprob, log_z, None, Vec::new(), Vec::new()));
     }
     cands.clear();
-    cands.reserve(logits.len().saturating_sub(cands.capacity()));
+    cands.reserve(logits.len());
     for (local_i, &v) in logits.iter().enumerate() {
         if v.is_finite() {
             cands.push((model.map_local_to_global(local_i as u32), v));
@@ -918,7 +942,7 @@ fn score_logits_row(
     }
     let k = top_k.min(cands.len());
     if k == 0 {
-        return (target_logprob, log_z, None, Vec::new(), Vec::new());
+        return Ok((target_logprob, log_z, None, Vec::new(), Vec::new()));
     }
     let cmp = |a: &(u32, f32), b: &(u32, f32)| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0));
     let log_tail_z = if k < cands.len() {
@@ -928,15 +952,19 @@ fn score_logits_row(
             .iter()
             .fold(f64::NEG_INFINITY, |m, &(_, v)| m.max(v as f64));
         let tail_sum: f64 = tail.iter().map(|&(_, v)| ((v as f64) - tail_max).exp()).sum();
+        let ltz = tail_max + tail_sum.ln();
+        if !ltz.is_finite() {
+            return Err(format!("non-finite log_tail_z={ltz}"));
+        }
         cands.truncate(k);
-        Some(tail_max + tail_sum.ln())
+        Some(ltz)
     } else {
         None
     };
     cands.sort_unstable_by(cmp);
     let top_k_ids = cands.iter().map(|&(global_id, _)| global_id).collect();
     let top_k_logits = cands.iter().map(|&(_, v)| v).collect();
-    (target_logprob, log_z, log_tail_z, top_k_ids, top_k_logits)
+    Ok((target_logprob, log_z, log_tail_z, top_k_ids, top_k_logits))
 }
 
 fn handle_score_sequence(
@@ -1053,7 +1081,14 @@ fn handle_score_sequence(
                 .expect("validated target_token in lm_head vocab");
             let row = &batch_logits[r * vocab..(r + 1) * vocab];
             let (target_logprob, log_z, log_tail_z, top_k_ids, top_k_logits) =
-                score_logits_row(row, target_local as usize, top_k, model, &mut cands);
+                match score_logits_row(row, target_local as usize, top_k, model, &mut cands) {
+                    Ok(vals) => vals,
+                    Err(message) => {
+                        return ServerEvent::Error {
+                            message: format!("score_sequence failed at position {pos}: {message}"),
+                        };
+                    }
+                };
             scores[orig_idx] = Some(TokenTeacherScore {
                 position: pos,
                 target_token,
@@ -2642,6 +2677,7 @@ fn start_server_with_model_and_adapter(
     max_slots: usize,
     initial_adapter: Option<LoadedAdapter>,
 ) -> Result<(SocketAddr, JoinHandle<()>, JoinHandle<()>), InferError> {
+    validate_serve_eos_vocab(&model)?;
     if max_slots == 0 {
         return Err(InferError::InvalidConfig("max_slots must be >= 1".into()));
     }
@@ -2708,6 +2744,7 @@ fn start_server_with_model_on_unix_and_adapter(
 ) -> Result<(PathBuf, JoinHandle<()>, JoinHandle<()>), InferError> {
     use std::os::unix::net::UnixListener;
 
+    validate_serve_eos_vocab(&model)?;
     if max_slots == 0 {
         return Err(InferError::InvalidConfig("max_slots must be >= 1".into()));
     }
@@ -3380,7 +3417,7 @@ mod tests {
         // Verify deterministic tie-breaking by ascending global ID and exact log_tail_z in f64.
         let tied_logits = [1.0_f32, 1.0, 0.0, 1.0];
         let (_lp, log_z, log_tail_z, top_ids, top_vals) =
-            score_logits_row(&tied_logits, 0, 2, &model, &mut cands);
+            score_logits_row(&tied_logits, 0, 2, &model, &mut cands).unwrap();
         // Local indices 0,1,3 tie at 1.0 -> global IDs are 257, 260, 10 -> ascending global: 10, 257!
         assert_eq!(top_ids, vec![10, 257]);
         assert_eq!(top_vals, vec![1.0, 1.0]);
@@ -3388,8 +3425,8 @@ mod tests {
         let expected_tail_z = (1.0_f64.exp() + 1.0_f64).ln();
         assert!((log_z - expected_z).abs() < 1e-12);
         assert!((log_tail_z.unwrap() - expected_tail_z).abs() < 1e-12);
-        assert_eq!(score_logits_row(&tied_logits, 0, 4, &model, &mut cands).2, None);
-        assert_eq!(score_logits_row(&tied_logits, 0, 0, &model, &mut cands).2, None);
+        assert_eq!(score_logits_row(&tied_logits, 0, 4, &model, &mut cands).unwrap().2, None);
+        assert_eq!(score_logits_row(&tied_logits, 0, 0, &model, &mut cands).unwrap().2, None);
 
         // Save two distinct DRSKLR01 adapters (A and B).
         let mut a = Qwen4LoraAdapter::new(&model, LoraConfig { rank: 2, alpha: 4.0, seed: 1 });
@@ -3414,7 +3451,7 @@ mod tests {
         model.logits_into(&ref_h, &mut ref_logits_a);
         let _ = a.lm_head.forward_add(&ref_h, &mut ref_logits_a);
         let target_local = model.map_global_to_local(257).unwrap() as usize;
-        let expected_a = score_logits_row(&ref_logits_a, target_local, 2, &model, &mut cands);
+        let expected_a = score_logits_row(&ref_logits_a, target_local, 2, &model, &mut cands).unwrap();
 
         // Enqueue [StartTurn(slot 0), Reload(A), ScoreSequence, Reload(B)] into cmd_tx BEFORE
         // starting scheduler_loop so all 4 commands land in the FIFO queue together.
@@ -3672,5 +3709,235 @@ mod tests {
             vec![0],
             "DropSlot must release slot_id exactly once"
         );
+    }
+
+    fn build_compacted_serve_test_model(dir: &Path, kept_ids: &[i64], eos_ids: &[usize]) -> Qwen4Model {
+        use std::collections::BTreeMap;
+        use crate::ops::f32_to_bf16;
+
+        let vocab = 264usize;
+        let hidden = 8usize;
+        let hc_count = 2usize;
+        let hc_hidden = hc_count * hidden;
+        let hc_lowrank = 4usize;
+        let n_q = 2usize;
+        let n_kv = 1usize;
+        let hd = 4usize;
+        let i_nq = 1usize;
+        let i_kv = 1usize;
+        let i_hd = 4usize;
+        let n_exp = 2usize;
+        let i_moe = 4usize;
+        let i_sh = 4usize;
+        let cfg = serde_json::json!({
+            "architectures": ["Qwen4MoeForConditionalGeneration"],
+            "text_config": {
+                "vocab_size": vocab,
+                "lm_head_vocab_size": kept_ids.len(),
+                "hidden_size": hidden,
+                "num_hidden_layers": 1,
+                "layer_types": ["full_attention"],
+                "rms_norm_eps": 1e-6,
+                "hc_count": hc_count,
+                "hc_lowrank": hc_lowrank,
+                "ple_layer_ids": [],
+                "ple_embed_dim": 8,
+                "ple_conv_kernel_size": 4,
+                "ngram_size": 3,
+                "heads_per_ngram": 2,
+                "split_ngram_parts": 1,
+                "eos_token_id": 258,
+                "linear_conv_kernel_dim": 4,
+                "linear_key_head_dim": 4,
+                "linear_value_head_dim": 4,
+                "linear_num_key_heads": 2,
+                "linear_num_value_heads": 4,
+                "output_gate_type": "sigmoid",
+                "num_attention_heads": n_q,
+                "num_key_value_heads": n_kv,
+                "head_dim": hd,
+                "partial_rotary_factor": 0.5,
+                "rope_parameters": { "rope_theta": 10000.0, "partial_rotary_factor": 0.5 },
+                "indexer_n_heads": i_nq,
+                "indexer_kv_heads": i_kv,
+                "indexer_head_dim": i_hd,
+                "indexer_budget": 8,
+                "indexer_compress_ratio": 4,
+                "num_experts": n_exp,
+                "num_experts_per_tok": 1,
+                "moe_intermediate_size": i_moe,
+                "shared_expert_intermediate_size": i_sh,
+            }
+        });
+        fs::write(dir.join("config.json"), cfg.to_string()).unwrap();
+        fs::write(
+            dir.join("generation_config.json"),
+            serde_json::json!({ "eos_token_id": eos_ids }).to_string(),
+        )
+        .unwrap();
+
+        let mut tensors: BTreeMap<String, (&'static str, Vec<usize>, Vec<u8>)> = BTreeMap::new();
+        let mut kept_bytes = Vec::new();
+        for &id in kept_ids {
+            kept_bytes.extend_from_slice(&id.to_le_bytes());
+        }
+        tensors.insert("lm_head.kept_ids".to_owned(), ("I64", vec![kept_ids.len()], kept_bytes));
+        let mut seed = 100u64;
+        let mut add_bf16 = |name: String, shape: Vec<usize>| {
+            let numel: usize = shape.iter().product();
+            let mut bytes = Vec::with_capacity(numel * 2);
+            for _ in 0..numel {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let f = (((seed >> 48) as f32) / 65535.0 - 0.5) * 0.2;
+                bytes.extend_from_slice(&f32_to_bf16(f).to_le_bytes());
+            }
+            tensors.insert(name, ("BF16", shape, bytes));
+        };
+        add_bf16("model.language_model.embed_tokens.weight".to_owned(), vec![vocab, hidden]);
+        add_bf16("lm_head.weight".to_owned(), vec![kept_ids.len(), hidden]);
+        add_bf16("model.language_model.hyper_connection_mixer.hc_norm.weight".to_owned(), vec![hc_hidden]);
+        add_bf16("model.language_model.hyper_connection_mixer.input_mix_weight_down.weight".to_owned(), vec![hc_lowrank, hc_hidden]);
+        add_bf16("model.language_model.hyper_connection_mixer.input_mix_weight_up.weight".to_owned(), vec![hc_hidden, hc_lowrank]);
+        let lp = "model.language_model.layers.0";
+        for hc in ["attn_hyper_connection", "mlp_hyper_connection"] {
+            add_bf16(format!("{lp}.{hc}.hc_norm.weight"), vec![hc_hidden]);
+            add_bf16(format!("{lp}.{hc}.input_mix_weight_down.weight"), vec![hc_lowrank, hc_hidden]);
+            add_bf16(format!("{lp}.{hc}.input_mix_weight_up.weight"), vec![hc_hidden, hc_lowrank]);
+            add_bf16(format!("{lp}.{hc}.block_inject_weight.weight"), vec![hc_count, hc_hidden]);
+        }
+        add_bf16(format!("{lp}.self_attn.q_proj.weight"), vec![n_q * hd * 2, hidden]);
+        add_bf16(format!("{lp}.self_attn.k_proj.weight"), vec![n_kv * hd, hidden]);
+        add_bf16(format!("{lp}.self_attn.v_proj.weight"), vec![n_kv * hd, hidden]);
+        add_bf16(format!("{lp}.self_attn.o_proj.weight"), vec![hidden, n_q * hd]);
+        add_bf16(format!("{lp}.self_attn.q_norm.weight"), vec![hd]);
+        add_bf16(format!("{lp}.self_attn.k_norm.weight"), vec![hd]);
+        add_bf16(format!("{lp}.self_attn.indexer.index_qk_proj.weight"), vec![(i_nq + i_kv) * i_hd, hidden]);
+        add_bf16(format!("{lp}.self_attn.indexer.q_layernorm.weight"), vec![i_hd]);
+        add_bf16(format!("{lp}.self_attn.indexer.k_layernorm.weight"), vec![i_hd]);
+        add_bf16(format!("{lp}.mlp.gate.weight"), vec![n_exp, hidden]);
+        add_bf16(format!("{lp}.mlp.experts.gate_up_proj"), vec![n_exp, 2 * i_moe, hidden]);
+        add_bf16(format!("{lp}.mlp.experts.down_proj"), vec![n_exp, hidden, i_moe]);
+        add_bf16(format!("{lp}.mlp.shared_expert.gate_proj.weight"), vec![i_sh, hidden]);
+        add_bf16(format!("{lp}.mlp.shared_expert.up_proj.weight"), vec![i_sh, hidden]);
+        add_bf16(format!("{lp}.mlp.shared_expert.down_proj.weight"), vec![hidden, i_sh]);
+        add_bf16(format!("{lp}.mlp.shared_expert_gate.weight"), vec![1, hidden]);
+
+        let mut header = serde_json::Map::new();
+        let mut offset = 0usize;
+        let mut blobs = Vec::new();
+        for (name, (dtype, shape, data)) in tensors {
+            let end = offset + data.len();
+            header.insert(
+                name,
+                serde_json::json!({ "dtype": dtype, "shape": shape, "data_offsets": [offset, end] }),
+            );
+            offset = end;
+            blobs.extend_from_slice(&data);
+        }
+        let mut hdr = serde_json::to_vec(&header).unwrap();
+        while !hdr.len().is_multiple_of(8) {
+            hdr.push(b' ');
+        }
+        let mut file_bytes = Vec::with_capacity(8 + hdr.len() + blobs.len());
+        file_bytes.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
+        file_bytes.extend_from_slice(&hdr);
+        file_bytes.extend_from_slice(&blobs);
+        fs::write(dir.join("model.safetensors"), file_bytes).unwrap();
+        Qwen4Model::load(dir).unwrap()
+    }
+
+    #[test]
+    fn handle_score_sequence_rejects_non_finite_logits_without_null_json() {
+        use crate::lora::{LoraConfig, Qwen4LoraAdapter};
+
+        let mut rnd = [0u8; 4];
+        getrandom::fill(&mut rnd).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "droska_serve_nonfinite_{}",
+            u32::from_le_bytes(rnd)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let model = build_compacted_serve_test_model(&dir, &[257, 260, 261, 10], &[257, 260]);
+        let mut cands = Vec::new();
+        assert!(score_logits_row(&[f32::NAN, 0.0, 0.0, 0.0], 0, 2, &model, &mut cands).is_err());
+        assert!(score_logits_row(&[f32::INFINITY, 0.0, 0.0, 0.0], 0, 2, &model, &mut cands).is_err());
+        assert!(score_logits_row(&[f32::NEG_INFINITY, 0.0, 0.0, 0.0], 0, 2, &model, &mut cands).is_err());
+
+        // Compute hidden state at pos 0 so `a · h > 0` strictly when injecting non-finite logits via V1 adapter.
+        let seq = vec![10u32, 257];
+        let mut ref_cache = model.new_cache();
+        let mut ref_h = vec![0.0_f32; model.config.hidden_size];
+        model.forward_hidden_at_positions_into(&mut ref_cache, &seq[..1], &[0], &mut ref_h);
+        let h_norm_sq: f32 = ref_h.iter().map(|&v| v * v).sum();
+        assert!(h_norm_sq > 0.0);
+
+        let mut caches = CachePools::default();
+        for (label, local_idx, bad_val) in [
+            ("nan", 1usize, f32::NAN),
+            ("pos_inf", 1usize, f32::INFINITY),
+            ("neg_inf_target", 0usize, f32::NEG_INFINITY),
+        ] {
+            let mut adapter = Qwen4LoraAdapter::new(
+                &model,
+                LoraConfig {
+                    rank: 1,
+                    alpha: 1.0,
+                    seed: 1,
+                },
+            );
+            adapter.lm_head.a.copy_from_slice(&ref_h);
+            adapter.lm_head.b.fill(0.0);
+            adapter.lm_head.b[local_idx] = bad_val;
+            let loaded = LoadedAdapter::LoraV1(adapter);
+            let ev = handle_score_sequence(
+                &model,
+                Some(&loaded),
+                &mut caches,
+                seq.clone(),
+                vec![0],
+                2,
+            );
+            match &ev {
+                ServerEvent::Error { message } => {
+                    assert!(
+                        message.contains("non-finite"),
+                        "[{label}] unexpected error message: {message}"
+                    );
+                }
+                other => panic!("[{label}] expected ServerEvent::Error, got {other:?}"),
+            }
+            let wire = serde_json::to_string(&ev).unwrap();
+            assert!(!wire.contains("null"), "[{label}] wire JSON contained null: {wire}");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_serve_eos_vocab_rejects_missing_primary_eos_and_accepts_present() {
+        let mut rnd = [0u8; 4];
+        getrandom::fill(&mut rnd).unwrap();
+        let dir_bad = std::env::temp_dir().join(format!(
+            "droska_serve_eos_bad_{}",
+            u32::from_le_bytes(rnd)
+        ));
+        let dir_ok = std::env::temp_dir().join(format!(
+            "droska_serve_eos_ok_{}",
+            u32::from_le_bytes(rnd)
+        ));
+        fs::create_dir_all(&dir_bad).unwrap();
+        fs::create_dir_all(&dir_ok).unwrap();
+
+        let bad_model = build_compacted_serve_test_model(&dir_bad, &[257, 260, 261, 10], &[258, 257]);
+        assert!(matches!(
+            validate_serve_eos_vocab(&bad_model),
+            Err(InferError::InvalidConfig(msg)) if msg.contains("258") && msg.contains("kept_ids")
+        ));
+
+        let ok_model = build_compacted_serve_test_model(&dir_ok, &[257, 260, 261, 10], &[257, 260]);
+        validate_serve_eos_vocab(&ok_model).unwrap();
+
+        let _ = fs::remove_dir_all(&dir_bad);
+        let _ = fs::remove_dir_all(&dir_ok);
     }
 }

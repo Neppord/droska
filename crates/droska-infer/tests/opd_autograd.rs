@@ -2040,3 +2040,334 @@ fn train_opd_cli_validates_max_grad_norm_and_token_ids() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+fn build_synth_qwen4_multi_ple(dir: &Path) {
+    let vocab = 32usize;
+    let hidden = 8usize;
+    let hc_count = 2usize;
+    let hc_hidden = hc_count * hidden;
+    let hc_lowrank = 4usize;
+    let n_layers = 4usize;
+    let l_conv_k = 4usize;
+    let l_nk = 2usize;
+    let l_nv = 4usize;
+    let l_dk = 4usize;
+    let l_dv = 4usize;
+    let conv_dim = l_nk * l_dk * 2 + l_nv * l_dv;
+    let val_dim = l_nv * l_dv;
+    let n_q = 4usize;
+    let n_kv = 2usize;
+    let hd = 8usize;
+    let o_in = n_q * hd;
+    let q_out = o_in * 2;
+    let kv_out = n_kv * hd;
+    let i_nq = 2usize;
+    let i_kv = 1usize;
+    let i_hd = 4usize;
+    let i_qk_out = (i_nq + i_kv) * i_hd;
+    let n_exp = 4usize;
+    let k_exp = 2usize;
+    let i_moe = 6usize;
+    let i_sh = 6usize;
+    let ple_dim = 8usize;
+
+    // 1-indexed `ple_layer_ids: [2, 3]` -> 0-indexed layers 1 and 2 both have PLE with distinct ngram shards.
+    let cfg = serde_json::json!({
+        "architectures": ["Qwen4MoeForConditionalGeneration"],
+        "text_config": {
+            "vocab_size": vocab,
+            "hidden_size": hidden,
+            "num_hidden_layers": n_layers,
+            "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+            "dropped_attn_layers": [],
+            "rms_norm_eps": 1e-5,
+            "hc_count": hc_count,
+            "hc_lowrank": hc_lowrank,
+            "ple_layer_ids": [2, 3],
+            "ple_embed_dim": ple_dim,
+            "ple_conv_kernel_size": 4,
+            "ngram_size": 3,
+            "heads_per_ngram": 2,
+            "split_ngram_parts": 2,
+            "eos_token_id": vocab - 1,
+            "linear_conv_kernel_dim": l_conv_k,
+            "linear_key_head_dim": l_dk,
+            "linear_value_head_dim": l_dv,
+            "linear_num_key_heads": l_nk,
+            "linear_num_value_heads": l_nv,
+            "output_gate_type": "sigmoid",
+            "num_attention_heads": n_q,
+            "num_key_value_heads": n_kv,
+            "head_dim": hd,
+            "partial_rotary_factor": 0.5,
+            "rope_parameters": { "rope_theta": 10000.0, "partial_rotary_factor": 0.5 },
+            "indexer_n_heads": i_nq,
+            "indexer_kv_heads": i_kv,
+            "indexer_head_dim": i_hd,
+            "indexer_budget": 4,
+            "indexer_compress_ratio": 2,
+            "num_experts": n_exp,
+            "num_experts_per_tok": k_exp,
+            "moe_intermediate_size": i_moe,
+            "shared_expert_intermediate_size": i_sh,
+        }
+    });
+    fs::write(dir.join("config.json"), cfg.to_string()).unwrap();
+
+    let mut tb = TensorBuilder::new();
+    let mut seed = 400u64;
+    let mut next_seed = || {
+        seed += 1;
+        seed
+    };
+
+    tb.add_bf16("model.language_model.embed_tokens.weight", vec![vocab, hidden], next_seed(), 0.3);
+    tb.add_bf16("lm_head.weight", vec![vocab, hidden], next_seed(), 0.25);
+    tb.add_bf16("model.language_model.hyper_connection_mixer.hc_norm.weight", vec![hc_hidden], next_seed(), 0.2);
+    tb.add_bf16("model.language_model.hyper_connection_mixer.input_mix_weight_down.weight", vec![hc_lowrank, hc_hidden], next_seed(), 0.25);
+    tb.add_bf16("model.language_model.hyper_connection_mixer.input_mix_weight_up.weight", vec![hc_hidden, hc_lowrank], next_seed(), 0.25);
+
+    for l in 0..n_layers {
+        let lp = format!("model.language_model.layers.{l}");
+        if l == 1 || l == 2 {
+            tb.add_bf16(format!("{lp}.ple.key_proj.weight"), vec![hc_hidden, ple_dim], next_seed(), 0.2);
+            tb.add_bf16(format!("{lp}.ple.value_proj.weight"), vec![hidden, ple_dim], next_seed(), 0.2);
+            tb.add_bf16(format!("{lp}.ple.norm_key.weight"), vec![hc_hidden], next_seed(), 0.2);
+            tb.add_bf16(format!("{lp}.ple.norm_query.weight"), vec![hc_hidden], next_seed(), 0.2);
+            tb.add_bf16(format!("{lp}.ple.norm_conv.weight"), vec![hc_hidden], next_seed(), 0.2);
+            tb.add_bf16(format!("{lp}.ple.conv1d.weight"), vec![hc_hidden, 1, 4], next_seed(), 0.2);
+            // Identical multipliers/offsets so identical global row tags collide if a row cache is shared across layers.
+            tb.add_i64(format!("{lp}.ple.ple_embedding.layer_multipliers"), &[101, 203, 307]);
+            tb.add_i64(format!("{lp}.ple.ple_embedding.ngram_heads_vocab_sizes"), &[7, 11, 13, 17]);
+            tb.add_i64(format!("{lp}.ple.ple_embedding.ngram_heads_offsets"), &[0, 7, 18, 31]);
+            // Distinct shard seeds so layer 1 and layer 2 have completely different embedding rows.
+            let shard_seed_base = if l == 1 { 10_000 } else { 90_000 };
+            tb.add_bf16(
+                format!("{lp}.ple.ple_embedding.ngram_embedding.shard_0.weight"),
+                vec![24, 2],
+                shard_seed_base,
+                0.5,
+            );
+            tb.add_bf16(
+                format!("{lp}.ple.ple_embedding.ngram_embedding.shard_1.weight"),
+                vec![24, 2],
+                shard_seed_base + 1,
+                0.5,
+            );
+        }
+
+        tb.add_bf16(format!("{lp}.attn_hyper_connection.hc_norm.weight"), vec![hc_hidden], next_seed(), 0.2);
+        tb.add_bf16(format!("{lp}.attn_hyper_connection.input_mix_weight_down.weight"), vec![hc_lowrank, hc_hidden], next_seed(), 0.25);
+        tb.add_bf16(format!("{lp}.attn_hyper_connection.input_mix_weight_up.weight"), vec![hc_hidden, hc_lowrank], next_seed(), 0.25);
+        tb.add_bf16(format!("{lp}.attn_hyper_connection.block_inject_weight.weight"), vec![hc_count, hc_hidden], next_seed(), 0.2);
+        if l < 3 {
+            tb.add_bf16(format!("{lp}.linear_attn.in_proj_qkv.weight"), vec![conv_dim, hidden], next_seed(), 0.25);
+            tb.add_bf16(format!("{lp}.linear_attn.in_proj_z.weight"), vec![val_dim, hidden], next_seed(), 0.25);
+            tb.add_bf16(format!("{lp}.linear_attn.in_proj_b.weight"), vec![l_nv, hidden], next_seed(), 0.2);
+            tb.add_bf16(format!("{lp}.linear_attn.in_proj_a.weight"), vec![l_nv, hidden], next_seed(), 0.2);
+            tb.add_bf16(format!("{lp}.linear_attn.conv1d.weight"), vec![conv_dim, 1, l_conv_k], next_seed(), 0.2);
+            tb.add_bf16(format!("{lp}.linear_attn.A_log"), vec![l_nv], next_seed(), 0.2);
+            tb.add_bf16(format!("{lp}.linear_attn.dt_bias"), vec![l_nv], next_seed(), 0.2);
+            tb.add_bf16(format!("{lp}.linear_attn.norm.weight"), vec![l_dv], next_seed(), 0.2);
+            tb.add_bf16(format!("{lp}.linear_attn.out_proj.weight"), vec![hidden, val_dim], next_seed(), 0.25);
+        } else {
+            tb.add_bf16(format!("{lp}.self_attn.q_proj.weight"), vec![q_out, hidden], next_seed(), 0.25);
+            tb.add_bf16(format!("{lp}.self_attn.k_proj.weight"), vec![kv_out, hidden], next_seed(), 0.25);
+            tb.add_bf16(format!("{lp}.self_attn.v_proj.weight"), vec![kv_out, hidden], next_seed(), 0.25);
+            tb.add_bf16(format!("{lp}.self_attn.o_proj.weight"), vec![hidden, o_in], next_seed(), 0.25);
+            tb.add_bf16(format!("{lp}.self_attn.q_norm.weight"), vec![hd], next_seed(), 0.2);
+            tb.add_bf16(format!("{lp}.self_attn.k_norm.weight"), vec![hd], next_seed(), 0.2);
+            tb.add_bf16(format!("{lp}.self_attn.indexer.index_qk_proj.weight"), vec![i_qk_out, hidden], next_seed(), 0.2);
+            tb.add_bf16(format!("{lp}.self_attn.indexer.q_layernorm.weight"), vec![i_hd], next_seed(), 0.2);
+            tb.add_bf16(format!("{lp}.self_attn.indexer.k_layernorm.weight"), vec![i_hd], next_seed(), 0.2);
+        }
+
+        tb.add_bf16(format!("{lp}.mlp_hyper_connection.hc_norm.weight"), vec![hc_hidden], next_seed(), 0.2);
+        tb.add_bf16(format!("{lp}.mlp_hyper_connection.input_mix_weight_down.weight"), vec![hc_lowrank, hc_hidden], next_seed(), 0.25);
+        tb.add_bf16(format!("{lp}.mlp_hyper_connection.input_mix_weight_up.weight"), vec![hc_hidden, hc_lowrank], next_seed(), 0.25);
+        tb.add_bf16(format!("{lp}.mlp_hyper_connection.block_inject_weight.weight"), vec![hc_count, hc_hidden], next_seed(), 0.2);
+        tb.add_bf16(format!("{lp}.mlp.gate.weight"), vec![n_exp, hidden], next_seed(), 0.3);
+        tb.add_bf16(format!("{lp}.mlp.experts.gate_up_proj"), vec![n_exp, 2 * i_moe, hidden], next_seed(), 0.25);
+        tb.add_bf16(format!("{lp}.mlp.experts.down_proj"), vec![n_exp, hidden, i_moe], next_seed(), 0.25);
+        tb.add_bf16(format!("{lp}.mlp.shared_expert.gate_proj.weight"), vec![i_sh, hidden], next_seed(), 0.25);
+        tb.add_bf16(format!("{lp}.mlp.shared_expert.up_proj.weight"), vec![i_sh, hidden], next_seed(), 0.25);
+        tb.add_bf16(format!("{lp}.mlp.shared_expert.down_proj.weight"), vec![hidden, i_sh], next_seed(), 0.25);
+        tb.add_bf16(format!("{lp}.mlp.shared_expert_gate.weight"), vec![1, hidden], next_seed(), 0.2);
+    }
+
+    tb.write(&dir.join("model.safetensors"));
+}
+
+#[test]
+fn multi_ple_layers_have_isolated_row_caches_and_match_forward_and_fd() {
+    let dir = make_temp_dir("multi_ple");
+    build_synth_qwen4_multi_ple(&dir);
+    let model = Qwen4Model::load(&dir).unwrap();
+    assert_eq!(model.config.ple_layer_ids, vec![2, 3]);
+
+    let mut adapter = Qwen4BackboneLora::new(
+        &model,
+        BackboneLoraConfig {
+            rank: 2,
+            alpha: 4.0,
+            seed: 17,
+            include_routed_experts: false,
+        },
+    );
+    assert!(adapter.layers[1].ple.is_some());
+    assert!(adapter.layers[2].ple.is_some());
+    let tokens = [2u32, 5, 11, 4, 8, 13, 6];
+    let vocab = model.config.lm_head_vocab_size;
+
+    // Zero-LoRA forward parity against `Qwen4Model::forward_logits_batch_into`.
+    let mut cache = model.new_cache();
+    let mut ref_logits = vec![0.0_f32; tokens.len() * vocab];
+    model.forward_logits_batch_into(&mut cache, &tokens, &mut ref_logits);
+    let mut got_logits = vec![0.0_f32; tokens.len() * vocab];
+    forward_logits_batch_with_backbone_lora(&model, &adapter, &tokens, &mut got_logits);
+    let max_diff = ref_logits
+        .iter()
+        .zip(&got_logits)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(max_diff < 1e-4, "multi-PLE forward max_diff={max_diff}");
+
+    // Finite-difference parity on both PLE layers confirms zero cross-layer LocalPleRowCache poisoning.
+    randomize_lora_b(&mut adapter, 33, 0.08);
+    let targets = build_teacher_targets_from_model(&model, &tokens, &[1, 3, 5], 4);
+    let mode = OpdLossMode::TopKHybridKl {
+        fkl_weight: 0.5,
+        temperature: 1.1,
+    };
+    check_lora_fd(
+        &model,
+        &mut adapter,
+        &tokens,
+        &targets,
+        mode,
+        "multi_ple/l1.ple.key",
+        |a| &mut a.layers[1].ple.as_mut().unwrap().key_proj,
+        1,
+        2,
+    );
+    check_lora_fd(
+        &model,
+        &mut adapter,
+        &tokens,
+        &targets,
+        mode,
+        "multi_ple/l1.ple.value",
+        |a| &mut a.layers[1].ple.as_mut().unwrap().value_proj,
+        0,
+        1,
+    );
+    check_lora_fd(
+        &model,
+        &mut adapter,
+        &tokens,
+        &targets,
+        mode,
+        "multi_ple/l2.ple.key",
+        |a| &mut a.layers[2].ple.as_mut().unwrap().key_proj,
+        1,
+        2,
+    );
+    check_lora_fd(
+        &model,
+        &mut adapter,
+        &tokens,
+        &targets,
+        mode,
+        "multi_ple/l2.ple.value",
+        |a| &mut a.layers[2].ple.as_mut().unwrap().value_proj,
+        0,
+        1,
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn optimizer_step_skips_non_finite_grads_preserving_weights_and_momentum() {
+    use droska_infer::train::MuonAllState;
+
+    let dir = make_temp_dir("opt_nonfinite");
+    build_synth_qwen4(&dir, false, &[0, 3]);
+    let model = Qwen4Model::load(&dir).unwrap();
+    let mut adapter = Qwen4BackboneLora::new(
+        &model,
+        BackboneLoraConfig {
+            rank: 2,
+            alpha: 4.0,
+            seed: 13,
+            include_routed_experts: false,
+        },
+    );
+    randomize_lora_b(&mut adapter, 29, 0.05);
+    let mut opt = BackboneLoraOptimizer::new(&adapter);
+
+    let tokens = [1u32, 4, 7, 10, 13];
+    let targets = build_teacher_targets_from_model(&model, &tokens, &[1, 3], 4);
+    let mode = OpdLossMode::TopKHybridKl {
+        fkl_weight: 0.5,
+        temperature: 1.0,
+    };
+
+    // Step 1 with real finite gradients so weights and momentum buffers are populated.
+    let _ = opt.accumulate_opd_sequence(&model, &mut adapter, &tokens, &targets, mode);
+    let gn1 = opt.step(&mut adapter, 0.02, 1.0);
+    assert!(gn1.is_finite() && gn1 > 0.0);
+    assert!(opt.opt_b.iter().all(|s| s.step == 1));
+
+    let snapshot_weights = |a: &Qwen4BackboneLora| -> Vec<(Vec<u32>, Vec<u32>)> {
+        let mut out = Vec::new();
+        a.visit_named(|_, m| {
+            out.push((
+                m.a.iter().map(|v| v.to_bits()).collect(),
+                m.b.iter().map(|v| v.to_bits()).collect(),
+            ));
+        });
+        out
+    };
+    let snapshot_opt_a = |o: &BackboneLoraOptimizer| -> Vec<Vec<u32>> {
+        o.opt_a
+            .iter()
+            .map(|s| match s {
+                MuonAllState::Matrix2D { momentum_buf, .. }
+                | MuonAllState::Diagonal1D { momentum_buf } => {
+                    momentum_buf.iter().map(|v| v.to_bits()).collect()
+                }
+            })
+            .collect()
+    };
+    let snapshot_opt_b = |o: &BackboneLoraOptimizer| -> Vec<(u64, Vec<u32>, Vec<u32>)> {
+        o.opt_b
+            .iter()
+            .map(|s| {
+                (
+                    s.step,
+                    s.m.iter().map(|v| v.to_bits()).collect(),
+                    s.v.iter().map(|v| v.to_bits()).collect(),
+                )
+            })
+            .collect()
+    };
+
+    let w_before = snapshot_weights(&adapter);
+    let a_mom_before = snapshot_opt_a(&opt);
+    let b_state_before = snapshot_opt_b(&opt);
+
+    for bad in [f32::NAN, f32::INFINITY] {
+        opt.zero_grad(&mut adapter);
+        adapter.lm_head.grad_b[0] = bad;
+        opt.accum_tokens = 1;
+        let gn = opt.step(&mut adapter, 0.02, 1.0);
+        assert!(!gn.is_finite(), "expected non-finite grad_norm for {bad}, got {gn}");
+        assert_eq!(opt.accum_tokens, 0);
+        assert_eq!(snapshot_weights(&adapter), w_before);
+        assert_eq!(snapshot_opt_a(&opt), a_mom_before);
+        assert_eq!(snapshot_opt_b(&opt), b_state_before);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

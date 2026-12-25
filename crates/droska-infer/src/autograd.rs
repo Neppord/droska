@@ -912,6 +912,9 @@ impl BackboneLoraOptimizer {
         }
         let grad_norm = clip_grad_norm(&mut grad_refs, max_grad_norm);
         drop(grad_refs);
+        if !grad_norm.is_finite() {
+            return grad_norm;
+        }
 
         for ((m, opt_a), opt_b) in mats
             .iter_mut()
@@ -4110,6 +4113,7 @@ fn gdn_backward_seq(
             }
         }
     }
+    drop(vh_grads);
 
     lora_backward_batch_add(
         &mut lora.in_proj_qkv,
@@ -4829,6 +4833,7 @@ fn qsa_backward_seq(
             );
         }
     }
+    drop(qh_grads);
 
     assert_eq!(d_x_out.len(), t_len * h);
     lora_backward_batch_add(
@@ -5250,6 +5255,7 @@ fn moe_backward_seq_add(
 
     let dn_groups = group_assigns_by_expert(&saved.assigns, n_exp, false);
     expert_transpose_batch_grouped(&moe.experts_down, &dn_groups, &d_exp_out_all, &mut d_mid_all);
+    drop(d_exp_out_all);
 
     let mut d_gu_all = vec![0.0_f32; n_assign * 2 * i_moe];
     for ai in 0..n_assign {
@@ -5263,6 +5269,7 @@ fn moe_backward_seq_add(
             dg[i_moe + i] = dm[i] * silu(g);
         }
     }
+    drop(d_mid_all);
 
     let mut d_x_assign = vec![0.0_f32; n_assign * h];
     if let (Some(ls), Some(lh_all)) = (&mut lora.experts_gate_up, &saved.gu_lora_h) {
@@ -5281,6 +5288,7 @@ fn moe_backward_seq_add(
     }
     let gu_groups = group_assigns_by_expert(&saved.assigns, n_exp, false);
     expert_transpose_batch_grouped(&moe.experts_gate_up, &gu_groups, &d_gu_all, &mut d_x_assign);
+    drop(d_gu_all);
     for (ai, a) in saved.assigns.iter().enumerate() {
         axpy_f32(
             &mut d_x_seq[a.tok * h..(a.tok + 1) * h],
@@ -5288,6 +5296,7 @@ fn moe_backward_seq_add(
             &d_x_assign[ai * h..(ai + 1) * h],
         );
     }
+    drop(d_x_assign);
 
     let mut d_router_all = vec![0.0_f32; t_len * n_exp];
     let mut assign_ranges = vec![(0usize, 0usize); t_len];
@@ -5833,7 +5842,6 @@ fn forward_layer_no_ckpt(
     layer_idx: usize,
     layer_lora: &LayerLora,
     tokens: &[u32],
-    ple_row_cache: &mut Option<LocalPleRowCache>,
     h_buf: &mut [f32],
     mixed_seq: &mut [f32],
     sub_outs: &mut [f32],
@@ -5844,8 +5852,8 @@ fn forward_layer_no_ckpt(
     let t_len = tokens.len();
 
     let ple_emb = if let (Some(ple), Some(ple_lora)) = (&layer.ple, &layer_lora.ple) {
-        let rc = ple_row_cache.get_or_insert_with(|| LocalPleRowCache::new(ple.head_dim));
-        Some(ple_forward_seq_no_save(cfg, ple, ple_lora, tokens, rc, h_buf))
+        let mut rc = LocalPleRowCache::new(ple.head_dim);
+        Some(ple_forward_seq_no_save(cfg, ple, ple_lora, tokens, &mut rc, h_buf))
     } else {
         None
     };
@@ -5944,7 +5952,6 @@ pub fn opd_accumulate_backbone_lora(
     // Checkpointed no-save forward: keep only layer-boundary hyper-hidden inputs and PLE embeddings.
     let mut layer_h_in: Vec<Vec<f32>> = Vec::with_capacity(model.layers.len());
     let mut ple_emb_cache: Vec<Option<Vec<f32>>> = Vec::with_capacity(model.layers.len());
-    let mut ple_row_cache: Option<LocalPleRowCache> = None;
     let mut h_cur = embed_sequence(model, token_ids);
     let mut mixed_scratch = vec![0.0_f32; t_len * hidden];
     let mut sub_scratch = vec![0.0_f32; t_len * hidden];
@@ -5955,7 +5962,6 @@ pub fn opd_accumulate_backbone_lora(
             l_idx,
             layer_lora,
             token_ids,
-            &mut ple_row_cache,
             &mut h_cur,
             &mut mixed_scratch,
             &mut sub_scratch,
@@ -5963,7 +5969,6 @@ pub fn opd_accumulate_backbone_lora(
         );
         ple_emb_cache.push(emb_opt);
     }
-    drop(ple_row_cache);
     drop(mixed_scratch);
     drop(sub_scratch);
 
@@ -6263,4 +6268,287 @@ pub fn opd_accumulate_backbone_lora(
 enum AttnSeqSaved {
     Linear(GdnSeqSaved),
     Full(QsaSeqSaved),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ops::f32_to_bf16;
+    use crate::quant::{
+        FWHT_REG_D4_BLOCK_BYTES, FWHT_REG_D4_SUPER_BLOCK, FWHT_W4_BLOCK_BYTES, FWHT_W4_GROUP,
+        FwhtRegD4Codebook, W8_GROUP, fwht_reg_d4_row_bytes, fwht_w4_row_bytes, w8_row_bytes,
+    };
+    use crate::safetensors::SafetensorsStore;
+
+    fn make_temp_dir(label: &str) -> std::path::PathBuf {
+        let mut rnd = [0u8; 4];
+        getrandom::fill(&mut rnd).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "droska_autograd_unit_{label}_{}",
+            u32::from_le_bytes(rnd)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    struct TestRng(u64);
+
+    impl TestRng {
+        fn new(seed: u64) -> Self {
+            Self(seed ^ 0x9E37_79B9_7F4A_7C15)
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+
+        fn next_f32(&mut self, scale: f32) -> f32 {
+            (((self.next_u64() & 0xFFFF) as f32) / 65535.0 - 0.5) * 2.0 * scale
+        }
+    }
+
+    fn write_test_safetensors(
+        path: &std::path::Path,
+        tensors: Vec<(&str, &str, Vec<usize>, Vec<u8>)>,
+    ) {
+        let mut header = serde_json::Map::new();
+        let mut offset = 0usize;
+        let mut blobs = Vec::new();
+        for (name, dtype, shape, data) in tensors {
+            let end = offset + data.len();
+            header.insert(
+                name.to_owned(),
+                serde_json::json!({
+                    "dtype": dtype,
+                    "shape": shape,
+                    "data_offsets": [offset, end],
+                }),
+            );
+            offset = end;
+            blobs.extend_from_slice(&data);
+        }
+        let mut hdr = serde_json::to_vec(&header).unwrap();
+        while !hdr.len().is_multiple_of(8) {
+            hdr.push(b' ');
+        }
+        let mut bytes = Vec::with_capacity(8 + hdr.len() + blobs.len());
+        bytes.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&hdr);
+        bytes.extend_from_slice(&blobs);
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    fn build_lin_cases(
+        dir: &std::path::Path,
+        rows: usize,
+        cols: usize,
+        seed: u64,
+    ) -> Vec<(&'static str, LinearWeight)> {
+        let mut rng = TestRng::new(seed);
+        let mut bf16 = Vec::with_capacity(rows * cols * 2);
+        for _ in 0..(rows * cols) {
+            bf16.extend_from_slice(&f32_to_bf16(rng.next_f32(0.2)).to_le_bytes());
+        }
+        let w8_rb = w8_row_bytes(cols);
+        let mut w8 = Vec::with_capacity(rows * w8_rb);
+        for _ in 0..rows {
+            for _ in 0..(cols / W8_GROUP) {
+                w8.extend_from_slice(&f32_to_bf16(0.2 / 127.0).to_le_bytes());
+                for _ in 0..W8_GROUP {
+                    w8.push((((rng.next_u64() % 201) as i32) - 100) as i8 as u8);
+                }
+            }
+        }
+        let w4_rb = fwht_w4_row_bytes(cols);
+        let mut w4 = vec![0u8; rows * w4_rb];
+        for r in 0..rows {
+            for g in 0..(cols / FWHT_W4_GROUP) {
+                let off = r * w4_rb + g * FWHT_W4_BLOCK_BYTES;
+                w4[off..off + 2].copy_from_slice(&f32_to_bf16(0.04).to_le_bytes());
+                for j in 0..32 {
+                    w4[off + 2 + j] = (rng.next_u64() & 0xFF) as u8;
+                }
+            }
+        }
+        let mut cb_i8 = vec![0i8; 128 * 4];
+        for v in &mut cb_i8 {
+            *v = ((rng.next_u64() % 17) as i32 - 8) as i8;
+        }
+        let cb_u8: Vec<u8> = cb_i8.iter().map(|&v| v as u8).collect();
+        let reg_rb = fwht_reg_d4_row_bytes(cols);
+        let mut reg = vec![0u8; rows * reg_rb];
+        for r in 0..rows {
+            for sb in 0..(cols / FWHT_REG_D4_SUPER_BLOCK) {
+                let off = r * reg_rb + sb * FWHT_REG_D4_BLOCK_BYTES;
+                reg[off..off + 2].copy_from_slice(&f32_to_bf16(0.2).to_le_bytes());
+                let sub_bits: u64 = 0x15_2A_0F_31_18_25;
+                reg[off + 2..off + 8].copy_from_slice(&sub_bits.to_le_bytes()[..6]);
+                for j in 0..64 {
+                    reg[off + 8 + j] = (rng.next_u64() & 0xFF) as u8;
+                }
+            }
+        }
+        write_test_safetensors(
+            &dir.join("model.safetensors"),
+            vec![
+                ("bf16", "BF16", vec![rows, cols], bf16),
+                ("w8", "U8", vec![rows, w8_rb], w8),
+                ("w4", "U8", vec![rows, w4_rb], w4),
+                ("reg", "U8", vec![rows, reg_rb], reg),
+                ("cb", "I8", vec![128, 4], cb_u8),
+            ],
+        );
+        let store = SafetensorsStore::open(dir, |_| true).unwrap();
+        let cb = std::sync::Arc::new(FwhtRegD4Codebook::from_i8(&cb_i8, 0.5).unwrap());
+        vec![
+            (
+                "bf16",
+                LinearWeight::Bf16(store.bf16_tensor("bf16", &[rows, cols]).unwrap()),
+            ),
+            (
+                "w8",
+                LinearWeight::W8G64 {
+                    data: store.u8_tensor("w8", &[rows, w8_rb]).unwrap(),
+                    rows,
+                    cols,
+                },
+            ),
+            (
+                "fwht_w4",
+                LinearWeight::FwhtW4G64 {
+                    data: store.u8_tensor("w4", &[rows, w4_rb]).unwrap(),
+                    rows,
+                    cols,
+                },
+            ),
+            (
+                "fwht_reg_d4",
+                LinearWeight::FwhtRegD4G32 {
+                    data: store.u8_tensor("reg", &[rows, reg_rb]).unwrap(),
+                    rows,
+                    cols,
+                    codebook: cb,
+                },
+            ),
+        ]
+    }
+
+    fn check_batch_adjoint(name: &str, lw: &LinearWeight, t_len: usize, seed: u64) {
+        let rows = lw.rows();
+        let cols = lw.cols();
+        let mut rng = TestRng::new(seed);
+        let x: Vec<f32> = (0..t_len * cols).map(|_| rng.next_f32(0.5)).collect();
+        let mut y: Vec<f32> = (0..t_len * rows).map(|_| rng.next_f32(0.5)).collect();
+        // Zero a couple rows to exercise `transpose_t_tile_into`'s `any_nz` skip path.
+        if rows >= 4 {
+            for t in 0..t_len {
+                y[t * rows + 1] = 0.0;
+                y[t * rows + 2] = 0.0;
+            }
+        }
+        let mut out = vec![0.0_f32; t_len * rows];
+        linear_forward_batch_f32(lw, &x, t_len, &mut out, true);
+
+        let d_x_init: Vec<f32> = (0..t_len * cols).map(|_| rng.next_f32(0.25)).collect();
+        let mut d_x = d_x_init.clone();
+        linear_transpose_batch_add(lw, &y, t_len, &mut d_x);
+
+        let lhs: f64 = y.iter().zip(&out).map(|(&a, &b)| (a as f64) * (b as f64)).sum();
+        let rhs: f64 = d_x
+            .iter()
+            .zip(&d_x_init)
+            .zip(&x)
+            .map(|((&cur, &init), &xv)| ((cur - init) as f64) * (xv as f64))
+            .sum();
+        let tol = 1e-3 * lhs.abs().max(rhs.abs()).max(1.0);
+        assert!(
+            (lhs - rhs).abs() < tol,
+            "{name} (rows={rows} cols={cols} t_len={t_len}): lhs={lhs} rhs={rhs} diff={}",
+            (lhs - rhs).abs()
+        );
+    }
+
+    #[test]
+    fn transpose_t_tile_into_and_t_tile_parallel_and_batched_fwht_satisfy_adjoint_identity() {
+        // 1. Direct `transpose_t_tile_into` check with sparse zero rows and non-zero initial dst.
+        let rows = 20usize;
+        let cols = 12usize;
+        let t_len = 7usize;
+        let t0 = 2usize;
+        let n_t = 3usize;
+        let mut rng = TestRng::new(123);
+        let w: Vec<f32> = (0..rows * cols).map(|_| rng.next_f32(0.5)).collect();
+        let mut d_out = vec![0.0_f32; t_len * rows];
+        for (ti, slot) in d_out.iter_mut().enumerate() {
+            let r = ti % rows;
+            if r != 3 && r != 17 {
+                *slot = rng.next_f32(0.5);
+            }
+        }
+        let dst_init: Vec<f32> = (0..n_t * cols).map(|_| rng.next_f32(0.3)).collect();
+        let mut dst = dst_init.clone();
+        let mut w_tile = vec![0.0_f32; ROW_TILE * cols];
+        let mut coeffs = vec![0.0_f32; ROW_TILE * n_t];
+        transpose_t_tile_into(
+            rows,
+            cols,
+            &d_out,
+            t0,
+            n_t,
+            &mut dst,
+            &mut w_tile,
+            &mut coeffs,
+            |r, buf| buf.copy_from_slice(&w[r * cols..(r + 1) * cols]),
+        );
+        for lt in 0..n_t {
+            for c in 0..cols {
+                let mut expected = dst_init[lt * cols + c];
+                for r in 0..rows {
+                    expected += d_out[(t0 + lt) * rows + r] * w[r * cols + c];
+                }
+                assert!(
+                    (dst[lt * cols + c] - expected).abs() < 1e-5,
+                    "transpose_t_tile_into mismatch at lt={lt} c={c}: {} vs {expected}",
+                    dst[lt * cols + c]
+                );
+            }
+        }
+
+        // 2. Row-parallel batched FWHT (`FwhtW4G64`, `FwhtRegD4G32`, `t_len <= T_TILE`).
+        let dir_r = make_temp_dir("fwht_rpar");
+        let rpar_cases = build_lin_cases(&dir_r, 32, FWHT_REG_D4_SUPER_BLOCK, 301);
+        for (name, lw) in &rpar_cases {
+            if lw.is_fwht() {
+                check_batch_adjoint(&format!("rpar_{name}"), lw, 32, 401);
+            }
+        }
+        drop(rpar_cases);
+        let _ = std::fs::remove_dir_all(&dir_r);
+
+        // 3. `T_TILE`-parallel dispatch (`partial_bytes > TRANSPOSE_PARTIAL_BYTES_BUDGET` and `t_len > T_TILE`).
+        let n_threads = pool::num_threads();
+        let cols_t = 2048usize;
+        let rows_t = ROW_TILE * n_threads.max(2);
+        let n_r_workers = rows_t.div_ceil(ROW_TILE).min(n_threads);
+        let t_len_t = if n_r_workers > 1 {
+            (TRANSPOSE_PARTIAL_BYTES_BUDGET / (cols_t * n_r_workers * 4) + 1).max(T_TILE + 1)
+        } else {
+            T_TILE + 1
+        };
+        let partial_bytes = t_len_t * cols_t * n_r_workers * 4;
+        assert!(
+            n_r_workers <= 1 || partial_bytes > TRANSPOSE_PARTIAL_BYTES_BUDGET,
+            "expected T_TILE-parallel path: partial_bytes={partial_bytes}"
+        );
+        let dir_t = make_temp_dir("t_tile_par");
+        let tpar_cases = build_lin_cases(&dir_t, rows_t, cols_t, 501);
+        for (name, lw) in &tpar_cases {
+            check_batch_adjoint(&format!("tpar_{name}"), lw, t_len_t, 601);
+        }
+        drop(tpar_cases);
+        let _ = std::fs::remove_dir_all(&dir_t);
+    }
 }
