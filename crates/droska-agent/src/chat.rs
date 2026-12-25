@@ -73,41 +73,10 @@ fn format_args_preview(args: &Value) -> String {
     truncate_with_marker(compact, MAX_ARGS_PREVIEW_BYTES)
 }
 
-fn has_python_markers(root: &Path) -> bool {
-    if root.join("pyproject.toml").is_file()
-        || root.join("setup.py").is_file()
-        || root.join("requirements.txt").is_file()
-    {
-        return true;
-    }
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return false;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|ext| ext.to_str()) == Some("py") && path.is_file() {
-            return true;
-        }
-    }
-    false
-}
-
-fn has_rust_marker(root: &Path) -> bool {
-    root.join("Cargo.toml").is_file()
-}
-
-fn chat_tool_schemas(registry: &ToolRegistry, root: &Path) -> Vec<Value> {
-    let allow_python = has_python_markers(root);
-    let allow_rust = has_rust_marker(root);
+fn chat_tool_schemas(registry: &ToolRegistry) -> Vec<Value> {
     registry
         .descriptors_for_role(Role::Requester)
         .into_iter()
-        .filter(|desc| match desc.name.as_str() {
-            "grep" => false,
-            "python__run_doctests" => allow_python,
-            "rust__diagnostics" | "rust__find_references" => allow_rust,
-            _ => true,
-        })
         .map(|desc| tool_descriptor_to_schema(&desc))
         .collect()
 }
@@ -514,7 +483,7 @@ pub fn run_ephemeral_chat_session_with_backend(
         ));
     }
 
-    let tools = chat_tool_schemas(registry, root);
+    let tools = chat_tool_schemas(registry);
     let tool_names = schema_tool_names(&tools);
     let allowed_tools: HashSet<String> = tool_names.iter().cloned().collect();
     let system_prompt = build_chat_system_prompt(root, model_identity, &tool_names);
@@ -962,42 +931,23 @@ mod tests {
     }
 
     #[test]
-    fn chat_tool_schemas_filters_grep_and_language_specific_tools() {
+    fn chat_tool_schemas_includes_all_read_only_tools() {
         let registry = ToolRegistry::with_builtin_tools(None);
-
-        // Plain directory: no grep, no python, no rust.
-        let empty = TempDir::new("filter-empty");
-        let names = schema_tool_names(&chat_tool_schemas(&registry, empty.path()));
-        assert!(!names.contains(&"grep".to_owned()));
+        let expected: Vec<String> = registry
+            .read_only_descriptors()
+            .into_iter()
+            .map(|d| d.name)
+            .collect();
+        let names = schema_tool_names(&chat_tool_schemas(&registry));
+        assert_eq!(names, expected);
+        assert!(names.contains(&"grep".to_owned()));
         assert!(names.contains(&"recursive_grep".to_owned()));
-        assert!(!names.contains(&"python__run_doctests".to_owned()));
-        assert!(!names.contains(&"rust__diagnostics".to_owned()));
-        assert!(!names.contains(&"rust__find_references".to_owned()));
+        assert!(names.contains(&"python__run_doctests".to_owned()));
+        assert!(names.contains(&"rust__diagnostics".to_owned()));
+        assert!(names.contains(&"rust__find_references".to_owned()));
         assert!(names.contains(&"read_file".to_owned()));
         assert!(names.contains(&"list_dir".to_owned()));
         assert!(names.contains(&"find_files".to_owned()));
-
-        // Rust repo: includes rust tools, excludes python & grep.
-        let rust_dir = TempDir::new("filter-rust");
-        std::fs::write(rust_dir.path().join("Cargo.toml"), "[workspace]\n").unwrap();
-        let rust_names = schema_tool_names(&chat_tool_schemas(&registry, rust_dir.path()));
-        assert!(!rust_names.contains(&"grep".to_owned()));
-        assert!(rust_names.contains(&"rust__diagnostics".to_owned()));
-        assert!(rust_names.contains(&"rust__find_references".to_owned()));
-        assert!(!rust_names.contains(&"python__run_doctests".to_owned()));
-
-        // Python markers: pyproject.toml, setup.py, requirements.txt, or top-level *.py.
-        for marker in ["pyproject.toml", "setup.py", "requirements.txt", "app.py"] {
-            let py_dir = TempDir::new(&format!("filter-py-{}", marker.replace('.', "_")));
-            std::fs::write(py_dir.path().join(marker), "# py\n").unwrap();
-            let py_names = schema_tool_names(&chat_tool_schemas(&registry, py_dir.path()));
-            assert!(
-                py_names.contains(&"python__run_doctests".to_owned()),
-                "marker {marker} should enable python__run_doctests"
-            );
-            assert!(!py_names.contains(&"rust__diagnostics".to_owned()));
-            assert!(!py_names.contains(&"grep".to_owned()));
-        }
     }
 
     #[test]
@@ -1217,7 +1167,7 @@ mod tests {
                     // Excluded non-recursive `grep` -> should steer to `recursive_grep`
                     ToolCall {
                         id: Some("c1".to_owned()),
-                        name: "grep".to_owned(),
+                        name: "no_such_tool".to_owned(),
                         arguments: json!({ "pattern": "hi", "path": "." }),
                     },
                     // InvalidInput (missing required `path`) -> schema correction hint
@@ -1261,8 +1211,8 @@ mod tests {
         let sent = &backend.seen_tool_results[0];
         assert_eq!(sent.len(), 3);
         assert!(
-            sent[0].content.contains("prefix `recursive_` missing for tool `recursive_grep`"),
-            "grep must steer to recursive_grep:\n{}",
+            sent[0].content.contains("Unknown tool was not executed"),
+            "unknown tool must return unknown tool hint:\n{}",
             sent[0].content
         );
         assert!(
