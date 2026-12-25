@@ -634,7 +634,18 @@ def print_summary(selected: list[dict], records: dict[str, dict]) -> None:
             print(f"  - {r['task_id']}: {first_line}")
 
 
-def parse_args() -> argparse.Namespace:
+def parse_unix_infer_addr(addr: str) -> Path:
+    if not addr.startswith("unix:"):
+        raise ValueError(
+            f"--infer-addr must use unix:<path> because containers run with --network=none (got {addr!r})"
+        )
+    sock_str = addr[len("unix:") :]
+    if not sock_str:
+        raise ValueError("--infer-addr unix: path must be non-empty")
+    return Path(sock_str).resolve()
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset-path", default=None)
     parser.add_argument("--subset", default=None)
@@ -644,7 +655,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--shuffle", action="store_true")
     parser.add_argument("--run-name", default="kodcode")
-    parser.add_argument("--model-dir", required=True)
+    infer_group = parser.add_mutually_exclusive_group(required=True)
+    infer_group.add_argument("--model-dir", default=None)
+    infer_group.add_argument("--infer-addr", default=None)
+    parser.add_argument("--adapter", default=None)
     parser.add_argument("--droska-bin", default=str(DEFAULT_DROSKA_BIN))
     parser.add_argument("--jobs", type=int, default=1)
     parser.add_argument("--max-ticks", type=int, default=DEFAULT_MAX_TICKS)
@@ -654,7 +668,7 @@ def parse_args() -> argparse.Namespace:
         action=argparse.BooleanOptionalAction,
         default=True,
     )
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
 def start_infer_server(
@@ -664,6 +678,7 @@ def start_infer_server(
     sock_path: Path,
     run_dir: Path,
     env: dict[str, str],
+    adapter: str | None,
 ) -> subprocess.Popen[str]:
     infer_bin = droska_bin.parent / "droska-infer"
     if not infer_bin.is_file():
@@ -681,6 +696,8 @@ def start_infer_server(
         "--max-slots",
         str(max_slots),
     ]
+    if adapter is not None:
+        cmd.extend(["--adapter", adapter])
     stderr_log = run_dir / "infer_server.log"
     err_fh = stderr_log.open("a", encoding="utf-8")
     proc = subprocess.Popen(
@@ -718,8 +735,9 @@ def start_infer_server(
         raise RuntimeError(
             f"droska-infer serve failed to start (stdout={line!r}, rc={proc.returncode}): {stderr_tail}"
         )
+    adapter_info = f", adapter={adapter}" if adapter is not None else ""
     print(
-        f"Started droska-infer serve at {listen} (max_slots={max_slots}, pid={proc.pid})",
+        f"Started droska-infer serve at {listen} (max_slots={max_slots}{adapter_info}, pid={proc.pid})",
         flush=True,
     )
     return proc
@@ -727,6 +745,19 @@ def start_infer_server(
 
 def main() -> None:
     args = parse_args()
+    external_sock_path: Path | None = None
+    if args.infer_addr is not None:
+        if args.adapter is not None:
+            raise SystemExit(
+                "error: --adapter requires --model-dir (cannot be combined with --infer-addr)"
+            )
+        try:
+            external_sock_path = parse_unix_infer_addr(args.infer_addr)
+        except ValueError as exc:
+            raise SystemExit(f"error: {exc}") from exc
+        if not external_sock_path.exists():
+            raise SystemExit(f"error: inference socket not found: {external_sock_path}")
+
     droska_bin = Path(args.droska_bin).resolve()
     if not droska_bin.is_file():
         raise SystemExit(f"error: droska binary not found: {droska_bin}")
@@ -762,6 +793,8 @@ def main() -> None:
             "shuffle": args.shuffle,
             "sandbox": "docker:network=none",
             "model_dir": args.model_dir,
+            "infer_addr": args.infer_addr,
+            "adapter": args.adapter,
             "record_token_trace": args.record_token_trace,
             "started_at_unix": time.time(),
             "max_ticks": args.max_ticks,
@@ -777,10 +810,16 @@ def main() -> None:
             ],
         },
     )
+    infer_desc = (
+        f"infer_addr={args.infer_addr}"
+        if args.infer_addr is not None
+        else f"model_dir={args.model_dir}"
+        + (f", adapter={args.adapter}" if args.adapter is not None else "")
+    )
     print(
         f"Run '{args.run_name}': {len(selected)} selected, "
         f"{len(selected) - len(pending)} cached, {len(pending)} pending "
-        f"(sandbox=docker:network=none, model_dir={args.model_dir}, "
+        f"(sandbox=docker:network=none, {infer_desc}, "
         f"record_token_trace={args.record_token_trace}, max_ticks={args.max_ticks}, jobs={args.jobs})",
         flush=True,
     )
@@ -801,19 +840,27 @@ def main() -> None:
             print_result(rec)
 
     if pending:
-        sock_dir = Path(tempfile.mkdtemp(prefix="droska-kc-"))
-        os.chmod(sock_dir, 0o700)
-        sock_path = sock_dir / "infer.sock"
+        sock_dir: Path | None = None
         server_proc: subprocess.Popen[str] | None = None
+        if external_sock_path is not None:
+            sock_path = external_sock_path
+        else:
+            assert args.model_dir is not None
+            sock_dir = Path(tempfile.mkdtemp(prefix="droska-kc-"))
+            os.chmod(sock_dir, 0o700)
+            sock_path = sock_dir / "infer.sock"
         try:
-            server_proc = start_infer_server(
-                droska_bin,
-                args.model_dir,
-                max(1, args.jobs),
-                sock_path,
-                run_dir,
-                env,
-            )
+            if external_sock_path is None:
+                assert args.model_dir is not None
+                server_proc = start_infer_server(
+                    droska_bin,
+                    args.model_dir,
+                    max(1, args.jobs),
+                    sock_path,
+                    run_dir,
+                    env,
+                    args.adapter,
+                )
             with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
                 futures = [
                     pool.submit(
@@ -840,7 +887,8 @@ def main() -> None:
                 except subprocess.TimeoutExpired:
                     server_proc.kill()
                     server_proc.wait()
-            shutil.rmtree(sock_dir, ignore_errors=True)
+            if sock_dir is not None:
+                shutil.rmtree(sock_dir, ignore_errors=True)
 
     print_summary(selected, records)
 
