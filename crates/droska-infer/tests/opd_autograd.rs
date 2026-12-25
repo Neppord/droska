@@ -529,7 +529,6 @@ fn transpose_matmuls_satisfy_adjoint_identity_for_all_four_weight_formats() {
     let w8_raw = store.u8_tensor("w8", &[rows, w8_row_bytes(cols)]).unwrap();
     let w8_no_r16 = LinearWeight::W8G64 {
         data: w8_raw.clone(),
-        r16: None,
         rows,
         cols,
     };
@@ -560,7 +559,14 @@ fn transpose_matmuls_satisfy_adjoint_identity_for_all_four_weight_formats() {
     for (name, lw) in lin_cases {
         let mut out = vec![0.0_f32; rows];
         match &lw {
-            LinearWeight::W8G64 { data, rows, cols, .. } => {
+            LinearWeight::W8R16 { r16, rows, cols } => {
+                let mut row_buf = vec![0.0_f32; *cols];
+                for (r, slot) in out.iter_mut().enumerate().take(*rows) {
+                    r16.decode_row(0, r, *cols, &mut row_buf);
+                    *slot = row_buf.iter().zip(&x).map(|(&a, &b)| a * b).sum();
+                }
+            }
+            LinearWeight::W8G64 { data, rows, cols } => {
                 matvec_w8_g64(data.bytes(), *rows, *cols, &x, &mut out);
             }
             _ if lw.is_fwht() => lw.matvec(&x_rot, &mut out),
@@ -582,7 +588,6 @@ fn transpose_matmuls_satisfy_adjoint_identity_for_all_four_weight_formats() {
             "w8_no_r16",
             ExpertWeight::W8G64 {
                 data: ew8_raw.clone(),
-                r16: None,
                 num_experts: n_exp,
                 rows,
                 cols,
@@ -613,6 +618,13 @@ fn transpose_matmuls_satisfy_adjoint_identity_for_all_four_weight_formats() {
     for (name, ew) in exp_cases {
         let mut out = vec![0.0_f32; rows];
         match &ew {
+            ExpertWeight::W8R16 { r16, rows, cols, .. } => {
+                let mut row_buf = vec![0.0_f32; *cols];
+                for (r, slot) in out.iter_mut().enumerate().take(*rows) {
+                    r16.decode_row(1, r, *cols, &mut row_buf);
+                    *slot = row_buf.iter().zip(&x).map(|(&a, &b)| a * b).sum();
+                }
+            }
             ExpertWeight::W8G64 { data, rows, cols, .. } => {
                 let rb = w8_row_bytes(*cols);
                 matvec_w8_g64_seq(data.slice_bytes(rows * rb, rows * rb), *rows, *cols, &x, &mut out);

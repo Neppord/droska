@@ -26,10 +26,10 @@ use crate::ops::{
 use crate::quant::{
     ExpertWeight, FWHT_REG_D4_SUPER_BLOCK, FWHT_W4_GROUP, FwhtRegD4Codebook, LinearWeight,
     W8_GROUP, decode_row_w8_g64, fwht_f32, fwht_f32_in_place, fwht_reg_d4_row_bytes,
-    fwht_w4_row_bytes, matmat_bf16, matmat_experts_indexed_par, matmat_experts_par,
-    matmat_fused_par, matvec_experts_par, matvec_fused_par, w8_row_bytes,
+    fwht_w4_row_bytes, matmat_bf16, matmat_experts_indexed_par, matmat_experts_par, matmat_f32,
+    matmat_fused_par, matvec_experts_par, matvec_f32, matvec_fused_par, w8_row_bytes,
 };
-use crate::safetensors::{Bf16Tensor, SafetensorsStore};
+use crate::safetensors::{Bf16Tensor, FileBf16Tensor, SafetensorsStore};
 
 #[derive(Clone, Copy)]
 struct SendMutPtr(*mut f32);
@@ -42,7 +42,7 @@ pub(crate) struct HyperConnectionWeights {
     pub(crate) hc_norm: Vec<f32>,
     pub(crate) down: LinearWeight,
     pub(crate) up: LinearWeight,
-    pub(crate) inject: Option<Bf16Tensor>,
+    pub(crate) inject: Option<Vec<f32>>,
 }
 
 pub(crate) struct PleWeights {
@@ -55,7 +55,7 @@ pub(crate) struct PleWeights {
     pub(crate) layer_multipliers: Vec<i64>,
     pub(crate) ngram_heads_offsets: Vec<i64>,
     pub(crate) ngram_heads_vocab_sizes: Vec<i64>,
-    pub(crate) ngram_shards: Vec<Bf16Tensor>,
+    pub(crate) ngram_shards: Vec<FileBf16Tensor>,
     pub(crate) rows_per_shard: usize,
     pub(crate) head_dim: usize,
 }
@@ -127,6 +127,7 @@ const PLE_CACHE_SLOTS: usize = 4096;
 pub(crate) struct PleRowCache {
     tags: Vec<usize>,
     data: Vec<f32>,
+    raw_buf: Vec<u8>,
     head_dim: usize,
 }
 
@@ -135,6 +136,7 @@ impl PleRowCache {
         Self {
             tags: vec![usize::MAX; PLE_CACHE_SLOTS],
             data: vec![0.0; PLE_CACHE_SLOTS * head_dim],
+            raw_buf: vec![0u8; head_dim * 2],
             head_dim,
         }
     }
@@ -144,13 +146,22 @@ impl PleRowCache {
     }
 
     #[inline]
-    pub(crate) fn get_or_decode(&mut self, global_row: usize, row_bytes: &[u8], dst: &mut [f32]) {
+    pub(crate) fn get_or_load(
+        &mut self,
+        global_row: usize,
+        shard: &FileBf16Tensor,
+        local_row: usize,
+        dst: &mut [f32],
+    ) {
         let slot = global_row & (PLE_CACHE_SLOTS - 1);
         let base = slot * self.head_dim;
         if self.tags[slot] == global_row {
             dst.copy_from_slice(&self.data[base..base + self.head_dim]);
         } else {
-            decode_bf16_slice(row_bytes, dst);
+            shard
+                .read_row_bytes(local_row, self.head_dim, &mut self.raw_buf)
+                .expect("failed to pread PLE ngram shard row");
+            decode_bf16_slice(&self.raw_buf, dst);
             self.data[base..base + self.head_dim].copy_from_slice(dst);
             self.tags[slot] = global_row;
         }
@@ -735,7 +746,7 @@ impl DecodeCache {
 }
 
 fn load_linear_weight(
-    store: &SafetensorsStore,
+    store: &mut SafetensorsStore,
     name: &str,
     rows: usize,
     cols: usize,
@@ -769,16 +780,12 @@ fn load_linear_weight(
                 "tensor {w8_name}: cols={cols} must be a multiple of {W8_GROUP}"
             )));
         }
-        let data = store.u8_tensor(&w8_name, &[rows, w8_row_bytes(cols)])?;
         if build_w8_r16 {
+            let data = store.take_u8_tensor(&w8_name, &[rows, w8_row_bytes(cols)])?;
             return Ok(LinearWeight::from_w8_g64(data, rows, cols));
         }
-        return Ok(LinearWeight::W8G64 {
-            data,
-            r16: None,
-            rows,
-            cols,
-        });
+        let data = store.u8_tensor(&w8_name, &[rows, w8_row_bytes(cols)])?;
+        return Ok(LinearWeight::W8G64 { data, rows, cols });
     }
     let w4_name = format!("{name}.fwht_w4_g64");
     if store.contains(&w4_name) {
@@ -794,7 +801,7 @@ fn load_linear_weight(
 }
 
 fn load_expert_weight(
-    store: &SafetensorsStore,
+    store: &mut SafetensorsStore,
     name: &str,
     num_experts: usize,
     rows: usize,
@@ -831,13 +838,13 @@ fn load_expert_weight(
                 "tensor {w8_name}: cols={cols} must be a multiple of {W8_GROUP}"
             )));
         }
-        let data = store.u8_tensor(&w8_name, &[num_experts, rows, w8_row_bytes(cols)])?;
         if build_w8_r16 {
+            let data = store.take_u8_tensor(&w8_name, &[num_experts, rows, w8_row_bytes(cols)])?;
             return Ok(ExpertWeight::from_w8_g64(data, num_experts, rows, cols));
         }
+        let data = store.u8_tensor(&w8_name, &[num_experts, rows, w8_row_bytes(cols)])?;
         return Ok(ExpertWeight::W8G64 {
             data,
-            r16: None,
             num_experts,
             rows,
             cols,
@@ -864,7 +871,7 @@ fn load_expert_weight(
 }
 
 fn load_hc_weights(
-    store: &SafetensorsStore,
+    store: &mut SafetensorsStore,
     prefix: &str,
     cfg: &Qwen4Config,
     use_combine: bool,
@@ -892,10 +899,14 @@ fn load_hc_weights(
         build_w8_r16,
     )?;
     let inject = if use_combine {
-        Some(store.bf16_tensor(
-            &format!("{prefix}.block_inject_weight.weight"),
-            &[cfg.hc_count, hc_hidden],
-        )?)
+        Some(
+            store
+                .bf16_tensor(
+                    &format!("{prefix}.block_inject_weight.weight"),
+                    &[cfg.hc_count, hc_hidden],
+                )?
+                .to_f32_vec(),
+        )
     } else {
         None
     };
@@ -941,7 +952,7 @@ fn load_ple_weights(
     let mut rows_per_shard = 0usize;
     for s_idx in 0..cfg.split_ngram_parts {
         let name = format!("{ep}.ngram_embedding.shard_{s_idx}.weight");
-        let (shard, rows) = shard_store.bf16_matrix_cols(&name, head_dim)?;
+        let (shard, rows) = shard_store.file_bf16_matrix_cols(&name, head_dim)?;
         if s_idx == 0 {
             rows_per_shard = rows;
         } else if rows != rows_per_shard {
@@ -983,7 +994,7 @@ fn load_ple_weights(
 }
 
 fn load_gdn_weights(
-    store: &SafetensorsStore,
+    store: &mut SafetensorsStore,
     layer_prefix: &str,
     cfg: &Qwen4Config,
     reg_cb: Option<&Arc<FwhtRegD4Codebook>>,
@@ -1031,7 +1042,7 @@ fn load_gdn_weights(
 }
 
 fn load_qsa_weights(
-    store: &SafetensorsStore,
+    store: &mut SafetensorsStore,
     layer_prefix: &str,
     cfg: &Qwen4Config,
     reg_cb: Option<&Arc<FwhtRegD4Codebook>>,
@@ -1064,7 +1075,7 @@ fn load_qsa_weights(
 }
 
 fn load_moe_weights(
-    store: &SafetensorsStore,
+    store: &mut SafetensorsStore,
     layer_prefix: &str,
     num_experts: usize,
     cfg: &Qwen4Config,
@@ -1139,13 +1150,18 @@ impl Qwen4Model {
     fn load_with_options(snapshot_dir: &Path, build_w8_r16: bool) -> Result<Self, InferError> {
         let config = Qwen4Config::from_dir(snapshot_dir)?;
         let gen_config = GenerationConfig::from_dir(snapshot_dir, &config)?;
-        let store = SafetensorsStore::open(snapshot_dir, |name| {
-            name == "lm_head.weight"
-                || name == "lm_head.weight.w8_g64"
-                || name == "lm_head.kept_ids"
-                || name.starts_with("model.language_model.")
-                || name.starts_with("quant.")
-        })?;
+        let mut store = SafetensorsStore::open_with_pread(
+            snapshot_dir,
+            |name| {
+                name == "lm_head.weight"
+                    || name == "lm_head.weight.w8_g64"
+                    || name == "lm_head.kept_ids"
+                    || name.starts_with("model.language_model.")
+                    || name.starts_with("quant.")
+            },
+            |name| name.contains(".ple.ple_embedding.ngram_embedding."),
+            build_w8_r16,
+        )?;
 
         let reg_cb = if store.contains("quant.fwht_reg_d4_k256.c_i8") {
             let scale = config.codebook_scale.ok_or_else(|| {
@@ -1163,8 +1179,9 @@ impl Qwen4Model {
             "model.language_model.embed_tokens.weight",
             &[config.vocab_size, config.hidden_size],
         )?;
+        embed_tokens.advise_random();
         let lm_head = load_linear_weight(
-            &store,
+            &mut store,
             "lm_head.weight",
             config.lm_head_vocab_size,
             config.hidden_size,
@@ -1201,7 +1218,7 @@ impl Qwen4Model {
         });
 
         let final_hc = load_hc_weights(
-            &store,
+            &mut store,
             "model.language_model.hyper_connection_mixer",
             &config,
             false,
@@ -1226,9 +1243,11 @@ impl Qwen4Model {
                                 "PLE shard {first_shard} missing and ple_base_snapshot not set in config.json"
                             ))
                         })?;
-                        ple_shard_store = Some(SafetensorsStore::open(
+                        ple_shard_store = Some(SafetensorsStore::open_with_pread(
                             Path::new(base_snap),
                             |name| name.contains(".ple.ple_embedding.ngram_embedding."),
+                            |_| true,
+                            false,
                         )?);
                     }
                     ple_shard_store.as_ref().unwrap()
@@ -1240,7 +1259,7 @@ impl Qwen4Model {
             let (attn_hc, attn) = match config.layer_types[l_idx] {
                 LayerType::LinearAttention => (
                     Some(load_hc_weights(
-                        &store,
+                        &mut store,
                         &format!("{prefix}.attn_hyper_connection"),
                         &config,
                         true,
@@ -1248,7 +1267,7 @@ impl Qwen4Model {
                         build_w8_r16,
                     )?),
                     LayerAttn::Linear(load_gdn_weights(
-                        &store,
+                        &mut store,
                         &prefix,
                         &config,
                         reg_cb.as_ref(),
@@ -1257,7 +1276,7 @@ impl Qwen4Model {
                 ),
                 LayerType::FullAttention => (
                     Some(load_hc_weights(
-                        &store,
+                        &mut store,
                         &format!("{prefix}.attn_hyper_connection"),
                         &config,
                         true,
@@ -1265,7 +1284,7 @@ impl Qwen4Model {
                         build_w8_r16,
                     )?),
                     LayerAttn::Full(load_qsa_weights(
-                        &store,
+                        &mut store,
                         &prefix,
                         &config,
                         reg_cb.as_ref(),
@@ -1275,7 +1294,7 @@ impl Qwen4Model {
                 LayerType::MlpOnly => (None, LayerAttn::None),
             };
             let mlp_hc = load_hc_weights(
-                &store,
+                &mut store,
                 &format!("{prefix}.mlp_hyper_connection"),
                 &config,
                 true,
@@ -1283,7 +1302,7 @@ impl Qwen4Model {
                 build_w8_r16,
             )?;
             let mlp = load_moe_weights(
-                &store,
+                &mut store,
                 &prefix,
                 config.layer_num_experts[l_idx],
                 &config,
@@ -1298,6 +1317,10 @@ impl Qwen4Model {
                 mlp,
             });
         }
+
+        // Release store-held shard handles so any source shards with zero live references unmap now.
+        drop(ple_shard_store);
+        drop(store);
 
         let rope_inv_freq = compute_rope_inv_freq(config.rotary_dim(), config.rope_theta);
 
@@ -1316,7 +1339,7 @@ impl Qwen4Model {
 
     /// Return `true` if any `w8_g64` weight holds a repacked `w8_r16` inference buffer.
     pub fn has_w8_r16(&self) -> bool {
-        let lin = |w: &LinearWeight| matches!(w, LinearWeight::W8G64 { r16: Some(_), .. });
+        let lin = |w: &LinearWeight| matches!(w, LinearWeight::W8R16 { .. });
         let hc = |h: &HyperConnectionWeights| lin(&h.down) || lin(&h.up);
         if lin(&self.lm_head) || hc(&self.final_hc) {
             return true;
@@ -1889,6 +1912,47 @@ impl Qwen4Model {
                             continue;
                         }
                         axpy_bf16_f32(out_hidden, coeff, t.row_bytes(v, h));
+                    }
+                }
+            }
+            LinearWeight::W8R16 { r16, cols, .. } => {
+                if vocab_vec.len() >= 1024 {
+                    let chunk_size =
+                        (vocab_vec.len() / rayon::current_num_threads().max(1)).max(1024);
+                    let partials: Vec<Vec<f32>> = vocab_vec
+                        .par_chunks(chunk_size)
+                        .enumerate()
+                        .map(|(chunk_idx, chunk)| {
+                            let base = chunk_idx * chunk_size;
+                            let mut local = vec![0.0_f32; h];
+                            let mut row_f32 = vec![0.0_f32; h];
+                            for (offset, &coeff) in chunk.iter().enumerate() {
+                                if coeff.abs() < 1e-8 {
+                                    continue;
+                                }
+                                r16.decode_row(0, base + offset, *cols, &mut row_f32);
+                                for (dst, &val) in local.iter_mut().zip(row_f32.iter()) {
+                                    *dst += coeff * val;
+                                }
+                            }
+                            local
+                        })
+                        .collect();
+                    for partial in partials {
+                        for (dst, &val) in out_hidden.iter_mut().zip(partial.iter()) {
+                            *dst += val;
+                        }
+                    }
+                } else {
+                    let mut row_f32 = vec![0.0_f32; h];
+                    for (v, &coeff) in vocab_vec.iter().enumerate() {
+                        if coeff.abs() < 1e-8 {
+                            continue;
+                        }
+                        r16.decode_row(0, v, *cols, &mut row_f32);
+                        for (dst, &val) in out_hidden.iter_mut().zip(row_f32.iter()) {
+                            *dst += coeff * val;
+                        }
                     }
                 }
             }
@@ -2591,9 +2655,10 @@ fn step_ple_multi(
                     let row = (offset + mixed.rem_euclid(vocab)) as usize;
                     let shard_idx = row / ple.rows_per_shard;
                     let local_row = row % ple.rows_per_shard;
-                    let row_bytes = ple.ngram_shards[shard_idx].row_bytes(local_row, ple.head_dim);
                     let dst = &mut emb_t[h_idx * ple.head_dim..(h_idx + 1) * ple.head_dim];
-                    state.row_cache.get_or_decode(row, row_bytes, dst);
+                    state
+                        .row_cache
+                        .get_or_load(row, &ple.ngram_shards[shard_idx], local_row, dst);
                 }
             }
         }
@@ -3959,7 +4024,7 @@ fn hc_mix_batch(
 
     if compute_inject && let Some(inj_w) = &hc.inject {
         let inj_all = &mut b.hc_inject_all[..t_len * hc_count];
-        matmat_bf16(inj_w, norm_all, t_len, inj_all);
+        matmat_f32(inj_w, hc_count, hc_hidden, norm_all, t_len, inj_all);
         for v in inj_all.iter_mut() {
             *v *= inv_hc;
         }
@@ -4235,7 +4300,7 @@ fn hc_mix_only(
     }
 
     if let (Some(inj_w), Some(inj_out)) = (&hc.inject, inject_out) {
-        matvec_bf16(inj_w, norm_buf, inj_out);
+        matvec_f32(inj_w, hc_count, hc_count * hidden, norm_buf, inj_out);
         for v in inj_out.iter_mut() {
             *v *= inv_hc;
         }
@@ -4303,9 +4368,10 @@ fn step_ple(
             let row = (offset + mixed.rem_euclid(vocab)) as usize;
             let shard_idx = row / ple.rows_per_shard;
             let local_row = row % ple.rows_per_shard;
-            let row_bytes = ple.ngram_shards[shard_idx].row_bytes(local_row, ple.head_dim);
             let dst = &mut s.ple_emb_buf[h_idx * ple.head_dim..(h_idx + 1) * ple.head_dim];
-            state.row_cache.get_or_decode(row, row_bytes, dst);
+            state
+                .row_cache
+                .get_or_load(row, &ple.ngram_shards[shard_idx], local_row, dst);
         }
     }
 

@@ -22,11 +22,11 @@ use crate::ops::{
 };
 use crate::pool;
 use crate::quant::{
-    ExpertWeight, LinearWeight, decode_row_fwht_reg_d4_g32, decode_row_fwht_w4_g64,
-    decode_row_w8_g64, fwht_f32_in_place, fwht_reg_d4_row_bytes, fwht_w4_row_bytes,
+    ExpertWeight, LinearWeight, W8R16Buf, decode_row_fwht_reg_d4_g32, decode_row_fwht_w4_g64,
+    decode_row_w8_g64, fwht_f32_in_place, fwht_reg_d4_row_bytes, fwht_w4_row_bytes, matmat_f32,
     w8_row_bytes,
 };
-use crate::safetensors::Bf16Tensor;
+use crate::safetensors::{Bf16Tensor, FileBf16Tensor};
 use crate::train::{AdamWState, LoraLinear, MuonAllState, clip_grad_norm};
 
 const BACKBONE_LORA_MAGIC: &[u8; 8] = b"DRSKLR02";
@@ -951,6 +951,7 @@ fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
 fn decode_linear_row(w: &LinearWeight, r: usize, cols: usize, row_buf: &mut [f32]) {
     match w {
         LinearWeight::Bf16(t) => decode_bf16_slice(t.row_bytes(r, cols), row_buf),
+        LinearWeight::W8R16 { r16, .. } => r16.decode_row(0, r, cols, row_buf),
         LinearWeight::W8G64 { data, .. } => {
             let rb = w8_row_bytes(cols);
             decode_row_w8_g64(data.row_bytes(r, rb), cols, row_buf);
@@ -966,45 +967,78 @@ fn decode_linear_row(w: &LinearWeight, r: usize, cols: usize, row_buf: &mut [f32
     }
 }
 
+#[derive(Clone, Copy)]
+enum ExpertBacking<'a> {
+    Bytes { bytes: &'a [u8], rb: usize },
+    W8R16 { r16: &'a W8R16Buf, expert: usize },
+}
+
 #[inline]
 fn decode_expert_row(
     w: &ExpertWeight,
-    expert_base_bytes: &[u8],
+    backing: ExpertBacking<'_>,
     r: usize,
     cols: usize,
-    rb: usize,
     row_buf: &mut [f32],
 ) {
-    let row = &expert_base_bytes[r * rb..(r + 1) * rb];
-    match w {
-        ExpertWeight::Bf16(_) => decode_bf16_slice(row, row_buf),
-        ExpertWeight::W8G64 { .. } => decode_row_w8_g64(row, cols, row_buf),
-        ExpertWeight::FwhtW4G64 { .. } => decode_row_fwht_w4_g64(row, cols, row_buf),
-        ExpertWeight::FwhtRegD4G32 { codebook, .. } => {
-            decode_row_fwht_reg_d4_g32(row, cols, codebook, row_buf)
+    match backing {
+        ExpertBacking::W8R16 { r16, expert } => r16.decode_row(expert, r, cols, row_buf),
+        ExpertBacking::Bytes { bytes, rb } => {
+            let row = &bytes[r * rb..(r + 1) * rb];
+            match w {
+                ExpertWeight::Bf16(_) => decode_bf16_slice(row, row_buf),
+                ExpertWeight::W8G64 { .. } => decode_row_w8_g64(row, cols, row_buf),
+                ExpertWeight::FwhtW4G64 { .. } => decode_row_fwht_w4_g64(row, cols, row_buf),
+                ExpertWeight::FwhtRegD4G32 { codebook, .. } => {
+                    decode_row_fwht_reg_d4_g32(row, cols, codebook, row_buf)
+                }
+                ExpertWeight::W8R16 { .. } => unreachable!("W8R16 uses ExpertBacking::W8R16"),
+            }
         }
     }
 }
 
 #[inline]
-fn expert_slice_and_rb(w: &ExpertWeight, expert: usize) -> (&[u8], usize, usize, usize) {
+fn expert_backing(w: &ExpertWeight, expert: usize) -> (ExpertBacking<'_>, usize, usize) {
     match w {
         ExpertWeight::Bf16(t) => {
             let rows = t.shape[1];
             let cols = t.shape[2];
             let rb = cols * 2;
-            (t.slice_bytes(expert * rows * cols, rows * cols), rows, cols, rb)
+            (
+                ExpertBacking::Bytes {
+                    bytes: t.slice_bytes(expert * rows * cols, rows * cols),
+                    rb,
+                },
+                rows,
+                cols,
+            )
+        }
+        ExpertWeight::W8R16 {
+            r16,
+            num_experts,
+            rows,
+            cols,
+        } => {
+            assert!(expert < *num_experts);
+            (ExpertBacking::W8R16 { r16, expert }, *rows, *cols)
         }
         ExpertWeight::W8G64 {
             data,
             num_experts,
             rows,
             cols,
-            ..
         } => {
             assert!(expert < *num_experts);
             let rb = w8_row_bytes(*cols);
-            (data.slice_bytes(expert * rows * rb, rows * rb), *rows, *cols, rb)
+            (
+                ExpertBacking::Bytes {
+                    bytes: data.slice_bytes(expert * rows * rb, rows * rb),
+                    rb,
+                },
+                *rows,
+                *cols,
+            )
         }
         ExpertWeight::FwhtW4G64 {
             data,
@@ -1014,7 +1048,14 @@ fn expert_slice_and_rb(w: &ExpertWeight, expert: usize) -> (&[u8], usize, usize,
         } => {
             assert!(expert < *num_experts);
             let rb = fwht_w4_row_bytes(*cols);
-            (data.slice_bytes(expert * rows * rb, rows * rb), *rows, *cols, rb)
+            (
+                ExpertBacking::Bytes {
+                    bytes: data.slice_bytes(expert * rows * rb, rows * rb),
+                    rb,
+                },
+                *rows,
+                *cols,
+            )
         }
         ExpertWeight::FwhtRegD4G32 {
             data,
@@ -1025,7 +1066,14 @@ fn expert_slice_and_rb(w: &ExpertWeight, expert: usize) -> (&[u8], usize, usize,
         } => {
             assert!(expert < *num_experts);
             let rb = fwht_reg_d4_row_bytes(*cols);
-            (data.slice_bytes(expert * rows * rb, rows * rb), *rows, *cols, rb)
+            (
+                ExpertBacking::Bytes {
+                    bytes: data.slice_bytes(expert * rows * rb, rows * rb),
+                    rb,
+                },
+                *rows,
+                *cols,
+            )
         }
     }
 }
@@ -1507,7 +1555,7 @@ fn transpose_tile_add(
 /// Batched 2D panel-tiled (`ROW_TILE=16`, `T_TILE=64`) forward `out_batch = x_batch @ W^T`,
 /// parallelized over output rows via `crate::pool` with 16-wide AVX-512F FMA microkernels.
 ///
-/// When `!smooth_w8` and `W` is `Bf16` or `W8G64` with `W8R16Buf`, delegates directly to
+/// When `!smooth_w8` and `W` is `Bf16` or `W8R16`, delegates directly to
 /// `w.matmat` so zero-LoRA inference matches `Qwen4Model` exactly.
 fn linear_forward_batch_f32(
     w: &LinearWeight,
@@ -1523,7 +1571,7 @@ fn linear_forward_batch_f32(
     if t_len == 0 {
         return;
     }
-    if !smooth_w8 && matches!(w, LinearWeight::Bf16(_) | LinearWeight::W8G64 { r16: Some(_), .. }) {
+    if !smooth_w8 && matches!(w, LinearWeight::Bf16(_) | LinearWeight::W8R16 { .. }) {
         w.matmat(x_batch, t_len, out_batch);
         return;
     }
@@ -1854,14 +1902,15 @@ fn linear_transpose_batch_add(
     });
 }
 
-fn bf16_transpose_batch_add(
-    w: &Bf16Tensor,
+fn f32_transpose_batch_add(
+    w: &[f32],
+    rows: usize,
+    cols: usize,
     d_out_batch: &[f32],
     t_len: usize,
     d_x_batch: &mut [f32],
 ) {
-    let rows = w.shape[0];
-    let cols = w.shape[1];
+    assert_eq!(w.len(), rows * cols);
     assert_eq!(d_out_batch.len(), t_len * rows);
     assert_eq!(d_x_batch.len(), t_len * cols);
     if t_len == 0 {
@@ -1873,7 +1922,7 @@ fn bf16_transpose_batch_add(
 
     if work < PAR_MATMUL_WORK_THRESHOLD || (n_r_workers <= 1 && n_t_tiles <= 1) {
         transpose_rows_range_into(rows, cols, 0, rows, d_out_batch, t_len, d_x_batch, |r, buf| {
-            decode_bf16_slice(w.row_bytes(r, cols), buf)
+            buf.copy_from_slice(&w[r * cols..(r + 1) * cols]);
         });
         return;
     }
@@ -1897,7 +1946,7 @@ fn bf16_transpose_batch_add(
                 d_out_batch,
                 t_len,
                 &mut slot[0],
-                |r, buf| decode_bf16_slice(w.row_bytes(r, cols), buf),
+                |r, buf| buf.copy_from_slice(&w[r * cols..(r + 1) * cols]),
             );
         });
         for p in &partials {
@@ -1925,7 +1974,7 @@ fn bf16_transpose_batch_add(
             dst_tile,
             &mut w_tile,
             &mut coeffs,
-            |r, buf| decode_bf16_slice(w.row_bytes(r, cols), buf),
+            |r, buf| buf.copy_from_slice(&w[r * cols..(r + 1) * cols]),
         );
     });
 }
@@ -1944,10 +1993,10 @@ fn expert_forward_batch_grouped(
     if groups.is_empty() {
         return;
     }
-    let (_, rows, cols, _) = expert_slice_and_rb(w, groups[0].0);
+    let (_, rows, cols) = expert_backing(w, groups[0].0);
     assert_eq!(x_rows.len(), x_row_count * cols);
 
-    let use_r16 = !smooth_w8 && matches!(w, ExpertWeight::W8G64 { r16: Some(_), .. });
+    let use_r16 = !smooth_w8 && matches!(w, ExpertWeight::W8R16 { .. });
     let x_rot_buf;
     let x_work: &[f32] = if !use_r16 && w.is_fwht() {
         x_rot_buf = rotate_batch_rows(x_rows, x_row_count, cols);
@@ -1979,10 +2028,10 @@ fn expert_forward_batch_grouped(
             }
             return;
         }
-        let (e_bytes, e_rows, e_cols, rb) = expert_slice_and_rb(w, *exp_id);
+        let (backing, e_rows, e_cols) = expert_backing(w, *exp_id);
         let mut row_buf = vec![0.0_f32; e_cols];
         for r in 0..e_rows {
-            decode_expert_row(w, e_bytes, r, e_cols, rb, &mut row_buf);
+            decode_expert_row(w, backing, r, e_cols, &mut row_buf);
             for &(xi, oi) in items {
                 let val = dot_f32(&row_buf, &x_work[xi * e_cols..(xi + 1) * e_cols]);
                 // SAFETY: Every `oi` is strictly unique across all groups.
@@ -2020,7 +2069,7 @@ fn expert_transpose_batch_grouped(
 
     let run_group = |grp: &(usize, Vec<(usize, usize)>)| {
         let (exp_id, items) = grp;
-        let (e_bytes, rows, cols, rb) = expert_slice_and_rb(w, *exp_id);
+        let (backing, rows, cols) = expert_backing(w, *exp_id);
         let mut row_buf = vec![0.0_f32; cols];
         if is_fwht {
             let mut acc_grp = vec![0.0_f32; items.len() * cols];
@@ -2030,7 +2079,7 @@ fn expert_transpose_batch_grouped(
                     let coeff = d_out_rows[doi * rows + r];
                     if coeff != 0.0 {
                         if !decoded {
-                            decode_expert_row(w, e_bytes, r, cols, rb, &mut row_buf);
+                            decode_expert_row(w, backing, r, cols, &mut row_buf);
                             decoded = true;
                         }
                         axpy_f32(&mut acc_grp[gi * cols..(gi + 1) * cols], coeff, &row_buf);
@@ -2051,7 +2100,7 @@ fn expert_transpose_batch_grouped(
                     let coeff = d_out_rows[doi * rows + r];
                     if coeff != 0.0 {
                         if !decoded {
-                            decode_expert_row(w, e_bytes, r, cols, rb, &mut row_buf);
+                            decode_expert_row(w, backing, r, cols, &mut row_buf);
                             decoded = true;
                         }
                         // SAFETY: Every `dxi` is strictly unique across all groups.
@@ -2088,6 +2137,15 @@ pub fn linear_transpose_add(w: &LinearWeight, d_out: &[f32], d_x: &mut [f32]) {
             for (r, &coeff) in d_out.iter().enumerate() {
                 if coeff != 0.0 {
                     axpy_bf16_f32(d_x, coeff, t.row_bytes(r, cols));
+                }
+            }
+        }
+        LinearWeight::W8R16 { r16, .. } => {
+            let mut row_buf = vec![0.0_f32; cols];
+            for (r, &coeff) in d_out.iter().enumerate() {
+                if coeff != 0.0 {
+                    r16.decode_row(0, r, cols, &mut row_buf);
+                    axpy_f32(d_x, coeff, &row_buf);
                 }
             }
         }
@@ -2130,9 +2188,9 @@ pub fn linear_transpose_add(w: &LinearWeight, d_out: &[f32], d_x: &mut [f32]) {
     }
 }
 
-/// Accumulate `d_x += W_expert^T @ d_out` across all 4 `ExpertWeight` encodings using row decoding.
+/// Accumulate `d_x += W_expert^T @ d_out` across all `ExpertWeight` encodings using row decoding.
 pub fn expert_transpose_add(w: &ExpertWeight, expert: usize, d_out: &[f32], d_x: &mut [f32]) {
-    let (e_bytes, rows, cols, rb) = expert_slice_and_rb(w, expert);
+    let (backing, rows, cols) = expert_backing(w, expert);
     assert_eq!(d_out.len(), rows);
     assert_eq!(d_x.len(), cols);
     if w.is_fwht() {
@@ -2140,13 +2198,13 @@ pub fn expert_transpose_add(w: &ExpertWeight, expert: usize, d_out: &[f32], d_x:
         let mut acc = vec![0.0_f32; cols];
         for (r, &coeff) in d_out.iter().enumerate() {
             if coeff != 0.0 {
-                decode_expert_row(w, e_bytes, r, cols, rb, &mut row_buf);
+                decode_expert_row(w, backing, r, cols, &mut row_buf);
                 axpy_f32(&mut acc, coeff, &row_buf);
             }
         }
         fwht_f32_in_place(&mut acc);
         axpy_f32(d_x, 1.0, &acc);
-    } else if let ExpertWeight::Bf16(_) = w {
+    } else if let (ExpertWeight::Bf16(_), ExpertBacking::Bytes { bytes: e_bytes, rb }) = (w, backing) {
         for (r, &coeff) in d_out.iter().enumerate() {
             if coeff != 0.0 {
                 axpy_bf16_f32(d_x, coeff, &e_bytes[r * rb..(r + 1) * rb]);
@@ -2156,7 +2214,7 @@ pub fn expert_transpose_add(w: &ExpertWeight, expert: usize, d_out: &[f32], d_x:
         let mut row_buf = vec![0.0_f32; cols];
         for (r, &coeff) in d_out.iter().enumerate() {
             if coeff != 0.0 {
-                decode_expert_row(w, e_bytes, r, cols, rb, &mut row_buf);
+                decode_expert_row(w, backing, r, cols, &mut row_buf);
                 axpy_f32(d_x, coeff, &row_buf);
             }
         }
@@ -2725,9 +2783,11 @@ fn hc_mix_forward_batch(
 
     let inj = if compute_inject && let Some(inj_w) = &hc.inject {
         let mut buf = vec![0.0_f32; t_len * hc_count];
-        bf16_forward_batch_f32(inj_w, &norm, t_len, &mut buf);
-        for v in &mut buf {
-            *v = 2.0 * sigmoid(*v * inv_hc);
+        if t_len > 0 {
+            matmat_f32(inj_w, hc_count, hc_hidden, &norm, t_len, &mut buf);
+            for v in &mut buf {
+                *v = 2.0 * sigmoid(*v * inv_hc);
+            }
         }
         buf
     } else {
@@ -2806,9 +2866,11 @@ fn hc_mix_forward_batch_no_save(
 
     if compute_inject && let Some(inj_w) = &hc.inject {
         let mut buf = vec![0.0_f32; t_len * hc_count];
-        bf16_forward_batch_f32(inj_w, &norm, t_len, &mut buf);
-        for v in &mut buf {
-            *v = 2.0 * sigmoid(*v * inv_hc);
+        if t_len > 0 {
+            matmat_f32(inj_w, hc_count, hc_hidden, &norm, t_len, &mut buf);
+            for v in &mut buf {
+                *v = 2.0 * sigmoid(*v * inv_hc);
+            }
         }
         buf
     } else {
@@ -2841,7 +2903,7 @@ fn hc_mix_backward_batch_add(
             let s = saved.inj[i] * 0.5;
             d_inj_pre[i] = d_inj[i] * 2.0 * s * (1.0 - s) * inv_hc;
         }
-        bf16_transpose_batch_add(inj_w, &d_inj_pre, t_len, &mut d_norm);
+        f32_transpose_batch_add(inj_w, hc_count, hc_hidden, &d_inj_pre, t_len, &mut d_norm);
     }
 
     let mut d_up_pre = vec![0.0_f32; t_len * hc_hidden];
@@ -2945,6 +3007,7 @@ fn hc_inject_backward_batch(
 struct LocalPleRowCache {
     tags: Vec<usize>,
     data: Vec<f32>,
+    raw_buf: Vec<u8>,
     head_dim: usize,
 }
 
@@ -2953,18 +3016,28 @@ impl LocalPleRowCache {
         Self {
             tags: vec![usize::MAX; PLE_CACHE_SLOTS],
             data: vec![0.0; PLE_CACHE_SLOTS * head_dim],
+            raw_buf: vec![0u8; head_dim * 2],
             head_dim,
         }
     }
 
     #[inline]
-    fn get_or_decode(&mut self, global_row: usize, row_bytes: &[u8], dst: &mut [f32]) {
+    fn get_or_load(
+        &mut self,
+        global_row: usize,
+        shard: &FileBf16Tensor,
+        local_row: usize,
+        dst: &mut [f32],
+    ) {
         let slot = global_row & (PLE_CACHE_SLOTS - 1);
         let base = slot * self.head_dim;
         if self.tags[slot] == global_row {
             dst.copy_from_slice(&self.data[base..base + self.head_dim]);
         } else {
-            decode_bf16_slice(row_bytes, dst);
+            shard
+                .read_row_bytes(local_row, self.head_dim, &mut self.raw_buf)
+                .expect("failed to pread PLE ngram shard row");
+            decode_bf16_slice(&self.raw_buf, dst);
             self.data[base..base + self.head_dim].copy_from_slice(dst);
             self.tags[slot] = global_row;
         }
@@ -3003,6 +3076,11 @@ fn ple_lookup_emb_into(
         hist[ctx_len - 1] = token_id;
     }
 
+    let mut uncached_raw = if row_cache.is_none() && local_cache.is_none() {
+        vec![0u8; ple.head_dim * 2]
+    } else {
+        Vec::new()
+    };
     for ngram in 2..=cfg.ngram_size {
         let mut mixed = shifted[0].wrapping_mul(ple.layer_multipliers[0]);
         for (pos, &sval) in shifted.iter().enumerate().take(ngram).skip(1) {
@@ -3016,14 +3094,17 @@ fn ple_lookup_emb_into(
             let row = (offset + mixed.rem_euclid(vocab)) as usize;
             let shard_idx = row / ple.rows_per_shard;
             let local_row = row % ple.rows_per_shard;
-            let row_bytes = ple.ngram_shards[shard_idx].row_bytes(local_row, ple.head_dim);
+            let shard = &ple.ngram_shards[shard_idx];
             let dst = &mut dst_emb[h_idx * ple.head_dim..(h_idx + 1) * ple.head_dim];
             if let Some(rc) = row_cache.as_deref_mut() {
-                rc.get_or_decode(row, row_bytes, dst);
+                rc.get_or_load(row, shard, local_row, dst);
             } else if let Some(lc) = local_cache.as_deref_mut() {
-                lc.get_or_decode(row, row_bytes, dst);
+                lc.get_or_load(row, shard, local_row, dst);
             } else {
-                decode_bf16_slice(row_bytes, dst);
+                shard
+                    .read_row_bytes(local_row, ple.head_dim, &mut uncached_raw)
+                    .expect("failed to pread PLE ngram shard row");
+                decode_bf16_slice(&uncached_raw, dst);
             }
         }
     }
