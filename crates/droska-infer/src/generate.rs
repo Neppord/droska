@@ -341,6 +341,247 @@ fn uniform_f32(rng_state: &mut u64) -> f32 {
     (((next_u64(rng_state) >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))) as f32
 }
 
+const TOPK_HEAP_LIMIT: usize = 256;
+
+#[inline]
+pub(crate) fn mark_seen_local(seen_local_ids: &mut Vec<u32>, local_id: u32) {
+    if let Err(pos) = seen_local_ids.binary_search(&local_id) {
+        seen_local_ids.insert(pos, local_id);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TopkScanCtx<'a> {
+    k: usize,
+    seen_local_ids: &'a [u32],
+    presence_penalty: f32,
+    apply_presence: bool,
+    neg_penalty: bool,
+}
+
+#[inline(always)]
+fn cand_is_better(a: (u32, f32), b: (u32, f32)) -> bool {
+    match a.1.total_cmp(&b.1) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => a.0 < b.0,
+    }
+}
+
+#[inline]
+fn topk_push(heap: &mut Vec<(u32, f32)>, k: usize, item: (u32, f32)) {
+    if heap.len() < k {
+        let mut i = heap.len();
+        heap.push(item);
+        while i > 0 {
+            let parent = (i - 1) >> 1;
+            if cand_is_better(heap[parent], heap[i]) {
+                heap.swap(i, parent);
+                i = parent;
+            } else {
+                break;
+            }
+        }
+    } else if cand_is_better(item, heap[0]) {
+        heap[0] = item;
+        let mut i = 0usize;
+        let len = heap.len();
+        loop {
+            let left = (i << 1) + 1;
+            if left >= len {
+                break;
+            }
+            let right = left + 1;
+            let worst_child = if right < len && cand_is_better(heap[left], heap[right]) {
+                right
+            } else {
+                left
+            };
+            if cand_is_better(heap[i], heap[worst_child]) {
+                heap.swap(i, worst_child);
+                i = worst_child;
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn simd_thresh_from_heap(heap: &[(u32, f32)], k: usize, strict_gt: bool) -> f32 {
+    if heap.len() < k {
+        f32::NEG_INFINITY
+    } else {
+        let t = heap[0].1;
+        if strict_gt && t.to_bits() != (-0.0_f32).to_bits() {
+            t
+        } else {
+            t.next_down()
+        }
+    }
+}
+
+#[inline(always)]
+fn push_topk_candidate(
+    idx: usize,
+    v: f32,
+    ctx: TopkScanCtx<'_>,
+    cands: &mut Vec<(u32, f32)>,
+    thresh: f32,
+) -> f32 {
+    let eff = if ctx.apply_presence {
+        let is_seen = ctx.seen_local_ids.binary_search(&(idx as u32)).is_ok();
+        if ctx.neg_penalty {
+            if is_seen {
+                return thresh;
+            }
+            v
+        } else if is_seen {
+            v - ctx.presence_penalty
+        } else {
+            v
+        }
+    } else {
+        v
+    };
+    if eff.is_finite() {
+        topk_push(cands, ctx.k, (idx as u32, eff));
+        simd_thresh_from_heap(cands, ctx.k, !ctx.neg_penalty)
+    } else {
+        thresh
+    }
+}
+
+fn seed_neg_penalty_candidates(logits: &[f32], ctx: TopkScanCtx<'_>, cands: &mut Vec<(u32, f32)>) {
+    if !ctx.neg_penalty {
+        return;
+    }
+    for &id in ctx.seen_local_ids {
+        if let Some(&v) = logits.get(id as usize) {
+            let eff = v - ctx.presence_penalty;
+            if eff.is_finite() {
+                topk_push(cands, ctx.k, (id, eff));
+            }
+        }
+    }
+}
+
+fn topk_scan_scalar(logits: &[f32], ctx: TopkScanCtx<'_>, cands: &mut Vec<(u32, f32)>) {
+    cands.clear();
+    cands.reserve(ctx.k.min(logits.len()));
+    seed_neg_penalty_candidates(logits, ctx, cands);
+    let mut thresh = simd_thresh_from_heap(cands, ctx.k, !ctx.neg_penalty);
+    for (idx, &v) in logits.iter().enumerate() {
+        if v > thresh {
+            thresh = push_topk_candidate(idx, v, ctx, cands, thresh);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[cold]
+#[inline(never)]
+fn process_topk_mask(
+    logits: &[f32],
+    mut m: u16,
+    base: usize,
+    ctx: TopkScanCtx<'_>,
+    cands: &mut Vec<(u32, f32)>,
+) -> f32 {
+    let mut thresh = simd_thresh_from_heap(cands, ctx.k, !ctx.neg_penalty);
+    while m != 0 {
+        let bit = m.trailing_zeros() as usize;
+        m &= m - 1;
+        let idx = base + bit;
+        let v = logits[idx];
+        if v > thresh {
+            thresh = push_topk_candidate(idx, v, ctx, cands, thresh);
+        }
+    }
+    thresh
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn topk_scan_avx512(logits: &[f32], ctx: TopkScanCtx<'_>, cands: &mut Vec<(u32, f32)>) {
+    use std::arch::x86_64::*;
+
+    cands.clear();
+    cands.reserve(ctx.k.min(logits.len()));
+    seed_neg_penalty_candidates(logits, ctx, cands);
+
+    let mut thresh = simd_thresh_from_heap(cands, ctx.k, !ctx.neg_penalty);
+    let mut thresh_v = _mm512_set1_ps(thresh);
+
+    let len = logits.len();
+    let ptr = logits.as_ptr();
+    let mut i = 0usize;
+
+    while i + 64 <= len {
+        // SAFETY: `i + 64 <= len`.
+        let (m0, m1, m2, m3) = unsafe {
+            let v0 = _mm512_loadu_ps(ptr.add(i));
+            let v1 = _mm512_loadu_ps(ptr.add(i + 16));
+            let v2 = _mm512_loadu_ps(ptr.add(i + 32));
+            let v3 = _mm512_loadu_ps(ptr.add(i + 48));
+            (
+                _mm512_cmp_ps_mask::<_CMP_GT_OQ>(v0, thresh_v),
+                _mm512_cmp_ps_mask::<_CMP_GT_OQ>(v1, thresh_v),
+                _mm512_cmp_ps_mask::<_CMP_GT_OQ>(v2, thresh_v),
+                _mm512_cmp_ps_mask::<_CMP_GT_OQ>(v3, thresh_v),
+            )
+        };
+        if (m0 | m1 | m2 | m3) != 0 {
+            if m0 != 0 {
+                thresh = process_topk_mask(logits, m0, i, ctx, cands);
+            }
+            if m1 != 0 {
+                thresh = process_topk_mask(logits, m1, i + 16, ctx, cands);
+            }
+            if m2 != 0 {
+                thresh = process_topk_mask(logits, m2, i + 32, ctx, cands);
+            }
+            if m3 != 0 {
+                thresh = process_topk_mask(logits, m3, i + 48, ctx, cands);
+            }
+            thresh_v = _mm512_set1_ps(thresh);
+        }
+        i += 64;
+    }
+
+    while i + 16 <= len {
+        // SAFETY: `i + 16 <= len`.
+        let m = unsafe {
+            let v = _mm512_loadu_ps(ptr.add(i));
+            _mm512_cmp_ps_mask::<_CMP_GT_OQ>(v, thresh_v)
+        };
+        if m != 0 {
+            thresh = process_topk_mask(logits, m, i, ctx, cands);
+            thresh_v = _mm512_set1_ps(thresh);
+        }
+        i += 16;
+    }
+
+    for (off, &v) in logits[i..].iter().enumerate() {
+        if v > thresh {
+            thresh = push_topk_candidate(i + off, v, ctx, cands, thresh);
+        }
+    }
+}
+
+#[inline]
+fn topk_scan(logits: &[f32], ctx: TopkScanCtx<'_>, cands: &mut Vec<(u32, f32)>) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if logits.len() >= 16 && std::arch::is_x86_feature_detected!("avx512f") {
+            // SAFETY: Runtime check above guarantees AVX-512F.
+            unsafe { topk_scan_avx512(logits, ctx, cands) };
+            return;
+        }
+    }
+    topk_scan_scalar(logits, ctx, cands);
+}
+
 enum TargetDist {
     Single(u32),
     Probs(usize),
@@ -349,91 +590,88 @@ enum TargetDist {
 fn compute_target_dist(
     logits: &[f32],
     cfg: &SamplingConfig,
-    seen_local: &[bool],
+    seen_local_ids: &[u32],
     cands: &mut Vec<(u32, f32)>,
 ) -> TargetDist {
     if logits.is_empty() {
         return TargetDist::Single(0);
     }
-    let apply_presence = !seen_local.is_empty()
+    let apply_presence = !seen_local_ids.is_empty()
         && cfg.presence_penalty.is_finite()
         && cfg.presence_penalty != 0.0;
     if !cfg.temperature.is_finite() || cfg.temperature <= 0.0 {
         if !apply_presence {
             return TargetDist::Single(argmax_first(logits));
         }
-        let mut best_idx = 0usize;
-        let mut best_val = f32::NEG_INFINITY;
-        let mut found = false;
-        for (i, &v) in logits.iter().enumerate() {
-            let eff = if seen_local[i] {
-                v - cfg.presence_penalty
-            } else {
-                v
-            };
-            if eff.is_finite() && (!found || eff > best_val) {
-                best_val = eff;
-                best_idx = i;
-                found = true;
-            }
-        }
-        return TargetDist::Single(if found { best_idx as u32 } else { 0 });
+        let ctx = TopkScanCtx {
+            k: 1,
+            seen_local_ids,
+            presence_penalty: cfg.presence_penalty,
+            apply_presence: true,
+            neg_penalty: cfg.presence_penalty < 0.0,
+        };
+        topk_scan(logits, ctx, cands);
+        return TargetDist::Single(cands.first().map_or(0, |&(id, _)| id));
     }
 
-    cands.clear();
-    cands.reserve(logits.len().saturating_sub(cands.capacity()));
-    if apply_presence {
-        let mut max_raw = f32::NEG_INFINITY;
-        for (i, &v) in logits.iter().enumerate() {
-            let eff = if seen_local[i] {
-                v - cfg.presence_penalty
-            } else {
-                v
-            };
-            if eff.is_finite() {
-                if eff > max_raw {
-                    max_raw = eff;
-                }
-                cands.push((i as u32, eff));
-            }
-        }
-        if !max_raw.is_finite() || cands.is_empty() {
+    if cfg.top_k > 0 && cfg.top_k <= TOPK_HEAP_LIMIT {
+        let ctx = TopkScanCtx {
+            k: cfg.top_k,
+            seen_local_ids,
+            presence_penalty: cfg.presence_penalty,
+            apply_presence,
+            neg_penalty: apply_presence && cfg.presence_penalty < 0.0,
+        };
+        topk_scan(logits, ctx, cands);
+        if cands.is_empty() {
             return TargetDist::Single(0);
         }
-        let inv_temp = cfg.temperature.recip();
-        for (_, val) in cands.iter_mut() {
-            *val = (*val - max_raw) * inv_temp;
-        }
+        cands.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     } else {
-        let max_raw = logits
-            .iter()
-            .copied()
-            .filter(|v| v.is_finite())
-            .fold(f32::NEG_INFINITY, f32::max);
-        if !max_raw.is_finite() {
-            return TargetDist::Single(0);
-        }
-        for (i, &v) in logits.iter().enumerate() {
-            if v.is_finite() {
-                cands.push((i as u32, (v - max_raw) / cfg.temperature));
+        cands.clear();
+        cands.reserve(logits.len().saturating_sub(cands.capacity()));
+        if apply_presence {
+            let mut si = 0usize;
+            for (i, &v) in logits.iter().enumerate() {
+                let is_seen = if si < seen_local_ids.len() && seen_local_ids[si] as usize == i {
+                    si += 1;
+                    true
+                } else {
+                    false
+                };
+                let eff = if is_seen {
+                    v - cfg.presence_penalty
+                } else {
+                    v
+                };
+                if eff.is_finite() {
+                    cands.push((i as u32, eff));
+                }
+            }
+        } else {
+            for (i, &v) in logits.iter().enumerate() {
+                if v.is_finite() {
+                    cands.push((i as u32, v));
+                }
             }
         }
         if cands.is_empty() {
             return TargetDist::Single(0);
         }
+        if cfg.top_k > 0 && cfg.top_k < cands.len() {
+            let kth = cfg.top_k - 1;
+            cands.select_nth_unstable_by(kth, |a, b| {
+                b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+            });
+            cands.truncate(cfg.top_k);
+        }
+        cands.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     }
 
-    if cfg.top_k > 0 && cfg.top_k < cands.len() {
-        let kth = cfg.top_k - 1;
-        cands.select_nth_unstable_by(kth, |a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        cands.truncate(cfg.top_k);
-    }
-    cands.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-
-    let max_logit = cands[0].1;
+    let max_raw = cands[0].1;
     let mut sum = 0.0_f32;
     for (_, val) in cands.iter_mut() {
-        *val = (*val - max_logit).exp();
+        *val = ((*val - max_raw) / cfg.temperature).exp();
         sum += *val;
     }
     if !sum.is_finite() || sum <= 0.0 {
@@ -473,11 +711,11 @@ fn compute_target_dist(
 pub(crate) fn sample_next_token_inner(
     logits: &[f32],
     cfg: &SamplingConfig,
-    seen_local: &[bool],
+    seen_local_ids: &[u32],
     rng_state: &mut u64,
     cands: &mut Vec<(u32, f32)>,
 ) -> u32 {
-    match compute_target_dist(logits, cfg, seen_local, cands) {
+    match compute_target_dist(logits, cfg, seen_local_ids, cands) {
         TargetDist::Single(tok) => tok,
         TargetDist::Probs(kept_len) => {
             let kept = &cands[..kept_len];
@@ -500,11 +738,11 @@ pub(crate) fn verify_draft_token(
     logits: &[f32],
     draft_local: u32,
     cfg: &SamplingConfig,
-    seen_local: &[bool],
+    seen_local_ids: &[u32],
     rng_state: &mut u64,
     cands: &mut Vec<(u32, f32)>,
 ) -> (u32, bool) {
-    match compute_target_dist(logits, cfg, seen_local, cands) {
+    match compute_target_dist(logits, cfg, seen_local_ids, cands) {
         TargetDist::Single(tok) => (tok, tok == draft_local),
         TargetDist::Probs(kept_len) => {
             let kept = &cands[..kept_len];
@@ -838,11 +1076,7 @@ impl<'a> ChatSession<'a> {
         };
         let use_presence =
             sampling.presence_penalty.is_finite() && sampling.presence_penalty != 0.0;
-        let mut seen_local = if use_presence {
-            vec![false; vocab]
-        } else {
-            Vec::new()
-        };
+        let mut seen_local_ids = Vec::new();
         let mut cands = Vec::new();
         let mut pending_bytes = Vec::new();
         let mut full_text = String::new();
@@ -864,7 +1098,7 @@ impl<'a> ChatSession<'a> {
             let local_id = sample_next_token_inner(
                 &logits,
                 sampling,
-                &seen_local,
+                &seen_local_ids,
                 &mut self.rng_state,
                 &mut cands,
             );
@@ -892,7 +1126,7 @@ impl<'a> ChatSession<'a> {
                 generated_logprobs.push(crate::train::log_softmax_at(&logits, local_id as usize));
             }
             if use_presence {
-                seen_local[local_id as usize] = true;
+                mark_seen_local(&mut seen_local_ids, local_id);
             }
             generated_ids.push(next_id);
             emit_token_utf8(
@@ -1012,7 +1246,7 @@ impl<'a> ChatSession<'a> {
                     row,
                     d_local,
                     sampling,
-                    &seen_local,
+                    &seen_local_ids,
                     &mut self.rng_state,
                     &mut cands,
                 );
@@ -1024,7 +1258,7 @@ impl<'a> ChatSession<'a> {
                             .push(crate::train::log_softmax_at(row, chosen_local as usize));
                     }
                     if use_presence {
-                        seen_local[chosen_local as usize] = true;
+                        mark_seen_local(&mut seen_local_ids, chosen_local);
                     }
                     generated_ids.push(chosen_global);
                     emit_token_utf8(
@@ -1084,7 +1318,7 @@ impl<'a> ChatSession<'a> {
                         .push(crate::train::log_softmax_at(row, chosen_local as usize));
                 }
                 if use_presence {
-                    seen_local[chosen_local as usize] = true;
+                    mark_seen_local(&mut seen_local_ids, chosen_local);
                 }
                 generated_ids.push(chosen_global);
                 emit_token_utf8(
@@ -1230,11 +1464,7 @@ pub fn generate(
         Vec::new()
     };
     let use_presence = sampling.presence_penalty.is_finite() && sampling.presence_penalty != 0.0;
-    let mut seen_local = if use_presence {
-        vec![false; vocab]
-    } else {
-        Vec::new()
-    };
+    let mut seen_local_ids = Vec::new();
     let mut cands = Vec::new();
     let mut pending_bytes = Vec::new();
     let mut full_text = String::new();
@@ -1250,8 +1480,13 @@ pub fn generate(
     let mut batch_logits = Vec::new();
     let mut commit_tokens = Vec::new();
     while generated_ids.len() < max_new_tokens {
-        let local_id =
-            sample_next_token_inner(&logits, sampling, &seen_local, &mut rng_state, &mut cands);
+        let local_id = sample_next_token_inner(
+            &logits,
+            sampling,
+            &seen_local_ids,
+            &mut rng_state,
+            &mut cands,
+        );
         let next_id = model.map_local_to_global(local_id);
         if model.gen_config.eos_token_ids.contains(&next_id) {
             break;
@@ -1260,7 +1495,7 @@ pub fn generate(
             generated_logprobs.push(crate::train::log_softmax_at(&logits, local_id as usize));
         }
         if use_presence {
-            seen_local[local_id as usize] = true;
+            mark_seen_local(&mut seen_local_ids, local_id);
         }
         generated_ids.push(next_id);
         emit_token_utf8(
@@ -1315,7 +1550,7 @@ pub fn generate(
                 row,
                 d_local,
                 sampling,
-                &seen_local,
+                &seen_local_ids,
                 &mut rng_state,
                 &mut cands,
             );
@@ -1327,7 +1562,7 @@ pub fn generate(
                         .push(crate::train::log_softmax_at(row, chosen_local as usize));
                 }
                 if use_presence {
-                    seen_local[chosen_local as usize] = true;
+                    mark_seen_local(&mut seen_local_ids, chosen_local);
                 }
                 generated_ids.push(chosen_global);
                 emit_token_utf8(
@@ -1361,7 +1596,7 @@ pub fn generate(
                     .push(crate::train::log_softmax_at(row, chosen_local as usize));
             }
             if use_presence {
-                seen_local[chosen_local as usize] = true;
+                mark_seen_local(&mut seen_local_ids, chosen_local);
             }
             generated_ids.push(chosen_global);
             emit_token_utf8(
@@ -1553,7 +1788,7 @@ mod tests {
     #[test]
     fn presence_penalty_penalizes_seen_tokens() {
         let logits = [5.0_f32, 4.0];
-        let seen = [true, false];
+        let seen = [0u32];
         let mut cands = Vec::new();
 
         let no_pen = SamplingConfig {
@@ -1781,5 +2016,338 @@ mod tests {
             verify_draft_token(&zero_logits, 0, &stoch, &[], &mut rng_e, &mut cands),
             (0, true)
         );
+    }
+
+    fn reference_target_dist(
+        logits: &[f32],
+        cfg: &SamplingConfig,
+        seen_ids: &[u32],
+    ) -> (Option<u32>, Vec<(u32, f32)>) {
+        if logits.is_empty() {
+            return (Some(0), Vec::new());
+        }
+        let apply_presence = !seen_ids.is_empty()
+            && cfg.presence_penalty.is_finite()
+            && cfg.presence_penalty != 0.0;
+        let is_seen = |i: usize| seen_ids.binary_search(&(i as u32)).is_ok();
+        if !cfg.temperature.is_finite() || cfg.temperature <= 0.0 {
+            if !apply_presence {
+                return (Some(argmax_first(logits)), Vec::new());
+            }
+            let mut best: Option<(u32, f32)> = None;
+            for (i, &v) in logits.iter().enumerate() {
+                let eff = if is_seen(i) {
+                    v - cfg.presence_penalty
+                } else {
+                    v
+                };
+                if eff.is_finite()
+                    && best.is_none_or(|b| cand_is_better((i as u32, eff), b))
+                {
+                    best = Some((i as u32, eff));
+                }
+            }
+            return (Some(best.map_or(0, |(id, _)| id)), Vec::new());
+        }
+
+        let mut cands = Vec::new();
+        for (i, &v) in logits.iter().enumerate() {
+            let eff = if apply_presence && is_seen(i) {
+                v - cfg.presence_penalty
+            } else {
+                v
+            };
+            if eff.is_finite() {
+                cands.push((i as u32, eff));
+            }
+        }
+        if cands.is_empty() {
+            return (Some(0), Vec::new());
+        }
+        cands.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        if cfg.top_k > 0 && cfg.top_k < cands.len() {
+            cands.truncate(cfg.top_k);
+        }
+        let max_raw = cands[0].1;
+        let mut sum = 0.0_f32;
+        for (_, val) in cands.iter_mut() {
+            *val = ((*val - max_raw) / cfg.temperature).exp();
+            sum += *val;
+        }
+        if !sum.is_finite() || sum <= 0.0 {
+            return (Some(cands[0].0), Vec::new());
+        }
+        let inv_sum = sum.recip();
+        for (_, val) in cands.iter_mut() {
+            *val *= inv_sum;
+        }
+        let kept_len = if cfg.top_p < 1.0 {
+            let mut cum = 0.0_f32;
+            let mut n = 0usize;
+            for &(_, p) in cands.iter() {
+                cum += p;
+                n += 1;
+                if cum >= cfg.top_p {
+                    break;
+                }
+            }
+            n.max(1)
+        } else {
+            cands.len()
+        };
+        cands.truncate(kept_len);
+        let kept_sum: f32 = cands.iter().map(|&(_, p)| p).sum();
+        if !kept_sum.is_finite() || kept_sum <= 0.0 {
+            return (Some(cands[0].0), Vec::new());
+        }
+        let inv_kept_sum = kept_sum.recip();
+        for (_, p) in cands.iter_mut() {
+            *p *= inv_kept_sum;
+        }
+        (None, cands)
+    }
+
+    fn reference_sample(
+        logits: &[f32],
+        cfg: &SamplingConfig,
+        seen_ids: &[u32],
+        rng_state: &mut u64,
+    ) -> u32 {
+        match reference_target_dist(logits, cfg, seen_ids) {
+            (Some(tok), _) => tok,
+            (None, kept) => {
+                let target = uniform_f32(rng_state);
+                let mut acc = 0.0_f32;
+                for &(tok, p) in &kept {
+                    acc += p;
+                    if acc >= target {
+                        return tok;
+                    }
+                }
+                kept[kept.len() - 1].0
+            }
+        }
+    }
+
+    #[test]
+    fn fast_topk_avx512_and_scalar_match_reference_across_edge_cases() {
+        let mut s = 0xDEAD_BEEF_1234_5678u64;
+        let mut rand_f32 = || -> f32 {
+            let u = uniform_f32(&mut s);
+            (u - 0.5) * 20.0
+        };
+
+        let vocab_sizes = [1usize, 7, 15, 16, 17, 63, 64, 65, 131, 517, 4099];
+        let configs = [
+            SamplingConfig::greedy(),
+            SamplingConfig::qwen4_recommended(ReasoningEffort::High),
+            SamplingConfig::qwen4_recommended(ReasoningEffort::Off),
+            SamplingConfig {
+                temperature: 0.7,
+                top_k: 20,
+                top_p: 0.80,
+                presence_penalty: -1.5,
+                abort_on_loop: false,
+                seed: Some(7),
+                compute_logprobs: false,
+                prompt_lookup_draft: 0,
+            },
+            SamplingConfig {
+                temperature: 0.0,
+                top_k: 0,
+                top_p: 1.0,
+                presence_penalty: 1.5,
+                abort_on_loop: false,
+                seed: Some(7),
+                compute_logprobs: false,
+                prompt_lookup_draft: 0,
+            },
+            SamplingConfig {
+                temperature: 0.0,
+                top_k: 0,
+                top_p: 1.0,
+                presence_penalty: -2.0,
+                abort_on_loop: false,
+                seed: Some(7),
+                compute_logprobs: false,
+                prompt_lookup_draft: 0,
+            },
+            SamplingConfig {
+                temperature: 0.8,
+                top_k: 0,
+                top_p: 0.9,
+                presence_penalty: 1.5,
+                abort_on_loop: false,
+                seed: Some(7),
+                compute_logprobs: false,
+                prompt_lookup_draft: 0,
+            },
+            SamplingConfig {
+                temperature: 0.8,
+                top_k: 1,
+                top_p: 1.0,
+                presence_penalty: 1.5,
+                abort_on_loop: false,
+                seed: Some(7),
+                compute_logprobs: false,
+                prompt_lookup_draft: 0,
+            },
+            SamplingConfig {
+                temperature: 0.8,
+                top_k: 300,
+                top_p: 0.95,
+                presence_penalty: 1.5,
+                abort_on_loop: false,
+                seed: Some(7),
+                compute_logprobs: false,
+                prompt_lookup_draft: 0,
+            },
+        ];
+
+        let mut cands = Vec::new();
+        for &n in &vocab_sizes {
+            let mut logits: Vec<f32> = (0..n).map(|_| rand_f32()).collect();
+            // Inject ties, negative/infinite/NaN values, and -0.0 / +0.0 across chunk boundaries.
+            if n >= 7 {
+                logits[0] = f32::NAN;
+                logits[1] = f32::INFINITY;
+                logits[2] = f32::NEG_INFINITY;
+                logits[3] = -0.0;
+                logits[4] = 0.0;
+                logits[5] = 9.5;
+                logits[6] = 9.5;
+            }
+            if n >= 70 {
+                logits[63] = 9.5;
+                logits[64] = f32::NAN;
+                logits[65] = f32::NEG_INFINITY;
+                logits[66] = 12.25;
+                logits[n - 1] = 12.25;
+            }
+
+            let mut seen_ids = Vec::new();
+            for &cand in &[0u32, 3, 5, 6, 15, 16, 63, 66, (n - 1) as u32] {
+                if (cand as usize) < n {
+                    mark_seen_local(&mut seen_ids, cand);
+                }
+            }
+            // Duplicate insert must remain deduplicated and sorted.
+            if !seen_ids.is_empty() {
+                let dup = seen_ids[0];
+                let prev_len = seen_ids.len();
+                mark_seen_local(&mut seen_ids, dup);
+                assert_eq!(seen_ids.len(), prev_len);
+            }
+
+            for cfg in &configs {
+                let (ref_single, ref_probs) = reference_target_dist(&logits, cfg, &seen_ids);
+                match compute_target_dist(&logits, cfg, &seen_ids, &mut cands) {
+                    TargetDist::Single(tok) => {
+                        assert_eq!(
+                            ref_single,
+                            Some(tok),
+                            "single mismatch n={n} cfg={cfg:?}"
+                        );
+                    }
+                    TargetDist::Probs(kept_len) => {
+                        assert!(ref_single.is_none(), "expected Probs for n={n} cfg={cfg:?}");
+                        let got = &cands[..kept_len];
+                        assert_eq!(got.len(), ref_probs.len(), "len mismatch n={n} cfg={cfg:?}");
+                        for (&(gt, gp), &(rt, rp)) in got.iter().zip(ref_probs.iter()) {
+                            assert_eq!(gt, rt, "id mismatch n={n} cfg={cfg:?}");
+                            assert!(
+                                (gp - rp).abs() < 1e-6,
+                                "prob diff n={n} cfg={cfg:?} tok={gt}: got={gp} ref={rp}"
+                            );
+                        }
+                    }
+                }
+
+                // Seeded sampling must match reference bit-for-bit (same token and RNG state).
+                let mut rng_fast = init_rng(Some(1000 + n as u64)).unwrap();
+                let mut rng_ref = init_rng(Some(1000 + n as u64)).unwrap();
+                for _ in 0..8 {
+                    let t_fast = sample_next_token_inner(
+                        &logits,
+                        cfg,
+                        &seen_ids,
+                        &mut rng_fast,
+                        &mut cands,
+                    );
+                    let t_ref = reference_sample(&logits, cfg, &seen_ids, &mut rng_ref);
+                    assert_eq!(t_fast, t_ref, "seeded token mismatch n={n} cfg={cfg:?}");
+                    assert_eq!(rng_fast, rng_ref, "rng state diverged n={n} cfg={cfg:?}");
+                }
+
+                // Directly cross-check AVX-512 top-K scan vs scalar top-K scan.
+                #[cfg(target_arch = "x86_64")]
+                if cfg.top_k > 0
+                    && cfg.top_k <= TOPK_HEAP_LIMIT
+                    && std::arch::is_x86_feature_detected!("avx512f")
+                {
+                    let apply_presence = !seen_ids.is_empty()
+                        && cfg.presence_penalty.is_finite()
+                        && cfg.presence_penalty != 0.0;
+                    let ctx = TopkScanCtx {
+                        k: cfg.top_k,
+                        seen_local_ids: &seen_ids,
+                        presence_penalty: cfg.presence_penalty,
+                        apply_presence,
+                        neg_penalty: apply_presence && cfg.presence_penalty < 0.0,
+                    };
+                    let mut sc = Vec::new();
+                    let mut avx = Vec::new();
+                    topk_scan_scalar(&logits, ctx, &mut sc);
+                    unsafe { topk_scan_avx512(&logits, ctx, &mut avx) };
+                    sc.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                    avx.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                    assert_eq!(avx.len(), sc.len(), "avx512 vs scalar len n={n} cfg={cfg:?}");
+                    for (a, b) in avx.iter().zip(sc.iter()) {
+                        assert_eq!(a.0, b.0);
+                        assert_eq!(a.1.to_bits(), b.1.to_bits());
+                    }
+                }
+            }
+        }
+
+        // All-negative, all-non-finite, and -0.0/+0.0 tie edge cases.
+        let cfg_k20 = SamplingConfig::qwen4_recommended(ReasoningEffort::Off);
+        let all_neg = vec![-1000.0_f32; 73];
+        let mut rng_a = init_rng(Some(42)).unwrap();
+        let mut rng_b = init_rng(Some(42)).unwrap();
+        assert_eq!(
+            sample_next_token_inner(&all_neg, &cfg_k20, &[0, 1, 2], &mut rng_a, &mut cands),
+            reference_sample(&all_neg, &cfg_k20, &[0, 1, 2], &mut rng_b)
+        );
+
+        let all_bad = vec![f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::NAN];
+        let mut rng_c = init_rng(Some(42)).unwrap();
+        assert_eq!(
+            sample_next_token_inner(&all_bad, &cfg_k20, &[], &mut rng_c, &mut cands),
+            0
+        );
+
+        let mut neg_zeros = vec![-0.0_f32; 70];
+        neg_zeros[67] = 0.0_f32;
+        let cfg_k2 = SamplingConfig {
+            temperature: 1.0,
+            top_k: 2,
+            top_p: 1.0,
+            presence_penalty: 0.0,
+            abort_on_loop: false,
+            seed: Some(9),
+            compute_logprobs: false,
+            prompt_lookup_draft: 0,
+        };
+        let (_, ref_p) = reference_target_dist(&neg_zeros, &cfg_k2, &[]);
+        let TargetDist::Probs(klen) = compute_target_dist(&neg_zeros, &cfg_k2, &[], &mut cands)
+        else {
+            panic!("expected Probs");
+        };
+        assert_eq!(klen, 2);
+        assert_eq!(cands[0].0, 67);
+        assert_eq!(cands[1].0, 0);
+        assert_eq!(ref_p[0].0, 67);
+        assert_eq!(ref_p[1].0, 0);
     }
 }
