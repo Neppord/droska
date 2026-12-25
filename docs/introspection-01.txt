@@ -1,0 +1,12 @@
+;paint.net Palette File
+;Downloaded from Lospec.com/palette-list
+;Palette Name: introspection-01
+;Description: Official droska palette
+;Colors: 7
+FF5b1e67
+FFcb7387
+FF287055
+FF96ceff
+FF8f896c
+FFffdb82
+FFfff1fd

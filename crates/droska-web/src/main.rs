@@ -1,5 +1,6 @@
 mod api;
 mod app;
+mod chat_view;
 mod eval_view;
 mod format;
 mod mikado_graph;

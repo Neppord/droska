@@ -1403,6 +1403,70 @@ pub struct EvalChallengeLog {
     pub live_phase: Option<String>,
 }
 
+/// Speaker role for ephemeral read-only project chat messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatMessageRole {
+    User,
+    Assistant,
+}
+
+/// Single message turn sent in an ephemeral `/api/chat` request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatTurn {
+    pub role: ChatMessageRole,
+    pub content: String,
+}
+
+/// Summary of one read-only tool invocation performed while answering a chat turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatToolTrace {
+    pub tool: String,
+    pub args_preview: String,
+    pub ok: bool,
+}
+
+/// Request payload for `POST /api/chat` (stateless; nothing is persisted).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatRequest {
+    pub messages: Vec<ChatTurn>,
+}
+
+/// Successful response payload from `POST /api/chat`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatResponse {
+    pub reply: String,
+    #[serde(default)]
+    pub tool_calls: Vec<ChatToolTrace>,
+}
+
+/// Lifecycle state of an in-memory ephemeral chat job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatJobState {
+    Running,
+    Done,
+    Error,
+    Cancelled,
+}
+
+/// Live snapshot returned by `POST /api/chat` and `GET /api/chat/{id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatJobStatus {
+    pub id: String,
+    pub state: ChatJobState,
+    pub phase: String,
+    pub elapsed_ms: u64,
+    #[serde(default)]
+    pub stream_preview: String,
+    #[serde(default)]
+    pub tool_calls: Vec<ChatToolTrace>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

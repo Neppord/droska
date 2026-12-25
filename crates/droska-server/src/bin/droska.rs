@@ -1043,13 +1043,14 @@ async fn run_web_server() -> Result<(), String> {
     let dist_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../droska-web/dist");
 
     let runtime = droska_server::build_local_qwen4_runtime(initial_dir.clone(), Some(model_dir.clone()));
-    let (app, loop_handle) = droska_server::router_with_event_loop(
+    let (app, loop_handle) = droska_server::router_with_event_loop_and_chat(
         dist_dir,
         initial_dir,
         home_dir,
         runtime.registry,
         Some(runtime.verifier),
         Some(runtime.requester),
+        Some(runtime.provider),
     );
     let (listener, addr) = droska_server::bind_loopback_from(DEFAULT_WEB_PORT)
         .await

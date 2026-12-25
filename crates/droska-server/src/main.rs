@@ -79,13 +79,14 @@ async fn main() {
             None => "local Qwen4".to_owned(),
         };
         let runtime = droska_server::build_agent_runtime(initial_dir.clone(), openai);
-        let (router, handle) = droska_server::router_with_event_loop(
+        let (router, handle) = droska_server::router_with_event_loop_and_chat(
             dist_dir,
             initial_dir,
             home_dir,
             runtime.registry,
             Some(runtime.verifier),
             Some(runtime.requester),
+            Some(runtime.provider),
         );
         (router, Some(handle), desc)
     };

@@ -1,8 +1,9 @@
 use droska_protocol::{
-    AppContext, EvalChallengeLog, EvalRunDetail, EvalRunsList, MikadoAction,
-    MikadoExecutionStatus, MikadoOutput, MikadoRequest, MikadoResponse, MikadoResult, Role,
-    TicketAction, TicketExecutionStatus, TicketOutput, TicketRequest, TicketResponse, TicketResult, ToolCall,
-    ToolCatalog, ToolOutput, ToolRequest, ToolResponse, ToolResult,
+    AppContext, ChatJobStatus, ChatRequest, ChatTurn, EvalChallengeLog, EvalRunDetail,
+    EvalRunsList, MikadoAction, MikadoExecutionStatus, MikadoOutput, MikadoRequest, MikadoResponse,
+    MikadoResult, Role, TicketAction, TicketExecutionStatus, TicketOutput, TicketRequest,
+    TicketResponse, TicketResult, ToolCall, ToolCatalog, ToolOutput, ToolRequest, ToolResponse,
+    ToolResult,
 };
 use gloo_net::http::Request;
 
@@ -214,4 +215,35 @@ pub async fn fetch_eval_challenge_log(
     resp.json::<EvalChallengeLog>()
         .await
         .map_err(|err| format!("invalid eval log payload: {err}"))
+}
+
+pub async fn start_chat(messages: Vec<ChatTurn>) -> Result<ChatJobStatus, String> {
+    let req = ChatRequest { messages };
+    let resp = send_post_json(Request::post("/api/chat").json(&req), "chat").await?;
+    resp.json::<ChatJobStatus>()
+        .await
+        .map_err(|err| format!("invalid chat job payload: {err}"))
+}
+
+pub async fn fetch_chat_status(id: &str) -> Result<ChatJobStatus, String> {
+    let url = format!("/api/chat/{}", encode_path_segment(id));
+    let resp = Request::get(&url)
+        .send()
+        .await
+        .map_err(|err| format!("failed to fetch chat status: {err}"))?;
+    if !resp.ok() {
+        return Err(format!("HTTP {} {}", resp.status(), resp.status_text()));
+    }
+    resp.json::<ChatJobStatus>()
+        .await
+        .map_err(|err| format!("invalid chat status payload: {err}"))
+}
+
+pub async fn cancel_chat(id: &str) -> Result<(), String> {
+    let url = format!("/api/chat/{}", encode_path_segment(id));
+    let _ = Request::delete(&url)
+        .send()
+        .await
+        .map_err(|err| format!("failed to cancel chat: {err}"))?;
+    Ok(())
 }

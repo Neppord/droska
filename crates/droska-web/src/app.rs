@@ -6,14 +6,16 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 
 use crate::api;
+use crate::chat_view::ChatView;
 use crate::eval_view::EvalView;
-use crate::format::{LINE_PAGE_SIZE, breadcrumbs, format_bytes};
+use crate::format::{LINE_PAGE_SIZE, format_bytes, is_within_root, scoped_breadcrumbs};
 use crate::mikado_view::MikadoView;
 use crate::ticket_view::TicketView;
 use crate::tools_view::ToolsView;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ActiveTab {
+    Chat,
     Files,
     Tools,
     Mikado,
@@ -38,12 +40,18 @@ enum FileState {
 
 #[component]
 pub fn App() -> impl IntoView {
-    let active_tab = RwSignal::new(ActiveTab::Files);
+    AppWithInitialTab(AppWithInitialTabProps {
+        initial_tab: ActiveTab::Chat,
+    })
+}
+
+#[component]
+fn AppWithInitialTab(initial_tab: ActiveTab) -> impl IntoView {
+    let active_tab = RwSignal::new(initial_tab);
     let ticket_root = RwSignal::new(String::new());
 
-    let home_dir = RwSignal::new(None::<String>);
+    let root_dir = RwSignal::new(String::new());
     let current_dir = RwSignal::new(String::new());
-    let path_input = RwSignal::new(String::new());
     let show_hidden = RwSignal::new(false);
     let filter_query = RwSignal::new(String::new());
     let dir_state = RwSignal::new(DirState::Loading);
@@ -58,10 +66,13 @@ pub fn App() -> impl IntoView {
         if trimmed.is_empty() {
             return;
         }
+        let root = root_dir.get_untracked();
+        if !root.is_empty() && !is_within_root(&trimmed, &root) {
+            return;
+        }
 
         let req_id = dir_req_id.get_untracked() + 1;
         dir_req_id.set(req_id);
-        path_input.set(trimmed.clone());
         filter_query.set(String::new());
         dir_state.set(DirState::Loading);
 
@@ -78,8 +89,14 @@ pub fn App() -> impl IntoView {
 
             match result {
                 Ok(ToolOutput::ListDir(output)) => {
+                    let root = root_dir.get_untracked();
+                    if !root.is_empty() && !is_within_root(&output.path, &root) {
+                        dir_state.set(DirState::Error(
+                            "cannot browse outside the workspace directory".to_owned(),
+                        ));
+                        return;
+                    }
                     current_dir.set(output.path.clone());
-                    path_input.set(output.path.clone());
                     dir_state.set(DirState::Loaded(output));
                 }
                 Ok(_) => dir_state.set(DirState::Error("unexpected tool response".to_owned())),
@@ -128,7 +145,7 @@ pub fn App() -> impl IntoView {
         match api::fetch_context().await {
             Ok(ctx) => {
                 ticket_root.set(ctx.initial_dir.clone());
-                home_dir.set(ctx.home_dir);
+                root_dir.set(ctx.initial_dir.clone());
                 open_dir(ctx.initial_dir, show_hidden.get_untracked());
             }
             Err(message) => {
@@ -153,18 +170,19 @@ pub fn App() -> impl IntoView {
         active_tab.set(ActiveTab::Tickets);
     });
 
-    let up_target = move || match dir_state.get() {
-        DirState::Loaded(output) => output.parent,
-        DirState::Error(_) => {
-            let fallback = current_dir.get();
-            (!fallback.is_empty()).then_some(fallback)
+    let up_target = move || {
+        let root = root_dir.get();
+        match dir_state.get() {
+            DirState::Loaded(output) => output
+                .parent
+                .filter(|parent| root.is_empty() || is_within_root(parent, &root)),
+            DirState::Error(_) => {
+                let fallback = current_dir.get();
+                (!fallback.is_empty() && (root.is_empty() || is_within_root(&fallback, &root)))
+                    .then_some(fallback)
+            }
+            DirState::Loading => None,
         }
-        DirState::Loading => None,
-    };
-
-    let on_path_submit = move |ev: leptos::ev::SubmitEvent| {
-        ev.prevent_default();
-        open_dir(path_input.get_untracked(), show_hidden.get_untracked());
     };
 
     let on_toggle_hidden = move |_| {
@@ -184,6 +202,20 @@ pub fn App() -> impl IntoView {
                 </div>
 
                 <div class="mode-tabs" role="tablist" aria-label="Workspace mode">
+                    <button
+                        type="button"
+                        role="tab"
+                        class=move || {
+                            if active_tab.get() == ActiveTab::Chat {
+                                "mode-tab active"
+                            } else {
+                                "mode-tab"
+                            }
+                        }
+                        on:click=move |_| active_tab.set(ActiveTab::Chat)
+                    >
+                        "Chat"
+                    </button>
                     <button
                         type="button"
                         role="tab"
@@ -271,46 +303,15 @@ pub fn App() -> impl IntoView {
                         >
                             "Up"
                         </button>
-                        <button
-                            type="button"
-                            class="nav-btn"
-                            title="Home directory"
-                            disabled=move || home_dir.get().is_none()
-                            on:click=move |_| {
-                                if let Some(home) = home_dir.get_untracked() {
-                                    open_dir(home, show_hidden.get_untracked());
-                                }
-                            }
-                        >
-                            "Home"
-                        </button>
-                        <button
-                            type="button"
-                            class="nav-btn"
-                            title="Filesystem root /"
-                            on:click=move |_| {
-                                open_dir("/".to_owned(), show_hidden.get_untracked());
-                            }
-                        >
-                            "Root"
-                        </button>
                     </div>
-
-                    <form class="path-form" on:submit=on_path_submit>
-                        <input
-                            type="text"
-                            class="path-input"
-                            placeholder="/path/to/directory"
-                            spellcheck="false"
-                            prop:value=move || path_input.get()
-                            on:input=move |ev| path_input.set(event_target_value(&ev))
-                        />
-                        <button type="submit" class="nav-btn go-btn">"Open"</button>
-                    </form>
                 </Show>
             </header>
 
             {move || match active_tab.get() {
+                ActiveTab::Chat => view! {
+                    <ChatView workspace_dir=current_dir />
+                }
+                .into_any(),
                 ActiveTab::Tools => view! {
                     <ToolsView
                         browsed_dir=current_dir
@@ -343,7 +344,7 @@ pub fn App() -> impl IntoView {
                     <>
                         <nav class="breadcrumbs" aria-label="Current directory path">
                 {move || {
-                    let crumbs = breadcrumbs(&current_dir.get());
+                    let crumbs = scoped_breadcrumbs(&current_dir.get(), &root_dir.get());
                     if crumbs.is_empty() {
                         view! { <span class="crumb-placeholder">"…"</span> }.into_any()
                     } else {
@@ -773,9 +774,13 @@ mod tests {
     }
 
     fn render_app_html() -> String {
+        render_app_tab_html(ActiveTab::Chat)
+    }
+
+    fn render_app_tab_html(initial_tab: ActiveTab) -> String {
         let _ = Executor::init_custom_executor(NoopExecutor);
         let owner = Owner::new();
-        owner.with(|| untrack(|| view! { <App /> }.to_html()))
+        owner.with(|| untrack(|| view! { <AppWithInitialTab initial_tab=initial_tab /> }.to_html()))
     }
 
     fn extract_element<'a>(
@@ -833,7 +838,7 @@ mod tests {
 
     #[test]
     fn hidden_files_toggle_is_eye_button_next_to_filter() {
-        let html = render_app_html();
+        let html = render_app_tab_html(ActiveTab::Files);
         let topbar = extract_element(&html, "<header class=\"topbar\"", "</header>")
             .expect("topbar should render");
         let filter_bar = extract_element(&html, "<div class=\"filter-bar\"", "</div>")
@@ -893,6 +898,7 @@ mod tests {
         let mode_tabs = extract_element(after_lt, &after_lt[..tag_end], "</div>")
             .expect("mode-tabs should render");
         let text = strip_tags(mode_tabs);
+        assert!(text.contains("Chat"), "missing Chat tab: {text}");
         assert!(text.contains("Files"), "missing Files tab: {text}");
         assert!(text.contains("Tools"), "missing Tools tab: {text}");
         assert!(text.contains("Mikado"), "missing Mikado tab: {text}");

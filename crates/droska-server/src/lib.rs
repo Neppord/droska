@@ -2,8 +2,11 @@ pub mod eval;
 pub mod event_loop;
 pub mod graph;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use axum::extract::{Path as AxumPath, Query, Request, State};
 use axum::http::{Method, StatusCode, header};
@@ -20,9 +23,10 @@ use droska_agent::verifier::TicketVerifier;
 use droska_agent::shared_model::SharedQwen4;
 use droska_infer::tokenizer::ReasoningEffort;
 use droska_protocol::{
-    AppContext, MikadoAction, MikadoExecutionStatus, MikadoOutput, MikadoRequest, MikadoResponse,
-    MikadoResult, Role, TicketAction, TicketExecutionStatus, TicketOutput, TicketRequest, TicketResponse,
-    TicketResult, ToolCatalog,
+    AppContext, ChatJobState, ChatJobStatus, ChatRequest, ChatToolTrace, MikadoAction,
+    MikadoExecutionStatus, MikadoOutput, MikadoRequest, MikadoResponse, MikadoResult, Role,
+    TicketAction, TicketExecutionStatus, TicketOutput, TicketRequest, TicketResponse, TicketResult,
+    ToolCatalog,
 };
 use droska_tools::ToolRegistry;
 use serde::Deserialize;
@@ -30,19 +34,41 @@ use tower_http::services::{ServeDir, ServeFile};
 
 use crate::event_loop::DroskaEventLoop;
 
+const CHAT_PREVIEW_MAX_BYTES: usize = 6000;
+static NEXT_CHAT_JOB_ID: AtomicU64 = AtomicU64::new(1);
+
+struct ChatJob {
+    started_at: Instant,
+    cancelled: AtomicBool,
+    status: Mutex<ChatJobStatus>,
+}
+
+impl ChatJob {
+    fn snapshot(&self) -> ChatJobStatus {
+        let mut status = self.status.lock().expect("chat job lock poisoned").clone();
+        status.elapsed_ms = self.started_at.elapsed().as_millis() as u64;
+        status
+    }
+}
+
+type ChatJobStore = Arc<Mutex<HashMap<String, Arc<ChatJob>>>>;
+
 #[derive(Clone)]
 struct AppState {
     initial_dir: PathBuf,
     home_dir: Option<PathBuf>,
     registry: Arc<ToolRegistry>,
     event_loop: Arc<DroskaEventLoop>,
+    chat_provider: Option<BackendProvider>,
+    chat_jobs: ChatJobStore,
 }
 
-/// Shared tool registry, verifier, and requester runtime (local Qwen4 or remote OpenAI).
+/// Shared tool registry, verifier, requester, and backend provider runtime.
 pub struct AgentRuntime {
     pub registry: Arc<ToolRegistry>,
     pub verifier: Arc<dyn TicketVerifier>,
     pub requester: Arc<dyn MikadoRequester>,
+    pub provider: BackendProvider,
 }
 
 fn load_repo_wizards(registry: &ToolRegistry, root: &std::path::Path) {
@@ -75,11 +101,12 @@ fn build_agent_runtime_with_provider(
     let verifier: Arc<dyn TicketVerifier> =
         Arc::new(AgentVerifierRunner::new(provider.clone(), Arc::clone(&registry)));
     let requester: Arc<dyn MikadoRequester> =
-        Arc::new(AgentRequesterRunner::new(provider, Arc::clone(&registry)));
+        Arc::new(AgentRequesterRunner::new(provider.clone(), Arc::clone(&registry)));
     AgentRuntime {
         registry,
         verifier,
         requester,
+        provider,
     }
 }
 
@@ -188,6 +215,8 @@ pub fn router_with_registry(
         home_dir,
         registry,
         event_loop,
+        chat_provider: None,
+        chat_jobs: Arc::new(Mutex::new(HashMap::new())),
     };
     build_router(dist_dir, state)
 }
@@ -201,6 +230,27 @@ pub fn router_with_event_loop(
     verifier: Option<Arc<dyn TicketVerifier>>,
     requester: Option<Arc<dyn MikadoRequester>>,
 ) -> (Router, tokio::task::JoinHandle<()>) {
+    router_with_event_loop_and_chat(
+        dist_dir,
+        initial_dir,
+        home_dir,
+        registry,
+        verifier,
+        requester,
+        None,
+    )
+}
+
+/// Builds the Axum router with the background event loop and an optional ephemeral read-only chat provider.
+pub fn router_with_event_loop_and_chat(
+    dist_dir: PathBuf,
+    initial_dir: PathBuf,
+    home_dir: Option<PathBuf>,
+    registry: Arc<ToolRegistry>,
+    verifier: Option<Arc<dyn TicketVerifier>>,
+    requester: Option<Arc<dyn MikadoRequester>>,
+    chat_provider: Option<BackendProvider>,
+) -> (Router, tokio::task::JoinHandle<()>) {
     let event_loop = Arc::new(DroskaEventLoop::new(
         initial_dir.clone(),
         Arc::clone(&registry),
@@ -213,6 +263,8 @@ pub fn router_with_event_loop(
         home_dir,
         registry,
         event_loop,
+        chat_provider,
+        chat_jobs: Arc::new(Mutex::new(HashMap::new())),
     };
     (build_router(dist_dir, state), handle)
 }
@@ -329,6 +381,8 @@ fn build_router(dist_dir: PathBuf, state: AppState) -> Router {
 
     Router::new()
         .route("/api/context", get(get_context))
+        .route("/api/chat", post(handle_chat))
+        .route("/api/chat/{id}", get(get_chat_status).delete(cancel_chat))
         .route("/api/tools", get(list_tools))
         .route("/api/tools/invoke", post(invoke_tool))
         .route("/api/ticket", post(handle_ticket))
@@ -349,6 +403,146 @@ fn build_router(dist_dir: PathBuf, state: AppState) -> Router {
 #[derive(Deserialize)]
 struct ToolsQuery {
     role: Option<Role>,
+}
+
+fn append_preview_tail(preview: &mut String, chunk: &str) {
+    preview.push_str(chunk);
+    if preview.len() > CHAT_PREVIEW_MAX_BYTES {
+        let mut cut = preview.len() - CHAT_PREVIEW_MAX_BYTES;
+        while cut < preview.len() && !preview.is_char_boundary(cut) {
+            cut += 1;
+        }
+        preview.drain(..cut);
+    }
+}
+
+async fn handle_chat(
+    State(state): State<AppState>,
+    Json(req): Json<ChatRequest>,
+) -> Result<Json<ChatJobStatus>, (StatusCode, String)> {
+    let Some(provider) = state.chat_provider.clone() else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "chat backend is not available in dashboard-only mode".to_owned(),
+        ));
+    };
+
+    let job_id = format!("chat-{}", NEXT_CHAT_JOB_ID.fetch_add(1, Ordering::Relaxed));
+    let initial_status = ChatJobStatus {
+        id: job_id.clone(),
+        state: ChatJobState::Running,
+        phase: "Starting…".to_owned(),
+        elapsed_ms: 0,
+        stream_preview: String::new(),
+        tool_calls: Vec::<ChatToolTrace>::new(),
+        reply: None,
+        error: None,
+    };
+    let job = Arc::new(ChatJob {
+        started_at: Instant::now(),
+        cancelled: AtomicBool::new(false),
+        status: Mutex::new(initial_status.clone()),
+    });
+    state
+        .chat_jobs
+        .lock()
+        .expect("chat jobs lock poisoned")
+        .insert(job_id.clone(), Arc::clone(&job));
+
+    let registry = Arc::clone(&state.registry);
+    let root = state.initial_dir.clone();
+    let messages = req.messages;
+    let job_for_task = Arc::clone(&job);
+
+    tokio::task::spawn_blocking(move || {
+        use droska_agent::chat::{ChatProgressEvent, run_ephemeral_chat_with_progress};
+
+        let is_cancelled = || job_for_task.cancelled.load(Ordering::Relaxed);
+        let mut on_event = |event: ChatProgressEvent| {
+            let mut status = job_for_task.status.lock().expect("chat job lock poisoned");
+            if status.state != ChatJobState::Running {
+                return;
+            }
+            match event {
+                ChatProgressEvent::Phase(phase) => status.phase = phase,
+                ChatProgressEvent::Chunk(chunk) => append_preview_tail(&mut status.stream_preview, &chunk),
+                ChatProgressEvent::ToolCall(trace) => status.tool_calls.push(trace),
+            }
+        };
+
+        let result = run_ephemeral_chat_with_progress(
+            &provider,
+            &registry,
+            &root,
+            &messages,
+            &is_cancelled,
+            &mut on_event,
+        );
+        let mut status = job_for_task.status.lock().expect("chat job lock poisoned");
+        if job_for_task.cancelled.load(Ordering::Relaxed) {
+            status.state = ChatJobState::Cancelled;
+            status.phase = "Cancelled".to_owned();
+            return;
+        }
+        match result {
+            Ok(resp) => {
+                status.state = ChatJobState::Done;
+                status.phase = "Done".to_owned();
+                status.tool_calls = resp.tool_calls;
+                status.reply = Some(resp.reply);
+            }
+            Err(err) => {
+                status.state = ChatJobState::Error;
+                status.phase = "Error".to_owned();
+                status.error = Some(err.to_string());
+            }
+        }
+    });
+
+    Ok(Json(initial_status))
+}
+
+async fn get_chat_status(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<ChatJobStatus>, StatusCode> {
+    let job = state
+        .chat_jobs
+        .lock()
+        .expect("chat jobs lock poisoned")
+        .get(&id)
+        .cloned()
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let snapshot = job.snapshot();
+    if snapshot.state != ChatJobState::Running {
+        state
+            .chat_jobs
+            .lock()
+            .expect("chat jobs lock poisoned")
+            .remove(&id);
+    }
+    Ok(Json(snapshot))
+}
+
+async fn cancel_chat(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<ChatJobStatus>, StatusCode> {
+    let job = state
+        .chat_jobs
+        .lock()
+        .expect("chat jobs lock poisoned")
+        .remove(&id)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    job.cancelled.store(true, Ordering::Relaxed);
+    {
+        let mut status = job.status.lock().expect("chat job lock poisoned");
+        if status.state == ChatJobState::Running {
+            status.state = ChatJobState::Cancelled;
+            status.phase = "Cancelled".to_owned();
+        }
+    }
+    Ok(Json(job.snapshot()))
 }
 
 async fn list_tools(
