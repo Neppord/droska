@@ -12,7 +12,7 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 
 use crate::api;
-use crate::sidebar::ResizableSidebar;
+use crate::sidebar::{DrawerSide, MainView, ResizableSidebar, SidebarState};
 use crate::tool_form::{
     FieldValue, build_args_json, initial_values, parse_tool_params, render_param_field,
 };
@@ -798,52 +798,64 @@ pub fn MikadoView(
     };
 
     view! {
-        <div class="ticket-layout">
-            <div class="ticket-toolbar">
-                <span class="toolbar-label">"Repo"</span>
-                <form class="path-form" on:submit=on_repo_submit>
-                    <input
-                        type="text"
-                        class="path-input"
-                        placeholder="/path/to/git/repo"
-                        spellcheck="false"
-                        prop:value=move || root_input.get()
-                        on:input=move |ev| root_input.set(event_target_value(&ev))
-                    />
-                    <button type="submit" class="nav-btn go-btn">"Load"</button>
-                </form>
-                <button
-                    type="button"
-                    class="nav-btn"
-                    title="Load Mikado graph for current Files directory"
-                    disabled=move || {
-                        let b = browsed_dir.get();
-                        b.trim().is_empty() || b == ticket_root.get()
-                    }
-                    on:click=on_use_browsed
-                >
-                    "Use browsed folder"
-                </button>
-                <button
-                    type="button"
-                    class="nav-btn go-btn"
-                    disabled=incomplete_goal_exists
-                    title=move || {
-                        if incomplete_goal_exists() {
-                            "Complete the active Mikado goal before creating another"
-                        } else {
-                            "Create a new top-level Mikado goal"
-                        }
-                    }
-                    on:click=on_start_new_goal
-                >
-                    "+ New Goal"
-                </button>
-            </div>
-
-            <main class="workspace">
-                <ResizableSidebar class="sidebar ticket-sidebar">
-                    <div class="mikado-sidebar-section">
+        <main class=move || {
+            let st = expect_context::<SidebarState>();
+            let show_drawer = st.right_drawer.get() == Some(crate::sidebar::RightDrawer::Mikado);
+            let show_main = st.main_view.get() == MainView::Mikado;
+            match (show_drawer, show_main) {
+                (true, true) => "slot-group",
+                (true, false) => "slot-group hide-main",
+                (false, true) => "slot-group hide-drawer",
+                (false, false) => "slot-group hide-drawer hide-main",
+            }
+        }>
+            <ResizableSidebar class="sidebar ticket-sidebar" side=DrawerSide::Right>
+                <div class="ticket-toolbar drawer-toolbar">
+                    <form class="path-form" on:submit=on_repo_submit>
+                        <input
+                            type="text"
+                            class="path-input"
+                            placeholder="/path/to/git/repo"
+                            spellcheck="false"
+                            prop:value=move || root_input.get()
+                            on:input=move |ev| root_input.set(event_target_value(&ev))
+                        />
+                        <button type="submit" class="nav-btn go-btn">"Load"</button>
+                    </form>
+                    <div class="drawer-toolbar-actions">
+                        <button
+                            type="button"
+                            class="nav-btn"
+                            title="Load Mikado graph for current Files directory"
+                            disabled=move || {
+                                let b = browsed_dir.get();
+                                b.trim().is_empty() || b == ticket_root.get()
+                            }
+                            on:click=on_use_browsed
+                        >
+                            "Use browsed"
+                        </button>
+                        <button
+                            type="button"
+                            class="nav-btn go-btn"
+                            disabled=incomplete_goal_exists
+                            title=move || {
+                                if incomplete_goal_exists() {
+                                    "Complete the active Mikado goal before creating another"
+                                } else {
+                                    "Create a new top-level Mikado goal"
+                                }
+                            }
+                            on:click=move |ev| {
+                                expect_context::<SidebarState>().main_view.set(MainView::Mikado);
+                                on_start_new_goal(ev);
+                            }
+                        >
+                            "+ New Goal"
+                        </button>
+                    </div>
+                </div>
+                <div class="mikado-sidebar-section">
                         <div class="ticket-list-meta">"Mikado Goals"</div>
                         <div class="mikado-goals-list">
                             {move || match list_state.get() {
@@ -974,7 +986,7 @@ pub fn MikadoView(
                     }}
                 </ResizableSidebar>
 
-                <section class="viewer">
+                <section class="viewer slot-main">
                     {move || match pane_mode.get() {
                         MikadoPaneMode::Empty => view! {
                             <div class="viewer-empty">
@@ -1678,7 +1690,6 @@ pub fn MikadoView(
                     }}
                 </section>
             </main>
-        </div>
     }
 }
 

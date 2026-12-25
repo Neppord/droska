@@ -10,63 +10,29 @@ use crate::chat_view::ChatView;
 use crate::eval_view::EvalView;
 use crate::format::{LINE_PAGE_SIZE, format_bytes, is_within_root, scoped_breadcrumbs};
 use crate::mikado_view::MikadoView;
-use crate::sidebar::{ResizableSidebar, SidebarState};
+use crate::sidebar::{DrawerSide, LeftDrawer, MainView, ResizableSidebar, RightDrawer, SidebarState};
 use crate::ticket_view::TicketView;
 use crate::tools_view::ToolsView;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ActiveTab {
-    Chat,
-    Files,
-    Tools,
-    Mikado,
-    Tickets,
-    Eval,
-}
-
-impl ActiveTab {
-    fn as_hash(self) -> &'static str {
-        match self {
-            Self::Chat => "#chat",
-            Self::Files => "#files",
-            Self::Tools => "#tools",
-            Self::Mikado => "#mikado",
-            Self::Tickets => "#tickets",
-            Self::Eval => "#eval",
-        }
-    }
-
-    fn from_hash(hash: &str) -> Self {
-        match hash.trim().trim_start_matches('#').to_ascii_lowercase().as_str() {
-            "files" => Self::Files,
-            "tools" => Self::Tools,
-            "mikado" => Self::Mikado,
-            "tickets" => Self::Tickets,
-            "eval" => Self::Eval,
-            _ => Self::Chat,
-        }
-    }
-}
-
-fn initial_tab_from_url() -> ActiveTab {
+fn initial_main_from_url() -> MainView {
     #[cfg(target_arch = "wasm32")]
     {
         window()
             .location()
             .hash()
-            .map(|h| ActiveTab::from_hash(&h))
-            .unwrap_or(ActiveTab::Chat)
+            .map(|h| MainView::from_hash(&h))
+            .unwrap_or(MainView::Chat)
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        ActiveTab::Chat
+        MainView::Chat
     }
 }
 
-fn sync_tab_to_url(tab: ActiveTab) {
+fn sync_main_to_url(view: MainView) {
     #[cfg(target_arch = "wasm32")]
     {
-        let target = tab.as_hash();
+        let target = view.as_hash();
         let location = window().location();
         if location.hash().ok().as_deref() != Some(target) {
             let _ = location.set_hash(target);
@@ -74,7 +40,7 @@ fn sync_tab_to_url(tab: ActiveTab) {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let _ = tab;
+        let _ = view;
     }
 }
 
@@ -96,17 +62,16 @@ enum FileState {
 #[component]
 pub fn App() -> impl IntoView {
     AppWithInitialTab(AppWithInitialTabProps {
-        initial_tab: initial_tab_from_url(),
+        initial_tab: initial_main_from_url(),
     })
 }
 
 #[component]
-fn AppWithInitialTab(initial_tab: ActiveTab) -> impl IntoView {
-    let active_tab = RwSignal::new(initial_tab);
-    let sidebar_state = SidebarState::new();
+fn AppWithInitialTab(initial_tab: MainView) -> impl IntoView {
+    let sidebar_state = SidebarState::new(initial_tab);
     provide_context(sidebar_state);
     Effect::new(move || {
-        sync_tab_to_url(active_tab.get());
+        sync_main_to_url(sidebar_state.main_view.get());
     });
     let ticket_root = RwSignal::new(String::new());
 
@@ -171,6 +136,7 @@ fn AppWithInitialTab(initial_tab: ActiveTab) -> impl IntoView {
             file_req_id.set(req_id);
             selected_file_path.set(Some(target_path.clone()));
             file_state.set(FileState::Loading(target_path.clone()));
+            sidebar_state.main_view.set(MainView::Files);
 
             spawn_local(async move {
                 let result = api::invoke_tool(ToolCall::ReadFile(ReadFileArgs {
@@ -215,19 +181,22 @@ fn AppWithInitialTab(initial_tab: ActiveTab) -> impl IntoView {
     });
 
     let on_open_raw_file = Callback::new(move |file_path: String| {
-        active_tab.set(ActiveTab::Files);
+        sidebar_state.left_drawer.set(Some(LeftDrawer::Files));
+        sidebar_state.main_view.set(MainView::Files);
         open_file(file_path, None, None);
     });
 
     let on_open_match = Callback::new(move |(file_path, line): (String, usize)| {
         let start = line.saturating_sub(10).max(1);
         let end = start + LINE_PAGE_SIZE - 1;
-        active_tab.set(ActiveTab::Files);
+        sidebar_state.left_drawer.set(Some(LeftDrawer::Files));
+        sidebar_state.main_view.set(MainView::Files);
         open_file(file_path, Some(start), Some(end));
     });
 
     let on_open_tickets_tab = Callback::new(move |()| {
-        active_tab.set(ActiveTab::Tickets);
+        sidebar_state.right_drawer.set(Some(RightDrawer::Tickets));
+        sidebar_state.main_view.set(MainView::Tickets);
     });
 
     let up_target = move || {
@@ -261,118 +230,21 @@ fn AppWithInitialTab(initial_tab: ActiveTab) -> impl IntoView {
                     <span class="brand-mark">"droska"</span>
                 </div>
 
-                <div class="mode-tabs" role="tablist" aria-label="Workspace mode">
-                    <button
-                        type="button"
-                        role="tab"
-                        class=move || {
-                            if active_tab.get() == ActiveTab::Chat {
-                                "mode-tab active"
-                            } else {
-                                "mode-tab"
-                            }
+                <button
+                    type="button"
+                    class=move || {
+                        if sidebar_state.main_view.get() == MainView::Chat {
+                            "mode-tab active"
+                        } else {
+                            "mode-tab"
                         }
-                        on:click=move |_| active_tab.set(ActiveTab::Chat)
-                    >
-                        "Chat"
-                    </button>
-                    <button
-                        type="button"
-                        role="tab"
-                        class=move || {
-                            if active_tab.get() == ActiveTab::Files {
-                                "mode-tab active"
-                            } else {
-                                "mode-tab"
-                            }
-                        }
-                        on:click=move |_| active_tab.set(ActiveTab::Files)
-                    >
-                        "Files"
-                    </button>
-                    <button
-                        type="button"
-                        role="tab"
-                        class=move || {
-                            if active_tab.get() == ActiveTab::Tools {
-                                "mode-tab active"
-                            } else {
-                                "mode-tab"
-                            }
-                        }
-                        on:click=move |_| active_tab.set(ActiveTab::Tools)
-                    >
-                        "Tools"
-                    </button>
-                    <button
-                        type="button"
-                        role="tab"
-                        class=move || {
-                            if active_tab.get() == ActiveTab::Mikado {
-                                "mode-tab active"
-                            } else {
-                                "mode-tab"
-                            }
-                        }
-                        on:click=move |_| active_tab.set(ActiveTab::Mikado)
-                    >
-                        "Mikado"
-                    </button>
-                    <button
-                        type="button"
-                        role="tab"
-                        class=move || {
-                            if active_tab.get() == ActiveTab::Tickets {
-                                "mode-tab active"
-                            } else {
-                                "mode-tab"
-                            }
-                        }
-                        on:click=move |_| active_tab.set(ActiveTab::Tickets)
-                    >
-                        "Tickets"
-                    </button>
-                    <button
-                        type="button"
-                        role="tab"
-                        class=move || {
-                            if active_tab.get() == ActiveTab::Eval {
-                                "mode-tab active"
-                            } else {
-                                "mode-tab"
-                            }
-                        }
-                        on:click=move |_| active_tab.set(ActiveTab::Eval)
-                    >
-                        "Eval"
-                    </button>
-                </div>
+                    }
+                    on:click=move |_| sidebar_state.main_view.set(MainView::Chat)
+                >
+                    "Chat"
+                </button>
 
-                <Show when=move || active_tab.get() != ActiveTab::Chat>
-                    <button
-                        type="button"
-                        class="nav-btn sidebar-hide-btn"
-                        title=move || {
-                            if sidebar_state.open.get() {
-                                "Hide sidebar"
-                            } else {
-                                "Show sidebar"
-                            }
-                        }
-                        aria-label=move || {
-                            if sidebar_state.open.get() {
-                                "Hide sidebar"
-                            } else {
-                                "Show sidebar"
-                            }
-                        }
-                        on:click=move |_| sidebar_state.toggle()
-                    >
-                        {move || if sidebar_state.open.get() { "«" } else { "»" }}
-                    </button>
-                </Show>
-
-                <Show when=move || active_tab.get() == ActiveTab::Files>
+                <Show when=move || sidebar_state.left_drawer.get() == Some(LeftDrawer::Files)>
                     <div class="nav-actions">
                         <button
                             type="button"
@@ -391,78 +263,89 @@ fn AppWithInitialTab(initial_tab: ActiveTab) -> impl IntoView {
                 </Show>
             </header>
 
-            {move || match active_tab.get() {
-                ActiveTab::Chat => view! {
-                    <ChatView workspace_dir=current_dir />
-                }
-                .into_any(),
-                ActiveTab::Tools => view! {
-                    <ToolsView
-                        browsed_dir=current_dir
-                        on_open_match=on_open_match
-                    />
-                }
-                .into_any(),
-                ActiveTab::Mikado => view! {
-                    <MikadoView
-                        ticket_root=ticket_root
-                        browsed_dir=current_dir
-                        on_open_raw_file=on_open_raw_file
-                        on_open_tickets_tab=on_open_tickets_tab
-                    />
-                }
-                .into_any(),
-                ActiveTab::Tickets => view! {
-                    <TicketView
-                        ticket_root=ticket_root
-                        browsed_dir=current_dir
-                        on_open_raw_file=on_open_raw_file
-                    />
-                }
-                .into_any(),
-                ActiveTab::Eval => view! {
-                    <EvalView on_open_raw_file=on_open_raw_file />
-                }
-                .into_any(),
-                ActiveTab::Files => view! {
-                    <>
-                        <nav class="breadcrumbs" aria-label="Current directory path">
-                {move || {
-                    let crumbs = scoped_breadcrumbs(&current_dir.get(), &root_dir.get());
-                    if crumbs.is_empty() {
-                        view! { <span class="crumb-placeholder">"…"</span> }.into_any()
-                    } else {
-                        let last_idx = crumbs.len().saturating_sub(1);
-                        let first_is_root = crumbs.first().is_some_and(|c| c.label == "/");
-                        crumbs
-                            .into_iter()
-                            .enumerate()
-                            .map(|(idx, crumb)| {
-                                let target = crumb.path.clone();
-                                let is_last = idx == last_idx;
-                                view! {
-                                    <>
-                                        {(idx > 0 && !(idx == 1 && first_is_root)).then(|| {
-                                            view! { <span class="crumb-sep">"/"</span> }
-                                        })}
-                                        <button
-                                            type="button"
-                                            class=if is_last { "crumb current" } else { "crumb" }
-                                            on:click=move |_| open_dir(target.clone(), show_hidden.get_untracked())
-                                        >
-                                            {crumb.label}
-                                        </button>
-                                    </>
-                                }
-                            })
-                            .collect_view()
-                            .into_any()
-                    }
-                }}
-            </nav>
+            <div class="workbench">
+                <nav class="gutter gutter-left" aria-label="Left drawers">
+                    <button
+                        type="button"
+                        class=move || {
+                            if sidebar_state.left_drawer.get() == Some(LeftDrawer::Files) {
+                                "gutter-btn active"
+                            } else {
+                                "gutter-btn"
+                            }
+                        }
+                        title="Files drawer"
+                        on:click=move |_| sidebar_state.toggle_left(LeftDrawer::Files)
+                    >
+                        "Files"
+                    </button>
+                    <button
+                        type="button"
+                        class=move || {
+                            if sidebar_state.left_drawer.get() == Some(LeftDrawer::Tools) {
+                                "gutter-btn active"
+                            } else {
+                                "gutter-btn"
+                            }
+                        }
+                        title="Tools drawer"
+                        on:click=move |_| sidebar_state.toggle_left(LeftDrawer::Tools)
+                    >
+                        "Tools"
+                    </button>
+                </nav>
 
-            <main class="workspace">
-                <ResizableSidebar class="sidebar">
+                <Show when=move || sidebar_state.main_view.get() == MainView::Chat>
+                    <div class="slot-main">
+                        <ChatView workspace_dir=current_dir />
+                    </div>
+                </Show>
+
+                <div class=move || {
+                    let show_drawer = sidebar_state.left_drawer.get() == Some(LeftDrawer::Files);
+                    let show_main = sidebar_state.main_view.get() == MainView::Files;
+                    match (show_drawer, show_main) {
+                        (true, true) => "slot-group",
+                        (true, false) => "slot-group hide-main",
+                        (false, true) => "slot-group hide-drawer",
+                        (false, false) => "slot-group hide-drawer hide-main",
+                    }
+                }>
+                <ResizableSidebar class="sidebar" side=DrawerSide::Left>
+                    <nav class="breadcrumbs" aria-label="Current directory path">
+                        {move || {
+                            let crumbs = scoped_breadcrumbs(&current_dir.get(), &root_dir.get());
+                            if crumbs.is_empty() {
+                                view! { <span class="crumb-placeholder">"…"</span> }.into_any()
+                            } else {
+                                let last_idx = crumbs.len().saturating_sub(1);
+                                let first_is_root = crumbs.first().is_some_and(|c| c.label == "/");
+                                crumbs
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(idx, crumb)| {
+                                        let target = crumb.path.clone();
+                                        let is_last = idx == last_idx;
+                                        view! {
+                                            <>
+                                                {(idx > 0 && !(idx == 1 && first_is_root)).then(|| {
+                                                    view! { <span class="crumb-sep">"/"</span> }
+                                                })}
+                                                <button
+                                                    type="button"
+                                                    class=if is_last { "crumb current" } else { "crumb" }
+                                                    on:click=move |_| open_dir(target.clone(), show_hidden.get_untracked())
+                                                >
+                                                    {crumb.label}
+                                                </button>
+                                            </>
+                                        }
+                                    })
+                                    .collect_view()
+                                    .into_any()
+                            }
+                        }}
+                    </nav>
                     <div class="filter-bar">
                         <input
                             type="text"
@@ -630,7 +513,7 @@ fn AppWithInitialTab(initial_tab: ActiveTab) -> impl IntoView {
                     </div>
                 </ResizableSidebar>
 
-                <section class="reader-pane">
+                <section class="reader-pane slot-main">
                     {move || match file_state.get() {
                         FileState::Empty => view! {
                             <div class="reader-empty">
@@ -763,11 +646,93 @@ fn AppWithInitialTab(initial_tab: ActiveTab) -> impl IntoView {
                         }
                     }}
                 </section>
-            </main>
-                    </>
-                }
-                .into_any(),
-            }}
+                </div>
+
+                <Show when=move || {
+                    sidebar_state.left_drawer.get() == Some(LeftDrawer::Tools)
+                        || sidebar_state.main_view.get() == MainView::Tools
+                }>
+                    <ToolsView
+                        browsed_dir=current_dir
+                        on_open_match=on_open_match
+                    />
+                </Show>
+
+                <Show when=move || {
+                    sidebar_state.right_drawer.get() == Some(RightDrawer::Mikado)
+                        || sidebar_state.main_view.get() == MainView::Mikado
+                }>
+                    <MikadoView
+                        ticket_root=ticket_root
+                        browsed_dir=current_dir
+                        on_open_raw_file=on_open_raw_file
+                        on_open_tickets_tab=on_open_tickets_tab
+                    />
+                </Show>
+
+                <Show when=move || {
+                    sidebar_state.right_drawer.get() == Some(RightDrawer::Tickets)
+                        || sidebar_state.main_view.get() == MainView::Tickets
+                }>
+                    <TicketView
+                        ticket_root=ticket_root
+                        browsed_dir=current_dir
+                        on_open_raw_file=on_open_raw_file
+                    />
+                </Show>
+
+                <Show when=move || {
+                    sidebar_state.right_drawer.get() == Some(RightDrawer::Eval)
+                        || sidebar_state.main_view.get() == MainView::Eval
+                }>
+                    <EvalView on_open_raw_file=on_open_raw_file />
+                </Show>
+
+                <nav class="gutter gutter-right" aria-label="Right drawers">
+                    <button
+                        type="button"
+                        class=move || {
+                            if sidebar_state.right_drawer.get() == Some(RightDrawer::Mikado) {
+                                "gutter-btn active"
+                            } else {
+                                "gutter-btn"
+                            }
+                        }
+                        title="Mikado drawer"
+                        on:click=move |_| sidebar_state.toggle_right(RightDrawer::Mikado)
+                    >
+                        "Mikado"
+                    </button>
+                    <button
+                        type="button"
+                        class=move || {
+                            if sidebar_state.right_drawer.get() == Some(RightDrawer::Tickets) {
+                                "gutter-btn active"
+                            } else {
+                                "gutter-btn"
+                            }
+                        }
+                        title="Tickets drawer"
+                        on:click=move |_| sidebar_state.toggle_right(RightDrawer::Tickets)
+                    >
+                        "Tickets"
+                    </button>
+                    <button
+                        type="button"
+                        class=move || {
+                            if sidebar_state.right_drawer.get() == Some(RightDrawer::Eval) {
+                                "gutter-btn active"
+                            } else {
+                                "gutter-btn"
+                            }
+                        }
+                        title="Eval drawer"
+                        on:click=move |_| sidebar_state.toggle_right(RightDrawer::Eval)
+                    >
+                        "Eval"
+                    </button>
+                </nav>
+            </div>
         </div>
     }
 }
@@ -862,10 +827,10 @@ mod tests {
     }
 
     fn render_app_html() -> String {
-        render_app_tab_html(ActiveTab::Chat)
+        render_app_tab_html(MainView::Chat)
     }
 
-    fn render_app_tab_html(initial_tab: ActiveTab) -> String {
+    fn render_app_tab_html(initial_tab: MainView) -> String {
         let _ = Executor::init_custom_executor(NoopExecutor);
         let owner = Owner::new();
         owner.with(|| untrack(|| view! { <AppWithInitialTab initial_tab=initial_tab /> }.to_html()))
@@ -926,7 +891,7 @@ mod tests {
 
     #[test]
     fn hidden_files_toggle_is_eye_button_next_to_filter() {
-        let html = render_app_tab_html(ActiveTab::Files);
+        let html = render_app_tab_html(MainView::Files);
         let topbar = extract_element(&html, "<header class=\"topbar\"", "</header>")
             .expect("topbar should render");
         let filter_bar = extract_element(&html, "<div class=\"filter-bar\"", "</div>")
@@ -973,40 +938,33 @@ mod tests {
     #[test]
     fn topbar_renders_files_tools_and_ticket_tabs() {
         let html = render_app_html();
-        let topbar = extract_element(&html, "<header class=\"topbar\"", "</header>")
-            .expect("topbar should render");
-        let mode_pos = topbar
-            .find("mode-tabs")
-            .expect("topbar should contain mode-tabs");
-        let open_pos = topbar[..mode_pos]
-            .rfind("<div")
-            .expect("mode-tabs opening div should exist");
-        let after_lt = &topbar[open_pos..];
-        let tag_end = after_lt.find('>').unwrap();
-        let mode_tabs = extract_element(after_lt, &after_lt[..tag_end], "</div>")
-            .expect("mode-tabs should render");
-        let text = strip_tags(mode_tabs);
-        assert!(text.contains("Chat"), "missing Chat tab: {text}");
-        assert!(text.contains("Files"), "missing Files tab: {text}");
-        assert!(text.contains("Tools"), "missing Tools tab: {text}");
-        assert!(text.contains("Mikado"), "missing Mikado tab: {text}");
-        assert!(text.contains("Tickets"), "missing Tickets tab: {text}");
-        assert!(text.contains("Eval"), "missing Eval tab: {text}");
+        let left_pos = html.find("gutter-left").expect("left gutter should render");
+        let right_pos = html.find("gutter-right").expect("right gutter should render");
+        let left_chunk = &html[left_pos..html[left_pos..].find("</nav>").unwrap() + left_pos];
+        let right_chunk = &html[right_pos..html[right_pos..].find("</nav>").unwrap() + right_pos];
+        let left_text = strip_tags(left_chunk);
+        let right_text = strip_tags(right_chunk);
+        assert!(left_text.contains("Files"), "missing Files drawer: {left_text}");
+        assert!(left_text.contains("Tools"), "missing Tools drawer: {left_text}");
+        assert!(right_text.contains("Mikado"), "missing Mikado drawer: {right_text}");
+        assert!(right_text.contains("Tickets"), "missing Tickets drawer: {right_text}");
+        assert!(right_text.contains("Eval"), "missing Eval drawer: {right_text}");
+        assert!(html.contains(">Chat<"), "missing Chat button");
     }
 
     #[test]
     fn active_tab_hash_roundtrip() {
-        for tab in [
-            ActiveTab::Chat,
-            ActiveTab::Files,
-            ActiveTab::Tools,
-            ActiveTab::Mikado,
-            ActiveTab::Tickets,
-            ActiveTab::Eval,
+        for view in [
+            MainView::Chat,
+            MainView::Files,
+            MainView::Tools,
+            MainView::Mikado,
+            MainView::Tickets,
+            MainView::Eval,
         ] {
-            assert_eq!(ActiveTab::from_hash(tab.as_hash()), tab);
+            assert_eq!(MainView::from_hash(view.as_hash()), view);
         }
-        assert_eq!(ActiveTab::from_hash(""), ActiveTab::Chat);
-        assert_eq!(ActiveTab::from_hash("#unknown"), ActiveTab::Chat);
+        assert_eq!(MainView::from_hash(""), MainView::Chat);
+        assert_eq!(MainView::from_hash("#unknown"), MainView::Chat);
     }
 }

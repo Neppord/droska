@@ -11,7 +11,7 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 
 use crate::api;
-use crate::sidebar::ResizableSidebar;
+use crate::sidebar::{DrawerSide, MainView, ResizableSidebar, SidebarState};
 use crate::tool_form::{
     FieldValue, build_args_json, initial_values, parse_tool_params, render_param_field,
 };
@@ -505,44 +505,55 @@ pub fn TicketView(
     };
 
     view! {
-        <div class="ticket-toolbar">
-            <form class="path-form" on:submit=on_root_submit>
-                <span class="toolbar-label">"Repo"</span>
-                <input
-                    type="text"
-                    class="path-input"
-                    placeholder="/path/to/repo"
-                    spellcheck="false"
-                    prop:value=move || ticket_root_input.get()
-                    on:input=move |ev| ticket_root_input.set(event_target_value(&ev))
-                />
-                <button type="submit" class="nav-btn">"Load"</button>
-            </form>
-
-            <button
-                type="button"
-                class="nav-btn"
-                title="Point ticket at the directory currently open in Files"
-                disabled=move || {
-                    let dir = browsed_dir.get();
-                    dir.is_empty() || dir == ticket_root.get()
-                }
-                on:click=on_use_browsed
-            >
-                "Use browsed folder"
-            </button>
-
-            <button
-                type="button"
-                class="nav-btn primary-btn"
-                on:click=on_start_new_ticket
-            >
-                "+ New ticket Ticket"
-            </button>
-        </div>
-
-        <main class="workspace">
-            <ResizableSidebar class="sidebar">
+        <main class=move || {
+            let st = expect_context::<SidebarState>();
+            let show_drawer = st.right_drawer.get() == Some(crate::sidebar::RightDrawer::Tickets);
+            let show_main = st.main_view.get() == MainView::Tickets;
+            match (show_drawer, show_main) {
+                (true, true) => "slot-group",
+                (true, false) => "slot-group hide-main",
+                (false, true) => "slot-group hide-drawer",
+                (false, false) => "slot-group hide-drawer hide-main",
+            }
+        }>
+            <ResizableSidebar class="sidebar" side=DrawerSide::Right>
+                <div class="ticket-toolbar drawer-toolbar">
+                    <form class="path-form" on:submit=on_root_submit>
+                        <input
+                            type="text"
+                            class="path-input"
+                            placeholder="/path/to/repo"
+                            spellcheck="false"
+                            prop:value=move || ticket_root_input.get()
+                            on:input=move |ev| ticket_root_input.set(event_target_value(&ev))
+                        />
+                        <button type="submit" class="nav-btn">"Load"</button>
+                    </form>
+                    <div class="drawer-toolbar-actions">
+                        <button
+                            type="button"
+                            class="nav-btn"
+                            title="Point ticket at the directory currently open in Files"
+                            disabled=move || {
+                                let dir = browsed_dir.get();
+                                dir.is_empty() || dir == ticket_root.get()
+                            }
+                            on:click=on_use_browsed
+                        >
+                            "Use browsed"
+                        </button>
+                        <button
+                            type="button"
+                            class="nav-btn primary-btn"
+                            on:click=move |ev| {
+                                expect_context::<SidebarState>().main_view.set(MainView::Tickets);
+                                on_start_new_ticket(ev);
+                            }
+                        >
+                            "+ New Ticket"
+                        </button>
+                    </div>
+                </div>
                 <div class="ticket-filters">
                     <input
                         type="text"
@@ -727,7 +738,7 @@ pub fn TicketView(
                 </div>
             </ResizableSidebar>
 
-            <section class="reader-pane">
+            <section class="reader-pane slot-main">
                 {move || match pane_mode.get() {
                     TicketPaneMode::Empty => view! {
                         <div class="reader-empty">

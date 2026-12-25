@@ -1,3 +1,4 @@
+#[cfg(target_arch = "wasm32")]
 use std::time::Duration;
 
 use droska_protocol::{
@@ -10,7 +11,7 @@ use leptos::task::spawn_local;
 use leptos::web_sys::HtmlPreElement;
 
 use crate::api;
-use crate::sidebar::ResizableSidebar;
+use crate::sidebar::{DrawerSide, MainView, ResizableSidebar, SidebarState};
 use crate::mikado_graph::MikadoGraphSvg;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -55,6 +56,7 @@ enum LogStatus {
 #[derive(Clone, Copy)]
 struct PollCtx {
     alive: RwSignal<bool>,
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     auto_poll: RwSignal<bool>,
     selected_run: RwSignal<Option<(String, String)>>,
     selected_slug: RwSignal<Option<String>>,
@@ -222,6 +224,7 @@ fn refresh_once(ctx: PollCtx, show_loading: bool) {
 }
 
 fn schedule_poll(ctx: PollCtx) {
+    #[cfg(target_arch = "wasm32")]
     set_timeout(
         move || {
             if ctx.alive.try_get_untracked() != Some(true) {
@@ -234,6 +237,8 @@ fn schedule_poll(ctx: PollCtx) {
         },
         Duration::from_millis(2000),
     );
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = ctx;
 }
 
 fn load_challenge_log(ctx: PollCtx, benchmark: String, run_name: String, slug: String) {
@@ -428,8 +433,18 @@ pub fn EvalView(on_open_raw_file: Callback<String>) -> impl IntoView {
     });
 
     view! {
-        <div class="eval-layout">
-            <ResizableSidebar class="eval-sidebar">
+        <div class=move || {
+            let st = expect_context::<SidebarState>();
+            let show_drawer = st.right_drawer.get() == Some(crate::sidebar::RightDrawer::Eval);
+            let show_main = st.main_view.get() == MainView::Eval;
+            match (show_drawer, show_main) {
+                (true, true) => "slot-group",
+                (true, false) => "slot-group hide-main",
+                (false, true) => "slot-group hide-drawer",
+                (false, false) => "slot-group hide-drawer hide-main",
+            }
+        }>
+            <ResizableSidebar class="eval-sidebar" side=DrawerSide::Right>
                 <div class="eval-sidebar-header">
                     <span class="eval-sidebar-title">"Eval Runs"</span>
                     <div class="eval-sidebar-actions">
@@ -555,7 +570,7 @@ pub fn EvalView(on_open_raw_file: Callback<String>) -> impl IntoView {
                 </div>
             </ResizableSidebar>
 
-            <main class="eval-main">
+            <main class="eval-main slot-main">
                 {move || match detail_status.get() {
                     DetailStatus::Empty => {
                         view! { <div class="eval-empty">"Select an evaluation run."</div> }

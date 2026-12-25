@@ -6,7 +6,7 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 
 use crate::api;
-use crate::sidebar::ResizableSidebar;
+use crate::sidebar::{DrawerSide, MainView, ResizableSidebar, SidebarState};
 
 const WEB_BASH_TIMEOUT_MS: u64 = 30_000;
 
@@ -194,9 +194,21 @@ pub fn ToolsView(
         }
     };
 
+    let sidebar_state = expect_context::<SidebarState>();
+    let group_cls = move || {
+        let show_drawer = sidebar_state.left_drawer.get() == Some(crate::sidebar::LeftDrawer::Tools);
+        let show_main = sidebar_state.main_view.get() == MainView::Tools;
+        match (show_drawer, show_main) {
+            (true, true) => "slot-group",
+            (true, false) => "slot-group hide-main",
+            (false, true) => "slot-group hide-drawer",
+            (false, false) => "slot-group hide-drawer hide-main",
+        }
+    };
+
     view! {
-        <main class="workspace">
-            <ResizableSidebar class="sidebar">
+        <main class=group_cls>
+            <ResizableSidebar class="sidebar" side=DrawerSide::Left>
                 <div class="ticket-list-meta">"Tool Catalog"</div>
                 <div class="entry-list tools-catalog">
                     {move || match catalog_state.get() {
@@ -290,7 +302,10 @@ pub fn ToolsView(
                 </div>
             </ResizableSidebar>
 
-            <section class="reader-pane">
+            <section
+                class="reader-pane slot-main"
+                on:click=move |_| sidebar_state.main_view.set(MainView::Tools)
+            >
                 <div class="reader-header">
                     <div class="reader-file-info">
                         <span class="reader-title">
