@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs::{self, File};
+use std::fs::{self, File, Metadata};
 use std::io::Read;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Weak};
 
 #[cfg(unix)]
@@ -393,6 +393,237 @@ impl RawBytesTensor {
     }
 }
 
+/// Source file fingerprint recorded in the `.w8_r16` sidecar header for staleness detection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceShardFingerprint {
+    pub filename: String,
+    pub len: u64,
+    pub mtime_sec: i64,
+    pub mtime_nsec: u32,
+}
+
+/// Summary of filtered `.w8_g64` tensors and their source files discovered without mapping shards.
+#[derive(Debug, Clone)]
+pub struct W8SourceManifest {
+    pub source_shards: Vec<SourceShardFingerprint>,
+    pub w8_tensor_names: Vec<String>,
+}
+
+pub(crate) struct StoreTensorInfo<'a> {
+    pub shard_idx: usize,
+    pub byte_start: u64,
+    pub byte_len: usize,
+    pub dtype: &'a str,
+    pub shape: &'a [usize],
+}
+
+fn file_mtime(meta: &Metadata) -> (i64, u32) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (meta.mtime(), meta.mtime_nsec() as u32)
+    }
+    #[cfg(not(unix))]
+    {
+        use std::time::UNIX_EPOCH;
+        match meta.modified() {
+            Ok(t) => match t.duration_since(UNIX_EPOCH) {
+                Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
+                Err(err) => {
+                    let d = err.duration();
+                    if d.subsec_nanos() == 0 {
+                        (-(d.as_secs() as i64), 0)
+                    } else {
+                        (-(d.as_secs() as i64) - 1, 1_000_000_000 - d.subsec_nanos())
+                    }
+                }
+            },
+            Err(_) => (0, 0),
+        }
+    }
+}
+
+fn shard_fingerprint(filename: String, meta: &Metadata) -> SourceShardFingerprint {
+    let (mtime_sec, mtime_nsec) = file_mtime(meta);
+    SourceShardFingerprint {
+        filename,
+        len: meta.len(),
+        mtime_sec,
+        mtime_nsec,
+    }
+}
+
+struct ShardResolver {
+    canon_snapshot: PathBuf,
+    hf_blobs_dir: Option<PathBuf>,
+    hf_hub_blobs_dir: Option<PathBuf>,
+}
+
+impl ShardResolver {
+    fn new(snapshot_dir: &Path) -> Result<Self, InferError> {
+        let canon_snapshot = fs::canonicalize(snapshot_dir).map_err(|err| {
+            InferError::InvalidWeights(format!(
+                "failed to canonicalize snapshot dir {}: {err}",
+                snapshot_dir.display()
+            ))
+        })?;
+        let hf_repo_dir = canon_snapshot
+            .parent()
+            .filter(|p| p.file_name().is_some_and(|n| n == "snapshots"))
+            .and_then(Path::parent);
+        let hf_blobs_dir = hf_repo_dir
+            .and_then(|repo_dir| fs::canonicalize(repo_dir.join("blobs")).ok());
+        let hf_hub_blobs_dir = hf_repo_dir
+            .and_then(Path::parent)
+            .filter(|p| p.file_name().is_some_and(|n| n == "hub"))
+            .and_then(|hub_dir| fs::canonicalize(hub_dir.join("blobs")).ok());
+        Ok(Self {
+            canon_snapshot,
+            hf_blobs_dir,
+            hf_hub_blobs_dir,
+        })
+    }
+
+    fn resolve(&self, snapshot_dir: &Path, shard_name: &str) -> Result<PathBuf, InferError> {
+        let shard_rel = Path::new(shard_name);
+        if shard_name.is_empty()
+            || !shard_rel
+                .components()
+                .all(|c| matches!(c, Component::Normal(_)))
+        {
+            return Err(InferError::InvalidWeights(format!(
+                "invalid safetensors shard path: {shard_name:?}"
+            )));
+        }
+        let shard_path = snapshot_dir.join(shard_rel);
+        let canon_shard = fs::canonicalize(&shard_path).map_err(|err| {
+            InferError::InvalidWeights(format!(
+                "failed to resolve safetensors shard {}: {err}",
+                shard_path.display()
+            ))
+        })?;
+        let allowed = canon_shard.starts_with(&self.canon_snapshot)
+            || self
+                .hf_blobs_dir
+                .as_ref()
+                .is_some_and(|blobs| canon_shard.starts_with(blobs))
+            || self
+                .hf_hub_blobs_dir
+                .as_ref()
+                .is_some_and(|blobs| canon_shard.starts_with(blobs));
+        if !allowed {
+            return Err(InferError::InvalidWeights(format!(
+                "safetensors shard path escapes snapshot dir: {shard_name:?}"
+            )));
+        }
+        Ok(canon_shard)
+    }
+}
+
+fn read_safetensors_header(
+    file: &mut File,
+    shard_name: &str,
+    shard_path: &Path,
+    file_len: u64,
+) -> Result<(u64, serde_json::Map<String, serde_json::Value>), InferError> {
+    if file_len < 8 {
+        return Err(InferError::InvalidWeights(format!(
+            "safetensors shard too small: {}",
+            shard_path.display()
+        )));
+    }
+    let mut hlen_buf = [0u8; 8];
+    file.read_exact(&mut hlen_buf)?;
+    let hlen_u64 = u64::from_le_bytes(hlen_buf);
+    let data_base = 8u64.checked_add(hlen_u64).ok_or_else(|| {
+        InferError::InvalidWeights(format!("header overflow in {shard_name}"))
+    })?;
+    if data_base > file_len {
+        return Err(InferError::InvalidWeights(format!(
+            "truncated header in {shard_name}: {data_base} > {file_len}"
+        )));
+    }
+    let hlen = usize::try_from(hlen_u64).map_err(|_| {
+        InferError::InvalidWeights(format!("header too large in {shard_name}"))
+    })?;
+    let mut hdr_bytes = vec![0u8; hlen];
+    file.read_exact(&mut hdr_bytes)?;
+    let header: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(&hdr_bytes)?;
+    Ok((data_base, header))
+}
+
+/// Inspect a checkpoint directory for filtered `.w8_g64` tensors and collect source file
+/// fingerprints without opening or memory-mapping any weight payload data.
+///
+/// Returns `Ok(None)` when the checkpoint contains no matching `.w8_g64` tensors (e.g. BF16
+/// or FWHT-only checkpoints).
+pub fn inspect_w8_sources(
+    snapshot_dir: &Path,
+    filter: impl Fn(&str) -> bool,
+) -> Result<Option<W8SourceManifest>, InferError> {
+    let index_path = snapshot_dir.join("model.safetensors.index.json");
+    if index_path.is_file() {
+        let index_meta = fs::metadata(&index_path)?;
+        let index: SafetensorsIndex =
+            serde_json::from_str(&fs::read_to_string(&index_path)?)?;
+        let mut w8_shards = BTreeSet::new();
+        let mut w8_tensor_names = Vec::new();
+        for (name, shard) in index.weight_map {
+            if filter(&name) && name.ends_with(".w8_g64") {
+                w8_shards.insert(shard);
+                w8_tensor_names.push(name);
+            }
+        }
+        if w8_tensor_names.is_empty() {
+            return Ok(None);
+        }
+        w8_tensor_names.sort();
+        let resolver = ShardResolver::new(snapshot_dir)?;
+        let mut source_shards = Vec::with_capacity(w8_shards.len() + 1);
+        source_shards.push(shard_fingerprint(
+            "model.safetensors.index.json".to_owned(),
+            &index_meta,
+        ));
+        for shard_name in w8_shards {
+            let canon_shard = resolver.resolve(snapshot_dir, &shard_name)?;
+            let meta = fs::metadata(&canon_shard)?;
+            source_shards.push(shard_fingerprint(shard_name, &meta));
+        }
+        source_shards.sort_by(|a, b| a.filename.cmp(&b.filename));
+        return Ok(Some(W8SourceManifest {
+            source_shards,
+            w8_tensor_names,
+        }));
+    }
+
+    let single_path = snapshot_dir.join("model.safetensors");
+    if !single_path.is_file() {
+        return Err(InferError::InvalidWeights(format!(
+            "neither model.safetensors.index.json nor model.safetensors found in {}",
+            snapshot_dir.display()
+        )));
+    }
+    let resolver = ShardResolver::new(snapshot_dir)?;
+    let canon_shard = resolver.resolve(snapshot_dir, "model.safetensors")?;
+    let mut file = File::open(&canon_shard)?;
+    let meta = file.metadata()?;
+    let (_, header) = read_safetensors_header(&mut file, "model.safetensors", &single_path, meta.len())?;
+    let mut w8_tensor_names: Vec<String> = header
+        .into_iter()
+        .map(|(name, _)| name)
+        .filter(|name| name != "__metadata__" && filter(name) && name.ends_with(".w8_g64"))
+        .collect();
+    if w8_tensor_names.is_empty() {
+        return Ok(None);
+    }
+    w8_tensor_names.sort();
+    Ok(Some(W8SourceManifest {
+        source_shards: vec![shard_fingerprint("model.safetensors".to_owned(), &meta)],
+        w8_tensor_names,
+    }))
+}
+
 /// Memory-mapped and/or `pread`-backed collection of sharded safetensors tensors filtered to what inference needs.
 pub struct SafetensorsStore {
     tensors: HashMap<String, TensorEntry>,
@@ -439,22 +670,7 @@ impl SafetensorsStore {
             (vec!["model.safetensors".to_string()], Vec::new())
         };
 
-        let canon_snapshot = fs::canonicalize(snapshot_dir).map_err(|err| {
-            InferError::InvalidWeights(format!(
-                "failed to canonicalize snapshot dir {}: {err}",
-                snapshot_dir.display()
-            ))
-        })?;
-        let hf_repo_dir = canon_snapshot
-            .parent()
-            .filter(|p| p.file_name().is_some_and(|n| n == "snapshots"))
-            .and_then(Path::parent);
-        let hf_blobs_dir = hf_repo_dir
-            .and_then(|repo_dir| fs::canonicalize(repo_dir.join("blobs")).ok());
-        let hf_hub_blobs_dir = hf_repo_dir
-            .and_then(Path::parent)
-            .filter(|p| p.file_name().is_some_and(|n| n == "hub"))
-            .and_then(|hub_dir| fs::canonicalize(hub_dir.join("blobs")).ok());
+        let resolver = ShardResolver::new(snapshot_dir)?;
         let mut tensors = HashMap::with_capacity(expected_keys.len());
         let mut shards = Vec::new();
         let will_repack_w8 = repack_w8 && crate::quant::has_avx512_vnni();
@@ -469,61 +685,12 @@ impl SafetensorsStore {
         }
 
         for shard_name in shard_files {
-            let shard_rel = Path::new(&shard_name);
-            if shard_name.is_empty()
-                || !shard_rel
-                    .components()
-                    .all(|c| matches!(c, Component::Normal(_)))
-            {
-                return Err(InferError::InvalidWeights(format!(
-                    "invalid safetensors shard path: {shard_name:?}"
-                )));
-            }
-            let shard_path = snapshot_dir.join(shard_rel);
-            let canon_shard = fs::canonicalize(&shard_path).map_err(|err| {
-                InferError::InvalidWeights(format!(
-                    "failed to resolve safetensors shard {}: {err}",
-                    shard_path.display()
-                ))
-            })?;
-            let allowed = canon_shard.starts_with(&canon_snapshot)
-                || hf_blobs_dir
-                    .as_ref()
-                    .is_some_and(|blobs| canon_shard.starts_with(blobs))
-                || hf_hub_blobs_dir
-                    .as_ref()
-                    .is_some_and(|blobs| canon_shard.starts_with(blobs));
-            if !allowed {
-                return Err(InferError::InvalidWeights(format!(
-                    "safetensors shard path escapes snapshot dir: {shard_name:?}"
-                )));
-            }
+            let shard_path = snapshot_dir.join(&shard_name);
+            let canon_shard = resolver.resolve(snapshot_dir, &shard_name)?;
             let mut file = File::open(&canon_shard)?;
             let file_len = file.metadata()?.len();
-            if file_len < 8 {
-                return Err(InferError::InvalidWeights(format!(
-                    "safetensors shard too small: {}",
-                    shard_path.display()
-                )));
-            }
-            let mut hlen_buf = [0u8; 8];
-            file.read_exact(&mut hlen_buf)?;
-            let hlen_u64 = u64::from_le_bytes(hlen_buf);
-            let data_base = 8u64.checked_add(hlen_u64).ok_or_else(|| {
-                InferError::InvalidWeights(format!("header overflow in {shard_name}"))
-            })?;
-            if data_base > file_len {
-                return Err(InferError::InvalidWeights(format!(
-                    "truncated header in {shard_name}: {data_base} > {file_len}"
-                )));
-            }
-            let hlen = usize::try_from(hlen_u64).map_err(|_| {
-                InferError::InvalidWeights(format!("header too large in {shard_name}"))
-            })?;
-            let mut hdr_bytes = vec![0u8; hlen];
-            file.read_exact(&mut hdr_bytes)?;
-            let header: serde_json::Map<String, serde_json::Value> =
-                serde_json::from_slice(&hdr_bytes)?;
+            let (data_base, header) =
+                read_safetensors_header(&mut file, &shard_name, &shard_path, file_len)?;
 
             let mut parsed = Vec::new();
             let mut needs_mmap = false;
@@ -682,6 +849,26 @@ impl SafetensorsStore {
         self.tensors.contains_key(name)
     }
 
+    #[cfg(test)]
+    pub(crate) fn shard_count(&self) -> usize {
+        self.shards.len()
+    }
+
+    pub(crate) fn mmap_tensor_info(&self, name: &str) -> Option<StoreTensorInfo<'_>> {
+        let entry = self.tensors.get(name)?;
+        let shard_idx = match entry.backing {
+            TensorBacking::Mmap { shard_idx, .. } => shard_idx,
+            TensorBacking::File(_) => return None,
+        };
+        Some(StoreTensorInfo {
+            shard_idx,
+            byte_start: entry.byte_start,
+            byte_len: entry.byte_len,
+            dtype: &entry.dtype,
+            shape: &entry.shape,
+        })
+    }
+
     /// Fetch a raw `U8` tensor and validate its exact shape and byte size.
     pub fn u8_tensor(
         &self,
@@ -741,7 +928,7 @@ impl SafetensorsStore {
         })
     }
 
-    fn evict_finished_w8_shards(&mut self) {
+    pub(crate) fn evict_finished_w8_shards(&mut self) {
         #[cfg(target_os = "linux")]
         for shard in &mut self.shards {
             if shard.mmap.strong_count() == 0

@@ -16,6 +16,7 @@ pub mod tokenizer;
 pub mod train;
 #[cfg(feature = "vulkan")]
 pub mod vulkan;
+pub mod w8_cache;
 
 use std::env;
 use std::fs;

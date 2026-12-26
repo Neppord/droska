@@ -27,6 +27,8 @@ pub const W8_BLOCK_BYTES: usize = 66;
 /// Packed byte length of one 32-row x 64-col `w8_r16` VNNI block:
 /// 16 quads x 2 halves x 64B (2048B) + 32x BF16 scales (64B) = 2112B (33 exact 64B cache lines).
 pub const W8R16_BLOCK_BYTES: usize = 2112;
+/// Required byte alignment for `w8_r16` tensor payload buffers (AVX-512 cache line width).
+pub const W8R16_ALIGNMENT: usize = 64;
 
 const PAR_WORK_THRESHOLD: usize = 65_536;
 
@@ -5859,10 +5861,84 @@ unsafe fn pack_w8r16_group_avx512(
     _mm_sfence();
 }
 
-/// Load-time 32-row interleaved unsigned-byte VNNI buffer (`w ^ 0x80` + packed BF16 scales).
+/// Compute the exact packed byte length of a `[num_experts, rows, cols]` `w8_r16` buffer.
+#[inline]
+pub fn w8r16_byte_len(num_experts: usize, rows: usize, cols: usize) -> Option<usize> {
+    if cols == 0 || !cols.is_multiple_of(W8_GROUP) {
+        return None;
+    }
+    let n_rg = rows.div_ceil(32);
+    let ng = cols / W8_GROUP;
+    num_experts
+        .checked_mul(n_rg)?
+        .checked_mul(ng)?
+        .checked_mul(W8R16_BLOCK_BYTES)
+}
+
+/// Pack a contiguous range of 32-row groups `[gi_start .. gi_start + gi_count]` from row-major
+/// `w8_g64` bytes into `dst` (single canonical packer shared by in-memory `W8R16Buf::from_w8_g64`
+/// and streaming `.w8_r16` sidecar generation).
+pub(crate) fn pack_w8r16_groups_into(
+    src: &[u8],
+    num_experts: usize,
+    rows: usize,
+    cols: usize,
+    gi_start: usize,
+    gi_count: usize,
+    dst: &mut [u8],
+) {
+    assert!(cols > 0 && cols.is_multiple_of(W8_GROUP));
+    let ng = cols / W8_GROUP;
+    let rb = ng * W8_BLOCK_BYTES;
+    assert_eq!(src.len(), num_experts * rows * rb);
+    let n_rg = rows.div_ceil(32);
+    let total_groups = num_experts * n_rg;
+    assert!(
+        gi_start <= total_groups && gi_count <= total_groups - gi_start,
+        "w8_r16 group range [{gi_start}, +{gi_count}) out of bounds for {total_groups} groups"
+    );
+    let group_bytes = ng * W8R16_BLOCK_BYTES;
+    assert_eq!(dst.len(), gi_count * group_bytes);
+    if gi_count == 0 {
+        return;
+    }
+
+    let dst_ptr = SendU8MutPtr(dst.as_mut_ptr());
+    let src_ptr = src.as_ptr() as usize;
+    let e_src_bytes = rows * rb;
+    #[cfg(target_arch = "x86_64")]
+    let use_avx512 = has_avx512f() && (dst.as_ptr() as usize).is_multiple_of(W8R16_ALIGNMENT);
+
+    let pack_group = |local_gi: usize| {
+        let gi = gi_start + local_gi;
+        let e = gi / n_rg;
+        let rg = gi % n_rg;
+        let r_base = rg * 32;
+        let src_e = (src_ptr as *const u8).wrapping_add(e * e_src_bytes);
+        let dst_g = { dst_ptr }.0.wrapping_add(local_gi * group_bytes);
+        #[cfg(target_arch = "x86_64")]
+        if use_avx512 {
+            unsafe { pack_w8r16_group_avx512(src_e, dst_g, rows, r_base, rb, ng) };
+            return;
+        }
+        unsafe { pack_w8r16_group_scalar(src_e, dst_g, rows, r_base, rb, ng) };
+    };
+
+    if gi_count >= 8 && dst.len() >= 131_072 {
+        pool::parallel_for_dynamic(gi_count, pack_group);
+    } else {
+        for local_gi in 0..gi_count {
+            pack_group(local_gi);
+        }
+    }
+}
+
+/// Load-time 32-row interleaved unsigned-byte VNNI buffer (`w ^ 0x80` + packed BF16 scales),
+/// backed either by a read-only file-backed `.w8_r16` sidecar slice or an anonymous hugepage mmap.
 #[derive(Clone)]
 pub struct W8R16Buf {
     mmap: Arc<Mmap>,
+    byte_offset: usize,
     byte_len: usize,
     pub n_row_groups: usize,
     pub n_col_groups: usize,
@@ -5871,7 +5947,18 @@ pub struct W8R16Buf {
 impl W8R16Buf {
     #[inline]
     pub fn as_ptr(&self) -> *const u8 {
-        self.mmap.as_ptr()
+        // SAFETY: All constructors enforce `byte_offset + byte_len <= mmap.len()`.
+        unsafe { self.mmap.as_ptr().add(self.byte_offset) }
+    }
+
+    #[inline]
+    pub fn bytes(&self) -> &[u8] {
+        &self.mmap[self.byte_offset..self.byte_offset + self.byte_len]
+    }
+
+    #[inline]
+    pub fn byte_offset(&self) -> usize {
+        self.byte_offset
     }
 
     #[inline]
@@ -5884,6 +5971,52 @@ impl W8R16Buf {
         self.byte_len
     }
 
+    #[cfg(test)]
+    pub(crate) fn shares_mmap(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.mmap, &other.mmap)
+    }
+
+    /// Construct a zero-copy `W8R16Buf` view over a 64-byte-aligned slice inside a shared read-only `Mmap`.
+    pub fn from_mmap(
+        mmap: Arc<Mmap>,
+        byte_offset: usize,
+        num_experts: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Self {
+        assert!(num_experts > 0, "w8_r16 num_experts must be > 0");
+        assert!(rows > 0, "w8_r16 rows must be > 0");
+        assert!(
+            cols > 0 && cols.is_multiple_of(W8_GROUP),
+            "w8_r16 cols={cols} must be a non-zero multiple of {W8_GROUP}"
+        );
+        assert!(
+            byte_offset.is_multiple_of(W8R16_ALIGNMENT),
+            "w8_r16 byte_offset={byte_offset} must be {W8R16_ALIGNMENT}-byte aligned"
+        );
+        let byte_len = w8r16_byte_len(num_experts, rows, cols)
+            .expect("w8_r16 byte length overflow");
+        let end = byte_offset
+            .checked_add(byte_len)
+            .expect("w8_r16 byte_offset + byte_len overflow");
+        assert!(
+            end <= mmap.len(),
+            "w8_r16 mmap slice [{byte_offset}..{end}] exceeds mmap len {}",
+            mmap.len()
+        );
+        assert!(
+            (mmap.as_ptr() as usize + byte_offset).is_multiple_of(W8R16_ALIGNMENT),
+            "w8_r16 mapped pointer must be {W8R16_ALIGNMENT}-byte aligned"
+        );
+        Self {
+            mmap,
+            byte_offset,
+            byte_len,
+            n_row_groups: rows.div_ceil(32),
+            n_col_groups: cols / W8_GROUP,
+        }
+    }
+
     /// Pack `[num_experts, rows, cols]` from row-major `w8_g64` bytes into anonymous hugepage-backed `w8_r16`.
     pub fn from_w8_g64(src: &[u8], num_experts: usize, rows: usize, cols: usize) -> Self {
         assert!(cols > 0 && cols.is_multiple_of(W8_GROUP));
@@ -5892,8 +6025,8 @@ impl W8R16Buf {
         assert_eq!(src.len(), num_experts * rows * rb);
         let n_rg = rows.div_ceil(32);
         let total_groups = num_experts * n_rg;
-        let group_bytes = ng * W8R16_BLOCK_BYTES;
-        let byte_len = total_groups * group_bytes;
+        let byte_len = w8r16_byte_len(num_experts, rows, cols)
+            .expect("w8_r16 byte length overflow");
 
         let mut anon = MmapOptions::new()
             .len(byte_len.max(1))
@@ -5902,37 +6035,14 @@ impl W8R16Buf {
         #[cfg(target_os = "linux")]
         let _ = anon.advise(Advice::HugePage);
 
-        let dst_ptr = SendU8MutPtr(anon.as_mut_ptr());
-        let src_ptr = src.as_ptr() as usize;
-        let e_src_bytes = rows * rb;
-        #[cfg(target_arch = "x86_64")]
-        let use_avx512 = has_avx512f() && (anon.as_ptr() as usize).is_multiple_of(64);
-
-        let pack_group = |gi: usize| {
-            let e = gi / n_rg;
-            let rg = gi % n_rg;
-            let r_base = rg * 32;
-            let src_e = (src_ptr as *const u8).wrapping_add(e * e_src_bytes);
-            let dst_g = { dst_ptr }.0.wrapping_add(gi * group_bytes);
-            #[cfg(target_arch = "x86_64")]
-            if use_avx512 {
-                unsafe { pack_w8r16_group_avx512(src_e, dst_g, rows, r_base, rb, ng) };
-                return;
-            }
-            unsafe { pack_w8r16_group_scalar(src_e, dst_g, rows, r_base, rb, ng) };
-        };
-
-        if total_groups >= 8 && byte_len >= 131_072 {
-            pool::parallel_for_dynamic(total_groups, pack_group);
-        } else {
-            for gi in 0..total_groups {
-                pack_group(gi);
-            }
+        if total_groups > 0 {
+            pack_w8r16_groups_into(src, num_experts, rows, cols, 0, total_groups, &mut anon[..byte_len]);
         }
 
         let mmap = anon.make_read_only().expect("failed to protect w8_r16 mmap");
         Self {
             mmap: Arc::new(mmap),
+            byte_offset: 0,
             byte_len,
             n_row_groups: n_rg,
             n_col_groups: ng,
@@ -8178,6 +8288,19 @@ fn par_chunk_rows_r16(rows: usize, for_1tok: bool) -> usize {
 }
 
 impl LinearWeight {
+    /// Construct a `W8R16` linear weight directly from a validated pre-packed `W8R16Buf`.
+    pub fn from_w8_r16(r16: W8R16Buf, rows: usize, cols: usize) -> Self {
+        assert!(rows > 0, "LinearWeight::from_w8_r16 rows must be > 0");
+        assert!(
+            cols > 0 && cols.is_multiple_of(W8_GROUP),
+            "LinearWeight::from_w8_r16 cols={cols} must be a non-zero multiple of {W8_GROUP}"
+        );
+        assert_eq!(r16.n_row_groups, rows.div_ceil(32));
+        assert_eq!(r16.n_col_groups, cols / W8_GROUP);
+        assert_eq!(r16.byte_len(), w8r16_byte_len(1, rows, cols).unwrap());
+        Self::W8R16 { r16, rows, cols }
+    }
+
     /// Construct a `W8` linear weight, repacking into `w8_r16` VNNI layout and dropping the
     /// source `RawBytesTensor` mapping when AVX-512 VNNI is available.
     pub fn from_w8_g64(data: RawBytesTensor, rows: usize, cols: usize) -> Self {
@@ -10667,6 +10790,25 @@ pub enum ExpertWeight {
 }
 
 impl ExpertWeight {
+    /// Construct a `W8R16` expert weight directly from a validated pre-packed `W8R16Buf`.
+    pub fn from_w8_r16(r16: W8R16Buf, num_experts: usize, rows: usize, cols: usize) -> Self {
+        assert!(num_experts > 0, "ExpertWeight::from_w8_r16 num_experts must be > 0");
+        assert!(rows > 0, "ExpertWeight::from_w8_r16 rows must be > 0");
+        assert!(
+            cols > 0 && cols.is_multiple_of(W8_GROUP),
+            "ExpertWeight::from_w8_r16 cols={cols} must be a non-zero multiple of {W8_GROUP}"
+        );
+        assert_eq!(r16.n_row_groups, rows.div_ceil(32));
+        assert_eq!(r16.n_col_groups, cols / W8_GROUP);
+        assert_eq!(r16.byte_len(), w8r16_byte_len(num_experts, rows, cols).unwrap());
+        Self::W8R16 {
+            r16,
+            num_experts,
+            rows,
+            cols,
+        }
+    }
+
     /// Construct a `W8` expert weight tensor, repacking into `w8_r16` VNNI layout and dropping
     /// the source `RawBytesTensor` mapping when AVX-512 VNNI is available.
     pub fn from_w8_g64(
