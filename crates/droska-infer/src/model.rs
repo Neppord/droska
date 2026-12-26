@@ -121,6 +121,7 @@ use crate::error::InferError;
 use crate::hebbian::HebbianDownAdapter;
 #[cfg(target_arch = "x86_64")]
 use crate::ops::silu_f32x16_avx512;
+use crate::lmhead_topk::{LmHeadTopkIndex, LmHeadTopkReq, LmHeadTopkScratch, LmHeadTopkStats};
 use crate::ops::{
     apply_partial_rope_in_place, axpy_and_rmsnorm_one_centered_in_place, axpy_bf16_f32,
     axpy_f16_f32, axpy_f16_f32_8q, axpy_f32, compute_rope_cos_sin, compute_rope_inv_freq,
@@ -250,6 +251,7 @@ pub struct Qwen4Model {
     pub(crate) layers: Vec<DecoderLayerWeights>,
     pub(crate) final_hc: HyperConnectionWeights,
     pub(crate) lm_head: LinearWeight,
+    lm_head_index: Option<LmHeadTopkIndex>,
     kept_ids: Option<Vec<u32>>,
     global_to_local: Option<Vec<u32>>,
     pub(crate) rope_inv_freq: Vec<f32>,
@@ -1813,6 +1815,11 @@ impl Qwen4Model {
                 "lm_head.weight must be unrotated (bf16 or w8_g64)".into(),
             ));
         }
+        let lm_head_index = if build_w8_r16 {
+            LmHeadTopkIndex::build(&lm_head)
+        } else {
+            None
+        };
         let kept_ids = if config.lm_head_vocab_size != config.vocab_size {
             let raw = store.i64_vec("lm_head.kept_ids", config.lm_head_vocab_size)?;
             let mut ids = Vec::with_capacity(raw.len());
@@ -1952,6 +1959,7 @@ impl Qwen4Model {
             layers,
             final_hc,
             lm_head,
+            lm_head_index,
             kept_ids,
             global_to_local,
             rope_inv_freq,
@@ -2565,6 +2573,43 @@ impl Qwen4Model {
         self.lm_head.matmat(hidden, n_rows, out_logits);
     }
 
+    /// Return `true` if this model built an exact branch-and-bound `lm_head` top-K index.
+    #[inline]
+    pub fn has_lm_head_topk_index(&self) -> bool {
+        self.lm_head_index.is_some()
+    }
+
+    /// Compute exact sorted top-K `(local_id, penalized_logit)` pairs for `reqs.len()` hidden
+    /// states (`[batch, hidden_size]`), bit-identical to full `lm_head` projection + top-K scan.
+    pub fn lm_head_exact_topk_batch_into(
+        &self,
+        hidden: &[f32],
+        reqs: &[LmHeadTopkReq<'_>],
+        scratch: &mut LmHeadTopkScratch,
+        out_topk: &mut [Vec<(u32, f32)>],
+    ) {
+        let index = self
+            .lm_head_index
+            .as_ref()
+            .expect("lm_head_exact_topk_batch_into requires an lm_head top-K index");
+        index.exact_topk_batch(&self.lm_head, hidden, reqs, scratch, out_topk);
+    }
+
+    /// Same as [`Self::lm_head_exact_topk_batch_into`], returning exact pruning diagnostics.
+    pub fn lm_head_exact_topk_batch_with_stats(
+        &self,
+        hidden: &[f32],
+        reqs: &[LmHeadTopkReq<'_>],
+        scratch: &mut LmHeadTopkScratch,
+        out_topk: &mut [Vec<(u32, f32)>],
+    ) -> LmHeadTopkStats {
+        let index = self
+            .lm_head_index
+            .as_ref()
+            .expect("lm_head_exact_topk_batch_with_stats requires an lm_head top-K index");
+        index.exact_topk_batch_with_stats(&self.lm_head, hidden, reqs, scratch, out_topk)
+    }
+
     /// Project a vocabulary-space signal `[lm_head_vocab_size]` through `lm_head^T` into `out_hidden` (`[hidden_size]`).
     pub fn lm_head_transpose_into(&self, vocab_vec: &[f32], out_hidden: &mut [f32]) {
         let h = self.config.hidden_size;
@@ -3148,7 +3193,7 @@ impl Qwen4Model {
                 spec_stash: None,
             })
             .collect();
-        self.forward_multi_slot_core(&mut spec_slots, &mut scratch.0, None, out_logits);
+        self.forward_multi_slot_core(&mut spec_slots, &mut scratch.0, None, Some(out_logits));
     }
 
     /// Same as [`Self::forward_multi_slot_into`], also copying the post-`final_hc` hidden states
@@ -3173,7 +3218,7 @@ impl Qwen4Model {
             &mut spec_slots,
             &mut scratch.0,
             Some(out_hidden),
-            out_logits,
+            Some(out_logits),
         );
     }
 
@@ -3185,7 +3230,7 @@ impl Qwen4Model {
         scratch: &mut MultiSlotScratch,
         out_logits: &mut [f32],
     ) {
-        self.forward_multi_slot_core(slots, &mut scratch.0, None, out_logits);
+        self.forward_multi_slot_core(slots, &mut scratch.0, None, Some(out_logits));
     }
 
     /// Same as [`Self::forward_multi_slot_with_spec_into`], also copying post-`final_hc` hidden
@@ -3197,7 +3242,18 @@ impl Qwen4Model {
         out_hidden: &mut [f32],
         out_logits: &mut [f32],
     ) {
-        self.forward_multi_slot_core(slots, &mut scratch.0, Some(out_hidden), out_logits);
+        self.forward_multi_slot_core(slots, &mut scratch.0, Some(out_hidden), Some(out_logits));
+    }
+
+    /// Same as [`Self::forward_multi_slot_with_spec_into`], writing only post-`final_hc` hidden
+    /// states (`[n_out, hidden_size]`) into `out_hidden` and skipping full-vocab `lm_head`.
+    pub fn forward_multi_slot_with_spec_hidden_only_into(
+        &self,
+        slots: &mut [SpecSlotForwardItem<'_>],
+        scratch: &mut MultiSlotScratch,
+        out_hidden: &mut [f32],
+    ) {
+        self.forward_multi_slot_core(slots, &mut scratch.0, Some(out_hidden), None);
     }
 
     /// Run a single-slot speculative verification pass over `token_ids` without permanently
@@ -3229,7 +3285,43 @@ impl Qwen4Model {
                 logits_start: 0,
                 spec_stash: Some(stash),
             }];
-            self.forward_multi_slot_core(&mut items, &mut b, None, out_logits_batch);
+            self.forward_multi_slot_core(&mut items, &mut b, None, Some(out_logits_batch));
+        }
+        cache.spec_scratch = Some(b);
+    }
+
+    /// Same as [`Self::forward_spec_verify_into`], writing post-`final_hc` hidden states
+    /// (`[token_ids.len(), hidden_size]`) into `out_hidden_batch` and skipping full `lm_head`.
+    pub fn forward_spec_verify_hidden_into(
+        &self,
+        cache: &mut DecodeCache,
+        token_ids: &[u32],
+        stash: &mut SpecVerifyStash,
+        out_hidden_batch: &mut [f32],
+    ) {
+        assert!(
+            !token_ids.is_empty(),
+            "forward_spec_verify_hidden_into requires at least one token"
+        );
+        assert_eq!(
+            Some(out_hidden_batch.len()),
+            token_ids.len().checked_mul(self.config.hidden_size)
+        );
+        let max_t = token_ids.len().max(8);
+        let rope_half = self.rope_inv_freq.len();
+        let mut b = cache
+            .spec_scratch
+            .take()
+            .filter(|s| s.max_t >= max_t)
+            .unwrap_or_else(|| BatchScratch::new(&self.config, max_t, rope_half));
+        {
+            let mut items = [SpecSlotForwardItem {
+                cache,
+                tokens: token_ids,
+                logits_start: 0,
+                spec_stash: Some(stash),
+            }];
+            self.forward_multi_slot_core(&mut items, &mut b, Some(out_hidden_batch), None);
         }
         cache.spec_scratch = Some(b);
     }
@@ -3483,10 +3575,12 @@ impl Qwen4Model {
         slots: &mut [SpecSlotForwardItem<'_>],
         b: &mut BatchScratch,
         out_hidden: Option<&mut [f32]>,
-        out_logits: &mut [f32],
+        out_logits: Option<&mut [f32]>,
     ) {
         if slots.is_empty() {
-            assert!(out_logits.is_empty());
+            if let Some(ol) = out_logits {
+                assert!(ol.is_empty());
+            }
             if let Some(oh) = out_hidden {
                 assert!(oh.is_empty());
             }
@@ -3530,7 +3624,9 @@ impl Qwen4Model {
             "multi-slot batch tokens {t_total} exceed scratch capacity {}",
             b.max_t
         );
-        assert_eq!(out_logits.len(), n_out * vocab);
+        if let Some(ol) = out_logits.as_deref() {
+            assert_eq!(ol.len(), n_out * vocab);
+        }
         if let Some(oh) = out_hidden.as_deref() {
             assert_eq!(oh.len(), n_out * hidden);
         }
@@ -3540,11 +3636,24 @@ impl Qwen4Model {
             && slots[0].logits_start == 0
             && slots[0].spec_stash.is_none()
         {
-            if let Some(oh) = out_hidden {
-                self.forward_hidden_into(slots[0].cache, slots[0].tokens[0], oh);
-                self.logits_into(oh, out_logits);
-            } else {
-                self.forward_logits_into(slots[0].cache, slots[0].tokens[0], out_logits);
+            match (out_hidden, out_logits) {
+                (Some(oh), Some(ol)) => {
+                    self.forward_hidden_into(slots[0].cache, slots[0].tokens[0], oh);
+                    self.logits_into(oh, ol);
+                }
+                (Some(oh), None) => {
+                    self.forward_hidden_into(slots[0].cache, slots[0].tokens[0], oh);
+                }
+                (None, Some(ol)) => {
+                    self.forward_logits_into(slots[0].cache, slots[0].tokens[0], ol);
+                }
+                (None, None) => {
+                    self.forward_hidden_into(
+                        slots[0].cache,
+                        slots[0].tokens[0],
+                        &mut b.mixed_all[..hidden],
+                    );
+                }
             }
             return;
         }
@@ -3677,8 +3786,10 @@ impl Qwen4Model {
         if let Some(oh) = out_hidden {
             oh.copy_from_slice(&b.mixed_all[..n_out * hidden]);
         }
-        self.lm_head
-            .matmat(&b.mixed_all[..n_out * hidden], n_out, out_logits);
+        if let Some(ol) = out_logits {
+            self.lm_head
+                .matmat(&b.mixed_all[..n_out * hidden], n_out, ol);
+        }
     }
 }
 

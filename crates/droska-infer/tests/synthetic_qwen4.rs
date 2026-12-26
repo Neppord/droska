@@ -4147,3 +4147,318 @@ fn synthetic_qwen4_deferred_gdn_commit_and_adaptive_multi_order_pld() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn synthetic_qwen4_fused_lm_head_exact_topk_serve_and_generate_parity() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpStream;
+    use std::sync::Arc;
+
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64;
+    use droska_infer::generate::sample_next_token_with_buf;
+    use droska_infer::lmhead_topk::{LmHeadTopkReq, LmHeadTopkScratch};
+    use droska_infer::quant::{W8_BLOCK_BYTES, W8_GROUP, w8_row_bytes};
+    use droska_infer::serve::{ClientRequest, ServerEvent, TurnStats, start_server_with_model};
+    use droska_infer::tokenizer::{ChatMessage, ReasoningEffort};
+
+    let dir_bf16 = std::env::temp_dir().join(format!(
+        "droska-syn-lmhead-topk-bf16-{}",
+        std::process::id()
+    ));
+    let dir_w8 = std::env::temp_dir().join(format!(
+        "droska-syn-lmhead-topk-w8-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir_bf16);
+    let _ = fs::remove_dir_all(&dir_w8);
+    fs::create_dir_all(&dir_bf16).unwrap();
+    fs::create_dir_all(&dir_w8).unwrap();
+
+    let hidden = 64usize;
+    let vocab = 264usize;
+    let hc_count = 4usize;
+    let hc_lowrank = 16usize;
+    let n_exp = 2usize;
+    let i_moe = 16usize;
+    let i_sh = 16usize;
+    let cfg = serde_json::json!({
+        "text_config": {
+            "vocab_size": vocab,
+            "lm_head_vocab_size": vocab,
+            "hidden_size": hidden,
+            "num_hidden_layers": 1,
+            "layer_types": ["full_attention"],
+            "dropped_attn_layers": [0],
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "head_dim": 16,
+            "hc_count": hc_count,
+            "hc_lowrank": hc_lowrank,
+            "linear_num_key_heads": 2,
+            "linear_num_value_heads": 2,
+            "linear_key_head_dim": 16,
+            "linear_value_head_dim": 16,
+            "linear_conv_kernel_dim": 2,
+            "output_gate_type": "sigmoid",
+            "num_experts": n_exp,
+            "num_experts_per_tok": 2,
+            "moe_intermediate_size": i_moe,
+            "shared_expert_intermediate_size": i_sh,
+            "rms_norm_eps": 1e-6,
+            "partial_rotary_factor": 0.5,
+            "rope_parameters": { "rope_theta": 10000.0, "partial_rotary_factor": 0.5 },
+            "indexer_n_heads": 2,
+            "indexer_kv_heads": 1,
+            "indexer_head_dim": 16,
+            "indexer_compress_ratio": 2,
+            "indexer_budget": 16,
+            "ple_layer_ids": [],
+            "ngram_size": 2,
+            "heads_per_ngram": 1,
+            "ple_embed_dim": 16,
+            "ple_conv_kernel_size": 2,
+            "split_ngram_parts": 1,
+            "eos_token_id": 257
+        }
+    });
+    let gen_cfg = serde_json::json!({ "eos_token_id": [257, 262] }).to_string();
+    let mut tok_lines = Vec::new();
+    for b in 0..=255u8 {
+        tok_lines.push(format!("{} {b}", BASE64.encode([b])));
+    }
+    let tok_cfg = serde_json::json!({
+        "added_tokens_decoder": {
+            "256": { "content": "<|im_start|>" },
+            "257": { "content": "<|im_end|>" },
+            "258": { "content": "<tool_call>" },
+            "259": { "content": "</tool_call>" },
+            "260": { "content": "<think>" },
+            "261": { "content": "</think>" },
+            "262": { "content": "<|endoftext|>" },
+            "263": { "content": "<|pad|>" }
+        }
+    })
+    .to_string();
+    for d in [&dir_bf16, &dir_w8] {
+        fs::write(d.join("config.json"), cfg.to_string()).unwrap();
+        fs::write(d.join("generation_config.json"), &gen_cfg).unwrap();
+        fs::write(d.join("tiktoken.model"), tok_lines.join("\n")).unwrap();
+        fs::write(d.join("tokenizer_config.json"), &tok_cfg).unwrap();
+    }
+
+    let mut seed = 1337u64;
+    let mut next_seed = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        seed
+    };
+    let mut tb_bf = TensorBuilder::new();
+    let mut tb_w8 = TensorBuilder::new();
+    let mut add_both = |name: &str, shape: Vec<usize>, s: u64| {
+        tb_bf.add_bf16(name.to_owned(), shape.clone(), s);
+        tb_w8.add_bf16(name.to_owned(), shape, s);
+    };
+    add_both("model.language_model.embed_tokens.weight", vec![vocab, hidden], next_seed());
+    add_both("model.language_model.hyper_connection_mixer.hc_norm.weight", vec![hc_count * hidden], next_seed());
+    add_both("model.language_model.hyper_connection_mixer.input_mix_weight_down.weight", vec![hc_lowrank, hc_count * hidden], next_seed());
+    add_both("model.language_model.hyper_connection_mixer.input_mix_weight_up.weight", vec![hc_count * hidden, hc_lowrank], next_seed());
+    let lp = "model.language_model.layers.0";
+    add_both(&format!("{lp}.mlp_hyper_connection.hc_norm.weight"), vec![hc_count * hidden], next_seed());
+    add_both(&format!("{lp}.mlp_hyper_connection.input_mix_weight_down.weight"), vec![hc_lowrank, hc_count * hidden], next_seed());
+    add_both(&format!("{lp}.mlp_hyper_connection.input_mix_weight_up.weight"), vec![hc_count * hidden, hc_lowrank], next_seed());
+    add_both(&format!("{lp}.mlp_hyper_connection.block_inject_weight.weight"), vec![hc_count, hc_count * hidden], next_seed());
+    add_both(&format!("{lp}.mlp.gate.weight"), vec![n_exp, hidden], next_seed());
+    add_both(&format!("{lp}.mlp.experts.gate_up_proj"), vec![n_exp, 2 * i_moe, hidden], next_seed());
+    add_both(&format!("{lp}.mlp.experts.down_proj"), vec![n_exp, hidden, i_moe], next_seed());
+    add_both(&format!("{lp}.mlp.shared_expert.gate_proj.weight"), vec![i_sh, hidden], next_seed());
+    add_both(&format!("{lp}.mlp.shared_expert.up_proj.weight"), vec![i_sh, hidden], next_seed());
+    add_both(&format!("{lp}.mlp.shared_expert.down_proj.weight"), vec![hidden, i_sh], next_seed());
+    add_both(&format!("{lp}.mlp.shared_expert_gate.weight"), vec![1, hidden], next_seed());
+
+    let rb = w8_row_bytes(hidden);
+    let mut lm_packed = vec![0u8; vocab * rb];
+    let mut lm_bf16 = vec![0u8; vocab * hidden * 2];
+    let mut rng = 0x517c_c1b7_2722_0a95u64;
+    for r in 0..vocab {
+        for g in 0..(hidden / W8_GROUP) {
+            let mut vals = [0.0_f32; W8_GROUP];
+            let mut max_abs = 0.0_f32;
+            for v in &mut vals {
+                *v = (next_rand(&mut rng) - 0.5) * 0.4;
+                max_abs = max_abs.max(v.abs());
+            }
+            let sc_bf16 = f32_to_bf16((max_abs / 127.0).max(1e-12));
+            let sc = f32::from_bits((sc_bf16 as u32) << 16);
+            let off = r * rb + g * W8_BLOCK_BYTES;
+            lm_packed[off..off + 2].copy_from_slice(&sc_bf16.to_le_bytes());
+            for i in 0..W8_GROUP {
+                let q = (vals[i] / sc).round().clamp(-127.0, 127.0) as i8;
+                lm_packed[off + 2 + i] = q as u8;
+                let b_off = (r * hidden + g * W8_GROUP + i) * 2;
+                lm_bf16[b_off..b_off + 2].copy_from_slice(&f32_to_bf16((q as f32) * sc).to_le_bytes());
+            }
+        }
+    }
+    tb_bf.add_bf16_raw("lm_head.weight", vec![vocab, hidden], lm_bf16);
+    tb_w8.add_u8("lm_head.weight.w8_g64", vec![vocab, rb], lm_packed);
+    tb_bf.write(&dir_bf16.join("model.safetensors"));
+    tb_w8.write(&dir_w8.join("model.safetensors"));
+
+    let tok = Arc::new(Qwen4Tokenizer::load(&dir_bf16).unwrap());
+
+    // 1. BF16: compare `load` (exact top-K fused ON) vs `load_for_training` (exact top-K OFF -> full logits).
+    let m_fast = Arc::new(Qwen4Model::load(&dir_bf16).unwrap());
+    let m_full = Arc::new(Qwen4Model::load_for_training(&dir_bf16).unwrap());
+    assert!(m_fast.has_lm_head_topk_index());
+    assert!(!m_full.has_lm_head_topk_index());
+
+    let prompt: Vec<u32> = b"def foo(x): return x + 1\ndef foo(x): return ".iter().map(|&b| b as u32).collect();
+    let cfgs = [
+        SamplingConfig::greedy(),
+        SamplingConfig {
+            temperature: 0.8,
+            top_k: 20,
+            top_p: 0.95,
+            presence_penalty: 1.5,
+            abort_on_loop: false,
+            seed: Some(777),
+            compute_logprobs: false,
+            prompt_lookup_draft: 0,
+        },
+        SamplingConfig {
+            temperature: 0.8,
+            top_k: 12,
+            top_p: 0.9,
+            presence_penalty: -1.25,
+            abort_on_loop: false,
+            seed: Some(999),
+            compute_logprobs: false,
+            prompt_lookup_draft: 0,
+        },
+        SamplingConfig {
+            temperature: 0.0,
+            top_k: 0,
+            top_p: 1.0,
+            presence_penalty: 1.5,
+            abort_on_loop: false,
+            seed: Some(123),
+            compute_logprobs: false,
+            prompt_lookup_draft: 4,
+        },
+    ];
+    for cfg_s in &cfgs {
+        let mut c_fast = m_fast.new_cache();
+        let mut c_full = m_full.new_cache();
+        let g_fast = generate(&m_fast, &tok, &mut c_fast, &prompt, 16, cfg_s, |_| {}).unwrap();
+        let g_full = generate(&m_full, &tok, &mut c_full, &prompt, 16, cfg_s, |_| {}).unwrap();
+        assert_eq!(g_fast.generated_ids, g_full.generated_ids, "generate mismatch for {cfg_s:?}");
+
+        let mut s_fast = ChatSession::new(&m_fast, &tok, Some(55)).unwrap();
+        let mut s_full = ChatSession::new(&m_full, &tok, Some(55)).unwrap();
+        s_fast.append_tokens(&prompt).unwrap();
+        s_full.append_tokens(&prompt).unwrap();
+        let t_fast = s_fast.generate_turn(16, cfg_s, |_| {}).unwrap();
+        let t_full = s_full.generate_turn(16, cfg_s, |_| {}).unwrap();
+        assert_eq!(t_fast.generated_ids, t_full.generated_ids, "ChatSession mismatch for {cfg_s:?}");
+    }
+
+    // 2. Serve fused Stage-3 parity (greedy + PLD + logprobs fallback) vs full-logits `m_full`.
+    let (addr_fast, _a1, _s1) =
+        start_server_with_model(Arc::clone(&m_fast), Arc::clone(&tok), "127.0.0.1:0", 4).unwrap();
+    let (addr_full, _a2, _s2) =
+        start_server_with_model(Arc::clone(&m_full), Arc::clone(&tok), "127.0.0.1:0", 4).unwrap();
+    let run_req = |addr: std::net::SocketAddr, include_logprobs: bool, temp: f32| -> (String, TurnStats) {
+        let req = ClientRequest::StartTurn {
+            system: "sys".to_owned(),
+            history: Vec::new(),
+            user: "hello world hello world".to_owned(),
+            tools: Vec::new(),
+            effort: "off".to_owned(),
+            max_tokens: 14,
+            temperature: Some(temp),
+            return_token_trace: true,
+            include_logprobs,
+        };
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        stream.write_all((serde_json::to_string(&req).unwrap() + "\n").as_bytes()).unwrap();
+        stream.flush().unwrap();
+        let mut text = String::new();
+        let mut line = String::new();
+        let stats = loop {
+            line.clear();
+            let n = reader.read_line(&mut line).unwrap();
+            assert!(n > 0);
+            match serde_json::from_str::<ServerEvent>(line.trim()).unwrap() {
+                ServerEvent::Chunk { text: ch } => text.push_str(&ch),
+                ServerEvent::Done { stats, .. } | ServerEvent::TurnError { stats, .. } => break stats,
+                ServerEvent::Error { message } => panic!("serve error: {message}"),
+                _ => {}
+            }
+        };
+        (text, stats)
+    };
+    let (tx_fast, st_fast) = run_req(addr_fast, false, 0.0);
+    let (tx_full, st_full) = run_req(addr_full, false, 0.0);
+    assert_eq!(tx_fast, tx_full, "serve fused greedy text mismatch");
+    assert_eq!(st_fast.tg_tokens, st_full.tg_tokens);
+    let (tx_fast_lp, _) = run_req(addr_fast, true, 0.0);
+    let (tx_full_lp, _) = run_req(addr_full, true, 0.0);
+    assert_eq!(tx_fast_lp, tx_full_lp, "serve include_logprobs fallback mismatch");
+
+    // 3. W8 model: verify `lm_head_exact_topk_batch_into` + `generate` match full `forward_logits_into` bit-exact.
+    let m_w8 = Qwen4Model::load(&dir_w8).unwrap();
+    if m_w8.has_lm_head_topk_index() {
+        let mut c_gen = m_w8.new_cache();
+        let g_w8 = generate(&m_w8, &tok, &mut c_gen, &prompt, 12, &SamplingConfig::greedy(), |_| {}).unwrap();
+
+        let mut c_ref = m_w8.new_cache();
+        let mut h = vec![0.0_f32; hidden];
+        let mut full_l = vec![0.0_f32; vocab];
+        let mut cands = Vec::new();
+        let mut rng_s = 1u64;
+        m_w8.prefill_tokens_into(&mut c_ref, &prompt, &mut h);
+        m_w8.logits_into(&h, &mut full_l);
+        let mut ref_ids = Vec::new();
+        let mut topk_scratch = LmHeadTopkScratch::default();
+        for _ in 0..12 {
+            let mut out = [Vec::new()];
+            m_w8.lm_head_exact_topk_batch_into(
+                &h,
+                &[LmHeadTopkReq {
+                    k: 20,
+                    presence_penalty: 0.0,
+                    seen_local_ids: &[],
+                }],
+                &mut topk_scratch,
+                &mut out,
+            );
+            let local = sample_next_token_with_buf(&full_l, &SamplingConfig::greedy(), &mut rng_s, &mut cands);
+            assert_eq!(out[0][0].0, local);
+            assert_eq!(out[0][0].1.to_bits(), full_l[local as usize].to_bits());
+            let global = m_w8.map_local_to_global(local);
+            if m_w8.gen_config.eos_token_ids.contains(&global) {
+                break;
+            }
+            ref_ids.push(global);
+            if ref_ids.len() < 12 {
+                m_w8.forward_hidden_into(&mut c_ref, global, &mut h);
+                m_w8.logits_into(&h, &mut full_l);
+            }
+        }
+        assert_eq!(g_w8.generated_ids, ref_ids, "W8 exact-topk generate mismatch");
+    }
+
+    // Verify ChatMessage/ReasoningEffort encode sanity in test model.
+    let _ = tok.encode_chat(
+        &[ChatMessage::user("hi")],
+        &[],
+        false,
+        ReasoningEffort::Off,
+        true,
+    );
+
+    let _ = fs::remove_dir_all(&dir_bf16);
+    let _ = fs::remove_dir_all(&dir_w8);
+}

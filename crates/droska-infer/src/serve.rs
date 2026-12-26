@@ -16,9 +16,11 @@ use crate::autograd::{
 use crate::error::InferError;
 use crate::generate::{
     PromptLookupIndex, SERVE_ADAPTIVE_PLD_MAX_DRAFT, SERVE_ADAPTIVE_PLD_MAX_TG_SLOTS,
-    SamplingConfig, emit_token_utf8, init_rng, mark_seen_local, sample_next_token_inner,
-    should_abort_loop, verify_draft_token,
+    SamplingConfig, emit_token_utf8, init_rng, mark_seen_local, sample_next_token_from_topk,
+    sample_next_token_inner, sampling_supports_exact_topk, should_abort_loop, verify_draft_token,
+    verify_draft_token_from_topk,
 };
+use crate::lmhead_topk::{LmHeadTopkReq, LmHeadTopkScratch};
 use crate::lora::Qwen4LoraAdapter;
 use crate::model::{
     DecodeCache, DecodeCacheCheckpoint, MultiSlotScratch, PrefixSnapshot, Qwen4Model,
@@ -494,6 +496,14 @@ impl PreparedStep {
 
     fn out_rows(&self) -> usize {
         self.tokens().len() - self.logits_start()
+    }
+
+    fn turn(&self) -> &ActiveTurn {
+        match self {
+            Self::Prefill { turn, .. }
+            | Self::DecodeSingle { turn, .. }
+            | Self::DecodeDraft { turn, .. } => turn,
+        }
     }
 }
 
@@ -1543,6 +1553,103 @@ fn run_sample_job(job: &mut SampleJob, out_logits: &[f32], vocab: usize, model: 
     }
 }
 
+fn run_sample_job_from_topk(job: &mut SampleJob, topk_rows: &[Vec<(u32, f32)>], model: &Qwen4Model) {
+    if job.n_rows == 0 {
+        return;
+    }
+    let slot_topk = &topk_rows[job.row_start..job.row_start + job.n_rows];
+    match &mut job.step {
+        PreparedStep::Prefill {
+            is_final: true,
+            turn,
+            ..
+        }
+        | PreparedStep::DecodeSingle { turn, .. } => {
+            if turn.generated_ids.len() >= turn.max_new_tokens {
+                job.result = SampleResult::MaxTokensReached;
+            } else {
+                let local_id = sample_next_token_from_topk(
+                    &slot_topk[0],
+                    &job.sampling,
+                    &mut job.rng_state,
+                    &mut job.cands,
+                );
+                job.result = SampleResult::Single {
+                    local_id,
+                    logprob: None,
+                };
+            }
+        }
+        PreparedStep::DecodeDraft {
+            tokens,
+            draft_len,
+            turn,
+        } => {
+            let drafts = &tokens[1..];
+            let use_presence =
+                job.sampling.presence_penalty.is_finite() && job.sampling.presence_penalty != 0.0;
+            let mut accepted_globals = Vec::with_capacity(*draft_len);
+            for (j, &d_global) in drafts.iter().enumerate().take(*draft_len) {
+                let d_local = model
+                    .map_global_to_local(d_global)
+                    .expect("draft token filtered to lm_head vocab");
+                let (chosen_local, accepted) = verify_draft_token_from_topk(
+                    &slot_topk[j],
+                    d_local,
+                    &job.sampling,
+                    &mut job.rng_state,
+                    &mut job.cands,
+                );
+                let chosen_global = model.map_local_to_global(chosen_local);
+                if accepted {
+                    turn.draft_accepted += 1;
+                    if use_presence {
+                        mark_seen_local(&mut turn.seen_local_ids, chosen_local);
+                    }
+                    turn.generated_ids.push(chosen_global);
+                    accepted_globals.push(chosen_global);
+                    if job.sampling.abort_on_loop
+                        && turn.generated_ids.len() >= 128
+                        && turn.generated_ids.len().is_multiple_of(64)
+                        && should_abort_loop(&turn.generated_ids)
+                    {
+                        job.result =
+                            SampleResult::Draft(DraftOutcome::AcceptedLoopAbort {
+                                accepted_globals,
+                            });
+                        return;
+                    }
+                    continue;
+                }
+                job.result = SampleResult::Draft(DraftOutcome::Rejected {
+                    accepted_globals,
+                    rejected_local: chosen_local,
+                    rejected_logprob: None,
+                });
+                return;
+            }
+            let bonus_local = if turn.generated_ids.len() < turn.max_new_tokens {
+                Some(sample_next_token_from_topk(
+                    &slot_topk[*draft_len],
+                    &job.sampling,
+                    &mut job.rng_state,
+                    &mut job.cands,
+                ))
+            } else {
+                None
+            };
+            job.result = SampleResult::Draft(DraftOutcome::AllAccepted {
+                accepted_globals,
+                bonus_local,
+                bonus_logprob: None,
+            });
+        }
+        PreparedStep::Prefill {
+            is_final: false, ..
+        } => {}
+    }
+}
+
 fn apply_sampled_token(
     slot: &mut Slot,
     model: &Qwen4Model,
@@ -1649,6 +1756,9 @@ fn scheduler_loop(
     let mut scratch: MultiSlotScratch = model.new_multi_slot_scratch(DEFAULT_MAX_BATCH_TOKENS);
     let mut out_logits: Vec<f32> = Vec::new();
     let mut out_hidden: Vec<f32> = Vec::new();
+    let mut topk_scratch = LmHeadTopkScratch::default();
+    let mut topk_rows: Vec<Vec<(u32, f32)>> = Vec::new();
+    let mut draft_seen_vecs: Vec<Vec<u32>> = Vec::new();
     let mut active_adapter: Option<LoadedAdapter> = initial_adapter;
     let mut adapter_epoch: u64 = 0;
     let mut pending_cmds: VecDeque<SchedCmd> = VecDeque::new();
@@ -1916,9 +2026,131 @@ fn scheduler_loop(
         }
 
         // Stage 2: run ONE batched multi-slot forward pass across prepared step(s).
+        // When no adapter is active, no slot needs logprobs, and every output-producing slot uses
+        // greedy or `top_k <= 20`, fuse `lm_head` + Stage-3 top-K directly (skipping the `[B, V]`
+        // FP32 logits write/read completely!).
         let total_out_rows: usize = prepared.iter().map(|(_, p)| p.out_rows()).sum();
-        out_logits.resize(total_out_rows * vocab, 0.0);
-        {
+        let use_exact_topk = active_adapter.is_none()
+            && total_out_rows > 0
+            && model.has_lm_head_topk_index()
+            && prepared.iter().all(|(sid, step)| {
+                if step.out_rows() == 0 {
+                    return true;
+                }
+                let sl = slots[*sid].as_ref().unwrap();
+                !step.turn().include_logprobs && sampling_supports_exact_topk(&sl.sampling).is_some()
+            });
+
+        if use_exact_topk {
+            out_hidden.resize(total_out_rows * hidden, 0.0);
+            let mut slot_refs: Vec<(*mut DecodeCache, Option<*mut SpecVerifyStash>)> =
+                Vec::with_capacity(prepared.len());
+            for (sid, step) in &prepared {
+                let sl = slots[*sid].as_mut().unwrap();
+                let cache_ptr: *mut DecodeCache = &mut sl.cache;
+                let stash_ptr = matches!(step, PreparedStep::DecodeDraft { .. }).then(|| {
+                    sl.spec_stash
+                        .as_mut()
+                        .expect("DecodeDraft acquired spec_stash")
+                        as *mut SpecVerifyStash
+                });
+                slot_refs.push((cache_ptr, stash_ptr));
+            }
+            let mut items: Vec<SpecSlotForwardItem<'_>> = prepared
+                .iter()
+                .zip(slot_refs.iter())
+                .map(|((_, step), &(cache_ptr, stash_ptr))| SpecSlotForwardItem {
+                    // SAFETY: Every `sid` in `prepared` appears at most once; `cache` and `spec_stash` are distinct fields.
+                    cache: unsafe { &mut *cache_ptr },
+                    tokens: step.tokens(),
+                    logits_start: step.logits_start(),
+                    spec_stash: stash_ptr.map(|p| unsafe { &mut *p }),
+                })
+                .collect();
+            model.forward_multi_slot_with_spec_hidden_only_into(
+                &mut items,
+                &mut scratch,
+                &mut out_hidden[..total_out_rows * hidden],
+            );
+
+            // Build per-row exact top-K requests (handling incremental `seen_local_ids` across DecodeDraft rows).
+            enum SeenSrc {
+                Empty,
+                PreparedTurn(usize),
+                DraftOwned(usize),
+            }
+            draft_seen_vecs.clear();
+            let mut row_specs: Vec<(usize, f32, SeenSrc)> = Vec::with_capacity(total_out_rows);
+            for (prep_idx, (sid, step)) in prepared.iter().enumerate() {
+                let n_rows = step.out_rows();
+                if n_rows == 0 {
+                    continue;
+                }
+                let sl = slots[*sid].as_ref().unwrap();
+                let k = sampling_supports_exact_topk(&sl.sampling)
+                    .expect("validated exact top-k support");
+                let pen = sl.sampling.presence_penalty;
+                let use_pen = pen.is_finite() && pen != 0.0;
+                match step {
+                    PreparedStep::Prefill { .. } | PreparedStep::DecodeSingle { .. } => {
+                        let src = if use_pen && !step.turn().seen_local_ids.is_empty() {
+                            SeenSrc::PreparedTurn(prep_idx)
+                        } else {
+                            SeenSrc::Empty
+                        };
+                        row_specs.push((k, if use_pen { pen } else { 0.0 }, src));
+                    }
+                    PreparedStep::DecodeDraft {
+                        tokens,
+                        draft_len,
+                        turn,
+                    } => {
+                        if use_pen {
+                            let mut running_seen = turn.seen_local_ids.clone();
+                            let idx0 = draft_seen_vecs.len();
+                            draft_seen_vecs.push(running_seen.clone());
+                            row_specs.push((k, pen, SeenSrc::DraftOwned(idx0)));
+                            for &d_global in tokens[1..].iter().take(*draft_len) {
+                                let d_local = model
+                                    .map_global_to_local(d_global)
+                                    .expect("draft token filtered to lm_head vocab");
+                                mark_seen_local(&mut running_seen, d_local);
+                                let idx = draft_seen_vecs.len();
+                                draft_seen_vecs.push(running_seen.clone());
+                                row_specs.push((k, pen, SeenSrc::DraftOwned(idx)));
+                            }
+                        } else {
+                            for _ in 0..n_rows {
+                                row_specs.push((k, 0.0, SeenSrc::Empty));
+                            }
+                        }
+                    }
+                }
+            }
+            let reqs: Vec<LmHeadTopkReq<'_>> = row_specs
+                .iter()
+                .map(|&(k, pen, ref src)| {
+                    let seen_local_ids: &[u32] = match src {
+                        SeenSrc::Empty => &[],
+                        SeenSrc::PreparedTurn(pi) => prepared[*pi].1.turn().seen_local_ids.as_slice(),
+                        SeenSrc::DraftOwned(di) => draft_seen_vecs[*di].as_slice(),
+                    };
+                    LmHeadTopkReq {
+                        k,
+                        presence_penalty: pen,
+                        seen_local_ids,
+                    }
+                })
+                .collect();
+            topk_rows.resize_with(total_out_rows, Vec::new);
+            model.lm_head_exact_topk_batch_into(
+                &out_hidden[..total_out_rows * hidden],
+                &reqs,
+                &mut topk_scratch,
+                &mut topk_rows[..total_out_rows],
+            );
+        } else {
+            out_logits.resize(total_out_rows * vocab, 0.0);
             match &active_adapter {
                 Some(LoadedAdapter::LoraV2(adapter)) => {
                     let mut slot_refs: Vec<*mut DecodeCache> = Vec::with_capacity(prepared.len());
@@ -2032,7 +2264,7 @@ fn scheduler_loop(
             }
         }
 
-        // Stage 3A: sample directly from `out_logits` in parallel across ready slots (zero copy).
+        // Stage 3A: sample from fused exact top-K candidates or full `out_logits`.
         let sample_t0 = Instant::now();
         let mut jobs: Vec<SampleJob> = Vec::with_capacity(prepared.len());
         let mut logit_row_off = 0usize;
@@ -2052,14 +2284,20 @@ fn scheduler_loop(
                 result: SampleResult::None,
             });
         }
-        let sample_count = jobs.iter().filter(|j| j.needs_sampling()).count();
-        if sample_count > 1 {
-            crate::pool::par_chunks_mut(&mut jobs, 1, |_, chunk| {
-                run_sample_job(&mut chunk[0], &out_logits, vocab, &model);
-            });
-        } else {
+        if use_exact_topk {
             for job in &mut jobs {
-                run_sample_job(job, &out_logits, vocab, &model);
+                run_sample_job_from_topk(job, &topk_rows, &model);
+            }
+        } else {
+            let sample_count = jobs.iter().filter(|j| j.needs_sampling()).count();
+            if sample_count > 1 {
+                crate::pool::par_chunks_mut(&mut jobs, 1, |_, chunk| {
+                    run_sample_job(&mut chunk[0], &out_logits, vocab, &model);
+                });
+            } else {
+                for job in &mut jobs {
+                    run_sample_job(job, &out_logits, vocab, &model);
+                }
             }
         }
         let sample_ms = sample_t0.elapsed().as_secs_f64() * 1000.0;

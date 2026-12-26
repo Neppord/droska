@@ -3,6 +3,7 @@ pub mod config;
 pub mod error;
 pub mod generate;
 pub mod hebbian;
+pub mod lmhead_topk;
 pub mod lora;
 pub mod merge;
 pub mod model;
