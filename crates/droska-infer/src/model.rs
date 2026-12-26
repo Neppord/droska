@@ -253,9 +253,10 @@ pub struct Qwen4Model {
     pub(crate) final_hc: HyperConnectionWeights,
     pub(crate) lm_head: LinearWeight,
     lm_head_index: Option<LmHeadTopkIndex>,
-    kept_ids: Option<Vec<u32>>,
-    global_to_local: Option<Vec<u32>>,
+    pub(crate) kept_ids: Option<Vec<u32>>,
+    pub(crate) global_to_local: Option<Vec<u32>>,
     pub(crate) rope_inv_freq: Vec<f32>,
+    pub(crate) mtp: Option<crate::mtp::MtpLayer>,
 }
 
 const PLE_SHARED_CACHE_MAX_SLOTS: usize = 65_536;
@@ -698,20 +699,20 @@ pub(crate) enum AttnState {
     None,
 }
 
-struct Scratch {
-    h_buf: Vec<f32>,
-    hc_norm_buf: Vec<f32>,
-    hc_norm_rot_buf: Vec<f32>,
-    hc_down_buf: Vec<f32>,
-    hc_down_rot_buf: Vec<f32>,
-    hc_inject_buf: Vec<f32>,
-    mixed_buf: Vec<f32>,
-    mixed_rot_buf: Vec<f32>,
-    sub_out_buf: Vec<f32>,
-    cos_buf: Vec<f32>,
-    sin_buf: Vec<f32>,
-    cos_g_buf: Vec<f32>,
-    sin_g_buf: Vec<f32>,
+pub(crate) struct Scratch {
+    pub(crate) h_buf: Vec<f32>,
+    pub(crate) hc_norm_buf: Vec<f32>,
+    pub(crate) hc_norm_rot_buf: Vec<f32>,
+    pub(crate) hc_down_buf: Vec<f32>,
+    pub(crate) hc_down_rot_buf: Vec<f32>,
+    pub(crate) hc_inject_buf: Vec<f32>,
+    pub(crate) mixed_buf: Vec<f32>,
+    pub(crate) mixed_rot_buf: Vec<f32>,
+    pub(crate) sub_out_buf: Vec<f32>,
+    pub(crate) cos_buf: Vec<f32>,
+    pub(crate) sin_buf: Vec<f32>,
+    pub(crate) cos_g_buf: Vec<f32>,
+    pub(crate) sin_g_buf: Vec<f32>,
     ple_emb_buf: Vec<f32>,
     ple_row_buf: Vec<usize>,
     ple_prefetched_layer: Option<usize>,
@@ -727,20 +728,20 @@ struct Scratch {
     gdn_a_buf: Vec<f32>,
     gdn_heads_out_buf: Vec<f32>,
     gdn_out_rot_buf: Vec<f32>,
-    qsa_qg_buf: Vec<f32>,
-    qsa_q_buf: Vec<f32>,
-    qsa_gate_buf: Vec<f32>,
-    qsa_k_buf: Vec<f32>,
-    qsa_v_buf: Vec<f32>,
-    qsa_iqk_buf: Vec<f32>,
-    qsa_iq_buf: Vec<f32>,
-    qsa_k_mean_buf: Vec<f32>,
-    qsa_k_comp_buf: Vec<f32>,
-    qsa_scores_buf: Vec<(f32, usize)>,
-    qsa_sel_pos_buf: Vec<usize>,
-    qsa_attn_scores_buf: Vec<f32>,
-    qsa_attn_out_buf: Vec<f32>,
-    qsa_out_rot_buf: Vec<f32>,
+    pub(crate) qsa_qg_buf: Vec<f32>,
+    pub(crate) qsa_q_buf: Vec<f32>,
+    pub(crate) qsa_gate_buf: Vec<f32>,
+    pub(crate) qsa_k_buf: Vec<f32>,
+    pub(crate) qsa_v_buf: Vec<f32>,
+    pub(crate) qsa_iqk_buf: Vec<f32>,
+    pub(crate) qsa_iq_buf: Vec<f32>,
+    pub(crate) qsa_k_mean_buf: Vec<f32>,
+    pub(crate) qsa_k_comp_buf: Vec<f32>,
+    pub(crate) qsa_scores_buf: Vec<(f32, usize)>,
+    pub(crate) qsa_sel_pos_buf: Vec<usize>,
+    pub(crate) qsa_attn_scores_buf: Vec<f32>,
+    pub(crate) qsa_attn_out_buf: Vec<f32>,
+    pub(crate) qsa_out_rot_buf: Vec<f32>,
     qsa_split_m: Vec<f32>,
     qsa_split_l: Vec<f32>,
     qsa_split_acc: Vec<f32>,
@@ -785,6 +786,7 @@ pub struct DecodeCacheCheckpoint {
     fed_len: usize,
     ple_states: Vec<Option<PleCheckpoint>>,
     attn_states: Vec<AttnCheckpoint>,
+    mtp: Option<crate::mtp::MtpCheckpoint>,
 }
 
 enum AttnFullSnapshot {
@@ -811,6 +813,7 @@ pub struct PrefixSnapshot {
     fed_tokens: Vec<u32>,
     ple_states: Vec<Option<PleCheckpoint>>,
     attn_states: Vec<AttnFullSnapshot>,
+    mtp: Option<crate::mtp::MtpFullSnapshot>,
 }
 
 impl PrefixSnapshot {
@@ -830,6 +833,7 @@ impl PrefixSnapshot {
             fed_tokens: tokens,
             ple_states: Vec::new(),
             attn_states: Vec::new(),
+            mtp: None,
         }
     }
 }
@@ -840,13 +844,14 @@ pub struct DecodeCache {
     pub(crate) fed_tokens: Vec<u32>,
     pub(crate) ple_states: Vec<Option<PleState>>,
     pub(crate) attn_states: Vec<AttnState>,
+    pub(crate) mtp: Option<crate::mtp::MtpCache>,
     gdn_num_vh: usize,
     gdn_k_head_dim: usize,
     gdn_v_head_dim: usize,
     gdn_conv_dim: usize,
     gdn_conv_state_len: usize,
-    scratch: Scratch,
-    spec_scratch: Option<BatchScratch>,
+    pub(crate) scratch: Scratch,
+    pub(crate) spec_scratch: Option<BatchScratch>,
 }
 
 const KV_CACHE_MAGIC: &[u8; 8] = b"DRSKKV01";
@@ -1124,6 +1129,9 @@ impl DecodeCache {
                 AttnState::None => {}
             }
         }
+        if let Some(mtp) = self.mtp.as_mut() {
+            mtp.reset();
+        }
     }
 
     /// Save the current sequence state into `out`, reusing existing vector capacities.
@@ -1215,6 +1223,10 @@ impl DecodeCache {
                 AttnState::None => *dst = AttnCheckpoint::None,
             }
         });
+        match self.mtp.as_ref() {
+            Some(mtp) => mtp.save_checkpoint(&mut out.mtp),
+            None => out.mtp = None,
+        }
     }
 
     /// Restore sequence state from a [`DecodeCacheCheckpoint`] previously captured from this cache.
@@ -1278,6 +1290,12 @@ impl DecodeCache {
                 _ => unreachable!("checkpoint layer type mismatch"),
             }
         });
+        if let Some(mtp) = self.mtp.as_mut() {
+            match ckpt.mtp.as_ref() {
+                Some(cp) => mtp.restore_checkpoint(cp),
+                None => mtp.reset(),
+            }
+        }
     }
 
     /// Restore sequence state in O(1) by swapping state buffers with `ckpt` (consuming the checkpoint snapshot).
@@ -1336,6 +1354,12 @@ impl DecodeCache {
                 }
                 (AttnState::None, AttnCheckpoint::None) => {}
                 _ => unreachable!("checkpoint layer type mismatch"),
+            }
+        }
+        if let Some(mtp) = self.mtp.as_mut() {
+            match ckpt.mtp.as_mut() {
+                Some(cp) => mtp.restore_checkpoint_swap(cp),
+                None => mtp.reset(),
             }
         }
     }
@@ -1429,6 +1453,10 @@ impl DecodeCache {
                 AttnState::None => *dst = AttnFullSnapshot::None,
             }
         });
+        match self.mtp.as_ref() {
+            Some(mtp) => mtp.save_full_snapshot(&mut out.mtp),
+            None => out.mtp = None,
+        }
     }
 
     /// Restore a complete cross-slot [`PrefixSnapshot`] into this cache, recycling existing
@@ -1496,11 +1524,14 @@ impl DecodeCache {
                 _ => unreachable!("prefix snapshot layer type mismatch"),
             }
         });
+        if let Some(mtp) = self.mtp.as_mut() {
+            mtp.restore_full_snapshot(snap.mtp.as_ref());
+        }
     }
 }
 
 #[derive(Clone, Copy)]
-enum W8R16LoadMode<'a> {
+pub(crate) enum W8R16LoadMode<'a> {
     Disabled,
     RepackInMemory,
     Sidecar(&'a W8R16Sidecar),
@@ -1514,7 +1545,7 @@ fn is_model_tensor(name: &str) -> bool {
         || name.starts_with("quant.")
 }
 
-fn load_linear_weight(
+pub(crate) fn load_linear_weight(
     store: &mut SafetensorsStore,
     name: &str,
     rows: usize,
@@ -1664,7 +1695,7 @@ fn load_expert_weight(
     ))
 }
 
-fn load_hc_weights(
+pub(crate) fn load_hc_weights(
     store: &mut SafetensorsStore,
     prefix: &str,
     cfg: &Qwen4Config,
@@ -1855,7 +1886,7 @@ fn load_gdn_weights(
     })
 }
 
-fn load_qsa_weights(
+pub(crate) fn load_qsa_weights(
     store: &mut SafetensorsStore,
     layer_prefix: &str,
     cfg: &Qwen4Config,
@@ -1888,7 +1919,7 @@ fn load_qsa_weights(
     })
 }
 
-fn load_moe_weights(
+pub(crate) fn load_moe_weights(
     store: &mut SafetensorsStore,
     layer_prefix: &str,
     num_experts: usize,
@@ -1964,9 +1995,11 @@ impl Qwen4Model {
     fn load_with_options(snapshot_dir: &Path, build_w8_r16: bool) -> Result<Self, InferError> {
         let config = Qwen4Config::from_dir(snapshot_dir)?;
         let gen_config = GenerationConfig::from_dir(snapshot_dir, &config)?;
+        let want_tensor =
+            |name: &str| is_model_tensor(name) || (build_w8_r16 && name.starts_with("mtp."));
         let use_w8_sidecar = build_w8_r16 && crate::quant::has_avx512_vnni();
         let w8_manifest = if use_w8_sidecar {
-            inspect_w8_sources(snapshot_dir, is_model_tensor)?
+            inspect_w8_sources(snapshot_dir, want_tensor)?
         } else {
             None
         };
@@ -1974,7 +2007,7 @@ impl Qwen4Model {
             if let Some(sidecar) = W8R16Sidecar::open_verified(snapshot_dir, manifest)? {
                 let store = SafetensorsStore::open_with_pread(
                     snapshot_dir,
-                    |name| is_model_tensor(name) && !name.ends_with(".w8_g64"),
+                    |name| want_tensor(name) && !name.ends_with(".w8_g64"),
                     |name| name.contains(".ple.ple_embedding.ngram_embedding."),
                     false,
                 )?;
@@ -1982,7 +2015,7 @@ impl Qwen4Model {
             } else {
                 let mut store = SafetensorsStore::open_with_pread(
                     snapshot_dir,
-                    is_model_tensor,
+                    want_tensor,
                     |name| name.contains(".ple.ple_embedding.ngram_embedding."),
                     true,
                 )?;
@@ -1993,7 +2026,7 @@ impl Qwen4Model {
         } else {
             let store = SafetensorsStore::open_with_pread(
                 snapshot_dir,
-                is_model_tensor,
+                want_tensor,
                 |name| name.contains(".ple.ple_embedding.ngram_embedding."),
                 build_w8_r16,
             )?;
@@ -2165,6 +2198,17 @@ impl Qwen4Model {
             });
         }
 
+        let mtp = crate::mtp::MtpLayer::try_load(
+            &mut store,
+            &config,
+            &gen_config,
+            &lm_head,
+            kept_ids.as_deref(),
+            global_to_local.as_deref(),
+            reg_cb.as_ref(),
+            w8_mode,
+        )?;
+
         // Release store-held shard handles and sidecar index so unreferenced shards unmap now.
         drop(w8_sidecar);
         drop(ple_shard_store);
@@ -2183,7 +2227,14 @@ impl Qwen4Model {
             kept_ids,
             global_to_local,
             rope_inv_freq,
+            mtp,
         })
+    }
+
+    /// Return `true` if native 1-layer MTP speculative drafting weights are loaded.
+    #[inline]
+    pub fn has_mtp(&self) -> bool {
+        self.mtp.is_some()
     }
 
     /// Return `true` if any `w8_g64` weight holds a repacked `w8_r16` inference buffer.
@@ -2297,6 +2348,7 @@ impl Qwen4Model {
             fed_tokens: Vec::new(),
             ple_states,
             attn_states,
+            mtp: self.mtp.as_ref().map(|_| crate::mtp::MtpCache::new(cfg)),
             gdn_num_vh: cfg.linear_num_value_heads,
             gdn_k_head_dim: cfg.linear_key_head_dim,
             gdn_v_head_dim: cfg.linear_value_head_dim,
@@ -2776,6 +2828,10 @@ impl Qwen4Model {
         cache.pos += 1;
         cache.fed_tokens.push(token_id);
 
+        if let Some(mtp) = cache.mtp.as_mut() {
+            mtp.record_target_hidden(cache.pos - 1, &s.h_buf);
+        }
+
         hc_mix_only(
             cfg,
             &self.final_hc,
@@ -3243,6 +3299,11 @@ impl Qwen4Model {
             norm_ready = true;
         }
 
+        if let Some(mtp) = cache.mtp.as_mut() {
+            mtp.reset();
+            mtp.record_target_hidden(cache.pos - 1, &s.h_buf);
+        }
+
         hc_mix_only(
             cfg,
             &self.final_hc,
@@ -3288,8 +3349,10 @@ impl Qwen4Model {
             .unwrap_or_else(|| BatchScratch::new(cfg, max_t, rope_half));
 
         let mut row_off = 0usize;
+        let mut last_chunk_len = 0usize;
         for chunk in token_ids.chunks(PREFILL_CHUNK) {
             let t_len = chunk.len();
+            last_chunk_len = t_len;
             self.forward_chunk_layers(cache, chunk, &mut b);
             let s = &mut cache.scratch;
             for t in 0..t_len {
@@ -3313,6 +3376,14 @@ impl Qwen4Model {
                 &mut out_logits_batch[row_off..row_off + t_len * vocab],
             );
             row_off += t_len * vocab;
+        }
+        if let Some(mtp) = cache.mtp.as_mut() {
+            mtp.reset();
+            let last_t = last_chunk_len - 1;
+            mtp.record_target_hidden(
+                cache.pos - 1,
+                &b.h_buf[last_t * hc_hidden..(last_t + 1) * hc_hidden],
+            );
         }
         cache.spec_scratch = Some(b);
     }
@@ -3363,8 +3434,10 @@ impl Qwen4Model {
 
         let mut chunk_start = 0usize;
         let mut pos_idx = 0usize;
+        let mut last_chunk_len = 0usize;
         for chunk in prefill.chunks(PREFILL_CHUNK) {
             let t_len = chunk.len();
+            last_chunk_len = t_len;
             let chunk_end = chunk_start + t_len;
             self.forward_chunk_layers(cache, chunk, &mut b);
             let s = &mut cache.scratch;
@@ -3391,6 +3464,14 @@ impl Qwen4Model {
                 pos_idx += 1;
             }
             chunk_start = chunk_end;
+        }
+        if let Some(mtp) = cache.mtp.as_mut() {
+            mtp.reset();
+            let last_t = last_chunk_len - 1;
+            mtp.record_target_hidden(
+                cache.pos - 1,
+                &b.h_buf[last_t * hc_hidden..(last_t + 1) * hc_hidden],
+            );
         }
         cache.spec_scratch = Some(b);
     }
@@ -3794,9 +3875,12 @@ impl Qwen4Model {
             }
         }
 
-        // 4) Advance sequence position and token history.
+        // 4) Advance sequence position, token history, and committed MTP hidden states.
         cache.pos = stash.base_pos + commit_len;
         cache.fed_tokens.extend_from_slice(&stash.tokens[..commit_len]);
+        if let Some(mtp) = cache.mtp.as_mut() {
+            mtp.record_spec_commit(stash.base_pos, &stash.tokens, &stash.mtp_hidden, commit_len);
+        }
     }
 
     fn forward_multi_slot_core(
@@ -3842,6 +3926,7 @@ impl Qwen4Model {
                 stash.ple_layers.resize_with(self.layers.len(), || None);
                 stash.gdn_layers.resize_with(self.layers.len(), || None);
                 stash.qsa_layers.resize_with(self.layers.len(), || None);
+                stash.mtp_hidden.clear();
             }
             let start = t_total;
             t_total += slot.tokens.len();
@@ -3971,6 +4056,11 @@ impl Qwen4Model {
             if slot.spec_stash.is_none() {
                 slot.cache.pos += slot.tokens.len();
                 slot.cache.fed_tokens.extend_from_slice(slot.tokens);
+                if (slot.tokens.len() > 1 || slot.logits_start == slot.tokens.len())
+                    && let Some(mtp) = slot.cache.mtp.as_mut()
+                {
+                    mtp.reset();
+                }
             }
         }
 
@@ -4011,6 +4101,34 @@ impl Qwen4Model {
             }
         }
 
+        {
+            let mut out_row = 0usize;
+            for slot in slots.iter_mut() {
+                let slot_out = slot.tokens.len() - slot.logits_start;
+                if slot_out > 0 {
+                    if let Some(stash) = slot.spec_stash.as_deref_mut() {
+                        if slot.cache.mtp.is_some() && slot.logits_start == 0 {
+                            let need = slot_out * hc_hidden;
+                            stash.mtp_hidden.resize(need, 0.0);
+                            stash.mtp_hidden.copy_from_slice(
+                                &b.h_buf[out_row * hc_hidden..(out_row + slot_out) * hc_hidden],
+                            );
+                        } else {
+                            stash.mtp_hidden.clear();
+                        }
+                    } else if let Some(mtp) = slot.cache.mtp.as_mut() {
+                        let last_row = out_row + slot_out - 1;
+                        mtp.record_target_hidden(
+                            slot.cache.pos - 1,
+                            &b.h_buf[last_row * hc_hidden..(last_row + 1) * hc_hidden],
+                        );
+                    }
+                    out_row += slot_out;
+                }
+            }
+            debug_assert_eq!(out_row, n_out);
+        }
+
         hc_mix_batch(cfg, &self.final_hc, n_out, b, false, tail_norm_ready);
         if let Some(oh) = out_hidden {
             oh.copy_from_slice(&b.mixed_all[..n_out * hidden]);
@@ -4024,6 +4142,13 @@ impl Qwen4Model {
 
 /// Reusable scratch buffers for multi-slot batched forward passes.
 pub struct MultiSlotScratch(BatchScratch);
+
+impl MultiSlotScratch {
+    #[inline]
+    pub(crate) fn inner_mut(&mut self) -> &mut BatchScratch {
+        &mut self.0
+    }
+}
 
 struct PleSpecStash {
     conv_in: Vec<f32>,
@@ -4057,6 +4182,7 @@ pub struct SpecVerifyStash {
     ple_layers: Vec<Option<PleSpecStash>>,
     gdn_layers: Vec<Option<GdnSpecStash>>,
     qsa_layers: Vec<Option<QsaSpecStash>>,
+    mtp_hidden: Vec<f32>,
 }
 
 impl SpecVerifyStash {
@@ -5896,7 +6022,7 @@ fn step_gdn_multi(
 /// (with identical tie-breaking `score desc, group_id asc`), sort the selected block IDs
 /// ascending for sequential KV cache access, and expand to KV token positions + causal tail.
 #[inline]
-fn select_top_qsa_groups(
+pub(crate) fn select_top_qsa_groups(
     scores_buf: &mut [(f32, usize)],
     group_budget: usize,
     complete_groups: usize,
@@ -7523,19 +7649,19 @@ fn step_qsa_multi(
         .matmat(out_in, t_total, &mut b.sub_out_all[..t_total * h]);
 }
 
-struct BatchScratch {
-    max_t: usize,
-    h_buf: Vec<f32>,
-    hc_norm_all: Vec<f32>,
+pub(crate) struct BatchScratch {
+    pub(crate) max_t: usize,
+    pub(crate) h_buf: Vec<f32>,
+    pub(crate) hc_norm_all: Vec<f32>,
     hc_norm_rot_all: Vec<f32>,
     hc_down_all: Vec<f32>,
     hc_down_rot_all: Vec<f32>,
     hc_inject_all: Vec<f32>,
-    mixed_all: Vec<f32>,
-    mixed_rot_all: Vec<f32>,
-    sub_out_all: Vec<f32>,
-    cos_all: Vec<f32>,
-    sin_all: Vec<f32>,
+    pub(crate) mixed_all: Vec<f32>,
+    pub(crate) mixed_rot_all: Vec<f32>,
+    pub(crate) sub_out_all: Vec<f32>,
+    pub(crate) cos_all: Vec<f32>,
+    pub(crate) sin_all: Vec<f32>,
     ple_emb_all: Vec<f32>,
     ple_rows_all: Vec<usize>,
     ple_miss_buf: Vec<usize>,
@@ -7549,14 +7675,14 @@ struct BatchScratch {
     gdn_a_all: Vec<f32>,
     gdn_heads_out_all: Vec<f32>,
     gdn_out_rot_all: Vec<f32>,
-    qsa_qg_all: Vec<f32>,
+    pub(crate) qsa_qg_all: Vec<f32>,
     qsa_q_all: Vec<f32>,
     qsa_gate_all: Vec<f32>,
     qsa_sel_all: Vec<Vec<usize>>,
     qsa_sel_dense: Vec<bool>,
-    qsa_k_all: Vec<f32>,
-    qsa_v_all: Vec<f32>,
-    qsa_iqk_all: Vec<f32>,
+    pub(crate) qsa_k_all: Vec<f32>,
+    pub(crate) qsa_v_all: Vec<f32>,
+    pub(crate) qsa_iqk_all: Vec<f32>,
     qsa_iq_all: Vec<f32>,
     qsa_tok_meta: Vec<(usize, usize)>,
     qsa_idx_scores_shared: Vec<(f32, usize)>,
@@ -7565,8 +7691,8 @@ struct BatchScratch {
     qsa_split_m: Vec<f32>,
     qsa_split_l: Vec<f32>,
     qsa_split_acc: Vec<f32>,
-    qsa_attn_out_all: Vec<f32>,
-    qsa_out_rot_all: Vec<f32>,
+    pub(crate) qsa_attn_out_all: Vec<f32>,
+    pub(crate) qsa_out_rot_all: Vec<f32>,
     moe_router_all: Vec<f32>,
     moe_sh_gate_all: Vec<f32>,
     moe_sh_gate_rot_all: Vec<f32>,
@@ -7670,7 +7796,7 @@ fn fwht_f32_batch(src: &[f32], cols: usize, batch: usize, dst: &mut [f32]) {
     }
 }
 
-fn hc_mix_batch(
+pub(crate) fn hc_mix_batch(
     cfg: &Qwen4Config,
     hc: &HyperConnectionWeights,
     t_len: usize,
@@ -7760,7 +7886,7 @@ fn hc_inject_batch(cfg: &Qwen4Config, t_len: usize, b: &mut BatchScratch) {
     }
 }
 
-fn hc_inject_and_norm_batch(
+pub(crate) fn hc_inject_and_norm_batch(
     cfg: &Qwen4Config,
     t_len: usize,
     next_hc_norm: &[f32],
@@ -7805,7 +7931,7 @@ fn hc_inject_and_norm_batch(
 
 const FUSED_MOE_MIN_ACTIVE_EXPERTS: usize = 48;
 
-fn step_moe_batch(
+pub(crate) fn step_moe_batch(
     cfg: &Qwen4Config,
     moe: &MoeWeights,
     t_len: usize,
@@ -8097,7 +8223,7 @@ fn step_moe_batch(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn hc_mix_only(
+pub(crate) fn hc_mix_only(
     cfg: &Qwen4Config,
     hc: &HyperConnectionWeights,
     hyper_input: &[f32],
@@ -8150,7 +8276,7 @@ fn hc_inject_in_place(
     }
 }
 
-fn hc_inject_and_norm_in_place(
+pub(crate) fn hc_inject_and_norm_in_place(
     h_buf: &mut [f32],
     sub_out: &[f32],
     inject_w: &[f32],
@@ -8729,7 +8855,7 @@ fn step_qsa(
     }
 }
 
-fn step_moe(
+pub(crate) fn step_moe(
     cfg: &Qwen4Config,
     layer_idx: usize,
     moe: &MoeWeights,
@@ -9267,6 +9393,7 @@ mod tests {
             head_dim: 64,
             partial_rotary_factor: 0.25,
             rope_theta: 10_000.0,
+            mtp_rope_theta: 10_000.0,
             indexer_n_heads: 4,
             indexer_kv_heads: 1,
             indexer_head_dim: 64,
@@ -10063,6 +10190,7 @@ mod tests {
             head_dim: 256,
             partial_rotary_factor: 0.25,
             rope_theta: 10_000.0,
+            mtp_rope_theta: 10_000.0,
             indexer_n_heads: 4,
             indexer_kv_heads: 1,
             indexer_head_dim: 128,
@@ -10142,6 +10270,7 @@ mod tests {
                     tail_len: 0,
                     tail_start_pos: 0,
                 }],
+                mtp: None,
                 gdn_num_vh: cfg.linear_num_value_heads,
                 gdn_k_head_dim: cfg.linear_key_head_dim,
                 gdn_v_head_dim: cfg.linear_value_head_dim,
@@ -10770,6 +10899,7 @@ mod tests {
             head_dim: HD,
             partial_rotary_factor: 0.25,
             rope_theta: 10_000.0,
+            mtp_rope_theta: 10_000.0,
             indexer_n_heads: 4,
             indexer_kv_heads: 1,
             indexer_head_dim: 128,
@@ -10836,6 +10966,7 @@ mod tests {
                     tail_len: TAIL_L,
                     tail_start_pos: COMP_G * 16,
                 }],
+                mtp: None,
                 gdn_num_vh: cfg.linear_num_value_heads,
                 gdn_k_head_dim: cfg.linear_key_head_dim,
                 gdn_v_head_dim: cfg.linear_value_head_dim,

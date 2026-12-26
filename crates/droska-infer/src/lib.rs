@@ -7,6 +7,7 @@ pub mod lmhead_topk;
 pub mod lora;
 pub mod merge;
 pub mod model;
+pub mod mtp;
 pub mod opd;
 pub mod ops;
 pub mod pool;

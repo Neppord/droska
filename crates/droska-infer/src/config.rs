@@ -62,6 +62,7 @@ pub struct Qwen4Config {
     pub head_dim: usize,
     pub partial_rotary_factor: f32,
     pub rope_theta: f64,
+    pub mtp_rope_theta: f64,
     pub indexer_n_heads: usize,
     pub indexer_kv_heads: usize,
     pub indexer_head_dim: usize,
@@ -103,6 +104,12 @@ struct RawRopeParameters {
     #[serde(default)]
     partial_rotary_factor: Option<f32>,
     rope_theta: f64,
+}
+
+#[derive(Deserialize)]
+struct RawMtpConfig {
+    #[serde(default)]
+    rope_theta: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -167,6 +174,8 @@ struct RawTextConfig {
     norm_topk_prob: bool,
     #[serde(default)]
     quantization: Option<QuantizationConfig>,
+    #[serde(default)]
+    mtp: Option<RawMtpConfig>,
 }
 
 #[derive(Deserialize)]
@@ -452,6 +461,17 @@ impl Qwen4Config {
             }
         }
 
+        let mtp_rope_theta = raw
+            .mtp
+            .as_ref()
+            .and_then(|m| m.rope_theta)
+            .unwrap_or(raw.rope_parameters.rope_theta);
+        if !mtp_rope_theta.is_finite() || mtp_rope_theta <= 0.0 {
+            return Err(InferError::InvalidConfig(
+                "mtp.rope_theta must be finite and > 0".into(),
+            ));
+        }
+
         Ok(Self {
             vocab_size: raw.vocab_size,
             lm_head_vocab_size,
@@ -481,6 +501,7 @@ impl Qwen4Config {
             head_dim: raw.head_dim,
             partial_rotary_factor,
             rope_theta: raw.rope_parameters.rope_theta,
+            mtp_rope_theta,
             indexer_n_heads: raw.indexer_n_heads,
             indexer_kv_heads: raw.indexer_kv_heads,
             indexer_head_dim: raw.indexer_head_dim,
@@ -508,8 +529,7 @@ impl Qwen4Config {
         self.layer_num_experts
             .iter()
             .copied()
-            .max()
-            .unwrap_or(self.num_experts)
+            .fold(self.num_experts, usize::max)
     }
 }
 

@@ -4592,3 +4592,843 @@ fn synthetic_qwen4_paged_kv_cross_page_drskkv01_snapshot_and_spec_commit() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+fn write_byte_tokenizer_files(dir: &Path) {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64;
+
+    let mut lines = Vec::new();
+    for b in 0..=255u8 {
+        lines.push(format!("{} {b}", BASE64.encode([b])));
+    }
+    fs::write(dir.join("tiktoken.model"), lines.join("\n")).unwrap();
+    fs::write(
+        dir.join("tokenizer_config.json"),
+        serde_json::json!({
+            "added_tokens_decoder": {
+                "256": { "content": "<|im_start|>" },
+                "257": { "content": "<|im_end|>" },
+                "258": { "content": "<tool_call>" },
+                "259": { "content": "</tool_call>" },
+                "260": { "content": "<think>" },
+                "261": { "content": "</think>" },
+                "262": { "content": "<|endoftext|>" },
+                "263": { "content": "<|pad|>" }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+/// Build a synthetic Qwen4 checkpoint (`hidden = 64` so `HotDraftHead` exercises `W4R32` VNNI!)
+/// optionally containing all 31 native `mtp.*` tensors (and optional `ple_base_snapshot`).
+fn build_synthetic_mtp_checkpoint(
+    dir: &Path,
+    include_mtp: bool,
+    ple_base_snapshot: Option<&Path>,
+    dropped_attn_layers: &[usize],
+) {
+    let vocab = 264usize;
+    let hidden = 64usize;
+    let hc_count = 2usize;
+    let hc_hidden = hc_count * hidden;
+    let hc_lowrank = 16usize;
+    let n_layers = 4usize;
+
+    let l_conv_k = 4usize;
+    let l_nk = 2usize;
+    let l_nv = 4usize;
+    let l_dk = 8usize;
+    let l_dv = 8usize;
+    let conv_dim = l_nk * l_dk * 2 + l_nv * l_dv;
+    let val_dim = l_nv * l_dv;
+
+    let n_q = 4usize;
+    let n_kv = 2usize;
+    let hd = 16usize;
+    let i_nq = 4usize;
+    let i_kv = 1usize;
+    let i_hd = 16usize;
+    let i_budget = 8usize;
+    let i_comp = 4usize;
+
+    let n_exp = 4usize;
+    let k_exp = 2usize;
+    let i_moe = 16usize;
+    let i_sh = 16usize;
+
+    let mut text_cfg = serde_json::json!({
+        "vocab_size": vocab,
+        "hidden_size": hidden,
+        "num_hidden_layers": n_layers,
+        "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+        "dropped_attn_layers": dropped_attn_layers,
+        "rms_norm_eps": 1e-6,
+        "hc_count": hc_count,
+        "hc_lowrank": hc_lowrank,
+        "ple_layer_ids": [],
+        "ple_embed_dim": hidden,
+        "ple_conv_kernel_size": 4,
+        "ngram_size": 3,
+        "heads_per_ngram": 2,
+        "split_ngram_parts": 2,
+        "eos_token_id": 262,
+        "linear_conv_kernel_dim": l_conv_k,
+        "linear_key_head_dim": l_dk,
+        "linear_value_head_dim": l_dv,
+        "linear_num_key_heads": l_nk,
+        "linear_num_value_heads": l_nv,
+        "output_gate_type": "sigmoid",
+        "num_attention_heads": n_q,
+        "num_key_value_heads": n_kv,
+        "head_dim": hd,
+        "partial_rotary_factor": 0.5,
+        "rope_parameters": { "rope_theta": 10000.0, "partial_rotary_factor": 0.5 },
+        "mtp": { "num_hidden_layers": 1, "rope_theta": 10000.0 },
+        "indexer_n_heads": i_nq,
+        "indexer_kv_heads": i_kv,
+        "indexer_head_dim": i_hd,
+        "indexer_budget": i_budget,
+        "indexer_compress_ratio": i_comp,
+        "num_experts": n_exp,
+        "num_experts_per_tok": k_exp,
+        "moe_intermediate_size": i_moe,
+        "shared_expert_intermediate_size": i_sh,
+    });
+    if let Some(base) = ple_base_snapshot {
+        text_cfg["ple_base_snapshot"] = serde_json::json!(base.to_string_lossy());
+    }
+    let cfg = serde_json::json!({
+        "architectures": ["Qwen4MoeForConditionalGeneration"],
+        "text_config": text_cfg,
+    });
+    fs::write(dir.join("config.json"), cfg.to_string()).unwrap();
+    fs::write(
+        dir.join("generation_config.json"),
+        serde_json::json!({ "eos_token_id": [257, 262] }).to_string(),
+    )
+    .unwrap();
+    write_byte_tokenizer_files(dir);
+
+    let mut tb = TensorBuilder::new();
+    let mut seed = 1001u64;
+    let mut next_seed = || {
+        seed += 1;
+        seed
+    };
+
+    // Scale embed & lm_head so argmax logits are confident (> 0.65 softmax probability) on a subset
+    // of tokens, exercising BOTH D=1 acceptance, D=2 confidence-gated chaining, and rejections.
+    let mut emb_bytes = Vec::with_capacity(vocab * hidden * 2);
+    for t in 0..vocab {
+        for d in 0..hidden {
+            let v = if d == 0 {
+                0.8_f32
+            } else {
+                let s = ((t * 131 + d * 17) % 97) as f32 / 97.0 - 0.5;
+                s * 0.2
+            };
+            emb_bytes.extend_from_slice(&f32_to_bf16(v).to_le_bytes());
+        }
+    }
+    tb.add_bf16_raw(
+        "model.language_model.embed_tokens.weight",
+        vec![vocab, hidden],
+        emb_bytes,
+    );
+
+    // Craft `lm_head`: non-EOS token `b'a'` (97) has a strong positive bias along channel 0 so
+    // target & MTP share high confidence (triggering D=2!), while other channels vary by state.
+    let mut lm_bytes = Vec::with_capacity(vocab * hidden * 2);
+    for t in 0..vocab {
+        for d in 0..hidden {
+            let v = if t == 97 && d == 0 {
+                3.5_f32
+            } else if (t == 257 || t == 262) && d == 0 {
+                -3.0_f32
+            } else {
+                let s = ((t * 73 + d * 29 + 11) % 101) as f32 / 101.0 - 0.5;
+                s * 0.6
+            };
+            lm_bytes.extend_from_slice(&f32_to_bf16(v).to_le_bytes());
+        }
+    }
+    tb.add_bf16_raw("lm_head.weight", vec![vocab, hidden], lm_bytes);
+
+    let final_hc_norm_seed = next_seed();
+    let final_hc_down_seed = next_seed();
+    let final_hc_up_seed = next_seed();
+    tb.add_bf16_scaled(
+        "model.language_model.hyper_connection_mixer.hc_norm.weight",
+        vec![hc_hidden],
+        final_hc_norm_seed,
+        0.1,
+    );
+    tb.add_bf16_scaled(
+        "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight",
+        vec![hc_lowrank, hc_hidden],
+        final_hc_down_seed,
+        0.1,
+    );
+    tb.add_bf16_scaled(
+        "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight",
+        vec![hc_hidden, hc_lowrank],
+        final_hc_up_seed,
+        0.1,
+    );
+
+    for l in 0..n_layers {
+        let lp = format!("model.language_model.layers.{l}");
+        let is_dropped = dropped_attn_layers.contains(&l);
+        if !is_dropped {
+            tb.add_bf16_scaled(
+                format!("{lp}.attn_hyper_connection.hc_norm.weight"),
+                vec![hc_hidden],
+                next_seed(),
+                0.1,
+            );
+            tb.add_bf16_scaled(
+                format!("{lp}.attn_hyper_connection.input_mix_weight_down.weight"),
+                vec![hc_lowrank, hc_hidden],
+                next_seed(),
+                0.1,
+            );
+            tb.add_bf16_scaled(
+                format!("{lp}.attn_hyper_connection.input_mix_weight_up.weight"),
+                vec![hc_hidden, hc_lowrank],
+                next_seed(),
+                0.1,
+            );
+            tb.add_bf16_scaled(
+                format!("{lp}.attn_hyper_connection.block_inject_weight.weight"),
+                vec![hc_count, hc_hidden],
+                next_seed(),
+                0.1,
+            );
+            if l < 3 {
+                tb.add_bf16_scaled(
+                    format!("{lp}.linear_attn.in_proj_qkv.weight"),
+                    vec![conv_dim, hidden],
+                    next_seed(),
+                    0.1,
+                );
+                tb.add_bf16_scaled(
+                    format!("{lp}.linear_attn.in_proj_z.weight"),
+                    vec![val_dim, hidden],
+                    next_seed(),
+                    0.1,
+                );
+                tb.add_bf16_scaled(
+                    format!("{lp}.linear_attn.in_proj_b.weight"),
+                    vec![l_nv, hidden],
+                    next_seed(),
+                    0.1,
+                );
+                tb.add_bf16_scaled(
+                    format!("{lp}.linear_attn.in_proj_a.weight"),
+                    vec![l_nv, hidden],
+                    next_seed(),
+                    0.1,
+                );
+                tb.add_bf16_scaled(
+                    format!("{lp}.linear_attn.conv1d.weight"),
+                    vec![conv_dim, 1, l_conv_k],
+                    next_seed(),
+                    0.1,
+                );
+                tb.add_bf16_scaled(format!("{lp}.linear_attn.A_log"), vec![l_nv], next_seed(), 0.1);
+                tb.add_bf16_scaled(
+                    format!("{lp}.linear_attn.dt_bias"),
+                    vec![l_nv],
+                    next_seed(),
+                    0.1,
+                );
+                tb.add_bf16_scaled(
+                    format!("{lp}.linear_attn.norm.weight"),
+                    vec![l_dv],
+                    next_seed(),
+                    0.1,
+                );
+                tb.add_bf16_scaled(
+                    format!("{lp}.linear_attn.out_proj.weight"),
+                    vec![hidden, val_dim],
+                    next_seed(),
+                    0.1,
+                );
+            } else {
+                tb.add_bf16_scaled(
+                    format!("{lp}.self_attn.q_proj.weight"),
+                    vec![n_q * hd * 2, hidden],
+                    next_seed(),
+                    0.1,
+                );
+                tb.add_bf16_scaled(
+                    format!("{lp}.self_attn.k_proj.weight"),
+                    vec![n_kv * hd, hidden],
+                    next_seed(),
+                    0.1,
+                );
+                tb.add_bf16_scaled(
+                    format!("{lp}.self_attn.v_proj.weight"),
+                    vec![n_kv * hd, hidden],
+                    next_seed(),
+                    0.1,
+                );
+                tb.add_bf16_scaled(
+                    format!("{lp}.self_attn.o_proj.weight"),
+                    vec![hidden, n_q * hd],
+                    next_seed(),
+                    0.1,
+                );
+                tb.add_bf16_scaled(format!("{lp}.self_attn.q_norm.weight"), vec![hd], next_seed(), 0.1);
+                tb.add_bf16_scaled(format!("{lp}.self_attn.k_norm.weight"), vec![hd], next_seed(), 0.1);
+                tb.add_bf16_scaled(
+                    format!("{lp}.self_attn.indexer.index_qk_proj.weight"),
+                    vec![(i_nq + i_kv) * i_hd, hidden],
+                    next_seed(),
+                    0.1,
+                );
+                tb.add_bf16_scaled(
+                    format!("{lp}.self_attn.indexer.q_layernorm.weight"),
+                    vec![i_hd],
+                    next_seed(),
+                    0.1,
+                );
+                tb.add_bf16_scaled(
+                    format!("{lp}.self_attn.indexer.k_layernorm.weight"),
+                    vec![i_hd],
+                    next_seed(),
+                    0.1,
+                );
+            }
+        }
+        tb.add_bf16_scaled(
+            format!("{lp}.mlp_hyper_connection.hc_norm.weight"),
+            vec![hc_hidden],
+            next_seed(),
+            0.1,
+        );
+        tb.add_bf16_scaled(
+            format!("{lp}.mlp_hyper_connection.input_mix_weight_down.weight"),
+            vec![hc_lowrank, hc_hidden],
+            next_seed(),
+            0.1,
+        );
+        tb.add_bf16_scaled(
+            format!("{lp}.mlp_hyper_connection.input_mix_weight_up.weight"),
+            vec![hc_hidden, hc_lowrank],
+            next_seed(),
+            0.1,
+        );
+        tb.add_bf16_scaled(
+            format!("{lp}.mlp_hyper_connection.block_inject_weight.weight"),
+            vec![hc_count, hc_hidden],
+            next_seed(),
+            0.1,
+        );
+        tb.add_bf16_scaled(format!("{lp}.mlp.gate.weight"), vec![n_exp, hidden], next_seed(), 0.1);
+        tb.add_bf16_scaled(
+            format!("{lp}.mlp.experts.gate_up_proj"),
+            vec![n_exp, 2 * i_moe, hidden],
+            next_seed(),
+            0.1,
+        );
+        tb.add_bf16_scaled(
+            format!("{lp}.mlp.experts.down_proj"),
+            vec![n_exp, hidden, i_moe],
+            next_seed(),
+            0.1,
+        );
+        tb.add_bf16_scaled(
+            format!("{lp}.mlp.shared_expert.gate_proj.weight"),
+            vec![i_sh, hidden],
+            next_seed(),
+            0.1,
+        );
+        tb.add_bf16_scaled(
+            format!("{lp}.mlp.shared_expert.up_proj.weight"),
+            vec![i_sh, hidden],
+            next_seed(),
+            0.1,
+        );
+        tb.add_bf16_scaled(
+            format!("{lp}.mlp.shared_expert.down_proj.weight"),
+            vec![hidden, i_sh],
+            next_seed(),
+            0.1,
+        );
+        tb.add_bf16_scaled(
+            format!("{lp}.mlp.shared_expert_gate.weight"),
+            vec![1, hidden],
+            next_seed(),
+            0.1,
+        );
+    }
+
+    if include_mtp {
+        // All 31 native Qwen4 `mtp.*` tensors: near-identity `fc_hidden` + small `fc_embedding`
+        // so MTP aligns closely with target hidden channel 0 (driving both D=1 and D=2 acceptance!).
+        tb.add_bf16_scaled("mtp.pre_fc_norm_embedding.weight", vec![hidden], next_seed(), 0.1);
+        tb.add_bf16_scaled("mtp.pre_fc_norm_hidden.weight", vec![hc_hidden], next_seed(), 0.1);
+        tb.add_bf16_scaled("mtp.fc_embedding.weight", vec![hidden, hidden], next_seed(), 0.1);
+
+        let mut fc_h_bytes = Vec::with_capacity(hidden * hidden * 2);
+        for r in 0..hidden {
+            for c in 0..hidden {
+                let v = if r == c { 0.9_f32 } else { 0.0_f32 };
+                fc_h_bytes.extend_from_slice(&f32_to_bf16(v).to_le_bytes());
+            }
+        }
+        tb.add_bf16_raw("mtp.fc_hidden.weight", vec![hidden, hidden], fc_h_bytes);
+
+        // Reuse the same small mixer scale for `mtp.hyper_connection_mixer`.
+        tb.add_bf16_scaled(
+            "mtp.hyper_connection_mixer.hc_norm.weight",
+            vec![hc_hidden],
+            final_hc_norm_seed,
+            0.1,
+        );
+        tb.add_bf16_scaled(
+            "mtp.hyper_connection_mixer.input_mix_weight_down.weight",
+            vec![hc_lowrank, hc_hidden],
+            final_hc_down_seed,
+            0.1,
+        );
+        tb.add_bf16_scaled(
+            "mtp.hyper_connection_mixer.input_mix_weight_up.weight",
+            vec![hc_hidden, hc_lowrank],
+            final_hc_up_seed,
+            0.1,
+        );
+
+        let mp = "mtp.layers.0";
+        for hc in ["attn_hyper_connection", "mlp_hyper_connection"] {
+            tb.add_bf16_scaled(format!("{mp}.{hc}.hc_norm.weight"), vec![hc_hidden], next_seed(), 0.1);
+            tb.add_bf16_scaled(
+                format!("{mp}.{hc}.input_mix_weight_down.weight"),
+                vec![hc_lowrank, hc_hidden],
+                next_seed(),
+                0.1,
+            );
+            tb.add_bf16_scaled(
+                format!("{mp}.{hc}.input_mix_weight_up.weight"),
+                vec![hc_hidden, hc_lowrank],
+                next_seed(),
+                0.1,
+            );
+            tb.add_bf16_scaled(
+                format!("{mp}.{hc}.block_inject_weight.weight"),
+                vec![hc_count, hc_hidden],
+                next_seed(),
+                0.05,
+            );
+        }
+        tb.add_bf16_scaled(
+            format!("{mp}.self_attn.q_proj.weight"),
+            vec![n_q * hd * 2, hidden],
+            next_seed(),
+            0.1,
+        );
+        tb.add_bf16_scaled(
+            format!("{mp}.self_attn.k_proj.weight"),
+            vec![n_kv * hd, hidden],
+            next_seed(),
+            0.1,
+        );
+        tb.add_bf16_scaled(
+            format!("{mp}.self_attn.v_proj.weight"),
+            vec![n_kv * hd, hidden],
+            next_seed(),
+            0.1,
+        );
+        tb.add_bf16_scaled(
+            format!("{mp}.self_attn.o_proj.weight"),
+            vec![hidden, n_q * hd],
+            next_seed(),
+            0.1,
+        );
+        tb.add_bf16_scaled(format!("{mp}.self_attn.q_norm.weight"), vec![hd], next_seed(), 0.1);
+        tb.add_bf16_scaled(format!("{mp}.self_attn.k_norm.weight"), vec![hd], next_seed(), 0.1);
+        tb.add_bf16_scaled(
+            format!("{mp}.self_attn.indexer.index_qk_proj.weight"),
+            vec![(i_nq + i_kv) * i_hd, hidden],
+            next_seed(),
+            0.1,
+        );
+        tb.add_bf16_scaled(
+            format!("{mp}.self_attn.indexer.q_layernorm.weight"),
+            vec![i_hd],
+            next_seed(),
+            0.1,
+        );
+        tb.add_bf16_scaled(
+            format!("{mp}.self_attn.indexer.k_layernorm.weight"),
+            vec![i_hd],
+            next_seed(),
+            0.1,
+        );
+        tb.add_bf16_scaled(format!("{mp}.mlp.gate.weight"), vec![n_exp, hidden], next_seed(), 0.1);
+        tb.add_bf16_scaled(
+            format!("{mp}.mlp.experts.gate_up_proj"),
+            vec![n_exp, 2 * i_moe, hidden],
+            next_seed(),
+            0.1,
+        );
+        tb.add_bf16_scaled(
+            format!("{mp}.mlp.experts.down_proj"),
+            vec![n_exp, hidden, i_moe],
+            next_seed(),
+            0.1,
+        );
+        tb.add_bf16_scaled(
+            format!("{mp}.mlp.shared_expert.gate_proj.weight"),
+            vec![i_sh, hidden],
+            next_seed(),
+            0.1,
+        );
+        tb.add_bf16_scaled(
+            format!("{mp}.mlp.shared_expert.up_proj.weight"),
+            vec![i_sh, hidden],
+            next_seed(),
+            0.1,
+        );
+        tb.add_bf16_scaled(
+            format!("{mp}.mlp.shared_expert.down_proj.weight"),
+            vec![hidden, i_sh],
+            next_seed(),
+            0.1,
+        );
+        tb.add_bf16_scaled(
+            format!("{mp}.mlp.shared_expert_gate.weight"),
+            vec![1, hidden],
+            next_seed(),
+            0.1,
+        );
+    }
+
+    tb.write(&dir.join("model.safetensors"));
+}
+
+#[test]
+fn synthetic_qwen4_mtp_greedy_parity_d1_d2_and_serve_lifecycle() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpStream;
+    use std::sync::Arc;
+    use droska_infer::model::{DecodeCacheCheckpoint, PrefixSnapshot};
+    use droska_infer::serve::{ClientRequest, ServerEvent, TurnStats, start_server_with_model};
+
+    let dir = make_temp_dir("mtp_e2e");
+    build_synthetic_mtp_checkpoint(&dir, true, None, &[]);
+    let model = Arc::new(Qwen4Model::load(&dir).expect("load synthetic MTP model"));
+    let tok = Arc::new(Qwen4Tokenizer::load(&dir).expect("load tokenizer"));
+    assert!(model.has_mtp(), "model with 31 mtp.* tensors must load MTP");
+
+    // Non-speculative target greedy reference for a multi-turn sequence.
+    let prompt_t1: Vec<u32> = vec![72, 101, 108, 108, 111, 32, 119, 111, 114, 108, 100];
+    let prompt_t2: Vec<u32> = vec![33, 32, 110, 101, 120, 116, 32, 116, 117, 114, 110];
+    let mut ref_cache = model.new_cache();
+    let mut h_tmp = vec![0.0_f32; model.config.hidden_size];
+    model.prefill_tokens_into(&mut ref_cache, &prompt_t1, &mut h_tmp);
+    let mut logits = model.logits(&h_tmp);
+    let mut ref_t1 = Vec::new();
+    for _ in 0..16 {
+        let g = model.map_local_to_global(droska_infer::generate::argmax_first(&logits));
+        if model.gen_config.eos_token_ids.contains(&g) {
+            model.forward_hidden_into(&mut ref_cache, g, &mut h_tmp);
+            break;
+        }
+        ref_t1.push(g);
+        model.forward_logits_into(&mut ref_cache, g, &mut logits);
+    }
+    let ref_t1_fed = ref_cache.fed_tokens().to_vec();
+
+    // Turn 2 reference continuation.
+    model.prefill_tokens_into(&mut ref_cache, &prompt_t2, &mut h_tmp);
+    model.logits_into(&h_tmp, &mut logits);
+    let mut ref_t2 = Vec::new();
+    for _ in 0..12 {
+        let g = model.map_local_to_global(droska_infer::generate::argmax_first(&logits));
+        if model.gen_config.eos_token_ids.contains(&g) {
+            model.forward_hidden_into(&mut ref_cache, g, &mut h_tmp);
+            break;
+        }
+        ref_t2.push(g);
+        model.forward_logits_into(&mut ref_cache, g, &mut logits);
+    }
+
+    // 1. `generate()` with MTP active: 100% exact greedy parity + D=1/D=2 drafting & acceptance.
+    let mut gen_cache = model.new_cache();
+    let gen_out = generate(
+        &model,
+        &tok,
+        &mut gen_cache,
+        &prompt_t1,
+        16,
+        &SamplingConfig::greedy(),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(gen_out.generated_ids, ref_t1, "generate() MTP greedy parity");
+    assert!(gen_out.draft_steps > 0, "MTP must run draft steps");
+    assert!(gen_out.draft_accepted > 0, "MTP must accept crafted drafts");
+    assert!(
+        gen_out.draft_proposed > gen_out.draft_steps,
+        "confidence-gated D=2 chaining must trigger (proposed={} steps={})",
+        gen_out.draft_proposed,
+        gen_out.draft_steps
+    );
+
+    // 1b. PLD + MTP hybrid: PLD takes priority when a 3-gram matches, MTP handles non-matching steps.
+    let mut pld_mtp_cache = model.new_cache();
+    let pld_sampling = SamplingConfig {
+        prompt_lookup_draft: 4,
+        ..SamplingConfig::greedy()
+    };
+    let pld_out = generate(
+        &model,
+        &tok,
+        &mut pld_mtp_cache,
+        &prompt_t1,
+        16,
+        &pld_sampling,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(pld_out.generated_ids, ref_t1, "generate() PLD+MTP greedy parity");
+    assert!(pld_out.draft_steps > 0 && pld_out.draft_accepted > 0);
+
+    // 2. `ChatSession` multi-turn with MTP active: 100% greedy parity across turns 1 & 2.
+    let mut sess = ChatSession::new(&model, &tok, Some(1)).unwrap();
+    sess.append_tokens(&prompt_t1).unwrap();
+    let t1_out = sess.generate_turn(16, &SamplingConfig::greedy(), |_| {}).unwrap();
+    assert_eq!(t1_out.generated_ids, ref_t1, "ChatSession turn 1 MTP parity");
+    assert_eq!(sess.cache().fed_tokens(), ref_t1_fed.as_slice());
+    assert!(t1_out.draft_steps > 0 && t1_out.draft_accepted > 0);
+    sess.append_tokens(&prompt_t2).unwrap();
+    let t2_out = sess.generate_turn(12, &SamplingConfig::greedy(), |_| {}).unwrap();
+    assert_eq!(t2_out.generated_ids, ref_t2, "ChatSession turn 2 MTP parity");
+    assert!(t2_out.draft_steps > 0 && t2_out.draft_accepted > 0);
+
+    // 3. `DecodeCache` reset, checkpoint rollback, and `PrefixSnapshot` restore preserve/reset MtpCache cleanly.
+    let mut ckpt = DecodeCacheCheckpoint::default();
+    let mut snap = PrefixSnapshot::default();
+    gen_cache.save_checkpoint(&mut ckpt);
+    gen_cache.save_full_snapshot(&mut snap);
+    let saved_pos = gen_cache.seq_len();
+    let mut l_before = vec![0.0_f32; model.config.lm_head_vocab_size];
+    model.forward_logits_into(&mut gen_cache, 65, &mut l_before);
+    assert_eq!(gen_cache.seq_len(), saved_pos + 1);
+    gen_cache.restore_checkpoint(&ckpt);
+    assert_eq!(gen_cache.seq_len(), saved_pos);
+    let mut l_after_ckpt = vec![0.0_f32; model.config.lm_head_vocab_size];
+    model.forward_logits_into(&mut gen_cache, 65, &mut l_after_ckpt);
+    assert_eq!(l_before, l_after_ckpt);
+
+    let mut fresh_cache = model.new_cache();
+    fresh_cache.restore_full_snapshot(&snap);
+    let mut l_after_snap = vec![0.0_f32; model.config.lm_head_vocab_size];
+    model.forward_logits_into(&mut fresh_cache, 65, &mut l_after_snap);
+    assert_eq!(l_before, l_after_snap);
+
+    fresh_cache.reset(model.config.eos_token_id);
+    assert_eq!(fresh_cache.seq_len(), 0);
+    let gen_after_reset = generate(
+        &model,
+        &tok,
+        &mut fresh_cache,
+        &prompt_t1,
+        16,
+        &SamplingConfig::greedy(),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(gen_after_reset.generated_ids, ref_t1);
+
+    // 4. `serve.rs` end-to-end: greedy S=1 MTP parity + sampled mode + ReloadAdapter clean reset.
+    let (addr, _accept, _sched) =
+        start_server_with_model(Arc::clone(&model), Arc::clone(&tok), "127.0.0.1:0", 2).unwrap();
+    let run_req = |req: &ClientRequest| -> (String, TurnStats, Vec<u32>, Vec<f32>) {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let payload = serde_json::to_string(req).unwrap() + "\n";
+        stream.write_all(payload.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        let mut text = String::new();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).unwrap();
+            assert!(n > 0);
+            let ev: ServerEvent = serde_json::from_str(line.trim()).unwrap();
+            match ev {
+                ServerEvent::Chunk { text: c } => text.push_str(&c),
+                ServerEvent::Done { stats, token_trace, .. }
+                | ServerEvent::TurnError { stats, token_trace, .. } => {
+                    let (gids, lps) = token_trace
+                        .map(|t| (t.generated_ids, t.generated_logprobs))
+                        .unwrap_or_default();
+                    return (text, stats, gids, lps);
+                }
+                ServerEvent::AdapterReloaded { .. } => {
+                    return (
+                        String::new(),
+                        TurnStats {
+                            pp_tokens: 0,
+                            pp_ms: 0.0,
+                            tg_tokens: 0,
+                            tg_ms: 0.0,
+                            queue_ms: 0.0,
+                            draft_steps: 0,
+                            draft_proposed: 0,
+                            draft_accepted: 0,
+                        },
+                        Vec::new(),
+                        Vec::new(),
+                    );
+                }
+                ServerEvent::Error { message } => panic!("serve error: {message}"),
+                _ => {}
+            }
+        }
+    };
+
+    // Exact non-speculative reference for `serve` greedy prompt.
+    let srv_msgs = [
+        ChatMessage::system("sys"),
+        ChatMessage::user("alpha beta gamma"),
+    ];
+    let srv_prompt_ids = tok
+        .encode_chat(&srv_msgs, &[], true, ReasoningEffort::Off, true)
+        .unwrap();
+    let mut srv_ref_cache = model.new_cache();
+    let mut srv_ref_h = vec![0.0_f32; model.config.hidden_size];
+    model.prefill_tokens_into(&mut srv_ref_cache, &srv_prompt_ids, &mut srv_ref_h);
+    let mut srv_ref_logits = model.logits(&srv_ref_h);
+    let mut srv_ref_ids = Vec::new();
+    for _ in 0..14 {
+        let g = model.map_local_to_global(droska_infer::generate::argmax_first(&srv_ref_logits));
+        if model.gen_config.eos_token_ids.contains(&g) {
+            break;
+        }
+        srv_ref_ids.push(g);
+        model.forward_logits_into(&mut srv_ref_cache, g, &mut srv_ref_logits);
+    }
+
+    let req_greedy = ClientRequest::StartTurn {
+        system: "sys".to_owned(),
+        history: Vec::new(),
+        user: "alpha beta gamma".to_owned(),
+        tools: Vec::new(),
+        effort: "off".to_owned(),
+        max_tokens: 14,
+        temperature: Some(0.0),
+        return_token_trace: true,
+        include_logprobs: true,
+    };
+    let (_txt, st_greedy, gids_greedy, lps_greedy) = run_req(&req_greedy);
+    assert_eq!(gids_greedy, srv_ref_ids, "serve S=1 MTP greedy parity");
+    assert_eq!(lps_greedy.len(), gids_greedy.len());
+    assert!(lps_greedy.iter().all(|v| v.is_finite() && *v <= 0.0));
+    assert!(st_greedy.draft_steps > 0 && st_greedy.draft_accepted > 0);
+
+    // Second identical StartTurn exercises serve PrefixSnapshot cache hit + MtpCache restore.
+    let (_txt_hit, st_hit, gids_hit, _) = run_req(&req_greedy);
+    assert_eq!(gids_hit, srv_ref_ids, "serve PrefixSnapshot-hit MTP greedy parity");
+    assert!(st_hit.draft_steps > 0 && st_hit.draft_accepted > 0);
+
+    // Sampled mode through `serve` with MTP active (full logits via include_logprobs=true).
+    let req_sampled = ClientRequest::StartTurn {
+        system: "sys".to_owned(),
+        history: Vec::new(),
+        user: "delta epsilon zeta".to_owned(),
+        tools: Vec::new(),
+        effort: "off".to_owned(),
+        max_tokens: 12,
+        temperature: Some(0.7),
+        return_token_trace: true,
+        include_logprobs: true,
+    };
+    let (_txt_s, st_sampled, gids_sampled, lps_sampled) = run_req(&req_sampled);
+    assert!(!gids_sampled.is_empty());
+    assert_eq!(lps_sampled.len(), gids_sampled.len());
+    assert!(lps_sampled.iter().all(|v| v.is_finite() && *v <= 0.0));
+    assert!(st_sampled.draft_steps > 0);
+
+    // Fused M5A exact top-K (`include_logprobs: false`) + MTP in both greedy and sampled modes!
+    assert!(model.has_lm_head_topk_index());
+    let req_greedy_fused = ClientRequest::StartTurn {
+        system: "sys".to_owned(),
+        history: Vec::new(),
+        user: "alpha beta gamma".to_owned(),
+        tools: Vec::new(),
+        effort: "off".to_owned(),
+        max_tokens: 14,
+        temperature: Some(0.0),
+        return_token_trace: true,
+        include_logprobs: false,
+    };
+    let (_txt_gf, st_gf, gids_gf, _) = run_req(&req_greedy_fused);
+    assert_eq!(gids_gf, srv_ref_ids, "serve fused M5A + MTP greedy parity");
+    assert!(st_gf.draft_steps > 0 && st_gf.draft_accepted > 0);
+
+    let req_sampled_fused = ClientRequest::StartTurn {
+        system: "sys".to_owned(),
+        history: Vec::new(),
+        user: "delta epsilon zeta".to_owned(),
+        tools: Vec::new(),
+        effort: "off".to_owned(),
+        max_tokens: 12,
+        temperature: Some(0.7),
+        return_token_trace: true,
+        include_logprobs: false,
+    };
+    let (_txt_sf, st_sf, gids_sf, _) = run_req(&req_sampled_fused);
+    assert!(!gids_sf.is_empty());
+    assert!(st_sf.draft_steps > 0);
+
+    // ReloadAdapter(None) clears pooled caches/prefix cache cleanly; subsequent turn matches greedy exact.
+    let _ = run_req(&ClientRequest::ReloadAdapter { path: None });
+    let (_txt2, st_greedy2, gids_greedy2, _) = run_req(&req_greedy);
+    assert_eq!(gids_greedy2, srv_ref_ids, "post-ReloadAdapter MTP greedy parity");
+    assert!(st_greedy2.draft_steps > 0 && st_greedy2.draft_accepted > 0);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn synthetic_qwen4_mtp_ple_base_snapshot_fallback_and_pruned_skip() {
+    let base_dir = make_temp_dir("mtp_base");
+    let full_w8_like_dir = make_temp_dir("mtp_full_derived");
+    let pruned_dir = make_temp_dir("mtp_pruned_derived");
+
+    build_synthetic_mtp_checkpoint(&base_dir, true, None, &[]);
+    build_synthetic_mtp_checkpoint(&full_w8_like_dir, false, Some(&base_dir), &[]);
+    build_synthetic_mtp_checkpoint(&pruned_dir, false, Some(&base_dir), &[0]);
+
+    let full_model = Qwen4Model::load(&full_w8_like_dir).expect("load unpruned derived model");
+    assert!(
+        full_model.has_mtp(),
+        "unpruned model without local mtp.* must load MTP from ple_base_snapshot"
+    );
+
+    let train_model =
+        Qwen4Model::load_for_training(&full_w8_like_dir).expect("load_for_training");
+    assert!(
+        !train_model.has_mtp(),
+        "load_for_training must skip MTP to keep zero training overhead"
+    );
+
+    let pruned_model = Qwen4Model::load(&pruned_dir).expect("load pruned derived model");
+    assert!(
+        !pruned_model.has_mtp(),
+        "pruned/compressed checkpoint must NOT load MTP from ple_base_snapshot"
+    );
+
+    let _ = fs::remove_dir_all(&base_dir);
+    let _ = fs::remove_dir_all(&full_w8_like_dir);
+    let _ = fs::remove_dir_all(&pruned_dir);
+}

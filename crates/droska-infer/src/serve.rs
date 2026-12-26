@@ -17,8 +17,8 @@ use crate::error::InferError;
 use crate::generate::{
     PromptLookupIndex, SERVE_ADAPTIVE_PLD_MAX_DRAFT, SERVE_ADAPTIVE_PLD_MAX_TG_SLOTS,
     SamplingConfig, emit_token_utf8, init_rng, mark_seen_local, sample_next_token_from_topk,
-    sample_next_token_inner, sampling_supports_exact_topk, should_abort_loop, verify_draft_token,
-    verify_draft_token_from_topk,
+    sample_next_token_inner, sampling_supports_exact_topk, should_abort_loop,
+    verify_draft_token_from_topk_with_q, verify_draft_token_with_q,
 };
 use crate::lmhead_topk::{LmHeadTopkReq, LmHeadTopkScratch};
 use crate::lora::Qwen4LoraAdapter;
@@ -26,6 +26,7 @@ use crate::model::{
     DecodeCache, DecodeCacheCheckpoint, MultiSlotScratch, PrefixSnapshot, Qwen4Model,
     SlotForwardItem, SpecSlotForwardItem, SpecVerifyStash,
 };
+use crate::mtp::{MTP_MAX_DRAFT_TOKENS, MtpDraftPlan, draft_mtp_tokens};
 use crate::tokenizer::{ChatMessage, Qwen4Tokenizer, ReasoningEffort};
 use crate::train::log_softmax_at;
 
@@ -228,6 +229,7 @@ struct Slot {
     unemitted_prompt_ids: Vec<u32>,
     cands: Vec<(u32, f32)>,
     draft_buf: Vec<u32>,
+    mtp_plan: MtpDraftPlan,
     phase: SlotPhase,
 }
 
@@ -475,6 +477,7 @@ enum PreparedStep {
     DecodeDraft {
         tokens: Vec<u32>,
         draft_len: usize,
+        draft_q_dists: Vec<Option<Vec<(u32, f32)>>>,
         turn: ActiveTurn,
     },
 }
@@ -1264,6 +1267,7 @@ fn handle_cmd(
                 unemitted_prompt_ids: Vec::new(),
                 cands: Vec::new(),
                 draft_buf: Vec::new(),
+                mtp_plan: MtpDraftPlan::default(),
                 phase: SlotPhase::Prefill {
                     tokens,
                     offset: 0,
@@ -1471,6 +1475,7 @@ fn run_sample_job(job: &mut SampleJob, out_logits: &[f32], vocab: usize, model: 
         PreparedStep::DecodeDraft {
             tokens,
             draft_len,
+            draft_q_dists,
             turn,
         } => {
             let drafts = &tokens[1..];
@@ -1482,9 +1487,11 @@ fn run_sample_job(job: &mut SampleJob, out_logits: &[f32], vocab: usize, model: 
                     .map_global_to_local(d_global)
                     .expect("draft token filtered to lm_head vocab");
                 let row = &slot_logits[j * vocab..(j + 1) * vocab];
-                let (chosen_local, accepted) = verify_draft_token(
+                let q_probs = draft_q_dists.get(j).and_then(|o| o.as_deref());
+                let (chosen_local, accepted) = verify_draft_token_with_q(
                     row,
                     d_local,
+                    q_probs,
                     &job.sampling,
                     &turn.seen_local_ids,
                     &mut job.rng_state,
@@ -1583,6 +1590,7 @@ fn run_sample_job_from_topk(job: &mut SampleJob, topk_rows: &[Vec<(u32, f32)>], 
         PreparedStep::DecodeDraft {
             tokens,
             draft_len,
+            draft_q_dists,
             turn,
         } => {
             let drafts = &tokens[1..];
@@ -1593,9 +1601,11 @@ fn run_sample_job_from_topk(job: &mut SampleJob, topk_rows: &[Vec<(u32, f32)>], 
                 let d_local = model
                     .map_global_to_local(d_global)
                     .expect("draft token filtered to lm_head vocab");
-                let (chosen_local, accepted) = verify_draft_token_from_topk(
+                let q_probs = draft_q_dists.get(j).and_then(|o| o.as_deref());
+                let (chosen_local, accepted) = verify_draft_token_from_topk_with_q(
                     &slot_topk[j],
                     d_local,
+                    q_probs,
                     &job.sampling,
                     &mut job.rng_state,
                     &mut job.cands,
@@ -1901,6 +1911,40 @@ fn scheduler_loop(
                     };
                     slot.lookup
                         .push_and_draft(next_id, max_draft, &model, &mut slot.draft_buf);
+                    let mut draft_q_dists: Vec<Option<Vec<(u32, f32)>>> = Vec::new();
+                    if !slot.draft_buf.is_empty()
+                        && used_tokens + 1 + slot.draft_buf.len() <= tg_budget
+                    {
+                        if let Some(mtp_cache) = slot.cache.mtp.as_mut() {
+                            mtp_cache.note_deferred_token(slot.cache.pos, next_id);
+                        }
+                    } else {
+                        slot.draft_buf.clear();
+                        if allow_adaptive_pld
+                            && model.has_mtp()
+                            && remaining >= 2
+                            && used_tokens + 2 <= tg_budget
+                        {
+                            let mtp_cap = (remaining - 1)
+                                .min(tg_budget - used_tokens - 1)
+                                .min(MTP_MAX_DRAFT_TOKENS);
+                            draft_mtp_tokens(
+                                &model,
+                                &mut slot.cache,
+                                Some(scratch.inner_mut()),
+                                next_id,
+                                mtp_cap,
+                                &slot.sampling,
+                                &turn.seen_local_ids,
+                                &mut slot.rng_state,
+                                &mut slot.mtp_plan,
+                            );
+                            if !slot.mtp_plan.is_empty() {
+                                slot.draft_buf.extend_from_slice(&slot.mtp_plan.tokens);
+                                draft_q_dists = std::mem::take(&mut slot.mtp_plan.q_dists);
+                            }
+                        }
+                    }
                     if !slot.draft_buf.is_empty()
                         && used_tokens + 1 + slot.draft_buf.len() <= tg_budget
                     {
@@ -1920,6 +1964,7 @@ fn scheduler_loop(
                             PreparedStep::DecodeDraft {
                                 tokens: toks,
                                 draft_len,
+                                draft_q_dists,
                                 turn,
                             },
                         ));
@@ -2104,6 +2149,7 @@ fn scheduler_loop(
                         tokens,
                         draft_len,
                         turn,
+                        ..
                     } => {
                         if use_pen {
                             let mut running_seen = turn.seen_local_ids.clone();

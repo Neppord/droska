@@ -5,6 +5,7 @@ use crate::error::InferError;
 use crate::hebbian::HebbianDownAdapter;
 use crate::lmhead_topk::{LM_HEAD_TOPK_MAX_K, LmHeadTopkReq, LmHeadTopkScratch};
 use crate::model::{DecodeCache, Qwen4Model, SpecVerifyStash};
+use crate::mtp::{MTP_MAX_DRAFT_TOKENS, MtpDraftPlan, draft_mtp_tokens};
 use crate::tokenizer::{Qwen4Tokenizer, ReasoningEffort};
 
 pub(crate) const PLD_MIN_NGRAM: usize = 3;
@@ -413,7 +414,7 @@ pub fn argmax_first(x: &[f32]) -> u32 {
 }
 
 #[inline]
-fn uniform_f32(rng_state: &mut u64) -> f32 {
+pub(crate) fn uniform_f32(rng_state: &mut u64) -> f32 {
     (((next_u64(rng_state) >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))) as f32
 }
 
@@ -658,12 +659,12 @@ fn topk_scan(logits: &[f32], ctx: TopkScanCtx<'_>, cands: &mut Vec<(u32, f32)>) 
     topk_scan_scalar(logits, ctx, cands);
 }
 
-enum TargetDist {
+pub(crate) enum TargetDist {
     Single(u32),
     Probs(usize),
 }
 
-fn compute_target_dist(
+pub(crate) fn compute_target_dist(
     logits: &[f32],
     cfg: &SamplingConfig,
     seen_local_ids: &[u32],
@@ -871,6 +872,85 @@ fn verify_from_target_dist(
     }
 }
 
+/// Losslessly verify a single speculative draft token against a precomputed exact target
+/// distribution, supporting both deterministic point-mass drafts (`q_probs == None`) and sparse
+/// draft distributions (`q_probs == Some(&[(target_local_id, q_prob)])`) via exact Leviathan
+/// rejection sampling (`0.000000` KL divergence). Returns `(chosen_local_id, accepted)`.
+fn verify_from_target_dist_with_q(
+    dist: TargetDist,
+    cands: &[(u32, f32)],
+    draft_local: u32,
+    q_probs: Option<&[(u32, f32)]>,
+    rng_state: &mut u64,
+) -> (u32, bool) {
+    let Some(q_dist) = q_probs else {
+        return verify_from_target_dist(dist, cands, draft_local, rng_state);
+    };
+    match dist {
+        TargetDist::Single(tok) => (tok, tok == draft_local),
+        TargetDist::Probs(kept_len) => {
+            let kept = &cands[..kept_len];
+            let p_d = kept
+                .iter()
+                .find(|&&(t, _)| t == draft_local)
+                .map_or(0.0, |&(_, p)| p);
+            let q_d = q_dist
+                .iter()
+                .find(|&&(t, _)| t == draft_local)
+                .map_or(0.0, |&(_, q)| q);
+            if q_d > 0.0 {
+                if p_d >= q_d {
+                    return (draft_local, true);
+                }
+                let u = uniform_f32(rng_state);
+                if u * q_d < p_d {
+                    return (draft_local, true);
+                }
+            }
+            // Residual distribution `p_res(x) = max(0, p(x) - q(x)) / sum_y max(0, p(y) - q(y))`.
+            let mut res_sum = 0.0_f64;
+            for &(tok, p) in kept {
+                let q_tok = q_dist
+                    .iter()
+                    .find(|&&(qt, _)| qt == tok)
+                    .map_or(0.0, |&(_, q)| q);
+                let diff = ((p as f64) - (q_tok as f64)).max(0.0);
+                res_sum += diff;
+            }
+            if res_sum > 0.0 {
+                let target = (uniform_f32(rng_state) as f64) * res_sum;
+                let mut acc = 0.0_f64;
+                let mut fallback = kept[0].0;
+                for &(tok, p) in kept {
+                    let q_tok = q_dist
+                        .iter()
+                        .find(|&&(qt, _)| qt == tok)
+                        .map_or(0.0, |&(_, q)| q);
+                    let diff = ((p as f64) - (q_tok as f64)).max(0.0);
+                    if diff > 0.0 {
+                        fallback = tok;
+                        acc += diff;
+                        if acc >= target {
+                            return (tok, false);
+                        }
+                    }
+                }
+                return (fallback, false);
+            }
+            let target = uniform_f32(rng_state);
+            let mut acc = 0.0_f32;
+            for &(tok, p) in kept {
+                acc += p;
+                if acc >= target {
+                    return (tok, tok == draft_local);
+                }
+            }
+            let last = kept[kept.len() - 1].0;
+            (last, last == draft_local)
+        }
+    }
+}
+
 pub(crate) fn sample_next_token_from_topk(
     topk: &[(u32, f32)],
     cfg: &SamplingConfig,
@@ -883,9 +963,10 @@ pub(crate) fn sample_next_token_from_topk(
     sample_from_target_dist(dist, cands, rng_state)
 }
 
-pub(crate) fn verify_draft_token_from_topk(
+pub(crate) fn verify_draft_token_from_topk_with_q(
     topk: &[(u32, f32)],
     draft_local: u32,
+    q_probs: Option<&[(u32, f32)]>,
     cfg: &SamplingConfig,
     rng_state: &mut u64,
     cands: &mut Vec<(u32, f32)>,
@@ -893,7 +974,7 @@ pub(crate) fn verify_draft_token_from_topk(
     cands.clear();
     cands.extend_from_slice(topk);
     let dist = compute_target_dist_from_sorted_cands(cfg, cands);
-    verify_from_target_dist(dist, cands, draft_local, rng_state)
+    verify_from_target_dist_with_q(dist, cands, draft_local, q_probs, rng_state)
 }
 
 pub(crate) fn sample_next_token_inner(
@@ -907,9 +988,25 @@ pub(crate) fn sample_next_token_inner(
     sample_from_target_dist(dist, cands, rng_state)
 }
 
-/// Losslessly verify a single speculative draft token against the exact target distribution.
-/// Returns `(chosen_local_id, accepted)`.
-pub(crate) fn verify_draft_token(
+/// Losslessly verify a single speculative draft token against the exact target distribution,
+/// supporting both deterministic point-mass drafts (`q_probs == None`) and sparse draft
+/// distributions (`q_probs == Some(&[(target_local_id, q_prob)])`) via exact Leviathan rejection
+/// sampling (`0.000000` KL divergence). Returns `(chosen_local_id, accepted)`.
+pub(crate) fn verify_draft_token_with_q(
+    logits: &[f32],
+    draft_local: u32,
+    q_probs: Option<&[(u32, f32)]>,
+    cfg: &SamplingConfig,
+    seen_local_ids: &[u32],
+    rng_state: &mut u64,
+    cands: &mut Vec<(u32, f32)>,
+) -> (u32, bool) {
+    let dist = compute_target_dist(logits, cfg, seen_local_ids, cands);
+    verify_from_target_dist_with_q(dist, cands, draft_local, q_probs, rng_state)
+}
+
+#[cfg(test)]
+fn verify_draft_token(
     logits: &[f32],
     draft_local: u32,
     cfg: &SamplingConfig,
@@ -917,8 +1014,7 @@ pub(crate) fn verify_draft_token(
     rng_state: &mut u64,
     cands: &mut Vec<(u32, f32)>,
 ) -> (u32, bool) {
-    let dist = compute_target_dist(logits, cfg, seen_local_ids, cands);
-    verify_from_target_dist(dist, cands, draft_local, rng_state)
+    verify_draft_token_with_q(logits, draft_local, None, cfg, seen_local_ids, rng_state, cands)
 }
 
 /// Select the next token ID from `logits` using greedy argmax or top-k/top-p sampling, reusing `cands`.
@@ -1232,6 +1328,7 @@ impl<'a> ChatSession<'a> {
         let mut scratch_hidden = vec![0.0_f32; hidden];
         let mut spec_stash = SpecVerifyStash::default();
         let mut draft_buf = Vec::new();
+        let mut mtp_plan = MtpDraftPlan::default();
         let mut verify_tokens = Vec::new();
         let mut batch_logits = Vec::new();
         let mut batch_hidden = Vec::new();
@@ -1340,6 +1437,37 @@ impl<'a> ChatSession<'a> {
             };
             self.lookup
                 .push_and_draft(next_id, max_draft, self.model, &mut draft_buf);
+            mtp_plan.clear();
+            let used_mtp_draft = if draft_buf.is_empty()
+                && hebbian.is_none()
+                && self.model.has_mtp()
+                && remaining >= 2
+            {
+                draft_mtp_tokens(
+                    self.model,
+                    &mut self.cache,
+                    None,
+                    next_id,
+                    (remaining - 1).min(MTP_MAX_DRAFT_TOKENS),
+                    sampling,
+                    &seen_local_ids,
+                    &mut self.rng_state,
+                    &mut mtp_plan,
+                );
+                if !mtp_plan.is_empty() {
+                    draft_buf.extend_from_slice(&mtp_plan.tokens);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                if !draft_buf.is_empty()
+                    && let Some(mtp_cache) = self.cache.mtp.as_mut()
+                {
+                    mtp_cache.note_deferred_token(self.cache.pos, next_id);
+                }
+                false
+            };
             if remaining == 0 {
                 match hebbian.as_deref_mut() {
                     Some(h) => self.model.forward_hidden_with_hebbian_into(
@@ -1469,19 +1597,26 @@ impl<'a> ChatSession<'a> {
                     .model
                     .map_global_to_local(d_global)
                     .expect("draft token filtered to lm_head vocab");
+                let q_probs = if used_mtp_draft {
+                    mtp_plan.q_dists.get(j).and_then(|o| o.as_deref())
+                } else {
+                    None
+                };
                 let (chosen_local, accepted) = if exact_topk_k.is_some() {
-                    verify_draft_token_from_topk(
+                    verify_draft_token_from_topk_with_q(
                         &batch_topk[j],
                         d_local,
+                        q_probs,
                         sampling,
                         &mut self.rng_state,
                         &mut cands,
                     )
                 } else {
                     let row = &batch_logits[j * vocab..(j + 1) * vocab];
-                    verify_draft_token(
+                    verify_draft_token_with_q(
                         row,
                         d_local,
+                        q_probs,
                         sampling,
                         &seen_local_ids,
                         &mut self.rng_state,
@@ -1727,6 +1862,7 @@ pub fn generate(
     let decode_start = Instant::now();
     let mut spec_stash = SpecVerifyStash::default();
     let mut draft_buf = Vec::new();
+    let mut mtp_plan = MtpDraftPlan::default();
     let mut verify_tokens = Vec::new();
     let mut batch_logits = Vec::new();
     let mut pending_next: Option<u32> = None;
@@ -1781,6 +1917,33 @@ pub fn generate(
             0
         };
         lookup.push_and_draft(next_id, max_draft, model, &mut draft_buf);
+        mtp_plan.clear();
+        let used_mtp_draft = if draft_buf.is_empty() && model.has_mtp() && remaining >= 2 {
+            draft_mtp_tokens(
+                model,
+                cache,
+                None,
+                next_id,
+                (remaining - 1).min(MTP_MAX_DRAFT_TOKENS),
+                sampling,
+                &seen_local_ids,
+                &mut rng_state,
+                &mut mtp_plan,
+            );
+            if !mtp_plan.is_empty() {
+                draft_buf.extend_from_slice(&mtp_plan.tokens);
+                true
+            } else {
+                false
+            }
+        } else {
+            if !draft_buf.is_empty()
+                && let Some(mtp_cache) = cache.mtp.as_mut()
+            {
+                mtp_cache.note_deferred_token(cache.pos, next_id);
+            }
+            false
+        };
         if draft_buf.is_empty() {
             if let Some(topk_k) = exact_topk_k {
                 model.forward_hidden_into(cache, next_id, &mut scratch_hidden);
@@ -1864,19 +2027,26 @@ pub fn generate(
             let d_local = model
                 .map_global_to_local(d_global)
                 .expect("draft token filtered to lm_head vocab");
+            let q_probs = if used_mtp_draft {
+                mtp_plan.q_dists.get(j).and_then(|o| o.as_deref())
+            } else {
+                None
+            };
             let (chosen_local, accepted) = if exact_topk_k.is_some() {
-                verify_draft_token_from_topk(
+                verify_draft_token_from_topk_with_q(
                     &batch_topk[j],
                     d_local,
+                    q_probs,
                     sampling,
                     &mut rng_state,
                     &mut cands,
                 )
             } else {
                 let row = &batch_logits[j * vocab..(j + 1) * vocab];
-                verify_draft_token(
+                verify_draft_token_with_q(
                     row,
                     d_local,
+                    q_probs,
                     sampling,
                     &seen_local_ids,
                     &mut rng_state,
@@ -2736,5 +2906,180 @@ mod tests {
         assert_eq!(cands[1].0, 0);
         assert_eq!(ref_p[0].0, 67);
         assert_eq!(ref_p[1].0, 0);
+    }
+
+    #[test]
+    fn verify_draft_token_with_q_exact_distribution_zero_kl() {
+        // Target distribution over 8 tokens, including tokens outside the truncated draft support
+        // (`q == 0` for tokens 5, 6, 7, simulating Hot-32K truncation + EOS masking!).
+        let logits = [2.4_f32, 1.8, 1.1, 0.5, 0.2, 1.5, -0.3, 0.9];
+        let cfg = SamplingConfig {
+            temperature: 0.9,
+            top_k: 8,
+            top_p: 0.95,
+            presence_penalty: 0.4,
+            abort_on_loop: false,
+            seed: Some(12345),
+            compute_logprobs: false,
+            prompt_lookup_draft: 0,
+        };
+        let seen = [0u32, 5];
+        let mut cands = Vec::new();
+        let TargetDist::Probs(klen) = compute_target_dist(&logits, &cfg, &seen, &mut cands) else {
+            panic!("expected Probs");
+        };
+        let mut p_exact = vec![0.0_f64; logits.len()];
+        for &(tok, p) in &cands[..klen] {
+            p_exact[tok as usize] = p as f64;
+        }
+
+        // Deliberately skewed sparse draft distribution `q` over subset `{0, 1, 2, 3, 4}`:
+        // over-weights token 0 and 4 (`q > p`), under-weights token 1 (`q < p`), omits 5, 6, 7 (`q = 0`).
+        let q_dist: Vec<(u32, f32)> = vec![(0, 0.45), (1, 0.10), (2, 0.15), (3, 0.10), (4, 0.20)];
+
+        // 1. Exact analytic check: `P(emit x) = sum_d q(d) * P(emit x | d)` must equal `p(x)` identically.
+        let mut analytic_emit = vec![0.0_f64; logits.len()];
+        let mut res_weights = vec![0.0_f64; logits.len()];
+        let mut res_sum = 0.0_f64;
+        for tok in 0..logits.len() {
+            let q_t = q_dist
+                .iter()
+                .find(|&&(id, _)| id as usize == tok)
+                .map_or(0.0_f64, |&(_, q)| q as f64);
+            let r = (p_exact[tok] - q_t).max(0.0);
+            res_weights[tok] = r;
+            res_sum += r;
+        }
+        for &(d, q_d_f32) in &q_dist {
+            let q_d = q_d_f32 as f64;
+            let p_d = p_exact[d as usize];
+            let acc = (p_d / q_d).min(1.0);
+            analytic_emit[d as usize] += q_d * acc;
+            let rej = 1.0 - acc;
+            for tok in 0..logits.len() {
+                analytic_emit[tok] += q_d * rej * (res_weights[tok] / res_sum);
+            }
+        }
+        for tok in 0..logits.len() {
+            assert!(
+                (analytic_emit[tok] - p_exact[tok]).abs() < 1e-6,
+                "analytic emit prob mismatch at tok={tok}: got {} vs exact {}",
+                analytic_emit[tok],
+                p_exact[tok]
+            );
+        }
+
+        // 2. Monte Carlo check exercising `verify_draft_token_with_q` directly (200k draws).
+        let n_trials = 200_000usize;
+        let mut counts = vec![0usize; logits.len()];
+        let mut rng = init_rng(Some(0xC0FF_EE42)).unwrap();
+        let mut accepted_cnt = 0usize;
+        for _ in 0..n_trials {
+            let u_d = uniform_f32(&mut rng);
+            let mut acc = 0.0_f32;
+            let mut d_local = q_dist[q_dist.len() - 1].0;
+            for &(id, q) in &q_dist {
+                acc += q;
+                if acc >= u_d {
+                    d_local = id;
+                    break;
+                }
+            }
+            let (chosen, acc_flag) = verify_draft_token_with_q(
+                &logits,
+                d_local,
+                Some(&q_dist),
+                &cfg,
+                &seen,
+                &mut rng,
+                &mut cands,
+            );
+            counts[chosen as usize] += 1;
+            if acc_flag {
+                accepted_cnt += 1;
+            }
+        }
+        let mut kl = 0.0_f64;
+        for tok in 0..logits.len() {
+            let emp = (counts[tok] as f64) / (n_trials as f64);
+            let diff = (emp - p_exact[tok]).abs();
+            assert!(
+                diff < 0.005,
+                "Monte Carlo mismatch at tok={tok}: emp={emp:.5} exact={:.5} diff={diff:.5}",
+                p_exact[tok]
+            );
+            if p_exact[tok] > 1e-9 && emp > 1e-9 {
+                kl += p_exact[tok] * (p_exact[tok] / emp).ln();
+            }
+        }
+        assert!(kl < 5e-4, "empirical KL divergence too high: {kl:.6}");
+        assert!(accepted_cnt > 0 && accepted_cnt < n_trials);
+
+        // 3. Greedy mode with `q_probs: Some(..)` stays 100% exact argmax match.
+        let greedy = SamplingConfig::greedy();
+        let expect_argmax = argmax_first(&logits);
+        let (tok_match, acc_match) = verify_draft_token_with_q(
+            &logits,
+            expect_argmax,
+            Some(&q_dist),
+            &greedy,
+            &[],
+            &mut rng,
+            &mut cands,
+        );
+        assert_eq!(tok_match, expect_argmax);
+        assert!(acc_match);
+        let wrong = (expect_argmax + 1) % (logits.len() as u32);
+        let (tok_miss, acc_miss) = verify_draft_token_with_q(
+            &logits,
+            wrong,
+            Some(&q_dist),
+            &greedy,
+            &[],
+            &mut rng,
+            &mut cands,
+        );
+        assert_eq!(tok_miss, expect_argmax);
+        assert!(!acc_miss);
+
+        // 4. Fused M5A exact top-K verifier matches full-logits verifier identically for every RNG draw.
+        let mut sorted_topk: Vec<(u32, f32)> = logits
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| {
+                let p = if seen.contains(&(i as u32)) {
+                    v - cfg.presence_penalty
+                } else {
+                    v
+                };
+                (i as u32, p)
+            })
+            .collect();
+        sorted_topk.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        sorted_topk.truncate(cfg.top_k);
+        let mut rng_full = init_rng(Some(9999)).unwrap();
+        let mut rng_topk = init_rng(Some(9999)).unwrap();
+        for trial in 0..256u32 {
+            let d = trial % (logits.len() as u32);
+            let a = verify_draft_token_with_q(
+                &logits,
+                d,
+                Some(&q_dist),
+                &cfg,
+                &seen,
+                &mut rng_full,
+                &mut cands,
+            );
+            let b = verify_draft_token_from_topk_with_q(
+                &sorted_topk,
+                d,
+                Some(&q_dist),
+                &cfg,
+                &mut rng_topk,
+                &mut cands,
+            );
+            assert_eq!(a, b, "M5A top-K Leviathan verify must match full-logits bit-for-bit");
+            assert_eq!(rng_full, rng_topk);
+        }
     }
 }
