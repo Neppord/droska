@@ -762,15 +762,8 @@ mod tests {
     use crate::quant::w8_row_bytes;
     use crate::safetensors::inspect_w8_sources;
 
-    fn temp_dir(label: &str) -> PathBuf {
-        let mut rnd = [0u8; 4];
-        getrandom::fill(&mut rnd).unwrap();
-        let dir = std::env::temp_dir().join(format!(
-            "droska_w8_cache_{label}_{}",
-            u32::from_le_bytes(rnd)
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    fn temp_dir(label: &str) -> crate::test_tmp::TestTempDir {
+        crate::test_tmp::TestTempDir::new(&format!("droska_w8_cache_{label}"))
     }
 
     fn write_safetensors(path: &Path, header: serde_json::Value, blobs: &[u8]) {
@@ -940,8 +933,6 @@ mod tests {
                 Err(InferError::ShapeMismatch(_))
             ));
         }
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1031,8 +1022,6 @@ mod tests {
                 .bytes(),
             W8R16Buf::from_w8_g64(&exp_raw, 3, 50, 64).bytes()
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
@@ -1043,15 +1032,6 @@ mod tests {
         let dir = temp_dir("readonly");
         let (lin_raw, _, _) = build_sharded_w8_fixture(&dir, 0xabcd_0123_4567_89ef);
         let manifest = inspect_w8_sources(&dir, |_| true).unwrap().unwrap();
-
-        struct RestorePerm(PathBuf);
-        impl Drop for RestorePerm {
-            fn drop(&mut self) {
-                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-        let _cleanup = RestorePerm(dir.clone());
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
 
         let mut store = SafetensorsStore::open_with_pread(&dir, |_| true, |_| false, true).unwrap();
@@ -1079,7 +1059,6 @@ mod tests {
         );
         assert!(inspect_w8_sources(&dir, |_| true).unwrap().is_none());
         assert!(!dir.join(W8R16_SIDECAR_FILENAME).exists());
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1107,8 +1086,6 @@ mod tests {
         assert_eq!(lin_buf.bytes(), W8R16Buf::from_w8_g64(&lin_raw, 1, 37, 128).bytes());
         assert_eq!(exp_buf.bytes(), W8R16Buf::from_w8_g64(&exp_raw, 3, 50, 64).bytes());
         assert!(list_tmp_files(&dir).is_empty());
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     fn build_synth_w8_qwen4_dir(dir: &Path, seed_offset: u64, vocab: usize) {
@@ -1346,7 +1323,7 @@ mod tests {
                         let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
                     }
                 }
-                let _r = Restore(dir.clone());
+                let _r = Restore(dir.to_path_buf());
                 fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
                 let m = Qwen4Model::load(&dir).unwrap();
                 assert!(!sidecar_path.exists());
@@ -1423,7 +1400,7 @@ mod tests {
                         let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
                     }
                 }
-                let _r = Restore(dir.clone());
+                let _r = Restore(dir.to_path_buf());
                 fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
                 let ro_model = Qwen4Model::load(&dir).unwrap();
                 assert_eq!(
@@ -1452,8 +1429,6 @@ mod tests {
         } else {
             assert!(!sidecar_path.exists());
         }
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1519,7 +1494,6 @@ mod tests {
             W8R16Buf::from_w8_g64(&raw_b, 1, 35, 128).bytes()
         );
         assert!(list_tmp_files(&dir).is_empty());
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1644,7 +1618,5 @@ mod tests {
         reload(addr, None);
         let restored_ids = send_turn(addr);
         assert_eq!(restored_ids, base_ids);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 }

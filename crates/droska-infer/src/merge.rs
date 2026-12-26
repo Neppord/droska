@@ -1105,15 +1105,8 @@ pub fn merge_adapter_into_checkpoint(
 mod tests {
     use super::*;
 
-    fn make_temp_dir(label: &str) -> PathBuf {
-        let mut rnd = [0u8; 4];
-        getrandom::fill(&mut rnd).unwrap();
-        let dir = std::env::temp_dir().join(format!(
-            "droska_merge_test_{label}_{}",
-            u32::from_le_bytes(rnd)
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    fn make_temp_dir(label: &str) -> crate::test_tmp::TestTempDir {
+        crate::test_tmp::TestTempDir::new(&format!("droska_merge_test_{label}"))
     }
 
     fn write_safetensors(path: &Path, tensors: &[(&str, &str, Vec<usize>, Vec<u8>)]) {
@@ -1292,9 +1285,6 @@ mod tests {
         assert!(!hdr.contains_key("model.visual.patch_embed.weight"));
         assert!(!hdr.contains_key("mtp.layers.0.self_attn.q_proj.weight"));
         assert!(!hdr.contains_key("rotary_emb.inv_freq"));
-
-        let _ = fs::remove_dir_all(&base_dir);
-        let _ = fs::remove_dir_all(&out_dir);
     }
 
     #[test]
@@ -1379,10 +1369,6 @@ mod tests {
             merge_adapter_into_checkpoint(&dir4, &a4, &out4, MergeOutputFormat::Bf16),
             Err(InferError::InvalidWeights(msg)) if msg.contains("overflow")
         ));
-
-        for d in [dir1, out1, dir2, out2, dir3, out3, dir4, out4] {
-            let _ = fs::remove_dir_all(&d);
-        }
     }
 
     #[test]
@@ -1454,9 +1440,6 @@ mod tests {
             leftovers.iter().all(|n| !n.ends_with(".tmp")),
             "leftover tmp files: {leftovers:?}"
         );
-
-        let _ = fs::remove_dir_all(&base_dir);
-        let _ = fs::remove_dir_all(&out_dir);
     }
 
     #[test]
@@ -1532,10 +1515,6 @@ mod tests {
             merge_adapter_into_checkpoint(&dir_bf16, &a_bf16, &out_bf16, MergeOutputFormat::Preserve),
             Err(InferError::InvalidWeights(msg)) if msg.contains("BF16 tensor")
         ));
-
-        for d in [dir_w8, out_w8, dir_bf16, out_bf16] {
-            let _ = fs::remove_dir_all(&d);
-        }
     }
 
     #[test]
@@ -1640,8 +1619,5 @@ mod tests {
         assert!(!out_dir.join("model.safetensors.index.json").exists());
         assert!(!out_dir.join("model-00099.tmp").exists());
         assert!(out_dir.join("keep.txt").is_file());
-
-        let _ = fs::remove_dir_all(&base_dir);
-        let _ = fs::remove_dir_all(&out_dir);
     }
 }

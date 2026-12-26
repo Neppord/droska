@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 use droska_infer::autograd::{
@@ -23,18 +23,9 @@ use droska_infer::quant::{
     fwht_w4_row_bytes, has_avx512_vnni, matvec_w8_g64, matvec_w8_g64_seq, w8_row_bytes,
 };
 use droska_infer::safetensors::SafetensorsStore;
-use droska_infer::train::LoraLinear;
+mod common;
 
-fn make_temp_dir(label: &str) -> PathBuf {
-    let mut rnd = [0u8; 4];
-    getrandom::fill(&mut rnd).unwrap();
-    let dir = std::env::temp_dir().join(format!(
-        "droska_opd_autograd_{label}_{}",
-        u32::from_le_bytes(rnd)
-    ));
-    fs::create_dir_all(&dir).unwrap();
-    dir
-}
+use droska_infer::train::LoraLinear;
 
 struct Rng(u64);
 
@@ -462,7 +453,7 @@ fn check_lora_fd(
 
 #[test]
 fn transpose_matmuls_satisfy_adjoint_identity_for_all_four_weight_formats() {
-    let dir = make_temp_dir("transpose_all_4");
+    let dir = common::TestTempDir::new("transpose_all_4");
     let rows = 8usize;
     let cols = FWHT_REG_D4_SUPER_BLOCK; // 256: valid for BF16, W8G64, FwhtW4G64, FwhtRegD4G32
     let n_exp = 2usize;
@@ -639,7 +630,6 @@ fn transpose_matmuls_satisfy_adjoint_identity_for_all_four_weight_formats() {
         assert!((lhs - rhs).abs() < 1e-4, "expert {name}: lhs={lhs} rhs={rhs}");
     }
 
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -651,7 +641,7 @@ fn zero_lora_forward_matches_model_forward_logits_batch_into() {
     ];
     let tokens = [3u32, 7, 1, 12, 5, 9];
     for &(label, use_w8, dropped) in cases {
-        let dir = make_temp_dir(&format!("parity_{label}"));
+        let dir = common::TestTempDir::new(&format!("parity_{label}"));
         build_synth_qwen4(&dir, use_w8, dropped);
         let model = Qwen4Model::load(&dir).unwrap();
         let adapter = Qwen4BackboneLora::new(
@@ -677,7 +667,6 @@ fn zero_lora_forward_matches_model_forward_logits_batch_into() {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0_f32, f32::max);
         assert!(max_diff < 1e-4, "{label}: max_diff={max_diff}");
-        let _ = fs::remove_dir_all(&dir);
     }
 }
 
@@ -695,7 +684,7 @@ fn finite_difference_gradients_match_every_lora_target_on_bf16_and_w8_and_droppe
         ("bf16_dropped", false, &[0usize, 3][..]),
         ("w8_full", true, &[][..]),
     ] {
-        let dir = make_temp_dir(&format!("fd_{label}"));
+        let dir = common::TestTempDir::new(&format!("fd_{label}"));
         build_synth_qwen4(&dir, use_w8, dropped);
         let model = Qwen4Model::load(&dir).unwrap();
         let mut adapter = Qwen4BackboneLora::new(
@@ -896,14 +885,13 @@ fn finite_difference_gradients_match_every_lora_target_on_bf16_and_w8_and_droppe
             assert!(matches!(adapter.layers[3].attn, LayerAttnLora::None));
         }
 
-        let _ = fs::remove_dir_all(&dir);
     }
 }
 
 #[test]
 fn opd_distillation_converges_for_both_scalar_rkl_and_topk_hybrid() {
-    let teacher_dir = make_temp_dir("conv_teacher");
-    let student_dir = make_temp_dir("conv_student");
+    let teacher_dir = common::TestTempDir::new("conv_teacher");
+    let student_dir = common::TestTempDir::new("conv_student");
     build_synth_qwen4(&teacher_dir, false, &[]);
     build_synth_qwen4(&student_dir, false, &[0, 3]);
 
@@ -954,14 +942,13 @@ fn opd_distillation_converges_for_both_scalar_rkl_and_topk_hybrid() {
         );
     }
 
-    let _ = fs::remove_dir_all(&teacher_dir);
-    let _ = fs::remove_dir_all(&student_dir);
+
 }
 
 #[test]
 fn drsklr02_save_load_roundtrip_is_bit_exact_and_validates_compatibility() {
-    let dir = make_temp_dir("drsklr02");
-    let other_dir = make_temp_dir("drsklr02_other");
+    let dir = common::TestTempDir::new("drsklr02");
+    let other_dir = common::TestTempDir::new("drsklr02_other");
     build_synth_qwen4(&dir, false, &[0]);
     build_synth_qwen4(&other_dir, false, &[3]);
     let model = Qwen4Model::load(&dir).unwrap();
@@ -996,14 +983,13 @@ fn drsklr02_save_load_roundtrip_is_bit_exact_and_validates_compatibility() {
         assert!(Qwen4BackboneLora::load_from_file(&path, &other).is_err());
     }
 
-    let _ = fs::remove_dir_all(&dir);
-    let _ = fs::remove_dir_all(&other_dir);
+
 }
 
 #[test]
 fn train_opd_cli_smoke_test_scalar_rkl_and_topk_hybrid() {
-    let teacher_dir = make_temp_dir("cli_teacher");
-    let student_dir = make_temp_dir("cli_student");
+    let teacher_dir = common::TestTempDir::new("cli_teacher");
+    let student_dir = common::TestTempDir::new("cli_student");
     build_synth_qwen4(&teacher_dir, false, &[]);
     build_synth_qwen4(&student_dir, false, &[0, 3]);
 
@@ -1134,13 +1120,12 @@ fn train_opd_cli_smoke_test_scalar_rkl_and_topk_hybrid() {
     assert!(status2.success());
     let _loaded2 = Qwen4BackboneLora::load_from_file(&out_topk, &student).unwrap();
 
-    let _ = fs::remove_dir_all(&teacher_dir);
-    let _ = fs::remove_dir_all(&student_dir);
+
 }
 
 fn build_synth_qwen4_aligned_bf16(dir: &Path, dropped_attn_layers: &[usize]) {
     // Reuse W8-compatible 64-aligned dimensions with BF16 weights and embedded ngram shards.
-    let w8_dir = make_temp_dir("aligned_src");
+    let w8_dir = common::TestTempDir::new("aligned_src");
     build_synth_qwen4(&w8_dir, true, dropped_attn_layers);
     let dummy_adapter = {
         let model = Qwen4Model::load(&w8_dir).unwrap();
@@ -1205,7 +1190,6 @@ fn build_synth_qwen4_aligned_bf16(dir: &Path, dropped_attn_layers: &[usize]) {
         .unwrap()
         .remove("ple_base_snapshot");
     fs::write(dir.join("config.json"), cfg_val.to_string()).unwrap();
-    let _ = fs::remove_dir_all(&w8_dir);
 }
 
 fn write_dummy_sidecar_files(dir: &Path) {
@@ -1225,7 +1209,7 @@ fn incremental_decode_cache_with_backbone_lora_matches_batch_forward() {
     let tokens = [2u32, 5, 9, 14, 3, 7, 11];
 
     for &(label, use_w8, dropped) in cases {
-        let dir = make_temp_dir(&format!("inc_cache_{label}"));
+        let dir = common::TestTempDir::new(&format!("inc_cache_{label}"));
         build_synth_qwen4(&dir, use_w8, dropped);
         let model = Qwen4Model::load(&dir).unwrap();
         let mut adapter = Qwen4BackboneLora::new(
@@ -1324,7 +1308,6 @@ fn incremental_decode_cache_with_backbone_lora_matches_batch_forward() {
             .fold(0.0_f32, f32::max);
         assert!(diff_a < 1e-4 && diff_b < 1e-4, "{label}: multi diff_a={diff_a} diff_b={diff_b}");
 
-        let _ = fs::remove_dir_all(&dir);
     }
 }
 
@@ -1337,7 +1320,7 @@ fn merge_adapter_matches_backbone_lora_and_v1_for_bf16_and_w8_and_cli() {
         ("w8_dropped", true, &[0usize, 3][..]),
         ("bf16_dropped", false, &[2usize][..]),
     ] {
-        let base_dir = make_temp_dir(&format!("merge_base_{label}"));
+        let base_dir = common::TestTempDir::new(&format!("merge_base_{label}"));
         if base_w8 {
             build_synth_qwen4(&base_dir, true, dropped);
         } else {
@@ -1371,7 +1354,7 @@ fn merge_adapter_matches_backbone_lora_and_v1_for_bf16_and_w8_and_cli() {
             ),
             (MergeOutputFormat::W8, 5e-2_f32),
         ] {
-            let out_dir = make_temp_dir(&format!("merge_out_{label}_{fmt:?}"));
+            let out_dir = common::TestTempDir::new(&format!("merge_out_{label}_{fmt:?}"));
             let summary =
                 merge_adapter_into_checkpoint(&base_dir, &v2_path, &out_dir, fmt).unwrap();
             assert_eq!(summary.adapter_format, "DRSKLR02");
@@ -1412,12 +1395,11 @@ fn merge_adapter_matches_backbone_lora_and_v1_for_bf16_and_w8_and_cli() {
                 max_diff < tol,
                 "{label} {fmt:?}: max_diff={max_diff} >= tol={tol}"
             );
-            let _ = fs::remove_dir_all(&out_dir);
         }
 
         // Verify merging an already-merged checkpoint (with ple_base_snapshot set) preserves it.
-        let preserve_in = make_temp_dir(&format!("merge_pres_in_{label}"));
-        let preserve_out = make_temp_dir(&format!("merge_pres_out_{label}"));
+        let preserve_in = common::TestTempDir::new(&format!("merge_pres_in_{label}"));
+        let preserve_out = common::TestTempDir::new(&format!("merge_pres_out_{label}"));
         let s1 = merge_adapter_into_checkpoint(
             &base_dir,
             &v2_path,
@@ -1433,8 +1415,7 @@ fn merge_adapter_matches_backbone_lora_and_v1_for_bf16_and_w8_and_cli() {
         )
         .unwrap();
         assert_eq!(s1.ple_base_snapshot, s2.ple_base_snapshot);
-        let _ = fs::remove_dir_all(&preserve_in);
-        let _ = fs::remove_dir_all(&preserve_out);
+
 
         // Also verify DRSKLR01 merge + CLI smoke test.
         let mut v1 = Qwen4LoraAdapter::new(
@@ -1465,7 +1446,7 @@ fn merge_adapter_matches_backbone_lora_and_v1_for_bf16_and_w8_and_cli() {
                     .forward_add(&h_all[t * hidden..(t + 1) * hidden], &mut ref_v1[t * vocab..(t + 1) * vocab]);
             }
         }
-        let cli_out = make_temp_dir(&format!("merge_cli_{label}"));
+        let cli_out = common::TestTempDir::new(&format!("merge_cli_{label}"));
         let bin = env!("CARGO_BIN_EXE_droska-infer");
         let status = Command::new(bin)
             .args([
@@ -1494,13 +1475,12 @@ fn merge_adapter_matches_backbone_lora_and_v1_for_bf16_and_w8_and_cli() {
         let v1_tol = if base_w8 { 5e-3_f32 } else { 1e-3_f32 };
         assert!(v1_diff < v1_tol, "{label} DRSKLR01 CLI merge diff={v1_diff} >= {v1_tol}");
 
-        let _ = fs::remove_dir_all(&cli_out);
-        let _ = fs::remove_dir_all(&base_dir);
+
     }
 
     // Verify FWHT tensors fail cleanly on merge/re-encode.
-    let fwht_dir = make_temp_dir("merge_fwht_src");
-    let fwht_out = make_temp_dir("merge_fwht_out");
+    let fwht_dir = common::TestTempDir::new("merge_fwht_src");
+    let fwht_out = common::TestTempDir::new("merge_fwht_out");
     build_synth_qwen4(&fwht_dir, true, &[]);
     let model = Qwen4Model::load(&fwht_dir).unwrap();
     let v1 = Qwen4LoraAdapter::new(
@@ -1551,13 +1531,12 @@ fn merge_adapter_matches_backbone_lora_and_v1_for_bf16_and_w8_and_cli() {
         merge_adapter_into_checkpoint(&fwht_dir, &v1_path, &fwht_out, MergeOutputFormat::Preserve),
         Err(droska_infer::error::InferError::InvalidWeights(_))
     ));
-    let _ = fs::remove_dir_all(&fwht_dir);
-    let _ = fs::remove_dir_all(&fwht_out);
+
 }
 
 #[test]
 fn load_for_training_skips_w8_r16_and_matches_load_gradients() {
-    let dir = make_temp_dir("train_no_r16");
+    let dir = common::TestTempDir::new("train_no_r16");
     build_synth_qwen4(&dir, true, &[]);
     let infer_model = Qwen4Model::load(&dir).unwrap();
     let train_model = Qwen4Model::load_for_training(&dir).unwrap();
@@ -1602,12 +1581,11 @@ fn load_for_training_skips_w8_r16_and_matches_load_gradients() {
         }
     }
 
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn gdn_backward_across_checkpoint_boundary_matches_finite_difference() {
-    let dir = make_temp_dir("gdn_ckpt_70");
+    let dir = common::TestTempDir::new("gdn_ckpt_70");
     build_synth_qwen4(&dir, false, &[]);
     let model = Qwen4Model::load(&dir).unwrap();
     let mut adapter = Qwen4BackboneLora::new(
@@ -1673,7 +1651,6 @@ fn gdn_backward_across_checkpoint_boundary_matches_finite_difference() {
         2,
     );
 
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1876,7 +1853,7 @@ fn kept_ids_renormalization_prevents_tail_leakage() {
 
 #[test]
 fn drsklr02_hardening_atomic_save_and_zero_accum_step() {
-    let dir = make_temp_dir("drsklr02_harden");
+    let dir = common::TestTempDir::new("drsklr02_harden");
     build_synth_qwen4(&dir, false, &[0]);
     let model = Qwen4Model::load(&dir).unwrap();
     let mut adapter = Qwen4BackboneLora::new(
@@ -1954,13 +1931,12 @@ fn drsklr02_hardening_atomic_save_and_zero_accum_step() {
     assert_eq!(adapter.lm_head.b, before_b);
     assert!(opt.opt_b.iter().all(|s| s.step == 0));
 
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 #[should_panic(expected = "sorted non-decreasing")]
 fn forward_hidden_at_positions_rejects_unsorted_positions_in_same_chunk() {
-    let dir = make_temp_dir("unsorted_pos");
+    let dir = common::TestTempDir::new("unsorted_pos");
     build_synth_qwen4(&dir, false, &[0, 3]);
     let model = Qwen4Model::load(&dir).unwrap();
     let adapter = Qwen4BackboneLora::new(
@@ -1974,7 +1950,6 @@ fn forward_hidden_at_positions_rejects_unsorted_positions_in_same_chunk() {
     );
     let mut cache = model.new_cache();
     let mut out = vec![0.0_f32; 2 * model.config.hidden_size];
-    let _ = fs::remove_dir_all(&dir);
     forward_hidden_at_positions_with_backbone_lora_into(
         &model,
         &adapter,
@@ -1987,7 +1962,7 @@ fn forward_hidden_at_positions_rejects_unsorted_positions_in_same_chunk() {
 
 #[test]
 fn train_opd_cli_validates_max_grad_norm_and_token_ids() {
-    let dir = make_temp_dir("cli_validate");
+    let dir = common::TestTempDir::new("cli_validate");
     build_synth_qwen4(&dir, false, &[0, 3]);
     let bin = env!("CARGO_BIN_EXE_droska-infer");
     let out_p = dir.join("out.drsklr02");
@@ -2038,7 +2013,6 @@ fn train_opd_cli_validates_max_grad_norm_and_token_ids() {
         .unwrap();
     assert!(!st_oob.success());
 
-    let _ = fs::remove_dir_all(&dir);
 }
 
 fn build_synth_qwen4_multi_ple(dir: &Path) {
@@ -2200,7 +2174,7 @@ fn build_synth_qwen4_multi_ple(dir: &Path) {
 
 #[test]
 fn multi_ple_layers_have_isolated_row_caches_and_match_forward_and_fd() {
-    let dir = make_temp_dir("multi_ple");
+    let dir = common::TestTempDir::new("multi_ple");
     build_synth_qwen4_multi_ple(&dir);
     let model = Qwen4Model::load(&dir).unwrap();
     assert_eq!(model.config.ple_layer_ids, vec![2, 3]);
@@ -2284,14 +2258,13 @@ fn multi_ple_layers_have_isolated_row_caches_and_match_forward_and_fd() {
         1,
     );
 
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn optimizer_step_skips_non_finite_grads_preserving_weights_and_momentum() {
     use droska_infer::train::MuonAllState;
 
-    let dir = make_temp_dir("opt_nonfinite");
+    let dir = common::TestTempDir::new("opt_nonfinite");
     build_synth_qwen4(&dir, false, &[0, 3]);
     let model = Qwen4Model::load(&dir).unwrap();
     let mut adapter = Qwen4BackboneLora::new(
@@ -2369,5 +2342,4 @@ fn optimizer_step_skips_non_finite_grads_preserving_weights_and_momentum() {
         assert_eq!(snapshot_opt_b(&opt), b_state_before);
     }
 
-    let _ = fs::remove_dir_all(&dir);
 }

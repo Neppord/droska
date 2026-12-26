@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use droska_infer::error::InferError;
 use droska_infer::generate::{ChatSession, SamplingConfig, generate};
@@ -12,6 +12,8 @@ use droska_infer::quant::{
     FwhtRegD4Codebook, fwht_f32, fwht_reg_d4_row_bytes, fwht_w4_row_bytes,
 };
 use droska_infer::tokenizer::{ChatMessage, Qwen4Tokenizer, ReasoningEffort};
+mod common;
+
 use droska_infer::{DEFAULT_MODEL_REPO, resolve_hf_snapshot};
 
 fn b64_encode(bytes: &[u8]) -> String {
@@ -30,17 +32,6 @@ fn b64_encode(bytes: &[u8]) -> String {
         i += 3;
     }
     out
-}
-
-fn make_temp_dir(label: &str) -> PathBuf {
-    let mut rnd = [0u8; 4];
-    getrandom::fill(&mut rnd).unwrap();
-    let dir = std::env::temp_dir().join(format!(
-        "droska_q4_synth_{label}_{}",
-        u32::from_le_bytes(rnd)
-    ));
-    fs::create_dir_all(&dir).unwrap();
-    dir
 }
 
 struct TensorBuilder {
@@ -288,7 +279,7 @@ fn build_synthetic_checkpoint_with_lm_head_scale(dir: &Path, lm_head_scale: f32)
 
 #[test]
 fn synthetic_qwen4_forward_and_qsa_budget_crossing() {
-    let dir = make_temp_dir("model");
+    let dir = common::TestTempDir::new("model");
     build_synthetic_checkpoint(&dir);
 
     let model = Qwen4Model::load(&dir).unwrap();
@@ -317,12 +308,11 @@ fn synthetic_qwen4_forward_and_qsa_budget_crossing() {
     }
     assert_eq!(cache_a.seq_len(), 12);
 
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn synthetic_qwen4_generate_and_utf8_streaming() {
-    let dir = make_temp_dir("gen");
+    let dir = common::TestTempDir::new("gen");
     build_synthetic_checkpoint(&dir);
 
     // Build a 32-token BPE vocab where tokens 0..29 cover ASCII + UTF-8 bytes
@@ -511,7 +501,6 @@ fn synthetic_qwen4_generate_and_utf8_streaming() {
     assert_eq!(reused.prompt_tokens, full_prompt.len());
     assert_eq!(reused.generated_ids, fresh.generated_ids);
 
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -520,7 +509,7 @@ fn synthetic_qwen4_lora_sft_grpo_and_checkpoint() {
         LoraConfig, LoraOptimizer, Qwen4LoraAdapter, grpo_step_lora, sft_step_lora,
     };
 
-    let dir = make_temp_dir("lora");
+    let dir = common::TestTempDir::new("lora");
     build_synthetic_checkpoint(&dir);
 
     let model = Qwen4Model::load(&dir).unwrap();
@@ -661,12 +650,11 @@ fn synthetic_qwen4_lora_sft_grpo_and_checkpoint() {
     fs::write(&mismatch_path, &mismatch).unwrap();
     assert!(model.load_cache_from_file(&mismatch_path).is_err());
 
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn synthetic_qwen4_hebbian_down_proj_online_learning() {
-    let dir = make_temp_dir("hebbian");
+    let dir = common::TestTempDir::new("hebbian");
     build_synthetic_checkpoint(&dir);
 
     let model = Qwen4Model::load(&dir).unwrap();
@@ -787,12 +775,11 @@ fn synthetic_qwen4_hebbian_down_proj_online_learning() {
         assert_eq!(m.update_count, a.update_count);
     }
 
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn synthetic_qwen4_hebbian_converges_to_low_loss_at_realistic_logit_scale() {
-    let dir = make_temp_dir("hebbian_scaled");
+    let dir = common::TestTempDir::new("hebbian_scaled");
     build_synthetic_checkpoint_with_lm_head_scale(&dir, 20.0);
 
     let model = Qwen4Model::load(&dir).unwrap();
@@ -846,12 +833,11 @@ fn synthetic_qwen4_hebbian_converges_to_low_loss_at_realistic_logit_scale() {
         "expected target token {target_token} to become argmax, got {argmax} (last_loss={last_loss})"
     );
 
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn synthetic_qwen4_hebbian_gating_merge_and_checkpoint_validation() {
-    let dir = make_temp_dir("hebbian_edge");
+    let dir = common::TestTempDir::new("hebbian_edge");
     build_synthetic_checkpoint(&dir);
 
     let model = Qwen4Model::load(&dir).unwrap();
@@ -1007,7 +993,6 @@ fn synthetic_qwen4_hebbian_gating_merge_and_checkpoint_validation() {
     nan_delta[88..92].copy_from_slice(&f32::NAN.to_le_bytes());
     assert_rejected(&nan_delta, "NaN in delta");
 
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1155,9 +1140,9 @@ fn add_w4_pair(
 
 #[test]
 fn compressed_fwht_dropped_attn_variable_experts_asymmetric_vocab_matches_dequantized_bf16() {
-    let q_dir = make_temp_dir("fwht_optb");
-    let ref_dir = make_temp_dir("fwht_ref_bf16");
-    let ple_dir = make_temp_dir("fwht_ple_base");
+    let q_dir = common::TestTempDir::new("fwht_optb");
+    let ref_dir = common::TestTempDir::new("fwht_ref_bf16");
+    let ple_dir = common::TestTempDir::new("fwht_ple_base");
 
     let vocab = 32usize;
     let lm_vocab = 16usize;
@@ -1650,9 +1635,8 @@ fn compressed_fwht_dropped_attn_variable_experts_asymmetric_vocab_matches_dequan
         assert_eq!(ts.generated_ids, tn.generated_ids);
     }
 
-    let _ = fs::remove_dir_all(&q_dir);
-    let _ = fs::remove_dir_all(&ref_dir);
-    let _ = fs::remove_dir_all(&ple_dir);
+
+
 }
 
 fn log_softmax_f64(logits: &[f32]) -> Vec<f64> {
@@ -1849,7 +1833,7 @@ fn real_optc_forward_matches_pytorch_reference() {
 
 #[test]
 fn synthetic_qwen4_prefill_tail_skip_matches_single_token() {
-    let dir = make_temp_dir("prefill_tail_skip");
+    let dir = common::TestTempDir::new("prefill_tail_skip");
     let vocab = 32usize;
     let hidden = 8usize;
     let hc_count = 2usize;
@@ -2051,7 +2035,6 @@ fn synthetic_qwen4_prefill_tail_skip_matches_single_token() {
         "prefill tail-skip next-token logits diff {logits_diff} >= 1e-4"
     );
 
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -2059,18 +2042,8 @@ fn synthetic_qwen4_w8_lm_head_forward_and_transpose() {
     use droska_infer::ops::f32_to_bf16;
     use droska_infer::quant::{W8_BLOCK_BYTES, W8_GROUP, w8_row_bytes};
 
-    let dir = std::env::temp_dir().join(format!(
-        "droska-synthetic-w8-lmhead-{}",
-        std::process::id()
-    ));
-    let dir_ref = std::env::temp_dir().join(format!(
-        "droska-synthetic-w8-lmhead-ref-{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    let _ = fs::remove_dir_all(&dir_ref);
-    fs::create_dir_all(&dir).unwrap();
-    fs::create_dir_all(&dir_ref).unwrap();
+    let dir = common::TestTempDir::new("w8_lmhead");
+    let dir_ref = common::TestTempDir::new("w8_lmhead_ref");
 
     let hidden = 64usize;
     let vocab = 32usize;
@@ -2214,8 +2187,7 @@ fn synthetic_qwen4_w8_lm_head_forward_and_transpose() {
     let tdiff = t_w8.iter().zip(&t_ref).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
     assert!(tdiff < 1e-2, "w8 lm_head transpose diff={tdiff}");
 
-    let _ = fs::remove_dir_all(&dir);
-    let _ = fs::remove_dir_all(&dir_ref);
+
 }
 
 fn build_multi_slot_test_model(dir: &Path, vocab: usize) -> (Qwen4Model, usize, usize) {
@@ -2376,10 +2348,7 @@ fn build_multi_slot_test_model(dir: &Path, vocab: usize) -> (Qwen4Model, usize, 
 fn synthetic_qwen4_multi_slot_matches_single_slot() {
     use droska_infer::model::SlotForwardItem;
 
-    let dir = std::env::temp_dir().join(format!(
-        "droska-synthetic-multislot-{}",
-        std::process::id()
-    ));
+    let dir = common::TestTempDir::new("multislot");
     let (model, vocab, _hidden) = build_multi_slot_test_model(&dir, 32);
 
     let seq0 = vec![1u32, 2, 3, 4, 5, 6]; // non-final prefill chunk (logits_start == 6)
@@ -2459,7 +2428,6 @@ fn synthetic_qwen4_multi_slot_matches_single_slot() {
         assert!(d < 1e-4, "{label} follow-up diff={d}");
     }
 
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -2471,10 +2439,7 @@ fn synthetic_qwen4_serve_four_concurrent_clients() {
     use base64::engine::general_purpose::STANDARD as BASE64;
     use droska_infer::serve::{ClientRequest, ServerEvent, start_server_with_model};
 
-    let dir = std::env::temp_dir().join(format!(
-        "droska-synthetic-serve-{}",
-        std::process::id()
-    ));
+    let dir = common::TestTempDir::new("serve");
     let (model, _vocab, _hidden) = build_multi_slot_test_model(&dir, 264);
     let mut lines = Vec::new();
     for b in 0..=255u8 {
@@ -2602,7 +2567,6 @@ fn synthetic_qwen4_serve_four_concurrent_clients() {
         ServerEvent::Done { .. } | ServerEvent::TurnError { .. }
     ));
 
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -2614,10 +2578,7 @@ fn synthetic_qwen4_serve_pp_priority_and_queue_accounting() {
     use base64::engine::general_purpose::STANDARD as BASE64;
     use droska_infer::serve::{ClientRequest, ServerEvent, start_server_with_model};
 
-    let dir = std::env::temp_dir().join(format!(
-        "droska-synthetic-serve-pp-queue-{}",
-        std::process::id()
-    ));
+    let dir = common::TestTempDir::new("serve_pp_queue");
     let (model, _vocab, _hidden) = build_multi_slot_test_model(&dir, 264);
     let mut lines = Vec::new();
     for b in 0..=255u8 {
@@ -2700,7 +2661,6 @@ fn synthetic_qwen4_serve_pp_priority_and_queue_accounting() {
         "expected at least one concurrent client to record queue_ms > 0: {stats:?}"
     );
 
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[cfg(unix)]
@@ -2713,11 +2673,9 @@ fn synthetic_qwen4_serve_unix_socket_roundtrip() {
     use base64::engine::general_purpose::STANDARD as BASE64;
     use droska_infer::serve::{ClientRequest, ServerEvent, start_server_with_model_on_unix};
 
-    let dir = std::env::temp_dir().join(format!(
-        "droska-syn-unix-{}",
-        std::process::id()
-    ));
-    let sock_path = dir.join("infer.sock");
+    let dir = common::TestTempDir::new("syn_unix");
+    let sock_dir = common::TempSocketDir::new("u");
+    let sock_path = sock_dir.join("infer.sock");
     let (model, _vocab, _hidden) = build_multi_slot_test_model(&dir, 264);
     let mut lines = Vec::new();
     for b in 0..=255u8 {
@@ -2803,8 +2761,6 @@ fn synthetic_qwen4_serve_unix_socket_roundtrip() {
     stream.write_all(b"\n").unwrap();
     stream.flush().unwrap();
 
-    let _ = fs::remove_file(&sock_path);
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[cfg(unix)]
@@ -2817,11 +2773,9 @@ fn synthetic_qwen4_serve_idle_continuation_preserves_max_tokens() {
     use base64::engine::general_purpose::STANDARD as BASE64;
     use droska_infer::serve::{ClientRequest, ServerEvent, start_server_with_model_on_unix};
 
-    let dir = std::env::temp_dir().join(format!(
-        "droska-syn-idle-cont-{}",
-        std::process::id()
-    ));
-    let sock_path = dir.join("infer.sock");
+    let dir = common::TestTempDir::new("syn_idle_cont");
+    let sock_dir = common::TempSocketDir::new("ic");
+    let sock_path = sock_dir.join("infer.sock");
     let (model, _vocab, _hidden) = build_multi_slot_test_model(&dir, 264);
     let mut lines = Vec::new();
     for b in 0..=255u8 {
@@ -2933,8 +2887,6 @@ fn synthetic_qwen4_serve_idle_continuation_preserves_max_tokens() {
     stream.write_all(b"\n").unwrap();
     stream.flush().unwrap();
 
-    let _ = fs::remove_file(&sock_path);
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -2947,10 +2899,7 @@ fn synthetic_qwen4_serve_multiturn_history_malformed_rollback_and_eos_norm() {
     use droska_infer::serve::{ClientRequest, ServerEvent, TurnErrorKind, start_server_with_model};
     use droska_infer::tokenizer::ToolCall;
 
-    let dir = std::env::temp_dir().join(format!(
-        "droska-syn-rollback-{}",
-        std::process::id()
-    ));
+    let dir = common::TestTempDir::new("syn_rollback");
     let (probe_model, vocab, _hidden) = build_multi_slot_test_model(&dir, 264);
     let mut lines = Vec::new();
     for b in 0..=255u8 {
@@ -3153,7 +3102,6 @@ fn synthetic_qwen4_serve_multiturn_history_malformed_rollback_and_eos_norm() {
         }
     }
 
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -3166,10 +3114,7 @@ fn synthetic_qwen4_prefix_snapshot_and_serve_prefix_cache_bit_exact() {
     use droska_infer::model::{MultiSlotScratch, PrefixSnapshot, SlotForwardItem};
     use droska_infer::serve::{ClientRequest, ServerEvent, start_server_with_model};
 
-    let dir = std::env::temp_dir().join(format!(
-        "droska-syn-prefix-cache-{}",
-        std::process::id()
-    ));
+    let dir = common::TestTempDir::new("syn_prefix_cache");
     let (model, vocab, _hidden) = build_multi_slot_test_model(&dir, 264);
     let mut lines = Vec::new();
     for b in 0..=255u8 {
@@ -3645,7 +3590,6 @@ fn synthetic_qwen4_prefix_snapshot_and_serve_prefix_cache_bit_exact() {
     );
     assert_eq!(post_reload_out, run_cold_reference(&burst_reqs[0]));
 
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -3658,10 +3602,7 @@ fn synthetic_qwen4_serve_mixed_pp_tg_bit_exact_and_no_tg_freeze() {
     use base64::engine::general_purpose::STANDARD as BASE64;
     use droska_infer::serve::{ClientRequest, ServerEvent, TurnStats, start_server_with_model};
 
-    let dir = std::env::temp_dir().join(format!(
-        "droska-syn-mixed-pp-tg-{}",
-        std::process::id()
-    ));
+    let dir = common::TestTempDir::new("syn_mixed_pp_tg");
     let (model, _vocab, _hidden) = build_multi_slot_test_model(&dir, 264);
     let mut lines = Vec::new();
     for b in 0..=255u8 {
@@ -3857,7 +3798,6 @@ fn synthetic_qwen4_serve_mixed_pp_tg_bit_exact_and_no_tg_freeze() {
         "TG stream should not freeze behind long PP: tg_stats={stats_tg:?} long_stats={stats_long:?}"
     );
 
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -3870,10 +3810,7 @@ fn synthetic_qwen4_deferred_gdn_commit_and_adaptive_multi_order_pld() {
     use droska_infer::model::{SpecSlotForwardItem, SpecVerifyStash};
     use droska_infer::serve::{ClientRequest, ServerEvent, TurnStats, start_server_with_model};
 
-    let dir = std::env::temp_dir().join(format!(
-        "droska-syn-deferred-pld-{}",
-        std::process::id()
-    ));
+    let dir = common::TestTempDir::new("syn_deferred_pld");
     let (model, vocab, hidden) = build_multi_slot_test_model(&dir, 264);
     let mut lines = Vec::new();
     for b in 0..=255u8 {
@@ -4145,7 +4082,6 @@ fn synthetic_qwen4_deferred_gdn_commit_and_adaptive_multi_order_pld() {
     );
     assert!(srv_stats.tg_tokens > 0);
 
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -4162,18 +4098,8 @@ fn synthetic_qwen4_fused_lm_head_exact_topk_serve_and_generate_parity() {
     use droska_infer::serve::{ClientRequest, ServerEvent, TurnStats, start_server_with_model};
     use droska_infer::tokenizer::{ChatMessage, ReasoningEffort};
 
-    let dir_bf16 = std::env::temp_dir().join(format!(
-        "droska-syn-lmhead-topk-bf16-{}",
-        std::process::id()
-    ));
-    let dir_w8 = std::env::temp_dir().join(format!(
-        "droska-syn-lmhead-topk-w8-{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&dir_bf16);
-    let _ = fs::remove_dir_all(&dir_w8);
-    fs::create_dir_all(&dir_bf16).unwrap();
-    fs::create_dir_all(&dir_w8).unwrap();
+    let dir_bf16 = common::TestTempDir::new("lmhead_topk_bf16");
+    let dir_w8 = common::TestTempDir::new("lmhead_topk_w8");
 
     let hidden = 64usize;
     let vocab = 264usize;
@@ -4459,19 +4385,14 @@ fn synthetic_qwen4_fused_lm_head_exact_topk_serve_and_generate_parity() {
         true,
     );
 
-    let _ = fs::remove_dir_all(&dir_bf16);
-    let _ = fs::remove_dir_all(&dir_w8);
+
 }
 
 #[test]
 fn synthetic_qwen4_paged_kv_cross_page_drskkv01_snapshot_and_spec_commit() {
     use droska_infer::model::{PrefixSnapshot, SpecSlotForwardItem, SpecVerifyStash};
 
-    let dir = std::env::temp_dir().join(format!(
-        "droska-syn-paged-kv-{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&dir);
+    let dir = common::TestTempDir::new("paged_kv");
     let (model, vocab, hidden) = build_multi_slot_test_model(&dir, 264);
 
     // 1. Deferred speculative verify + commit crossing the 64-token page boundary (62 -> 67).
@@ -4590,7 +4511,6 @@ fn synthetic_qwen4_paged_kv_cross_page_drskkv01_snapshot_and_spec_commit() {
         assert_eq!(a.to_bits(), b.to_bits(), "PrefixSnapshot CoW mutated original snapshot!");
     }
 
-    let _ = fs::remove_dir_all(&dir);
 }
 
 fn write_byte_tokenizer_files(dir: &Path) {
@@ -5118,7 +5038,7 @@ fn synthetic_qwen4_mtp_greedy_parity_d1_d2_and_serve_lifecycle() {
     use droska_infer::model::{DecodeCacheCheckpoint, PrefixSnapshot};
     use droska_infer::serve::{ClientRequest, ServerEvent, TurnStats, start_server_with_model};
 
-    let dir = make_temp_dir("mtp_e2e");
+    let dir = common::TestTempDir::new("mtp_e2e");
     build_synthetic_mtp_checkpoint(&dir, true, None, &[]);
     let model = Arc::new(Qwen4Model::load(&dir).expect("load synthetic MTP model"));
     let tok = Arc::new(Qwen4Tokenizer::load(&dir).expect("load tokenizer"));
@@ -5396,14 +5316,13 @@ fn synthetic_qwen4_mtp_greedy_parity_d1_d2_and_serve_lifecycle() {
     assert_eq!(gids_greedy2, srv_ref_ids, "post-ReloadAdapter MTP greedy parity");
     assert!(st_greedy2.draft_steps > 0 && st_greedy2.draft_accepted > 0);
 
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn synthetic_qwen4_mtp_ple_base_snapshot_fallback_and_pruned_skip() {
-    let base_dir = make_temp_dir("mtp_base");
-    let full_w8_like_dir = make_temp_dir("mtp_full_derived");
-    let pruned_dir = make_temp_dir("mtp_pruned_derived");
+    let base_dir = common::TestTempDir::new("mtp_base");
+    let full_w8_like_dir = common::TestTempDir::new("mtp_full_derived");
+    let pruned_dir = common::TestTempDir::new("mtp_pruned_derived");
 
     build_synthetic_mtp_checkpoint(&base_dir, true, None, &[]);
     build_synthetic_mtp_checkpoint(&full_w8_like_dir, false, Some(&base_dir), &[]);
@@ -5428,7 +5347,6 @@ fn synthetic_qwen4_mtp_ple_base_snapshot_fallback_and_pruned_skip() {
         "pruned/compressed checkpoint must NOT load MTP from ple_base_snapshot"
     );
 
-    let _ = fs::remove_dir_all(&base_dir);
-    let _ = fs::remove_dir_all(&full_w8_like_dir);
-    let _ = fs::remove_dir_all(&pruned_dir);
+
+
 }

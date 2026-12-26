@@ -1053,17 +1053,10 @@ fn parse_tool_call_body_with_tools(
 mod tests {
     use super::*;
     use crate::{DEFAULT_MODEL_REPO, resolve_hf_snapshot};
-    use std::path::PathBuf;
+    use crate::test_tmp::TestTempDir;
 
-    fn make_temp_dir(label: &str) -> PathBuf {
-        let mut rnd = [0u8; 4];
-        getrandom::fill(&mut rnd).unwrap();
-        let dir = std::env::temp_dir().join(format!(
-            "droska_tok_test_{label}_{}",
-            u32::from_le_bytes(rnd)
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    fn make_temp_dir(label: &str) -> TestTempDir {
+        TestTempDir::new(&format!("droska_tok_test_{label}"))
     }
 
     #[test]
@@ -1317,8 +1310,6 @@ mod tests {
                 .unwrap();
             assert_eq!(inc, full, "user-turn suffix mismatch for {effort:?}");
         }
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1394,13 +1385,7 @@ mod tests {
 
     #[test]
     fn load_rejects_duplicate_bpe_rank_and_oversized_added_token_id() {
-        let mut rnd = [0u8; 4];
-        getrandom::fill(&mut rnd).unwrap();
-        let dir = std::env::temp_dir().join(format!(
-            "droska_tok_val_{}",
-            u32::from_le_bytes(rnd)
-        ));
-        fs::create_dir_all(&dir).unwrap();
+        let dir = TestTempDir::new("droska_tok_val");
 
         let a = BASE64.encode(b"a");
         let b = BASE64.encode(b"b");
@@ -1425,8 +1410,6 @@ mod tests {
             Qwen4Tokenizer::load(&dir),
             Err(InferError::Tokenizer(_))
         ));
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1663,7 +1646,7 @@ mod tests {
         );
     }
 
-    fn load_minimal_test_tokenizer(label: &str) -> (PathBuf, Qwen4Tokenizer) {
+    fn load_minimal_test_tokenizer(label: &str) -> (TestTempDir, Qwen4Tokenizer) {
         let dir = make_temp_dir(label);
         let mut lines = Vec::new();
         for b in 0u8..=255 {
@@ -1692,7 +1675,7 @@ mod tests {
 
     #[test]
     fn parse_with_empty_tools_treats_tool_call_tokens_as_literal_content() {
-        let (dir, tok) = load_minimal_test_tokenizer("empty_tools_literal");
+        let (_dir, tok) = load_minimal_test_tokenizer("empty_tools_literal");
         let think_o = tok.special_token_id("<think>").unwrap();
         let think_c = tok.special_token_id("</think>").unwrap();
         let tc_o = tok.special_token_id("<tool_call>").unwrap();
@@ -1728,13 +1711,11 @@ mod tests {
             parsed2.content.as_deref(),
             Some("<tool_call>\n<function=ping></function>\n</tool_call>")
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn parse_with_tools_collects_trailing_text_and_still_rejects_malformed_blocks() {
-        let (dir, tok) = load_minimal_test_tokenizer("trailing_text");
+        let (_dir, tok) = load_minimal_test_tokenizer("trailing_text");
         let think_o = tok.special_token_id("<think>").unwrap();
         let think_c = tok.special_token_id("</think>").unwrap();
         let tc_o = tok.special_token_id("<tool_call>").unwrap();
@@ -1855,13 +1836,11 @@ mod tests {
             tok.parse_assistant_response_ids_with_tools(&bad_param, &tools),
             Err(InferError::Tokenizer(_))
         ));
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn encode_chat_with_boundaries_matches_standalone_prefixes() {
-        let (dir, tok) = load_minimal_test_tokenizer("boundaries");
+        let (_dir, tok) = load_minimal_test_tokenizer("boundaries");
         let tools = vec![serde_json::json!({
             "type": "function",
             "function": {
@@ -1910,7 +1889,5 @@ mod tests {
             &encoded.token_ids[..encoded.message_ends[2]],
             with_history.as_slice()
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 }

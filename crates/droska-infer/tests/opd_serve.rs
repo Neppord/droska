@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use base64::Engine as _;
@@ -18,18 +18,9 @@ use droska_infer::serve::{
     ClientRequest, ServerEvent, run_server_with_adapter, start_server_with_model,
 };
 use droska_infer::tokenizer::{Qwen4Tokenizer, ReasoningEffort};
-use droska_infer::train::log_softmax_at;
+mod common;
 
-fn make_temp_dir(label: &str) -> PathBuf {
-    let mut rnd = [0u8; 4];
-    getrandom::fill(&mut rnd).unwrap();
-    let dir = std::env::temp_dir().join(format!(
-        "droska_opd_serve_{label}_{}",
-        u32::from_le_bytes(rnd)
-    ));
-    fs::create_dir_all(&dir).unwrap();
-    dir
-}
+use droska_infer::train::log_softmax_at;
 
 struct TensorBuilder {
     tensors: BTreeMap<String, (&'static str, Vec<usize>, Vec<u8>)>,
@@ -557,7 +548,7 @@ fn reference_scores(
 
 #[test]
 fn multiturn_token_trace_matches_direct_model_logits() {
-    let dir = make_temp_dir("multiturn_trace");
+    let dir = common::TestTempDir::new("multiturn_trace");
     // Restrict lm_head via kept_ids to {b'a', b'b', b'c', <|im_end|>} so random sampling emits
     // non-EOS tokens and reliably terminates on <|im_end|> within a handful of tokens per turn.
     let kept_ids: [i64; 4] = [b'a' as i64, b'b' as i64, b'c' as i64, 257];
@@ -702,7 +693,6 @@ fn multiturn_token_trace_matches_direct_model_logits() {
         );
     }
 
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -731,7 +721,7 @@ fn score_sequence_matches_direct_model_full_and_dropped_attn() {
         kept,
     } in cases
     {
-        let dir = make_temp_dir(&format!("score_{label}"));
+        let dir = common::TestTempDir::new(&format!("score_{label}"));
         build_synth_model(&dir, 32, dropped, kept);
         write_byte_tokenizer(&dir);
 
@@ -850,13 +840,12 @@ fn score_sequence_matches_direct_model_full_and_dropped_attn() {
         }
 
         send_close(&mut stream);
-        let _ = fs::remove_dir_all(&dir);
     }
 }
 
 #[test]
 fn reload_adapter_swaps_applies_delta_and_restores_base() {
-    let dir = make_temp_dir("reload_adapter");
+    let dir = common::TestTempDir::new("reload_adapter");
     let kept_ids: [i64; 4] = [b'a' as i64, b'b' as i64, b'c' as i64, 257];
     build_synth_model(&dir, 264, &[], Some(&kept_ids));
     write_byte_tokenizer(&dir);
@@ -1059,12 +1048,11 @@ fn reload_adapter_swaps_applies_delta_and_restores_base() {
     assert_eq!(restored_scores, base_scores);
 
     send_close(&mut stream);
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn reload_and_startup_load_drsklr02_matches_direct_backbone_lora_forward() {
-    let dir = make_temp_dir("reload_v2");
+    let dir = common::TestTempDir::new("reload_v2");
     let kept_ids: [i64; 4] = [b'a' as i64, b'b' as i64, b'c' as i64, 257];
     build_synth_model(&dir, 264, &[], Some(&kept_ids));
     write_byte_tokenizer(&dir);
@@ -1330,7 +1318,6 @@ fn reload_and_startup_load_drsklr02_matches_direct_backbone_lora_forward() {
     let _ = child.kill();
     let _ = child.wait();
 
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1338,7 +1325,7 @@ fn turn_error_trace_eos_rollback_parity_and_stale_epoch_rejection() {
     use droska_infer::serve::TurnErrorKind;
     use droska_infer::tokenizer::ChatMessage;
 
-    let dir = make_temp_dir("turn_err_epoch");
+    let dir = common::TestTempDir::new("turn_err_epoch");
     build_synth_model(&dir, 264, &[], None);
     write_byte_tokenizer(&dir);
 
@@ -1600,7 +1587,6 @@ fn turn_error_trace_eos_rollback_parity_and_stale_epoch_rejection() {
     send_close(&mut s1);
     send_close(&mut s2);
     send_close(&mut s3);
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1688,7 +1674,7 @@ fn prefix_cache_and_mixed_pp_tg_with_drsklr02_match_direct_forward() {
         }
     }
 
-    let dir = make_temp_dir("v2_prefix_mixed");
+    let dir = common::TestTempDir::new("v2_prefix_mixed");
     build_synth_model(&dir, 264, &[], None);
     write_byte_tokenizer(&dir);
 
@@ -1945,5 +1931,4 @@ fn prefix_cache_and_mixed_pp_tg_with_drsklr02_match_direct_forward() {
     assert_v2_trace_exact(&model, &adapter, &exp_pp1, &tr_pp1, "mixed_pp1");
     assert_v2_trace_exact(&model, &adapter, &exp_pp2, &tr_pp2, "mixed_pp2");
 
-    let _ = fs::remove_dir_all(&dir);
 }

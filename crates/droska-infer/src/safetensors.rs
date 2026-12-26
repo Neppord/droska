@@ -1182,15 +1182,8 @@ mod tests {
         fs::write(path, file_bytes).unwrap();
     }
 
-    fn temp_dir(label: &str) -> std::path::PathBuf {
-        let mut rnd = [0u8; 4];
-        getrandom::fill(&mut rnd).unwrap();
-        let dir = std::env::temp_dir().join(format!(
-            "droska_st_{label}_{}",
-            u32::from_le_bytes(rnd)
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    fn temp_dir(label: &str) -> crate::test_tmp::TestTempDir {
+        crate::test_tmp::TestTempDir::new(&format!("droska_st_{label}"))
     }
 
     #[test]
@@ -1212,7 +1205,6 @@ mod tests {
                 matches!(err, InferError::InvalidWeights(_)),
                 "bad shard {bad_shard:?} got {err:?}"
             );
-            let _ = fs::remove_dir_all(&dir);
         }
     }
 
@@ -1267,8 +1259,6 @@ mod tests {
             store.bf16_tensor("w", &[2]),
             Err(InferError::ShapeMismatch(_))
         ));
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
@@ -1349,9 +1339,6 @@ mod tests {
             SafetensorsStore::open(&snapshot, |_| true),
             Err(InferError::InvalidWeights(_))
         ));
-
-        let _ = fs::remove_dir_all(&hub_root);
-        let _ = fs::remove_dir_all(&outside);
     }
 
     #[test]
@@ -1452,8 +1439,6 @@ mod tests {
         )
         .unwrap();
         assert!(ple_only.shards.is_empty());
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1563,6 +1548,5 @@ mod tests {
         assert_eq!(weak_bf16_shard.strong_count(), 0);
         drop(w_lin);
         drop(w_exp);
-        let _ = fs::remove_dir_all(&dir);
     }
 }

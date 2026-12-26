@@ -10528,14 +10528,8 @@ mod tests {
                 expected[r * HEAD_DIM + d] = bf16_to_f32(bits);
             }
         }
-        let path = std::env::temp_dir().join(format!(
-            "droska_ple_cache_test_{}_{}.bin",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let dir = crate::test_tmp::TestTempDir::new("droska_ple_cache_test");
+        let path = dir.join("ple_cache.bin");
         fs::write(&path, &raw).unwrap();
         let file = File::open(&path).unwrap();
         let tensor = FileBf16Tensor::from_temp_file_for_test(
@@ -10582,8 +10576,6 @@ mod tests {
                 assert_eq!(hit_out[d].to_bits(), expected[r * HEAD_DIM + d].to_bits());
             }
         }
-
-        let _ = fs::remove_file(&path);
     }
 
     #[test]

@@ -3128,14 +3128,8 @@ mod tests {
     use base64::engine::general_purpose::STANDARD as BASE64;
     use std::fs;
 
-    fn load_serve_test_tokenizer(label: &str) -> (PathBuf, Qwen4Tokenizer) {
-        let mut rnd = [0u8; 4];
-        getrandom::fill(&mut rnd).unwrap();
-        let dir = std::env::temp_dir().join(format!(
-            "droska_serve_test_{label}_{}",
-            u32::from_le_bytes(rnd)
-        ));
-        fs::create_dir_all(&dir).unwrap();
+    fn load_serve_test_tokenizer(label: &str) -> (crate::test_tmp::TestTempDir, Qwen4Tokenizer) {
+        let dir = crate::test_tmp::TestTempDir::new(&format!("droska_serve_test_{label}"));
         let mut lines = Vec::new();
         for b in 0u8..=255 {
             lines.push(format!("{} {b}", BASE64.encode([b])));
@@ -3163,7 +3157,7 @@ mod tests {
 
     #[test]
     fn start_turn_messages_include_full_history_between_system_and_user() {
-        let (dir, tok) = load_serve_test_tokenizer("multiturn");
+        let (_dir, tok) = load_serve_test_tokenizer("multiturn");
         let history = vec![
             ChatMessage::user("first"),
             ChatMessage::assistant(
@@ -3193,13 +3187,11 @@ mod tests {
         assert!(decoded.contains("<|im_start|>tool\nfn a() {}\n<|im_end|>"));
         assert!(decoded.contains("<think>done</think>answer 1<|im_end|>"));
         assert!(decoded.ends_with("<|im_start|>user\nsecond<|im_end|>\n<|im_start|>assistant\n<think>"));
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn rollback_close_and_continue_user_matches_clean_empty_assistant_turn() {
-        let (dir, tok) = load_serve_test_tokenizer("rollback");
+        let (_dir, tok) = load_serve_test_tokenizer("rollback");
         let im_end = tok.special_token_id("<|im_end|>").unwrap();
         let think_c = tok.special_token_id("</think>").unwrap();
 
@@ -3263,8 +3255,6 @@ mod tests {
             prepend_pending_prefix(&mut empty, &mut empty_cnt, vec![10, 20]),
             (vec![10, 20], 0)
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3280,7 +3270,7 @@ mod tests {
 
     #[test]
     fn finish_turn_returns_expected_error_kinds_for_rollback_decisions() {
-        let (dir, tok) = load_serve_test_tokenizer("finish_turn");
+        let (_dir, tok) = load_serve_test_tokenizer("finish_turn");
         let think_c = tok.special_token_id("</think>").unwrap();
         let endoftext = tok.special_token_id("<|endoftext|>").unwrap();
 
@@ -3452,8 +3442,6 @@ mod tests {
         }
 
         let _ = endoftext;
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3795,7 +3783,6 @@ mod tests {
         }
         cmd_tx.send(SchedCmd::Shutdown).unwrap();
         sched.join().unwrap();
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3847,7 +3834,7 @@ mod tests {
         assert_eq!(cache.entries[lru_idx].snapshot.seq_len(), 5);
 
         // Verify start-turn boundary computation and boundary shifting.
-        let (dir, tok) = load_serve_test_tokenizer("prefix_bounds");
+        let (_dir, tok) = load_serve_test_tokenizer("prefix_bounds");
         let msgs = build_start_turn_messages(
             "system prompt".to_owned(),
             vec![
@@ -3870,8 +3857,6 @@ mod tests {
         let shifted = shift_save_boundaries(&save_b, encoded.message_ends[0], rem_len);
         assert_eq!(shifted, vec![encoded.message_ends[2] - encoded.message_ends[0]]);
         assert!(shift_save_boundaries(&save_b, encoded.message_ends[2], encoded.token_ids.len() - encoded.message_ends[2]).is_empty());
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -4102,13 +4087,7 @@ mod tests {
     fn handle_score_sequence_rejects_non_finite_logits_without_null_json() {
         use crate::lora::{LoraConfig, Qwen4LoraAdapter};
 
-        let mut rnd = [0u8; 4];
-        getrandom::fill(&mut rnd).unwrap();
-        let dir = std::env::temp_dir().join(format!(
-            "droska_serve_nonfinite_{}",
-            u32::from_le_bytes(rnd)
-        ));
-        fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_tmp::TestTempDir::new("droska_serve_nonfinite");
         let model = build_compacted_serve_test_model(&dir, &[257, 260, 261, 10], &[257, 260]);
         let mut cands = Vec::new();
         assert!(score_logits_row(&[f32::NAN, 0.0, 0.0, 0.0], 0, 2, &model, &mut cands).is_err());
@@ -4161,24 +4140,12 @@ mod tests {
             let wire = serde_json::to_string(&ev).unwrap();
             assert!(!wire.contains("null"), "[{label}] wire JSON contained null: {wire}");
         }
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn validate_serve_eos_vocab_rejects_missing_primary_eos_and_accepts_present() {
-        let mut rnd = [0u8; 4];
-        getrandom::fill(&mut rnd).unwrap();
-        let dir_bad = std::env::temp_dir().join(format!(
-            "droska_serve_eos_bad_{}",
-            u32::from_le_bytes(rnd)
-        ));
-        let dir_ok = std::env::temp_dir().join(format!(
-            "droska_serve_eos_ok_{}",
-            u32::from_le_bytes(rnd)
-        ));
-        fs::create_dir_all(&dir_bad).unwrap();
-        fs::create_dir_all(&dir_ok).unwrap();
+        let dir_bad = crate::test_tmp::TestTempDir::new("droska_serve_eos_bad");
+        let dir_ok = crate::test_tmp::TestTempDir::new("droska_serve_eos_ok");
 
         let bad_model = build_compacted_serve_test_model(&dir_bad, &[257, 260, 261, 10], &[258, 257]);
         assert!(matches!(
@@ -4188,8 +4155,5 @@ mod tests {
 
         let ok_model = build_compacted_serve_test_model(&dir_ok, &[257, 260, 261, 10], &[257, 260]);
         validate_serve_eos_vocab(&ok_model).unwrap();
-
-        let _ = fs::remove_dir_all(&dir_bad);
-        let _ = fs::remove_dir_all(&dir_ok);
     }
 }

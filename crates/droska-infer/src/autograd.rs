@@ -6259,15 +6259,8 @@ mod tests {
     };
     use crate::safetensors::SafetensorsStore;
 
-    fn make_temp_dir(label: &str) -> std::path::PathBuf {
-        let mut rnd = [0u8; 4];
-        getrandom::fill(&mut rnd).unwrap();
-        let dir = std::env::temp_dir().join(format!(
-            "droska_autograd_unit_{label}_{}",
-            u32::from_le_bytes(rnd)
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn make_temp_dir(label: &str) -> crate::test_tmp::TestTempDir {
+        crate::test_tmp::TestTempDir::new(&format!("droska_autograd_unit_{label}"))
     }
 
     struct TestRng(u64);
@@ -6505,7 +6498,6 @@ mod tests {
             }
         }
         drop(rpar_cases);
-        let _ = std::fs::remove_dir_all(&dir_r);
 
         // 3. `T_TILE`-parallel dispatch (`partial_bytes > TRANSPOSE_PARTIAL_BYTES_BUDGET` and `t_len > T_TILE`).
         let n_threads = pool::num_threads();
@@ -6528,6 +6520,5 @@ mod tests {
             check_batch_adjoint(&format!("tpar_{name}"), lw, t_len_t, 601);
         }
         drop(tpar_cases);
-        let _ = std::fs::remove_dir_all(&dir_t);
     }
 }

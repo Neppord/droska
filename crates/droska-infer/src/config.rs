@@ -602,15 +602,8 @@ mod tests {
         })
     }
 
-    fn temp_dir(label: &str) -> std::path::PathBuf {
-        let mut rnd = [0u8; 4];
-        getrandom::fill(&mut rnd).unwrap();
-        let dir = std::env::temp_dir().join(format!(
-            "droska_cfg_{label}_{}",
-            u32::from_le_bytes(rnd)
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    fn temp_dir(label: &str) -> crate::test_tmp::TestTempDir {
+        crate::test_tmp::TestTempDir::new(&format!("droska_cfg_{label}"))
     }
 
     #[test]
@@ -633,7 +626,6 @@ mod tests {
                 matches!(Qwen4Config::from_dir(&dir), Err(InferError::InvalidConfig(_))),
                 "expected InvalidConfig for {field}={val}"
             );
-            let _ = fs::remove_dir_all(&dir);
         }
 
         // Valid config with rotary_dim > head_dim via small head_dim fails cleanly
@@ -662,7 +654,5 @@ mod tests {
         fs::write(dir.join("generation_config.json"), "{}").unwrap();
         let gen_cfg = GenerationConfig::from_dir(&dir, &valid_cfg).unwrap();
         assert_eq!(gen_cfg.eos_token_ids, vec![valid_cfg.eos_token_id]);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 }
