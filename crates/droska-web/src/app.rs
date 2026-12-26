@@ -1,14 +1,15 @@
 use droska_protocol::{
     DirEntryInfo, EntryKind, ListDirArgs, ListDirOutput, ToolCall, ToolOutput,
 };
+use droska_ui_proto::{UiAction, UiDrawer};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 
 use crate::api;
 use crate::chat_view::ChatView;
-use crate::eval_view::EvalView;
+use crate::eval_view::{EvalFocusRequest, EvalView};
 use crate::file_view::{FileView, OpenFileRequest};
-use crate::format::{format_bytes, is_within_root, scoped_breadcrumbs};
+use crate::format::{format_bytes, is_within_root};
 use crate::mikado_view::MikadoView;
 #[cfg(target_arch = "wasm32")]
 use crate::sidebar::element_client_rect;
@@ -92,6 +93,8 @@ fn AppWithInitialTab(initial_tab: MainView, open_chat: bool) -> impl IntoView {
     let selected_file_path = RwSignal::new(None::<String>);
     let open_request = RwSignal::new(None::<OpenFileRequest>);
     let open_req_seq = RwSignal::new(0u64);
+    let eval_focus = RwSignal::new(None::<EvalFocusRequest>);
+    let eval_focus_seq = RwSignal::new(0u64);
 
     let open_dir = move |target_path: String, hidden: bool| {
         let trimmed = target_path.trim().to_owned();
@@ -203,20 +206,61 @@ fn AppWithInitialTab(initial_tab: MainView, open_chat: bool) -> impl IntoView {
         sidebar_state.main_view.set(MainView::Tickets);
     });
 
-    let up_target = move || {
-        let root = root_dir.get();
-        match dir_state.get() {
-            DirState::Loaded(output) => output
-                .parent
-                .filter(|parent| root.is_empty() || is_within_root(parent, &root)),
-            DirState::Error(_) => {
-                let fallback = current_dir.get();
-                (!fallback.is_empty() && (root.is_empty() || is_within_root(&fallback, &root)))
-                    .then_some(fallback)
+    let on_ui_action = Callback::new(move |action: UiAction| match action {
+        UiAction::OpenFile {
+            path,
+            line,
+            open_drawer,
+        } => {
+            if open_drawer {
+                sidebar_state.open_drawer(DrawerId::Files);
             }
-            DirState::Loading => None,
+            request_open_file(path, line);
         }
-    };
+        UiAction::SetDrawer {
+            drawer,
+            open,
+            focus_main,
+        } => {
+            let (drawer_id, main_target) = match drawer {
+                UiDrawer::Files => (DrawerId::Files, Some(MainView::Files)),
+                UiDrawer::Tools => (DrawerId::Tools, Some(MainView::Tools)),
+                UiDrawer::Mikado => (DrawerId::Mikado, Some(MainView::Mikado)),
+                UiDrawer::Tickets => (DrawerId::Tickets, Some(MainView::Tickets)),
+                UiDrawer::Eval => (DrawerId::Eval, Some(MainView::Eval)),
+                UiDrawer::Chat => (DrawerId::Chat, None),
+            };
+            if open {
+                sidebar_state.open_drawer(drawer_id);
+            } else {
+                sidebar_state.close_drawer(drawer_id);
+            }
+            if focus_main
+                && let Some(mv) = main_target
+            {
+                sidebar_state.main_view.set(mv);
+            }
+        }
+        UiAction::OpenEval {
+            benchmark,
+            run_name,
+            task_slug,
+            open_drawer,
+        } => {
+            let seq = eval_focus_seq.get_untracked() + 1;
+            eval_focus_seq.set(seq);
+            eval_focus.set(Some(EvalFocusRequest {
+                seq,
+                benchmark,
+                run_name,
+                task_slug,
+            }));
+            if open_drawer {
+                sidebar_state.open_drawer(DrawerId::Eval);
+            }
+            sidebar_state.main_view.set(MainView::Eval);
+        }
+    });
 
     let on_toggle_hidden = move |_| {
         let next = !show_hidden.get_untracked();
@@ -352,7 +396,7 @@ fn AppWithInitialTab(initial_tab: MainView, open_chat: bool) -> impl IntoView {
                     }
                 }>
                     <ResizableSidebar class="sidebar chat-drawer" drawer=DrawerId::Chat>
-                        <ChatView workspace_dir=current_dir />
+                        <ChatView workspace_dir=current_dir on_ui_action=on_ui_action />
                     </ResizableSidebar>
                 </div>
 
@@ -367,55 +411,6 @@ fn AppWithInitialTab(initial_tab: MainView, open_chat: bool) -> impl IntoView {
                     }
                 }>
                 <ResizableSidebar class="sidebar" drawer=DrawerId::Files>
-                    <div class="files-path-bar">
-                        <button
-                            type="button"
-                            class="nav-btn pager-btn files-up-btn"
-                            title="Parent directory"
-                            disabled=move || up_target().is_none()
-                            on:click=move |_| {
-                                if let Some(target) = up_target() {
-                                    open_dir(target, show_hidden.get_untracked());
-                                }
-                            }
-                        >
-                            "↑ Up"
-                        </button>
-                        <nav class="breadcrumbs" aria-label="Current directory path">
-                            {move || {
-                                let crumbs = scoped_breadcrumbs(&current_dir.get(), &root_dir.get());
-                                if crumbs.is_empty() {
-                                    view! { <span class="crumb-placeholder">"…"</span> }.into_any()
-                                } else {
-                                    let last_idx = crumbs.len().saturating_sub(1);
-                                    let first_is_root = crumbs.first().is_some_and(|c| c.label == "/");
-                                    crumbs
-                                        .into_iter()
-                                        .enumerate()
-                                        .map(|(idx, crumb)| {
-                                            let target = crumb.path.clone();
-                                            let is_last = idx == last_idx;
-                                            view! {
-                                                <>
-                                                    {(idx > 0 && !(idx == 1 && first_is_root)).then(|| {
-                                                        view! { <span class="crumb-sep">"/"</span> }
-                                                    })}
-                                                    <button
-                                                        type="button"
-                                                        class=if is_last { "crumb current" } else { "crumb" }
-                                                        on:click=move |_| open_dir(target.clone(), show_hidden.get_untracked())
-                                                    >
-                                                        {crumb.label}
-                                                    </button>
-                                                </>
-                                            }
-                                        })
-                                        .collect_view()
-                                        .into_any()
-                                }
-                            }}
-                        </nav>
-                    </div>
                     <div class="filter-bar">
                         <input
                             type="text"
@@ -627,7 +622,7 @@ fn AppWithInitialTab(initial_tab: MainView, open_chat: bool) -> impl IntoView {
                     sidebar_state.is_drawer_open(DrawerId::Eval)
                         || sidebar_state.main_view.get() == MainView::Eval
                 }>
-                    <EvalView on_open_raw_file=on_open_raw_file />
+                    <EvalView on_open_raw_file=on_open_raw_file focus_request=eval_focus />
                 </Show>
 
                 <Show when=move || {
@@ -1120,6 +1115,10 @@ mod tests {
         assert!(
             !html.contains("class=\"topbar\"") && !html.contains("<header"),
             "topbar header should be removed"
+        );
+        assert!(
+            !html.contains("files-path-bar"),
+            "files-path-bar header should be removed"
         );
         let filter_bar = extract_element(&html, "<div class=\"filter-bar\"", "</div>")
             .expect("filter-bar should render");

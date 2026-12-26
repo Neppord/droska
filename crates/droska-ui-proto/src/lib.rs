@@ -341,6 +341,47 @@ pub enum ChatJobState {
     Cancelled,
 }
 
+/// Perimeter drawer addressable by chat-driven UI actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiDrawer {
+    Files,
+    Tools,
+    Mikado,
+    Tickets,
+    Eval,
+    Chat,
+}
+
+/// Declarative UI action emitted by web-chat `ui__*` tools and executed live by `droska-web`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum UiAction {
+    OpenFile {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        line: Option<usize>,
+        #[serde(default)]
+        open_drawer: bool,
+    },
+    SetDrawer {
+        drawer: UiDrawer,
+        open: bool,
+        #[serde(default)]
+        focus_main: bool,
+    },
+    OpenEval {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        benchmark: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_slug: Option<String>,
+        #[serde(default)]
+        open_drawer: bool,
+    },
+}
+
 /// Live snapshot returned by `POST /api/chat` and `GET /api/chat/{id}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatJobStatus {
@@ -354,6 +395,8 @@ pub struct ChatJobStatus {
     pub stream_preview: String,
     #[serde(default)]
     pub tool_calls: Vec<ChatToolTrace>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ui_actions: Vec<UiAction>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -995,6 +1038,24 @@ mod tests {
             req_without_session
         );
 
+        let ui_actions = vec![
+            UiAction::OpenFile {
+                path: "/repo/crates/droska-tools/src/registry.rs".to_owned(),
+                line: Some(1200),
+                open_drawer: false,
+            },
+            UiAction::SetDrawer {
+                drawer: UiDrawer::Tools,
+                open: true,
+                focus_main: true,
+            },
+            UiAction::OpenEval {
+                benchmark: Some("humaneval".to_owned()),
+                run_name: Some("run-1".to_owned()),
+                task_slug: Some("humaneval-0".to_owned()),
+                open_drawer: true,
+            },
+        ];
         let status = ChatJobStatus {
             id: "chat-7".to_owned(),
             state: ChatJobState::Running,
@@ -1007,6 +1068,7 @@ mod tests {
                 args_preview: r#"{"path":"crates/droska-server/src/lib.rs"}"#.to_owned(),
                 ok: true,
             }],
+            ui_actions,
             reply: None,
             error: None,
         };
@@ -1015,6 +1077,10 @@ mod tests {
             status_val["thinking_preview"],
             "Inspecting crates/droska-server/src/lib.rs"
         );
+        assert_eq!(status_val["ui_actions"][0]["kind"], "open_file");
+        assert_eq!(status_val["ui_actions"][1]["kind"], "set_drawer");
+        assert_eq!(status_val["ui_actions"][1]["drawer"], "tools");
+        assert_eq!(status_val["ui_actions"][2]["kind"], "open_eval");
         assert_eq!(
             serde_json::from_value::<ChatJobStatus>(status_val).unwrap(),
             status
@@ -1030,6 +1096,7 @@ mod tests {
         let legacy_status: ChatJobStatus = serde_json::from_value(legacy_status_json).unwrap();
         assert_eq!(legacy_status.thinking_preview, "");
         assert_eq!(legacy_status.stream_preview, "");
+        assert!(legacy_status.ui_actions.is_empty());
         assert_eq!(legacy_status.reply.as_deref(), Some("Done."));
     }
 

@@ -458,6 +458,15 @@ impl SidebarState {
         });
     }
 
+    pub fn close_drawer(self, drawer: DrawerId) {
+        let zone = self.layout.with_untracked(|l| l.zone_of(drawer));
+        self.active_in_zone.update(|active| {
+            if active[zone.index()] == Some(drawer) {
+                active[zone.index()] = None;
+            }
+        });
+    }
+
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub fn move_drawer(self, drawer: DrawerId, target_zone: DockZone, insert_index: Option<usize>) {
         let old_zone = self.layout.with_untracked(|l| l.zone_of(drawer));
@@ -1005,5 +1014,24 @@ mod tests {
                 .sum();
             assert_eq!(count, 1, "drawer {d:?} must appear exactly once");
         }
+    }
+
+    #[test]
+    fn close_drawer_only_clears_when_drawer_is_active_in_zone() {
+        let state = SidebarState::new(MainView::Files);
+        assert!(state.is_drawer_open(DrawerId::Files));
+        assert!(!state.is_drawer_open(DrawerId::Tools));
+
+        // Tools shares LeftTop with Files; closing Tools must not close Files.
+        state.close_drawer(DrawerId::Tools);
+        assert!(state.is_drawer_open(DrawerId::Files));
+
+        state.close_drawer(DrawerId::Files);
+        assert!(!state.is_drawer_open(DrawerId::Files));
+
+        state.open_drawer(DrawerId::Tools);
+        assert!(state.is_drawer_open(DrawerId::Tools));
+        state.close_drawer(DrawerId::Tools);
+        assert!(!state.is_drawer_open(DrawerId::Tools));
     }
 }

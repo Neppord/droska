@@ -428,8 +428,19 @@ fn render_transcript_card(
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EvalFocusRequest {
+    pub seq: u64,
+    pub benchmark: Option<String>,
+    pub run_name: Option<String>,
+    pub task_slug: Option<String>,
+}
+
 #[component]
-pub fn EvalView(on_open_raw_file: Callback<String>) -> impl IntoView {
+pub fn EvalView(
+    on_open_raw_file: Callback<String>,
+    focus_request: RwSignal<Option<EvalFocusRequest>>,
+) -> impl IntoView {
     let alive = RwSignal::new(true);
     let auto_poll = RwSignal::new(true);
     let selected_run = RwSignal::new(None::<(String, String)>);
@@ -516,6 +527,15 @@ pub fn EvalView(on_open_raw_file: Callback<String>) -> impl IntoView {
         alive.set(false);
     });
 
+    let last_focus_seq = RwSignal::new(0u64);
+    if let Some(req) = focus_request.get_untracked() {
+        last_focus_seq.set(req.seq);
+        if let (Some(bench), Some(name)) = (req.benchmark, req.run_name) {
+            selected_run.set(Some((bench, name)));
+            selected_slug.set(req.task_slug);
+        }
+    }
+
     refresh_once(ctx, true);
     schedule_poll(ctx);
 
@@ -547,6 +567,27 @@ pub fn EvalView(on_open_raw_file: Callback<String>) -> impl IntoView {
             }
         });
     };
+
+    Effect::new(move |_| {
+        let Some(req) = focus_request.get() else {
+            return;
+        };
+        if req.seq <= last_focus_seq.get_untracked() {
+            return;
+        }
+        last_focus_seq.set(req.seq);
+        inspector_main.set(false);
+        clear_drilldown();
+        if let (Some(bench), Some(name)) = (req.benchmark, req.run_name) {
+            let slug = req.task_slug;
+            on_select_run(bench.clone(), name.clone());
+            if let Some(slug) = slug {
+                load_challenge_log(ctx, bench, name, slug);
+            }
+        } else {
+            refresh_once(ctx, true);
+        }
+    });
 
     let runs_dir = Memo::new(move |_| {
         runs_data.with(|d| d.as_ref().map(|l| l.runs_dir.clone()).unwrap_or_default())
@@ -774,7 +815,7 @@ pub fn EvalView(on_open_raw_file: Callback<String>) -> impl IntoView {
                                                     {move || {
                                                         run_memo.with(|r| {
                                                             r.as_ref()
-                                                                .map(|x| format!("{}/{}", x.passed_tasks, x.total_tasks))
+                                                                .map(|x| format!("{}/{}", x.completed_tasks, x.total_tasks))
                                                                 .unwrap_or_default()
                                                         })
                                                     }}

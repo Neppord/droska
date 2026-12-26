@@ -1,3 +1,5 @@
+mod chat_ui_tools;
+
 pub use droska_loop::{
     AgentRuntime, DroskaEventLoop, LoopTick, build_agent_runtime, build_local_qwen4_runtime,
     build_pi_agent_runtime, build_remote_qwen4_runtime,
@@ -863,6 +865,7 @@ async fn handle_chat(
         thinking_preview: String::new(),
         stream_preview: String::new(),
         tool_calls: Vec::<ChatToolTrace>::new(),
+        ui_actions: Vec::new(),
         reply: None,
         error: None,
     };
@@ -912,8 +915,11 @@ async fn handle_chat(
                     );
                 }
                 ChatProgressEvent::ToolCall(trace) => status.tool_calls.push(trace),
+                ChatProgressEvent::UiAction(action) => status.ui_actions.push(action),
             }
         };
+
+        let ui_tools = chat_ui_tools::WebChatUiTools::new(root.clone());
 
         let stored_history = session_id.as_deref().and_then(|sid| {
             chat_sessions
@@ -932,6 +938,7 @@ async fn handle_chat(
                 &root,
                 history,
                 &latest.content,
+                Some(&ui_tools),
                 &is_cancelled,
                 &mut on_event,
             ),
@@ -940,6 +947,7 @@ async fn handle_chat(
                 &registry,
                 &root,
                 &messages,
+                Some(&ui_tools),
                 &is_cancelled,
                 &mut on_event,
             ),
@@ -963,6 +971,7 @@ async fn handle_chat(
                 status.state = ChatJobState::Done;
                 status.phase = "Done".to_owned();
                 status.tool_calls = resp.tool_calls;
+                status.ui_actions = resp.ui_actions;
                 status.reply = Some(resp.reply);
             }
             Err(err) => {
@@ -1438,7 +1447,7 @@ async fn handle_cursor_interview(
                         &mut status.stream_preview,
                     );
                 }
-                ChatProgressEvent::ToolCall(_) => {}
+                ChatProgressEvent::ToolCall(_) | ChatProgressEvent::UiAction(_) => {}
             }
         };
 
@@ -6244,6 +6253,7 @@ mod tests {
                     thinking_preview: String::new(),
                     stream_preview: String::new(),
                     tool_calls: Vec::new(),
+                    ui_actions: Vec::new(),
                     reply: None,
                     error: None,
                 }),

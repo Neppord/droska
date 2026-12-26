@@ -7,6 +7,7 @@ use droska_protocol::{
     GrepOutput, ListDirOutput, ReadFileOutput, Role, ToolError, ToolErrorCode,
 };
 use droska_tools::ToolRegistry;
+use droska_ui_proto::UiAction;
 use serde_json::Value;
 
 use crate::backend::{
@@ -16,11 +17,26 @@ use crate::backend::{
 };
 use crate::error::AgentError;
 
+/// Outcome returned by a host-supplied web-chat UI tool invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatUiToolOutcome {
+    pub ok: bool,
+    pub content: String,
+    pub action: Option<UiAction>,
+}
+
+/// Optional UI-control tool provider scoped to interactive web chat sessions.
+pub trait ChatUiTools: Sync {
+    fn schemas(&self) -> Vec<Value>;
+    fn invoke(&self, name: &str, args: &Value) -> Option<ChatUiToolOutcome>;
+}
+
 /// Successful response payload for an ephemeral read-only chat turn.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChatResponse {
     pub reply: String,
     pub tool_calls: Vec<ChatToolTrace>,
+    pub ui_actions: Vec<UiAction>,
     pub history_delta: Vec<ChatMessage>,
 }
 
@@ -38,6 +54,7 @@ pub enum ChatProgressEvent {
     TurnStart { starts_in_thinking: bool },
     Chunk(String),
     ToolCall(ChatToolTrace),
+    UiAction(UiAction),
 }
 
 fn build_chat_system_prompt(root: &Path, model_identity: &str, tool_names: &[String]) -> String {
@@ -49,6 +66,16 @@ fn build_chat_system_prompt(root: &Path, model_identity: &str, tool_names: &[Str
             .map(|name| format!("`{name}`"))
             .collect::<Vec<_>>()
             .join(", ")
+    };
+    let has_ui_tools = tool_names.iter().any(|name| name.starts_with("ui__"));
+    let ui_guidance = if has_ui_tools {
+        "\n\
+         - UI actions (`ui__*`) execute immediately in the user's browser:\n\
+           - To open or focus a file/symbol, first find the file and exact 1-based line number using read-only tools (`find_files`, `recursive_grep`, `read_file`), then call `ui__open_file` with `path` and `line`.\n\
+           - To open or close a drawer (`files`, `tools`, `mikado`, `tickets`, `eval`, `chat`), call `ui__set_drawer`.\n\
+           - To show evaluation results (latest or a specific run/challenge), call `ui__open_eval`."
+    } else {
+        ""
     };
     format!(
         "You are Droska's read-only project assistant (an ephemeral side-question / `btw` chat).\n\
@@ -63,7 +90,7 @@ fn build_chat_system_prompt(root: &Path, model_identity: &str, tool_names: &[Str
          Rules:\n\
          - Pass workspace-relative paths (e.g. `.` or `src/lib.rs`) to tools; relative paths resolve against the workspace root.\n\
          - Use `recursive_grep` to search across files and subdirectories, `find_files` to locate files by path, `list_dir` to inspect a directory, and `read_file` (with `start_line`/`end_line` for large files) to verify code.\n\
-         - Verify files, symbols, and git history with your tools instead of guessing.",
+         - Verify files, symbols, and git history with your tools instead of guessing.{ui_guidance}",
         root.display()
     )
 }
@@ -469,6 +496,7 @@ pub fn run_ephemeral_chat_session_with_backend(
     model_identity: &str,
     history: &[ChatMessage],
     user_message: &str,
+    ui_tools: Option<&dyn ChatUiTools>,
     is_cancelled: &dyn Fn() -> bool,
     on_event: &mut dyn FnMut(ChatProgressEvent),
 ) -> Result<ChatResponse, AgentError> {
@@ -483,13 +511,17 @@ pub fn run_ephemeral_chat_session_with_backend(
         ));
     }
 
-    let tools = chat_tool_schemas(registry);
+    let mut tools = chat_tool_schemas(registry);
+    if let Some(extra) = ui_tools {
+        tools.extend(extra.schemas());
+    }
     let tool_names = schema_tool_names(&tools);
     let allowed_tools: HashSet<String> = tool_names.iter().cloned().collect();
     let system_prompt = build_chat_system_prompt(root, model_identity, &tool_names);
 
     let mut history_delta = vec![ChatMessage::user(user_message)];
     let mut tool_calls = Vec::new();
+    let mut ui_actions = Vec::new();
     let mut retried_empty = false;
 
     on_event(ChatProgressEvent::Phase("Thinking…".to_owned()));
@@ -540,6 +572,7 @@ pub fn run_ephemeral_chat_session_with_backend(
                     return Ok(ChatResponse {
                         reply: retry_reply,
                         tool_calls,
+                        ui_actions,
                         history_delta,
                     });
                 }
@@ -553,6 +586,7 @@ pub fn run_ephemeral_chat_session_with_backend(
                 return Ok(ChatResponse {
                     reply: final_reply,
                     tool_calls,
+                    ui_actions,
                     history_delta,
                 });
             }
@@ -578,22 +612,30 @@ pub fn run_ephemeral_chat_session_with_backend(
                 turn_idx + 1
             )));
             let args_preview = format_args_preview(&call.arguments);
-            let (ok, content) = if !allowed_tools.contains(&call.name) {
-                (false, unknown_tool_hint(&call.name, &tools))
-            } else {
-                match registry.invoke_json_in(
-                    Role::Requester,
-                    &call.name,
-                    call.arguments.clone(),
-                    Some(root),
-                ) {
-                    Ok(val) => (true, format_chat_tool_output(&call.name, &val, root)),
-                    Err(err) => (
-                        false,
-                        format_chat_tool_error(&call.name, &call.arguments, &err, &tools),
-                    ),
-                }
-            };
+            let (ok, content) =
+                if let Some(outcome) = ui_tools.and_then(|u| u.invoke(&call.name, &call.arguments))
+                {
+                    if let Some(action) = outcome.action {
+                        ui_actions.push(action.clone());
+                        on_event(ChatProgressEvent::UiAction(action));
+                    }
+                    (outcome.ok, outcome.content)
+                } else if !allowed_tools.contains(&call.name) {
+                    (false, unknown_tool_hint(&call.name, &tools))
+                } else {
+                    match registry.invoke_json_in(
+                        Role::Requester,
+                        &call.name,
+                        call.arguments.clone(),
+                        Some(root),
+                    ) {
+                        Ok(val) => (true, format_chat_tool_output(&call.name, &val, root)),
+                        Err(err) => (
+                            false,
+                            format_chat_tool_error(&call.name, &call.arguments, &err, &tools),
+                        ),
+                    }
+                };
             let trace = ChatToolTrace {
                 tool: call.name,
                 args_preview,
@@ -663,6 +705,7 @@ pub fn run_ephemeral_chat_session_with_backend(
     Ok(ChatResponse {
         reply,
         tool_calls,
+        ui_actions,
         history_delta,
     })
 }
@@ -673,6 +716,7 @@ pub fn run_ephemeral_chat_with_backend(
     registry: &ToolRegistry,
     root: &Path,
     messages: &[ChatTurn],
+    ui_tools: Option<&dyn ChatUiTools>,
     is_cancelled: &dyn Fn() -> bool,
     on_event: &mut dyn FnMut(ChatProgressEvent),
 ) -> Result<ChatResponse, AgentError> {
@@ -684,18 +728,21 @@ pub fn run_ephemeral_chat_with_backend(
         "Droska assistant",
         &history,
         latest_user,
+        ui_tools,
         is_cancelled,
         on_event,
     )
 }
 
 /// Execute an ephemeral read-only chat turn via [`BackendProvider`] with full structured `history`.
+#[allow(clippy::too_many_arguments)]
 pub fn run_ephemeral_chat_session_with_progress(
     provider: &BackendProvider,
     registry: &ToolRegistry,
     root: &Path,
     history: &[ChatMessage],
     user_message: &str,
+    ui_tools: Option<&dyn ChatUiTools>,
     is_cancelled: &dyn Fn() -> bool,
     on_event: &mut dyn FnMut(ChatProgressEvent),
 ) -> Result<ChatResponse, AgentError> {
@@ -719,6 +766,7 @@ pub fn run_ephemeral_chat_session_with_progress(
             &model_identity,
             history,
             user_message,
+            ui_tools,
             is_cancelled,
             on_event,
         )
@@ -731,6 +779,7 @@ pub fn run_ephemeral_chat_with_progress(
     registry: &ToolRegistry,
     root: &Path,
     messages: &[ChatTurn],
+    ui_tools: Option<&dyn ChatUiTools>,
     is_cancelled: &dyn Fn() -> bool,
     on_event: &mut dyn FnMut(ChatProgressEvent),
 ) -> Result<ChatResponse, AgentError> {
@@ -741,6 +790,7 @@ pub fn run_ephemeral_chat_with_progress(
         root,
         &history,
         latest_user,
+        ui_tools,
         is_cancelled,
         on_event,
     )
@@ -908,6 +958,7 @@ mod tests {
                 role: ChatMessageRole::User,
                 content: "What files are here?".to_owned(),
             }],
+            None,
             &|| false,
             &mut |ev| events.push(ev),
         )
@@ -1199,6 +1250,7 @@ mod tests {
                 role: ChatMessageRole::User,
                 content: "Find hi".to_owned(),
             }],
+            None,
             &|| false,
             &mut |_| {},
         )
@@ -1254,6 +1306,7 @@ mod tests {
             "Qwen4",
             &[],
             "Explain this repo",
+            None,
             &|| false,
             &mut |ev| {
                 if matches!(ev, ChatProgressEvent::TurnStart { starts_in_thinking: true }) {
@@ -1307,6 +1360,7 @@ mod tests {
             "Qwen4",
             &[],
             "Keep reading",
+            None,
             &|| false,
             &mut |_| {},
         )
@@ -1357,6 +1411,7 @@ mod tests {
                     content: "Second question".to_owned(),
                 },
             ],
+            None,
             &|| false,
             &mut |_| {},
         )
@@ -1396,6 +1451,7 @@ mod tests {
             "Qwen4",
             &[],
             "What is the package name?",
+            None,
             &|| false,
             &mut |_| {},
         )
@@ -1436,6 +1492,7 @@ mod tests {
             "Qwen4",
             &turn1.history_delta,
             "Remind me again?",
+            None,
             &|| false,
             &mut |_| {},
         )
@@ -1443,5 +1500,99 @@ mod tests {
         assert_eq!(turn2.reply, "Still demo.");
         assert_eq!(backend3.seen_history[0], turn1.history_delta);
         assert_eq!(backend3.seen_user[0], "Remind me again?");
+    }
+
+    #[test]
+    fn ephemeral_chat_dispatches_ui_tools_live_and_preserves_registry_tools() {
+        struct MockUiTools;
+        impl ChatUiTools for MockUiTools {
+            fn schemas(&self) -> Vec<Value> {
+                vec![json!({
+                    "type": "function",
+                    "function": {
+                        "name": "ui__open_file",
+                        "description": "Open a file in the UI.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "path": { "type": "string" }
+                            },
+                            "required": ["path"]
+                        }
+                    }
+                })]
+            }
+
+            fn invoke(&self, name: &str, args: &Value) -> Option<ChatUiToolOutcome> {
+                if name != "ui__open_file" {
+                    return None;
+                }
+                let path = args["path"].as_str()?.to_owned();
+                Some(ChatUiToolOutcome {
+                    ok: true,
+                    content: format!("Opened {path}"),
+                    action: Some(UiAction::OpenFile {
+                        path,
+                        line: Some(1),
+                        open_drawer: false,
+                    }),
+                })
+            }
+        }
+
+        let dir = TempDir::new("ui-tools");
+        std::fs::write(dir.path().join("note.txt"), "hello").unwrap();
+        let registry = ToolRegistry::with_builtin_tools(None);
+        let ui_tools = MockUiTools;
+
+        let mut backend = RecordingFakeBackend::new([
+            ParsedAssistantResponse {
+                reasoning_content: None,
+                content: None,
+                tool_calls: vec![
+                    ToolCall {
+                        id: Some("c1".to_owned()),
+                        name: "list_dir".to_owned(),
+                        arguments: json!({ "path": "." }),
+                    },
+                    ToolCall {
+                        id: Some("c2".to_owned()),
+                        name: "ui__open_file".to_owned(),
+                        arguments: json!({ "path": "/repo/note.txt" }),
+                    },
+                ],
+            },
+            ParsedAssistantResponse {
+                reasoning_content: None,
+                content: Some("Opened note.txt.".to_owned()),
+                tool_calls: Vec::new(),
+            },
+        ]);
+
+        let mut live_actions = Vec::new();
+        let resp = run_ephemeral_chat_session_with_backend(
+            &mut backend,
+            &registry,
+            dir.path(),
+            "Qwen4",
+            &[],
+            "Open note.txt",
+            Some(&ui_tools),
+            &|| false,
+            &mut |ev| {
+                if let ChatProgressEvent::UiAction(action) = ev {
+                    live_actions.push(action);
+                }
+            },
+        )
+        .unwrap();
+
+        assert!(backend.seen_tools[0].contains(&"ui__open_file".to_owned()));
+        assert!(backend.seen_system[0].contains("ui__open_file"));
+        assert!(backend.seen_system[0].contains("UI actions (`ui__*`)"));
+        assert_eq!(live_actions.len(), 1);
+        assert_eq!(resp.ui_actions, live_actions);
+        assert!(backend.seen_tool_results[0][0].content.contains("note.txt"));
+        assert!(backend.seen_tool_results[0][1].content.contains("Opened /repo/note.txt"));
     }
 }

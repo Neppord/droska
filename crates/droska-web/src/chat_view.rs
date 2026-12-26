@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use droska_protocol::{ChatMessageRole, ChatToolTrace, ChatTurn};
-use droska_ui_proto::{ChatJobState, ChatJobStatus};
+use droska_ui_proto::{ChatJobState, ChatJobStatus, UiAction, UiDrawer};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 
@@ -16,6 +16,43 @@ struct DisplayMessage {
     role: ChatMessageRole,
     content: String,
     tool_calls: Vec<ChatToolTrace>,
+    ui_actions: Vec<UiAction>,
+}
+
+fn format_ui_drawer_name(drawer: UiDrawer) -> &'static str {
+    match drawer {
+        UiDrawer::Files => "Files",
+        UiDrawer::Tools => "Tools",
+        UiDrawer::Mikado => "Mikado",
+        UiDrawer::Tickets => "Tickets",
+        UiDrawer::Eval => "Eval",
+        UiDrawer::Chat => "Chat",
+    }
+}
+
+fn format_ui_action_label(action: &UiAction) -> String {
+    match action {
+        UiAction::OpenFile { path, line, .. } => {
+            let file = path.rsplit(['/', '\\']).next().unwrap_or(path.as_str());
+            match line {
+                Some(n) => format!("↗ {file}:{n}"),
+                None => format!("↗ {file}"),
+            }
+        }
+        UiAction::SetDrawer { drawer, open, .. } => {
+            let verb = if *open { "Open" } else { "Close" };
+            format!("↗ {verb} {}", format_ui_drawer_name(*drawer))
+        }
+        UiAction::OpenEval {
+            run_name,
+            task_slug,
+            ..
+        } => match (run_name.as_deref(), task_slug.as_deref()) {
+            (Some(run), Some(slug)) => format!("↗ Eval · {run} · {slug}"),
+            (Some(run), None) => format!("↗ Eval · {run}"),
+            _ => "↗ Open Eval".to_owned(),
+        },
+    }
 }
 
 fn format_elapsed(ms: u64) -> String {
@@ -67,10 +104,14 @@ fn rollback_pending_user_turn(
 }
 
 #[component]
-pub fn ChatView(workspace_dir: RwSignal<String>) -> impl IntoView {
+pub fn ChatView(
+    workspace_dir: RwSignal<String>,
+    on_ui_action: Callback<UiAction>,
+) -> impl IntoView {
     let messages = RwSignal::new(Vec::<DisplayMessage>::new());
     let draft = RwSignal::new(String::new());
     let active_job = RwSignal::new(None::<ChatJobStatus>);
+    let applied_actions = RwSignal::new(0usize);
     let error = RwSignal::new(None::<String>);
     let req_seq = RwSignal::new(0u64);
     let session_id = RwSignal::new(next_chat_session_id());
@@ -95,11 +136,14 @@ pub fn ChatView(workspace_dir: RwSignal<String>) -> impl IntoView {
     };
 
     let poll_job = move |job_id: String, seq: u64| {
+        #[allow(clippy::too_many_arguments)]
         fn tick(
             job_id: String,
             seq: u64,
             req_seq: RwSignal<u64>,
             active_job: RwSignal<Option<ChatJobStatus>>,
+            applied_actions: RwSignal<usize>,
+            on_ui_action: Callback<UiAction>,
             messages: RwSignal<Vec<DisplayMessage>>,
             draft: RwSignal<String>,
             error: RwSignal<Option<String>>,
@@ -113,12 +157,31 @@ pub fn ChatView(workspace_dir: RwSignal<String>) -> impl IntoView {
                         if req_seq.try_get_untracked() != Some(seq) {
                             return;
                         }
+                        if matches!(status.state, ChatJobState::Running | ChatJobState::Done) {
+                            let prev = applied_actions.try_get_untracked().unwrap_or(0);
+                            if status.ui_actions.len() > prev {
+                                for action in &status.ui_actions[prev..] {
+                                    on_ui_action.run(action.clone());
+                                }
+                                let _ = applied_actions.try_set(status.ui_actions.len());
+                            }
+                        }
                         match status.state {
                             ChatJobState::Running => {
                                 let _ = active_job.try_set(Some(status));
                                 set_timeout(
                                     move || {
-                                        tick(job_id, seq, req_seq, active_job, messages, draft, error)
+                                        tick(
+                                            job_id,
+                                            seq,
+                                            req_seq,
+                                            active_job,
+                                            applied_actions,
+                                            on_ui_action,
+                                            messages,
+                                            draft,
+                                            error,
+                                        )
                                     },
                                     Duration::from_millis(CHAT_POLL_MS),
                                 );
@@ -130,6 +193,7 @@ pub fn ChatView(workspace_dir: RwSignal<String>) -> impl IntoView {
                                         role: ChatMessageRole::Assistant,
                                         content: status.reply.unwrap_or_default(),
                                         tool_calls: status.tool_calls,
+                                        ui_actions: status.ui_actions,
                                     });
                                 });
                             }
@@ -161,7 +225,19 @@ pub fn ChatView(workspace_dir: RwSignal<String>) -> impl IntoView {
         }
 
         set_timeout(
-            move || tick(job_id, seq, req_seq, active_job, messages, draft, error),
+            move || {
+                tick(
+                    job_id,
+                    seq,
+                    req_seq,
+                    active_job,
+                    applied_actions,
+                    on_ui_action,
+                    messages,
+                    draft,
+                    error,
+                )
+            },
             Duration::from_millis(CHAT_POLL_MS),
         );
     };
@@ -176,6 +252,7 @@ pub fn ChatView(workspace_dir: RwSignal<String>) -> impl IntoView {
         let seq = req_seq.get_untracked() + 1;
         req_seq.set(seq);
         let current_session_id = session_id.get_untracked();
+        applied_actions.set(0);
         draft.set(String::new());
         error.set(None);
 
@@ -184,6 +261,7 @@ pub fn ChatView(workspace_dir: RwSignal<String>) -> impl IntoView {
                 role: ChatMessageRole::User,
                 content: trimmed.clone(),
                 tool_calls: Vec::new(),
+                ui_actions: Vec::new(),
             });
         });
 
@@ -204,6 +282,7 @@ pub fn ChatView(workspace_dir: RwSignal<String>) -> impl IntoView {
             thinking_preview: String::new(),
             stream_preview: String::new(),
             tool_calls: Vec::new(),
+            ui_actions: Vec::new(),
             reply: None,
             error: None,
         }));
@@ -323,6 +402,22 @@ pub fn ChatView(workspace_dir: RwSignal<String>) -> impl IntoView {
                                             }).collect_view()}
                                         </div>
                                     })}
+                                    {(!msg.ui_actions.is_empty()).then(|| view! {
+                                        <div class="chat-action-chips">
+                                            {msg.ui_actions.into_iter().map(|action| {
+                                                let label = format_ui_action_label(&action);
+                                                view! {
+                                                    <button
+                                                        type="button"
+                                                        class="chat-action-chip"
+                                                        on:click=move |_| on_ui_action.run(action.clone())
+                                                    >
+                                                        {label}
+                                                    </button>
+                                                }
+                                            }).collect_view()}
+                                        </div>
+                                    })}
                                     <div class="chat-msg-content">{msg.content}</div>
                                 </article>
                             }
@@ -354,6 +449,22 @@ pub fn ChatView(workspace_dir: RwSignal<String>) -> impl IntoView {
                                             <span class=badge_cls title=tc.args_preview>
                                                 {format!("{mark} {}", tc.tool)}
                                             </span>
+                                        }
+                                    }).collect_view()}
+                                </div>
+                            })}
+                            {(!job.ui_actions.is_empty()).then(|| view! {
+                                <div class="chat-action-chips">
+                                    {job.ui_actions.into_iter().map(|action| {
+                                        let label = format_ui_action_label(&action);
+                                        view! {
+                                            <button
+                                                type="button"
+                                                class="chat-action-chip"
+                                                on:click=move |_| on_ui_action.run(action.clone())
+                                            >
+                                                {label}
+                                            </button>
                                         }
                                     }).collect_view()}
                                 </div>
@@ -422,16 +533,19 @@ mod tests {
                 role: ChatMessageRole::User,
                 content: "first".to_owned(),
                 tool_calls: Vec::new(),
+                ui_actions: Vec::new(),
             },
             DisplayMessage {
                 role: ChatMessageRole::Assistant,
                 content: "reply".to_owned(),
                 tool_calls: Vec::new(),
+                ui_actions: Vec::new(),
             },
             DisplayMessage {
                 role: ChatMessageRole::User,
                 content: "follow-up".to_owned(),
                 tool_calls: Vec::new(),
+                ui_actions: Vec::new(),
             },
         ];
 
@@ -448,5 +562,60 @@ mod tests {
         let b = next_chat_session_id();
         assert!(!a.is_empty());
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn format_ui_action_label_formats_all_variants() {
+        assert_eq!(
+            format_ui_action_label(&UiAction::OpenFile {
+                path: "/repo/crates/droska-tools/src/registry.rs".to_owned(),
+                line: Some(1200),
+                open_drawer: false,
+            }),
+            "↗ registry.rs:1200"
+        );
+        assert_eq!(
+            format_ui_action_label(&UiAction::OpenFile {
+                path: "/repo/README.md".to_owned(),
+                line: None,
+                open_drawer: false,
+            }),
+            "↗ README.md"
+        );
+        assert_eq!(
+            format_ui_action_label(&UiAction::SetDrawer {
+                drawer: UiDrawer::Chat,
+                open: false,
+                focus_main: false,
+            }),
+            "↗ Close Chat"
+        );
+        assert_eq!(
+            format_ui_action_label(&UiAction::OpenEval {
+                benchmark: None,
+                run_name: None,
+                task_slug: None,
+                open_drawer: true,
+            }),
+            "↗ Open Eval"
+        );
+        assert_eq!(
+            format_ui_action_label(&UiAction::OpenEval {
+                benchmark: Some("humaneval".to_owned()),
+                run_name: Some("qwen4-mint-v2".to_owned()),
+                task_slug: None,
+                open_drawer: true,
+            }),
+            "↗ Eval · qwen4-mint-v2"
+        );
+        assert_eq!(
+            format_ui_action_label(&UiAction::OpenEval {
+                benchmark: Some("humaneval".to_owned()),
+                run_name: Some("qwen4-mint-v2".to_owned()),
+                task_slug: Some("humaneval_0".to_owned()),
+                open_drawer: true,
+            }),
+            "↗ Eval · qwen4-mint-v2 · humaneval_0"
+        );
     }
 }

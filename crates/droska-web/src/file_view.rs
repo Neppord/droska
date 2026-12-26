@@ -1357,7 +1357,12 @@ fn FileViewInner(
 ) -> impl IntoView {
     // Hard invariant: all signals and NodeRefs are created once at the top level of this
     // permanently mounted component, never inside event handlers or dynamic `{move || ...}` arms.
+    let initial_target_line = match &initial_state {
+        FileViewState::Editable(meta) => meta.target_line,
+        _ => None,
+    };
     let view_state = RwSignal::new(initial_state);
+    let active_target_line = RwSignal::new(initial_target_line);
     let baseline = RwSignal::new(initial_baseline);
     let draft = RwSignal::new(initial_draft);
     let save_status = RwSignal::new(initial_save_status);
@@ -1433,6 +1438,7 @@ fn FileViewInner(
                     draft.set(loaded.editor_text.clone());
                     baseline.set(loaded);
                     save_status.set(SaveStatus::Idle);
+                    active_target_line.set(req.target_line);
                     view_state.set(FileViewState::Editable(EditableFileMeta {
                         path,
                         lang,
@@ -1444,10 +1450,12 @@ fn FileViewInner(
                 Ok(LoadedFileOutcome::ReadOnly { file, reason }) => {
                     selected_file_path.set(Some(file.path.clone()));
                     save_status.set(SaveStatus::Idle);
+                    active_target_line.set(None);
                     view_state.set(FileViewState::ReadOnly { file, reason });
                 }
                 Err(message) => {
                     save_status.set(SaveStatus::Idle);
+                    active_target_line.set(None);
                     view_state.set(FileViewState::Error {
                         path: req.path,
                         message,
@@ -1586,6 +1594,7 @@ fn FileViewInner(
             && req.page.is_none()
         {
             if req.target_line.is_some() {
+                active_target_line.set(req.target_line);
                 scroll_editor_to_line(viewport_ref, req.target_line);
             }
             return;
@@ -2244,12 +2253,30 @@ fn FileViewInner(
                                 <div class="editor-gutter" aria-hidden="true">
                                     {move || {
                                         let count = line_count();
+                                        let target = active_target_line.get();
                                         (1..=count)
-                                            .map(|n| view! { <div class="editor-gutter-line">{n}</div> })
+                                            .map(|n| {
+                                                let cls = if target == Some(n) {
+                                                    "editor-gutter-line target-line"
+                                                } else {
+                                                    "editor-gutter-line"
+                                                };
+                                                view! { <div class=cls>{n}</div> }
+                                            })
                                             .collect_view()
                                     }}
                                 </div>
                                 <div class="editor-stack">
+                                    {move || active_target_line.get().map(|line| {
+                                        let top_px = 8 + line.saturating_sub(1) * EDITOR_LINE_HEIGHT_PX as usize;
+                                        view! {
+                                            <div
+                                                class="editor-target-line-band"
+                                                style=format!("top: {top_px}px;")
+                                                aria-hidden="true"
+                                            />
+                                        }
+                                    })}
                                     <pre class="editor-highlight" aria-hidden="true">
                                         {move || {
                                             let text = draft.get();
@@ -3024,6 +3051,22 @@ mod tests {
         assert!(dirty_html.contains(">Revert<"));
         assert!(!dirty_html.contains(">Edit<"));
         assert!(!dirty_html.contains(">Done<"));
+    }
+
+    #[test]
+    fn target_line_renders_highlight_band_and_gutter_class() {
+        let content = "line 1\nline 2\nline 3";
+        let base = DiskBaseline::from_loaded(content.to_owned(), content.len() as u64 + 1, "\n");
+        let meta = EditableFileMeta {
+            path: "/repo/lib.rs".to_owned(),
+            lang: Language::Rust,
+            load_seq: 1,
+            target_line: Some(3),
+        };
+        let html = render_file_view(FileViewState::Editable(meta), base, content, SaveStatus::Idle);
+        assert!(html.contains("editor-target-line-band"));
+        assert!(html.contains("top: 48px;"));
+        assert!(html.contains("editor-gutter-line target-line"));
     }
 
     #[test]
