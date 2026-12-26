@@ -1,4 +1,13 @@
+use std::sync::Arc;
+
 use crate::pool;
+
+/// Number of tokens stored per head-major QSA KV cache page (`[n_kv][QSA_KV_PAGE_TOKENS][head_dim]`).
+/// Power-of-two `64` aligns with QSA `compress_ratio = 16` groups and keeps one `[64][256]` FP16
+/// head page at `32 KiB` (fitting L1d/L2 cleanly with zero sibling-head stride waste).
+pub const QSA_KV_PAGE_TOKENS: usize = 64;
+const QSA_KV_PAGE_SHIFT: usize = 6;
+const QSA_KV_PAGE_MASK: usize = QSA_KV_PAGE_TOKENS - 1;
 
 use crate::config::GateActivation;
 use crate::safetensors::Bf16Tensor;
@@ -1034,16 +1043,15 @@ unsafe fn axpy_f16_f32_8q_avx512(
     }
 }
 
-/// Batch-score `m_q` consecutive 8-head GQA queries (`hd == 256`) against `sel` F16 key rows,
-/// converting each key row once per 16-KV block when `m_q >= 2`.
-/// Writes `scores[(m * 8 + g) * score_stride + idx]`.
+/// Batch-score `m_q` consecutive 8-head GQA queries (`hd == 256`) against `sel` F16 key rows
+/// stored in head-major `[n_kv][QSA_KV_PAGE_TOKENS][256]` pages, converting each key row once per
+/// 16-KV block when `m_q >= 2`. Writes `scores[(m * 8 + g) * score_stride + idx]`.
 #[allow(clippy::too_many_arguments)]
 pub fn qsa_dot_8q_block(
     q_base: &[f32],
     q_stride: usize,
     m_q: usize,
-    k_cache: &[u16],
-    kv_out: usize,
+    k_pages: &[Arc<[u16]>],
     kvh: usize,
     sel: &[usize],
     scale: f32,
@@ -1054,9 +1062,32 @@ pub fn qsa_dot_8q_block(
     if m_q == 0 || sel.is_empty() {
         return;
     }
-    debug_assert!(q_base.len() >= (m_q - 1) * q_stride + 8 * HD);
-    debug_assert!(score_stride >= sel.len());
-    debug_assert!(scores.len() >= m_q * 8 * score_stride);
+    let q_need = (m_q - 1)
+        .checked_mul(q_stride)
+        .and_then(|v| v.checked_add(8 * HD))
+        .expect("qsa_dot_8q_block: q_base size overflow");
+    assert!(q_base.len() >= q_need);
+    assert!(score_stride >= sel.len());
+    let scores_need = m_q
+        .checked_mul(8)
+        .and_then(|v| v.checked_mul(score_stride))
+        .expect("qsa_dot_8q_block: scores size overflow");
+    assert!(scores.len() >= scores_need);
+    let max_kt = sel.iter().copied().max().unwrap_or(0);
+    let max_page = max_kt >> QSA_KV_PAGE_SHIFT;
+    let min_page_len = kvh
+        .checked_add(1)
+        .and_then(|v| v.checked_mul(QSA_KV_PAGE_TOKENS * HD))
+        .expect("qsa_dot_8q_block: kvh page offset overflow");
+    assert!(
+        max_page < k_pages.len(),
+        "qsa_dot_8q_block: max_page {max_page} >= k_pages.len() {}",
+        k_pages.len()
+    );
+    for p in &k_pages[..=max_page] {
+        assert!(p.len() >= min_page_len);
+    }
+    let head_off = kvh * QSA_KV_PAGE_TOKENS * HD;
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx512f")
@@ -1065,14 +1096,14 @@ pub fn qsa_dot_8q_block(
             if m_q == 1 {
                 let mut dots = [0.0_f32; 8];
                 let q_ptr = q_base.as_ptr();
-                let k_ptr = k_cache.as_ptr();
                 for (idx, &kt) in sel.iter().enumerate() {
-                    // SAFETY: AVX-512F + F16C checked above; caller guarantees valid `kt` and `q_base`.
+                    // SAFETY: AVX-512F + F16C checked above; page and head bounds asserted above.
                     unsafe {
+                        let page = k_pages.get_unchecked(kt >> QSA_KV_PAGE_SHIFT);
                         dot_f16_f32_8q_avx512(
                             q_ptr,
                             HD,
-                            k_ptr.add(kt * kv_out + kvh * HD),
+                            page.as_ptr().add(head_off + (kt & QSA_KV_PAGE_MASK) * HD),
                             &mut dots,
                         );
                     }
@@ -1081,15 +1112,14 @@ pub fn qsa_dot_8q_block(
                     }
                 }
             } else {
-                // SAFETY: Runtime check above guarantees AVX-512F + F16C.
+                // SAFETY: Runtime check above guarantees AVX-512F + F16C; bounds asserted above.
                 unsafe {
                     qsa_dot_8q_block_avx512(
                         q_base.as_ptr(),
                         q_stride,
                         m_q,
-                        k_cache.as_ptr(),
-                        kv_out,
-                        kvh,
+                        k_pages,
+                        head_off,
                         sel,
                         scale,
                         scores.as_mut_ptr(),
@@ -1102,7 +1132,8 @@ pub fn qsa_dot_8q_block(
     }
     for m in 0..m_q {
         for (idx, &kt) in sel.iter().enumerate() {
-            let k_vec = &k_cache[kt * kv_out + kvh * HD..kt * kv_out + (kvh + 1) * HD];
+            let off = head_off + (kt & QSA_KV_PAGE_MASK) * HD;
+            let k_vec = &k_pages[kt >> QSA_KV_PAGE_SHIFT][off..off + HD];
             for g in 0..8 {
                 let q_off = m * q_stride + g * HD;
                 let q_vec = &q_base[q_off..q_off + HD];
@@ -1119,9 +1150,8 @@ unsafe fn qsa_dot_8q_block_avx512(
     q_base: *const f32,
     q_stride: usize,
     m_q: usize,
-    k_cache: *const u16,
-    kv_out: usize,
-    kvh: usize,
+    k_pages: &[Arc<[u16]>],
+    head_off: usize,
     sel: &[usize],
     scale: f32,
     scores: *mut f32,
@@ -1141,7 +1171,12 @@ unsafe fn qsa_dot_8q_block_avx512(
         let b_len = (sl - b0).min(BLK);
         for j in 0..b_len {
             let kt = sel[b0 + j];
-            let k_src = unsafe { k_cache.add(kt * kv_out + kvh * HD) };
+            let k_src = unsafe {
+                k_pages
+                    .get_unchecked(kt >> QSA_KV_PAGE_SHIFT)
+                    .as_ptr()
+                    .add(head_off + (kt & QSA_KV_PAGE_MASK) * HD)
+            };
             let k_dst = unsafe { k_blk_ptr.add(j * HD) };
             let mut d = 0usize;
             while d < HD {
@@ -1197,16 +1232,15 @@ unsafe fn qsa_dot_8q_block_avx512(
 }
 
 /// Mask-aware variant of [`qsa_dot_8q_block`] for Sparse Union-KV Batching (`m_q <= 8`, `hd == 256`).
-/// Converts each F16 key row in `sel` once per 16-KV block and skips dot products for `(m, idx)`
-/// where `(masks[idx] & (1 << m)) == 0`. Unselected entries in `scores` are not read by
-/// [`softmax_masked_in_place`] / [`softmax_unnorm_masked_in_place`].
+/// Converts each F16 key row in `sel` once per 16-KV block from head-major pages and skips dot
+/// products for `(m, idx)` where `(masks[idx] & (1 << m)) == 0`. Unselected entries in `scores`
+/// are not read by [`softmax_masked_in_place`] / [`softmax_unnorm_masked_in_place`].
 #[allow(clippy::too_many_arguments)]
 pub fn qsa_dot_8q_block_masked(
     q_base: &[f32],
     q_stride: usize,
     m_q: usize,
-    k_cache: &[u16],
-    kv_out: usize,
+    k_pages: &[Arc<[u16]>],
     kvh: usize,
     sel: &[usize],
     masks: &[u8],
@@ -1220,25 +1254,45 @@ pub fn qsa_dot_8q_block_masked(
     }
     assert!(m_q <= 8);
     assert_eq!(masks.len(), sel.len());
-    assert!(q_base.len() >= (m_q - 1) * q_stride + 8 * HD);
+    let q_need = (m_q - 1)
+        .checked_mul(q_stride)
+        .and_then(|v| v.checked_add(8 * HD))
+        .expect("qsa_dot_8q_block_masked: q_base size overflow");
+    assert!(q_base.len() >= q_need);
     assert!(score_stride >= sel.len());
-    assert!(scores.len() >= m_q * 8 * score_stride);
+    let scores_need = m_q
+        .checked_mul(8)
+        .and_then(|v| v.checked_mul(score_stride))
+        .expect("qsa_dot_8q_block_masked: scores size overflow");
+    assert!(scores.len() >= scores_need);
     let max_kt = sel.iter().copied().max().unwrap_or(0);
-    assert!(k_cache.len() >= max_kt * kv_out + (kvh + 1) * HD);
+    let max_page = max_kt >> QSA_KV_PAGE_SHIFT;
+    let min_page_len = kvh
+        .checked_add(1)
+        .and_then(|v| v.checked_mul(QSA_KV_PAGE_TOKENS * HD))
+        .expect("qsa_dot_8q_block_masked: kvh page offset overflow");
+    assert!(
+        max_page < k_pages.len(),
+        "qsa_dot_8q_block_masked: max_page {max_page} >= k_pages.len() {}",
+        k_pages.len()
+    );
+    for p in &k_pages[..=max_page] {
+        assert!(p.len() >= min_page_len);
+    }
+    let head_off = kvh * QSA_KV_PAGE_TOKENS * HD;
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx512f")
             && std::arch::is_x86_feature_detected!("f16c")
         {
-            // SAFETY: Runtime check above guarantees AVX-512F + F16C.
+            // SAFETY: Runtime check above guarantees AVX-512F + F16C; bounds asserted above.
             unsafe {
                 qsa_dot_8q_block_masked_avx512(
                     q_base.as_ptr(),
                     q_stride,
                     m_q,
-                    k_cache.as_ptr(),
-                    kv_out,
-                    kvh,
+                    k_pages,
+                    head_off,
                     sel,
                     masks,
                     scale,
@@ -1255,7 +1309,8 @@ pub fn qsa_dot_8q_block_masked(
             if (msk & bit) == 0 {
                 continue;
             }
-            let k_vec = &k_cache[kt * kv_out + kvh * HD..kt * kv_out + (kvh + 1) * HD];
+            let off = head_off + (kt & QSA_KV_PAGE_MASK) * HD;
+            let k_vec = &k_pages[kt >> QSA_KV_PAGE_SHIFT][off..off + HD];
             for g in 0..8 {
                 let q_off = m * q_stride + g * HD;
                 let q_vec = &q_base[q_off..q_off + HD];
@@ -1272,9 +1327,8 @@ unsafe fn qsa_dot_8q_block_masked_avx512(
     q_base: *const f32,
     q_stride: usize,
     m_q: usize,
-    k_cache: *const u16,
-    kv_out: usize,
-    kvh: usize,
+    k_pages: &[Arc<[u16]>],
+    head_off: usize,
     sel: &[usize],
     masks: &[u8],
     scale: f32,
@@ -1301,7 +1355,12 @@ unsafe fn qsa_dot_8q_block_masked_avx512(
                 continue;
             }
             let kt = sel[b0 + j];
-            let k_src = unsafe { k_cache.add(kt * kv_out + kvh * HD) };
+            let k_src = unsafe {
+                k_pages
+                    .get_unchecked(kt >> QSA_KV_PAGE_SHIFT)
+                    .as_ptr()
+                    .add(head_off + (kt & QSA_KV_PAGE_MASK) * HD)
+            };
             let k_dst = unsafe { k_blk_ptr.add(j * HD) };
             let mut d = 0usize;
             while d < HD {
@@ -1376,8 +1435,7 @@ pub unsafe fn qsa_v_accum_8q_block_ptr(
     m_q: usize,
     scores: &[f32],
     score_stride: usize,
-    v_cache: &[u16],
-    kv_out: usize,
+    v_pages: &[Arc<[u16]>],
     kvh: usize,
     sel: &[usize],
 ) {
@@ -1385,8 +1443,12 @@ pub unsafe fn qsa_v_accum_8q_block_ptr(
     if m_q == 0 {
         return;
     }
-    debug_assert!(score_stride >= sel.len());
-    debug_assert!(scores.len() >= m_q * 8 * score_stride);
+    assert!(score_stride >= sel.len());
+    let scores_need = m_q
+        .checked_mul(8)
+        .and_then(|v| v.checked_mul(score_stride))
+        .expect("qsa_v_accum_8q_block_ptr: scores size overflow");
+    assert!(scores.len() >= scores_need);
     for m in 0..m_q {
         // SAFETY: Caller guarantees each `m`'s `8 * HD` range is valid and exclusively owned.
         unsafe { std::ptr::write_bytes(out_base.add(m * out_stride), 0, 8 * HD) };
@@ -1394,12 +1456,27 @@ pub unsafe fn qsa_v_accum_8q_block_ptr(
     if sel.is_empty() {
         return;
     }
+    let max_kt = sel.iter().copied().max().unwrap_or(0);
+    let max_page = max_kt >> QSA_KV_PAGE_SHIFT;
+    let min_page_len = kvh
+        .checked_add(1)
+        .and_then(|v| v.checked_mul(QSA_KV_PAGE_TOKENS * HD))
+        .expect("qsa_v_accum_8q_block_ptr: kvh page offset overflow");
+    assert!(
+        max_page < v_pages.len(),
+        "qsa_v_accum_8q_block_ptr: max_page {max_page} >= v_pages.len() {}",
+        v_pages.len()
+    );
+    for p in &v_pages[..=max_page] {
+        assert!(p.len() >= min_page_len);
+    }
+    let head_off = kvh * QSA_KV_PAGE_TOKENS * HD;
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx512f")
             && std::arch::is_x86_feature_detected!("f16c")
         {
-            // SAFETY: Runtime check above guarantees AVX-512F + F16C; caller guarantees `out_base`.
+            // SAFETY: Runtime check above guarantees AVX-512F + F16C; bounds asserted above.
             unsafe {
                 qsa_v_accum_8q_block_avx512(
                     out_base,
@@ -1407,9 +1484,8 @@ pub unsafe fn qsa_v_accum_8q_block_ptr(
                     m_q,
                     scores.as_ptr(),
                     score_stride,
-                    v_cache.as_ptr(),
-                    kv_out,
-                    kvh,
+                    v_pages,
+                    head_off,
                     sel,
                 );
             }
@@ -1420,7 +1496,8 @@ pub unsafe fn qsa_v_accum_8q_block_ptr(
         // SAFETY: Caller guarantees each `m`'s `8 * HD` range is exclusively owned.
         let out_m = unsafe { std::slice::from_raw_parts_mut(out_base.add(m * out_stride), 8 * HD) };
         for (idx, &kt) in sel.iter().enumerate() {
-            let v_vec = &v_cache[kt * kv_out + kvh * HD..kt * kv_out + (kvh + 1) * HD];
+            let off = head_off + (kt & QSA_KV_PAGE_MASK) * HD;
+            let v_vec = &v_pages[kt >> QSA_KV_PAGE_SHIFT][off..off + HD];
             for g in 0..8 {
                 let w = scores[(m * 8 + g) * score_stride + idx];
                 if w.to_bits() != 0 {
@@ -1431,7 +1508,8 @@ pub unsafe fn qsa_v_accum_8q_block_ptr(
     }
 }
 
-/// Register-tiled 8-head GQA value accumulation (`hd == 256`) over `m_q` query tokens and `sel` F16 V rows.
+/// Register-tiled 8-head GQA value accumulation (`hd == 256`) over `m_q` query tokens and `sel`
+/// F16 V rows stored in head-major `[n_kv][QSA_KV_PAGE_TOKENS][256]` pages.
 /// Processes 16 KV positions per block, skips exact-zero weight rows across all `(m, g)`, converts
 /// each non-zero V row once into a conflict-free `[8][16][32]` L1d tile, and holds 16 ZMM accumulators
 /// across the entire block (16× fewer L1d read-modify-writes and zero 4 KiB aliasing).
@@ -1442,8 +1520,7 @@ pub fn qsa_v_accum_8q_block(
     m_q: usize,
     scores: &[f32],
     score_stride: usize,
-    v_cache: &[u16],
-    kv_out: usize,
+    v_pages: &[Arc<[u16]>],
     kvh: usize,
     sel: &[usize],
 ) {
@@ -1451,11 +1528,27 @@ pub fn qsa_v_accum_8q_block(
     if m_q == 0 {
         return;
     }
-    assert!(out_base.len() >= (m_q - 1) * out_stride + 8 * HD);
+    let out_need = (m_q - 1)
+        .checked_mul(out_stride)
+        .and_then(|v| v.checked_add(8 * HD))
+        .expect("qsa_v_accum_8q_block: out_base size overflow");
+    assert!(out_base.len() >= out_need);
     assert!(score_stride >= sel.len());
-    assert!(scores.len() >= m_q * 8 * score_stride);
+    let scores_need = m_q
+        .checked_mul(8)
+        .and_then(|v| v.checked_mul(score_stride))
+        .expect("qsa_v_accum_8q_block: scores size overflow");
+    assert!(scores.len() >= scores_need);
     if let Some(&max_kt) = sel.iter().max() {
-        assert!(v_cache.len() >= max_kt * kv_out + (kvh + 1) * HD);
+        let max_page = max_kt >> QSA_KV_PAGE_SHIFT;
+        let min_page_len = kvh
+            .checked_add(1)
+            .and_then(|v| v.checked_mul(QSA_KV_PAGE_TOKENS * HD))
+            .expect("qsa_v_accum_8q_block: kvh page offset overflow");
+        assert!(max_page < v_pages.len());
+        for p in &v_pages[..=max_page] {
+            assert!(p.len() >= min_page_len);
+        }
     }
     // SAFETY: `out_base` is an exclusively borrowed mutable slice covering all `m in 0..m_q`.
     unsafe {
@@ -1465,8 +1558,7 @@ pub fn qsa_v_accum_8q_block(
             m_q,
             scores,
             score_stride,
-            v_cache,
-            kv_out,
+            v_pages,
             kvh,
             sel,
         );
@@ -1482,9 +1574,8 @@ unsafe fn qsa_v_accum_8q_block_avx512(
     m_q: usize,
     scores: *const f32,
     score_stride: usize,
-    v_cache: *const u16,
-    kv_out: usize,
-    kvh: usize,
+    v_pages: &[Arc<[u16]>],
+    head_off: usize,
     sel: &[usize],
 ) {
     use std::arch::x86_64::*;
@@ -1530,7 +1621,12 @@ unsafe fn qsa_v_accum_8q_block_avx512(
         }
         for (j_nz, &j) in nz_js[..n_nz].iter().enumerate() {
             let kt = sel[b0 + j];
-            let v_src = unsafe { v_cache.add(kt * kv_out + kvh * HD) };
+            let v_src = unsafe {
+                v_pages
+                    .get_unchecked(kt >> QSA_KV_PAGE_SHIFT)
+                    .as_ptr()
+                    .add(head_off + (kt & QSA_KV_PAGE_MASK) * HD)
+            };
             for dt in 0..8 {
                 let d0 = dt * 32;
                 let dst = unsafe { v_tiled_ptr.add((dt * BLK + j_nz) * 32) };
@@ -3960,13 +4056,35 @@ mod tests {
         }
     }
 
+    fn pack_head_major_pages(flat: &[u16], n_tokens: usize, n_kv: usize, hd: usize) -> Vec<Arc<[u16]>> {
+        let n_pages = n_tokens.div_ceil(QSA_KV_PAGE_TOKENS);
+        let page_elems = n_kv * QSA_KV_PAGE_TOKENS * hd;
+        let kv_out = n_kv * hd;
+        let mut pages = Vec::with_capacity(n_pages);
+        for p in 0..n_pages {
+            let mut buf = vec![0u16; page_elems];
+            let t0 = p * QSA_KV_PAGE_TOKENS;
+            let t1 = (t0 + QSA_KV_PAGE_TOKENS).min(n_tokens);
+            for t in t0..t1 {
+                let in_p = t - t0;
+                for kvh in 0..n_kv {
+                    let src = &flat[t * kv_out + kvh * hd..t * kv_out + (kvh + 1) * hd];
+                    let dst_off = kvh * QSA_KV_PAGE_TOKENS * hd + in_p * hd;
+                    buf[dst_off..dst_off + hd].copy_from_slice(src);
+                }
+            }
+            pages.push(Arc::from(buf));
+        }
+        pages
+    }
+
     #[test]
     fn qsa_block_8q_kernels_match_scalar() {
         const HD: usize = 256;
         const N_KV: usize = 2;
         const KV_OUT: usize = N_KV * HD;
-        const T_KV: usize = 37;
-        let sel: Vec<usize> = (0..T_KV).filter(|i| i % 2 == 0 || *i > 20).collect();
+        const T_KV: usize = 135; // crosses multiple 64-token pages!
+        let sel: Vec<usize> = (0..T_KV).filter(|i| i % 2 == 0 || *i > 60).collect();
         let sl = sel.len();
         let mut k_cache = vec![0u16; T_KV * KV_OUT];
         let mut v_cache = vec![0u16; T_KV * KV_OUT];
@@ -3974,6 +4092,8 @@ mod tests {
             *kc = f32_to_f16(((i % 29) as f32 - 14.0) * 0.05);
             *vc = f32_to_f16(((i % 31) as f32 - 15.0) * 0.04);
         }
+        let k_pages = pack_head_major_pages(&k_cache, T_KV, N_KV, HD);
+        let v_pages = pack_head_major_pages(&v_cache, T_KV, N_KV, HD);
         for &m_q in &[1usize, 4, 8] {
             let q_stride = 16 * HD;
             let mut q_buf = vec![0.0_f32; m_q * q_stride];
@@ -3987,8 +4107,7 @@ mod tests {
                 &q_buf[kvh * 8 * HD..],
                 q_stride,
                 m_q,
-                &k_cache,
-                KV_OUT,
+                &k_pages,
                 kvh,
                 &sel,
                 scale,
@@ -4039,8 +4158,7 @@ mod tests {
                 m_q,
                 &w_buf,
                 sl,
-                &v_cache,
-                KV_OUT,
+                &v_pages,
                 kvh,
                 &sel,
             );
@@ -4254,6 +4372,8 @@ mod tests {
             *kc = f32_to_f16(next() * 0.5);
             *vc = f32_to_f16(next() * 0.5);
         }
+        let k_pages = pack_head_major_pages(&k_cache, KV_LEN, N_KV, HD);
+        let v_pages = pack_head_major_pages(&v_cache, KV_LEN, N_KV, HD);
 
         // 1. Test Split-KV FlashDecoding across varied lengths, odd splits, and extreme logit scales.
         let q_single: Vec<f32> = (0..8 * HD).map(|_| next() * 0.5).collect();
@@ -4300,7 +4420,7 @@ mod tests {
                 let chunk = &sel[c0..c1];
                 let cl = chunk.len();
                 let mut sc = vec![0.0_f32; 8 * cl];
-                qsa_dot_8q_block(&q_single, 8 * HD, 1, &k_cache, KV_OUT, kvh, chunk, scale, &mut sc, cl);
+                qsa_dot_8q_block(&q_single, 8 * HD, 1, &k_pages, kvh, chunk, scale, &mut sc, cl);
                 for g in 0..8 {
                     let (mv, lv) = softmax_unnorm_in_place(&mut sc[g * cl..(g + 1) * cl]);
                     part_m[g * n_splits + sp] = mv;
@@ -4312,8 +4432,7 @@ mod tests {
                     1,
                     &sc,
                     cl,
-                    &v_cache,
-                    KV_OUT,
+                    &v_pages,
                     kvh,
                     chunk,
                 );
@@ -4423,8 +4542,7 @@ mod tests {
             &q_batch[kvh * 8 * HD..],
             q_stride,
             m_q,
-            &k_cache,
-            KV_OUT,
+            &k_pages,
             kvh,
             &union_pos,
             &union_masks,
@@ -4443,7 +4561,7 @@ mod tests {
             }
         }
         let mut out_u = vec![0.0_f32; m_q * 8 * HD];
-        qsa_v_accum_8q_block(&mut out_u, 8 * HD, m_q, &sc_u, ul, &v_cache, KV_OUT, kvh, &union_pos);
+        qsa_v_accum_8q_block(&mut out_u, 8 * HD, m_q, &sc_u, ul, &v_pages, kvh, &union_pos);
         let d_unsplit = ref_batch
             .iter()
             .zip(&out_u)
@@ -4465,8 +4583,7 @@ mod tests {
                 &q_batch[kvh * 8 * HD..],
                 q_stride,
                 m_q,
-                &k_cache,
-                KV_OUT,
+                &k_pages,
                 kvh,
                 &union_pos[c0..c1],
                 &union_masks[c0..c1],
@@ -4492,8 +4609,7 @@ mod tests {
                 m_q,
                 &sc_sp,
                 cl,
-                &v_cache,
-                KV_OUT,
+                &v_pages,
                 kvh,
                 &union_pos[c0..c1],
             );

@@ -123,7 +123,8 @@ use crate::hebbian::HebbianDownAdapter;
 use crate::ops::silu_f32x16_avx512;
 use crate::lmhead_topk::{LmHeadTopkIndex, LmHeadTopkReq, LmHeadTopkScratch, LmHeadTopkStats};
 use crate::ops::{
-    apply_partial_rope_in_place, axpy_and_rmsnorm_one_centered_in_place, axpy_bf16_f32,
+    QSA_KV_PAGE_TOKENS, apply_partial_rope_in_place, axpy_and_rmsnorm_one_centered_in_place,
+    axpy_bf16_f32,
     axpy_f16_f32, axpy_f16_f32_8q, axpy_f32, compute_rope_cos_sin, compute_rope_inv_freq,
     decode_bf16_slice, dot_bf16_f32, dot_f16_f32, dot_f16_f32_8q, f32_slice_to_f16,
     indexer_score_4q, indexer_score_4q_batch, indexer_score_4q_batch_ptr, l2norm_in_place,
@@ -466,14 +467,229 @@ pub(crate) struct PleState {
     pub(crate) conv_ring_head: usize,
 }
 
+const QSA_KV_PAGE_SHIFT: usize = 6;
+const QSA_KV_PAGE_MASK: usize = QSA_KV_PAGE_TOKENS - 1;
+const _: () = assert!(QSA_KV_PAGE_TOKENS == (1 << QSA_KV_PAGE_SHIFT));
+
+/// Head-major paged FP16 KV cache storing fixed `[n_kv][QSA_KV_PAGE_TOKENS][head_dim]` pages.
+/// Eliminates flat-vector reallocations on context growth, packs consecutive tokens per KV head
+/// contiguously for L1d/L2 locality, and enables O(pages) copy-on-write sharing in `PrefixSnapshot`.
+#[derive(Clone, Default)]
+pub(crate) struct PagedKvCache {
+    n_kv: usize,
+    head_dim: usize,
+    len: usize,
+    pages: Vec<Arc<[u16]>>,
+}
+
+impl PagedKvCache {
+    pub(crate) fn new(n_kv: usize, head_dim: usize) -> Self {
+        Self {
+            n_kv,
+            head_dim,
+            len: 0,
+            pages: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn len_tokens(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub(crate) fn pages(&self) -> &[Arc<[u16]>] {
+        &self.pages
+    }
+
+    #[inline]
+    fn page_elems(&self) -> usize {
+        self.n_kv * QSA_KV_PAGE_TOKENS * self.head_dim
+    }
+
+    #[inline]
+    pub(crate) fn row_slice(&self, pos: usize, kvh: usize) -> &[u16] {
+        debug_assert!(pos < self.len);
+        debug_assert!(kvh < self.n_kv);
+        let p = pos >> QSA_KV_PAGE_SHIFT;
+        let in_p = pos & QSA_KV_PAGE_MASK;
+        let off = (kvh * QSA_KV_PAGE_TOKENS + in_p) * self.head_dim;
+        &self.pages[p][off..off + self.head_dim]
+    }
+
+    #[inline]
+    fn make_page_mut(page: &mut Arc<[u16]>) -> &mut [u16] {
+        if Arc::get_mut(page).is_none() {
+            *page = Arc::from(&**page);
+        }
+        Arc::get_mut(page).expect("freshly cloned page is uniquely owned")
+    }
+
+    /// Ensure pages for `self.len .. self.len + n_new` exist and are uniquely owned (CoW only on
+    /// touched pages), advance `self.len` by `n_new`, and return the starting token position.
+    pub(crate) fn reserve_append(&mut self, n_new: usize) -> usize {
+        let base = self.len;
+        if n_new == 0 {
+            return base;
+        }
+        let end = base + n_new;
+        let first_p = base >> QSA_KV_PAGE_SHIFT;
+        let last_p = (end - 1) >> QSA_KV_PAGE_SHIFT;
+        let need_pages = last_p + 1;
+        let pe = self.page_elems();
+        while self.pages.len() < need_pages {
+            self.pages.push(Arc::from(vec![0u16; pe]));
+        }
+        for page in &mut self.pages[first_p..=last_p] {
+            let _ = Self::make_page_mut(page);
+        }
+        self.len = end;
+        base
+    }
+
+    /// Reserve `n_new` token slots for concurrent per-token writes and return
+    /// `(base_pos, first_page_idx, page_ptrs)` where `page_ptrs[p - first_page_idx]` is uniquely
+    /// owned and writable for every page touched by `base_pos .. base_pos + n_new`.
+    fn prepare_parallel_append(&mut self, n_new: usize) -> (usize, usize, Vec<SendU16MutPtr>) {
+        let base = self.reserve_append(n_new);
+        if n_new == 0 {
+            return (base, 0, Vec::new());
+        }
+        let first_p = base >> QSA_KV_PAGE_SHIFT;
+        let last_p = (base + n_new - 1) >> QSA_KV_PAGE_SHIFT;
+        let mut ptrs = Vec::with_capacity(last_p - first_p + 1);
+        for page in &mut self.pages[first_p..=last_p] {
+            let slice = Arc::get_mut(page).expect("reserve_append ensured unique ownership");
+            ptrs.push(SendU16MutPtr(slice.as_mut_ptr()));
+        }
+        (base, first_p, ptrs)
+    }
+
+    /// Write one KV head `kvh` at already-reserved `pos` from FP32 `src`.
+    #[inline]
+    pub(crate) fn write_head_f32(&mut self, pos: usize, kvh: usize, src: &[f32]) {
+        debug_assert!(pos < self.len);
+        debug_assert!(kvh < self.n_kv);
+        debug_assert_eq!(src.len(), self.head_dim);
+        let p = pos >> QSA_KV_PAGE_SHIFT;
+        let in_p = pos & QSA_KV_PAGE_MASK;
+        let off = (kvh * QSA_KV_PAGE_TOKENS + in_p) * self.head_dim;
+        let page = Self::make_page_mut(&mut self.pages[p]);
+        f32_slice_to_f16(src, &mut page[off..off + self.head_dim]);
+    }
+
+    /// Write all `n_kv` heads at already-reserved `pos` from interleaved `[n_kv * head_dim]` FP32 `src`.
+    #[inline]
+    pub(crate) fn write_all_heads_f32(&mut self, pos: usize, src: &[f32]) {
+        debug_assert!(pos < self.len);
+        debug_assert_eq!(src.len(), self.n_kv * self.head_dim);
+        let p = pos >> QSA_KV_PAGE_SHIFT;
+        let in_p = pos & QSA_KV_PAGE_MASK;
+        let hd = self.head_dim;
+        let n_kv = self.n_kv;
+        let page = Self::make_page_mut(&mut self.pages[p]);
+        for kvh in 0..n_kv {
+            let off = (kvh * QSA_KV_PAGE_TOKENS + in_p) * hd;
+            f32_slice_to_f16(&src[kvh * hd..(kvh + 1) * hd], &mut page[off..off + hd]);
+        }
+    }
+
+    /// Reset length to `0`, retaining uniquely-owned pages for zero-alloc reuse and releasing shared pages.
+    pub(crate) fn clear(&mut self) {
+        self.len = 0;
+        self.pages.retain(|p| Arc::strong_count(p) == 1);
+    }
+
+    /// Truncate logical token count in O(1), keeping uniquely-owned tail pages allocated for reuse.
+    #[inline]
+    pub(crate) fn truncate_tokens(&mut self, new_len: usize) {
+        assert!(
+            new_len <= self.len,
+            "PagedKvCache::truncate_tokens({new_len}) > len {}",
+            self.len
+        );
+        self.len = new_len;
+    }
+
+    /// O(pages) copy-on-write clone of only the active pages (`len.div_ceil(64)`).
+    pub(crate) fn clone_active(&self) -> Self {
+        let active_pages = self.len.div_ceil(QSA_KV_PAGE_TOKENS);
+        Self {
+            n_kv: self.n_kv,
+            head_dim: self.head_dim,
+            len: self.len,
+            pages: self.pages[..active_pages].to_vec(),
+        }
+    }
+
+    /// O(pages) copy-on-write clone into `dst`, reusing `dst.pages` vector capacity.
+    pub(crate) fn clone_active_into(&self, dst: &mut Self) {
+        let active_pages = self.len.div_ceil(QSA_KV_PAGE_TOKENS);
+        dst.n_kv = self.n_kv;
+        dst.head_dim = self.head_dim;
+        dst.len = self.len;
+        dst.pages.clear();
+        dst.pages.extend(self.pages[..active_pages].iter().cloned());
+    }
+
+    /// Serialize to canonical token-major `[len, n_kv, head_dim]` layout for `DRSKKV01` files.
+    pub(crate) fn to_token_major_vec(&self) -> Vec<u16> {
+        let kv_out = self.n_kv * self.head_dim;
+        let hd = self.head_dim;
+        let mut flat = vec![0u16; self.len * kv_out];
+        for t in 0..self.len {
+            let p = t >> QSA_KV_PAGE_SHIFT;
+            let in_p = t & QSA_KV_PAGE_MASK;
+            let page = &self.pages[p];
+            for kvh in 0..self.n_kv {
+                let src_off = (kvh * QSA_KV_PAGE_TOKENS + in_p) * hd;
+                let dst_off = t * kv_out + kvh * hd;
+                flat[dst_off..dst_off + hd].copy_from_slice(&page[src_off..src_off + hd]);
+            }
+        }
+        flat
+    }
+
+    /// Build head-major pages from canonical token-major `[n_tokens, n_kv, head_dim]` `DRSKKV01` data.
+    pub(crate) fn from_token_major_slice(n_kv: usize, head_dim: usize, flat: &[u16]) -> Self {
+        let kv_out = n_kv * head_dim;
+        assert!(kv_out > 0 && flat.len().is_multiple_of(kv_out));
+        let len = flat.len() / kv_out;
+        let n_pages = len.div_ceil(QSA_KV_PAGE_TOKENS);
+        let page_elems = n_kv * QSA_KV_PAGE_TOKENS * head_dim;
+        let mut pages = Vec::with_capacity(n_pages);
+        for p in 0..n_pages {
+            let mut buf = vec![0u16; page_elems];
+            let t0 = p * QSA_KV_PAGE_TOKENS;
+            let t1 = (t0 + QSA_KV_PAGE_TOKENS).min(len);
+            for t in t0..t1 {
+                let in_p = t - t0;
+                for kvh in 0..n_kv {
+                    let src_off = t * kv_out + kvh * head_dim;
+                    let dst_off = (kvh * QSA_KV_PAGE_TOKENS + in_p) * head_dim;
+                    buf[dst_off..dst_off + head_dim]
+                        .copy_from_slice(&flat[src_off..src_off + head_dim]);
+                }
+            }
+            pages.push(Arc::from(buf));
+        }
+        Self {
+            n_kv,
+            head_dim,
+            len,
+            pages,
+        }
+    }
+}
+
 pub(crate) enum AttnState {
     Linear {
         conv_state: Vec<f32>,
         recurrent_state: Vec<f32>,
     },
     Full {
-        k_cache: Vec<u16>,
-        v_cache: Vec<u16>,
+        k_cache: PagedKvCache,
+        v_cache: PagedKvCache,
         compressed_k: Vec<f32>,
         tail_k: Vec<f32>,
         tail_len: usize,
@@ -577,8 +793,8 @@ enum AttnFullSnapshot {
         recurrent_state: Vec<f32>,
     },
     Full {
-        k_cache: Vec<u16>,
-        v_cache: Vec<u16>,
+        k_cache: PagedKvCache,
+        v_cache: PagedKvCache,
         compressed_k: Vec<f32>,
         tail_k: Vec<f32>,
         tail_len: usize,
@@ -851,8 +1067,12 @@ impl DecodeCache {
                     tail_start_pos,
                 } => {
                     w.write_all(&[1u8])?;
-                    write_u16_slice(&mut w, k_cache)?;
-                    write_u16_slice(&mut w, v_cache)?;
+                    // Serialize in canonical token-major `[pos, n_kv, head_dim]` order so
+                    // `DRSKKV01` files stay bit-for-bit backward compatible.
+                    let k_flat = k_cache.to_token_major_vec();
+                    let v_flat = v_cache.to_token_major_vec();
+                    write_u16_slice(&mut w, &k_flat)?;
+                    write_u16_slice(&mut w, &v_flat)?;
                     write_f32_slice(&mut w, compressed_k)?;
                     write_f32_slice(&mut w, tail_k)?;
                     write_u64(&mut w, *tail_len as u64)?;
@@ -975,16 +1195,16 @@ impl DecodeCache {
                         tail_start_pos: dst_tail_start,
                     } = dst
                     {
-                        *k_len = k_cache.len();
-                        *v_len = v_cache.len();
+                        *k_len = k_cache.len_tokens();
+                        *v_len = v_cache.len_tokens();
                         *compressed_k_len = compressed_k.len();
                         dst_tail.clone_from(tail_k);
                         *dst_tail_len = *tail_len;
                         *dst_tail_start = *tail_start_pos;
                     } else {
                         *dst = AttnCheckpoint::Full {
-                            k_len: k_cache.len(),
-                            v_len: v_cache.len(),
+                            k_len: k_cache.len_tokens(),
+                            v_len: v_cache.len_tokens(),
                             compressed_k_len: compressed_k.len(),
                             tail_k: tail_k.clone(),
                             tail_len: *tail_len,
@@ -1047,8 +1267,8 @@ impl DecodeCache {
                         tail_start_pos: src_tail_start,
                     },
                 ) => {
-                    k_cache.truncate(*k_len);
-                    v_cache.truncate(*v_len);
+                    k_cache.truncate_tokens(*k_len);
+                    v_cache.truncate_tokens(*v_len);
                     compressed_k.truncate(*compressed_k_len);
                     tail_k.clone_from(src_tail);
                     *tail_len = *src_tail_len;
@@ -1107,8 +1327,8 @@ impl DecodeCache {
                         tail_start_pos: src_tail_start,
                     },
                 ) => {
-                    k_cache.truncate(*k_len);
-                    v_cache.truncate(*v_len);
+                    k_cache.truncate_tokens(*k_len);
+                    v_cache.truncate_tokens(*v_len);
                     compressed_k.truncate(*compressed_k_len);
                     std::mem::swap(tail_k, src_tail);
                     *tail_len = *src_tail_len;
@@ -1189,16 +1409,16 @@ impl DecodeCache {
                         tail_start_pos: dst_tail_start,
                     } = dst
                     {
-                        dst_k.clone_from(k_cache);
-                        dst_v.clone_from(v_cache);
+                        k_cache.clone_active_into(dst_k);
+                        v_cache.clone_active_into(dst_v);
                         dst_comp.clone_from(compressed_k);
                         dst_tail.clone_from(tail_k);
                         *dst_tail_len = *tail_len;
                         *dst_tail_start = *tail_start_pos;
                     } else {
                         *dst = AttnFullSnapshot::Full {
-                            k_cache: k_cache.clone(),
-                            v_cache: v_cache.clone(),
+                            k_cache: k_cache.clone_active(),
+                            v_cache: v_cache.clone_active(),
                             compressed_k: compressed_k.clone(),
                             tail_k: tail_k.clone(),
                             tail_len: *tail_len,
@@ -1265,8 +1485,8 @@ impl DecodeCache {
                         tail_start_pos: src_tail_start,
                     },
                 ) => {
-                    k_cache.clone_from(src_k);
-                    v_cache.clone_from(src_v);
+                    src_k.clone_active_into(k_cache);
+                    src_v.clone_active_into(v_cache);
                     compressed_k.clone_from(src_comp);
                     tail_k.clone_from(src_tail);
                     *tail_len = *src_tail_len;
@@ -2061,8 +2281,8 @@ impl Qwen4Model {
                     recurrent_state: vec![0.0; gdn_rec_len],
                 },
                 LayerType::FullAttention => AttnState::Full {
-                    k_cache: Vec::new(),
-                    v_cache: Vec::new(),
+                    k_cache: PagedKvCache::new(cfg.num_key_value_heads, cfg.head_dim),
+                    v_cache: PagedKvCache::new(cfg.num_key_value_heads, cfg.head_dim),
                     compressed_k: Vec::new(),
                     tail_k: vec![0.0; cfg.indexer_compress_ratio * cfg.indexer_head_dim],
                     tail_len: 0,
@@ -2325,8 +2545,8 @@ impl Qwen4Model {
                         tail_start_pos,
                     },
                 ) => {
-                    *k_cache = read_u16_vec(&mut r)?;
-                    *v_cache = read_u16_vec(&mut r)?;
+                    let k_raw = read_u16_vec(&mut r)?;
+                    let v_raw = read_u16_vec(&mut r)?;
                     *compressed_k = read_f32_vec(&mut r)?;
                     *tail_k = read_f32_vec(&mut r)?;
                     *tail_len = usize::try_from(read_u64(&mut r)?).map_err(|_| {
@@ -2335,13 +2555,23 @@ impl Qwen4Model {
                     *tail_start_pos = usize::try_from(read_u64(&mut r)?).map_err(|_| {
                         InferError::InvalidConfig("KV cache tail_start_pos exceeds usize".into())
                     })?;
-                    if k_cache.len() != expected_kv || v_cache.len() != expected_kv {
+                    if k_raw.len() != expected_kv || v_raw.len() != expected_kv {
                         return Err(InferError::ShapeMismatch(format!(
                             "KV cache K/V len ({}, {}) != expected {expected_kv}",
-                            k_cache.len(),
-                            v_cache.len()
+                            k_raw.len(),
+                            v_raw.len()
                         )));
                     }
+                    *k_cache = PagedKvCache::from_token_major_slice(
+                        cfg.num_key_value_heads,
+                        cfg.head_dim,
+                        &k_raw,
+                    );
+                    *v_cache = PagedKvCache::from_token_major_slice(
+                        cfg.num_key_value_heads,
+                        cfg.head_dim,
+                        &v_raw,
+                    );
                     if compressed_k.len() != expected_comp_k {
                         return Err(InferError::ShapeMismatch(format!(
                             "KV cache compressed_k len {} != expected {expected_comp_k}",
@@ -3487,7 +3717,6 @@ impl Qwen4Model {
         }
 
         // 3) QSA layers: O(1) truncate `k_cache`/`v_cache` and restore/replay indexer tail on partial commit.
-        let kv_out = cfg.num_key_value_heads * cfg.head_dim;
         let i_hd = cfg.indexer_head_dim;
         let compress_ratio = cfg.indexer_compress_ratio;
         let eps = cfg.rms_norm_eps;
@@ -3507,8 +3736,8 @@ impl Qwen4Model {
                 attn_state,
                 stash.qsa_layers.get(l_idx).and_then(|o| o.as_ref()),
             ) {
-                k_cache.truncate(qs.orig_k_len + commit_len * kv_out);
-                v_cache.truncate(qs.orig_v_len + commit_len * kv_out);
+                k_cache.truncate_tokens(qs.orig_k_len + commit_len);
+                v_cache.truncate_tokens(qs.orig_v_len + commit_len);
                 if commit_len < total_len {
                     compressed_k.truncate(qs.orig_compressed_k_len);
                     tail_k.clone_from(&qs.orig_tail_k);
@@ -5741,8 +5970,7 @@ fn qsa_dot_8q_part(
     q_stride: usize,
     m_q: usize,
     hd: usize,
-    k_cache: &[u16],
-    kv_out: usize,
+    k_cache: &PagedKvCache,
     kvh: usize,
     sel: &[usize],
     masks: Option<&[u8]>,
@@ -5756,8 +5984,7 @@ fn qsa_dot_8q_part(
                 q_base,
                 q_stride,
                 m_q,
-                k_cache,
-                kv_out,
+                k_cache.pages(),
                 kvh,
                 sel,
                 ms,
@@ -5770,8 +5997,7 @@ fn qsa_dot_8q_part(
                 q_base,
                 q_stride,
                 m_q,
-                k_cache,
-                kv_out,
+                k_cache.pages(),
                 kvh,
                 sel,
                 scale,
@@ -5787,7 +6013,7 @@ fn qsa_dot_8q_part(
         if msk == 0 {
             continue;
         }
-        let k_vec = &k_cache[kt * kv_out + kvh * hd..kt * kv_out + (kvh + 1) * hd];
+        let k_vec = k_cache.row_slice(kt, kvh);
         for m in 0..m_q {
             if (msk & (1u8 << m)) == 0 {
                 continue;
@@ -5816,8 +6042,7 @@ unsafe fn qsa_v_accum_8q_part_ptr(
     hd: usize,
     scores: &[f32],
     score_stride: usize,
-    v_cache: &[u16],
-    kv_out: usize,
+    v_cache: &PagedKvCache,
     kvh: usize,
     sel: &[usize],
 ) {
@@ -5830,8 +6055,7 @@ unsafe fn qsa_v_accum_8q_part_ptr(
                 m_q,
                 scores,
                 score_stride,
-                v_cache,
-                kv_out,
+                v_cache.pages(),
                 kvh,
                 sel,
             );
@@ -5844,7 +6068,7 @@ unsafe fn qsa_v_accum_8q_part_ptr(
     }
     let mut ws = [0.0_f32; 8];
     for (idx, &kt) in sel.iter().enumerate() {
-        let v_vec = &v_cache[kt * kv_out + kvh * hd..kt * kv_out + (kvh + 1) * hd];
+        let v_vec = v_cache.row_slice(kt, kvh);
         for m in 0..m_q {
             let mut any_nz = false;
             for (g, slot) in ws.iter_mut().enumerate() {
@@ -5872,8 +6096,7 @@ fn qsa_v_accum_8q_part(
     hd: usize,
     scores: &[f32],
     score_stride: usize,
-    v_cache: &[u16],
-    kv_out: usize,
+    v_cache: &PagedKvCache,
     kvh: usize,
     sel: &[usize],
 ) {
@@ -5888,7 +6111,6 @@ fn qsa_v_accum_8q_part(
             scores,
             score_stride,
             v_cache,
-            kv_out,
             kvh,
             sel,
         );
@@ -5912,8 +6134,8 @@ const QSA_SPLIT_KV_MAX_SPLITS: usize = 4;
 fn qsa_split_kv_single_8q(
     q_all: &[f32],
     gate_all: &[f32],
-    k_cache: &[u16],
-    v_cache: &[u16],
+    k_cache: &PagedKvCache,
+    v_cache: &PagedKvCache,
     n_kv: usize,
     hd: usize,
     sel: &[usize],
@@ -5923,7 +6145,6 @@ fn qsa_split_kv_single_8q(
     split_acc: &mut Vec<f32>,
     attn_out: &mut [f32],
 ) {
-    let kv_out = n_kv * hd;
     let sl = sel.len();
     let n_threads = pool::num_threads();
     let n_splits = if sl >= QSA_SPLIT_KV_MIN_LEN && n_kv < n_threads {
@@ -5946,7 +6167,6 @@ fn qsa_split_kv_single_8q(
                     1,
                     hd,
                     k_cache,
-                    kv_out,
                     kvh,
                     sel,
                     None,
@@ -5965,7 +6185,6 @@ fn qsa_split_kv_single_8q(
                     &scores_buf,
                     sl,
                     v_cache,
-                    kv_out,
                     kvh,
                     sel,
                 );
@@ -6004,7 +6223,6 @@ fn qsa_split_kv_single_8q(
                 1,
                 hd,
                 k_cache,
-                kv_out,
                 kvh,
                 sel_chunk,
                 None,
@@ -6033,7 +6251,6 @@ fn qsa_split_kv_single_8q(
                 &scores_buf,
                 cl,
                 v_cache,
-                kv_out,
                 kvh,
                 sel_chunk,
             );
@@ -6159,8 +6376,8 @@ fn step_qsa_multi(
                 orig_tail_start_pos: 0,
                 ik: Vec::new(),
             });
-            qs.orig_k_len = k_cache.len();
-            qs.orig_v_len = v_cache.len();
+            qs.orig_k_len = k_cache.len_tokens();
+            qs.orig_v_len = v_cache.len_tokens();
             qs.orig_compressed_k_len = compressed_k.len();
             qs.orig_tail_k.clone_from(tail_k);
             qs.orig_tail_len = *tail_len;
@@ -6242,10 +6459,8 @@ fn step_qsa_multi(
                 unreachable!("layer type mismatch between model and cache");
             };
             let len = end - start;
-            let k_base = k_cache.len();
-            k_cache.resize(k_base + len * kv_out, 0);
-            let v_base = v_cache.len();
-            v_cache.resize(v_base + len * kv_out, 0);
+            let k_base = k_cache.reserve_append(len);
+            let v_base = v_cache.reserve_append(len);
             let mut k_tmp = [0.0_f32; 512];
             let inv_r = 1.0 / (compress_ratio as f32);
             for (local_t, t) in (start..end).enumerate() {
@@ -6263,16 +6478,16 @@ fn step_qsa_multi(
                 }
 
                 let k_t = &k_ro[t * kv_out..(t + 1) * kv_out];
-                let k_dst_all = &mut k_cache[k_base + local_t * kv_out..k_base + (local_t + 1) * kv_out];
+                let k_pos = k_base + local_t;
                 for kh in 0..n_kv {
                     let k_dst_f32 = &mut k_tmp[..hd];
                     rmsnorm_one_centered(&k_t[kh * hd..(kh + 1) * hd], &qsa.k_norm, None, eps, k_dst_f32);
                     apply_partial_rope_in_place(k_dst_f32, cos, sin);
-                    f32_slice_to_f16(k_dst_f32, &mut k_dst_all[kh * hd..(kh + 1) * hd]);
+                    k_cache.write_head_f32(k_pos, kh, k_dst_f32);
                 }
-                f32_slice_to_f16(
+                v_cache.write_all_heads_f32(
+                    v_base + local_t,
                     &v_ro[t * kv_out..(t + 1) * kv_out],
-                    &mut v_cache[v_base + local_t * kv_out..v_base + (local_t + 1) * kv_out],
                 );
 
                 let iqk_t = &iqk_ro[t * i_qk_out..(t + 1) * i_qk_out];
@@ -6374,7 +6589,8 @@ fn step_qsa_multi(
         });
     } else {
     b.qsa_tok_meta.clear();
-    let mut slot_kv_ptrs: Vec<(SendU16MutPtr, SendU16MutPtr)> = Vec::with_capacity(slots.len());
+    type SlotKvWriteTarget = ((usize, usize, Vec<SendU16MutPtr>), (usize, usize, Vec<SendU16MutPtr>));
+    let mut slot_kv_ptrs: Vec<SlotKvWriteTarget> = Vec::with_capacity(slots.len());
     let mut slot_base_pos: Vec<usize> = Vec::with_capacity(slots.len());
     for (si, (slot, &(start, end))) in slots.iter_mut().zip(ranges.iter()).enumerate() {
         let len = end - start;
@@ -6385,14 +6601,9 @@ fn step_qsa_multi(
         else {
             unreachable!("layer type mismatch between model and cache");
         };
-        let k_base = k_cache.len();
-        k_cache.resize(k_base + len * kv_out, 0);
-        let v_base = v_cache.len();
-        v_cache.resize(v_base + len * kv_out, 0);
-        // SAFETY: `k_base` / `v_base` are valid offsets into the resized `k_cache` / `v_cache`.
-        let k_ptr = SendU16MutPtr(unsafe { k_cache.as_mut_ptr().add(k_base) });
-        let v_ptr = SendU16MutPtr(unsafe { v_cache.as_mut_ptr().add(v_base) });
-        slot_kv_ptrs.push((k_ptr, v_ptr));
+        let k_target = k_cache.prepare_parallel_append(len);
+        let v_target = v_cache.prepare_parallel_append(len);
+        slot_kv_ptrs.push((k_target, v_target));
         for local_t in 0..len {
             b.qsa_tok_meta.push((si, local_t));
         }
@@ -6406,12 +6617,12 @@ fn step_qsa_multi(
         let iq_ptr = SendMutPtr(b.qsa_iq_all.as_mut_ptr());
         let prep_tok = |t: usize| {
             let (si, local_t) = tok_meta_ro[t];
-            let (k_base_ptr, v_base_ptr) = slot_kv_ro[si];
+            let ((k_base, k_first_p, k_ptrs), (v_base, v_first_p, v_ptrs)) = &slot_kv_ro[si];
             let cos = &cos_ro[t * rope_half..(t + 1) * rope_half];
             let sin = &sin_ro[t * rope_half..(t + 1) * rope_half];
             let qg_t = &qg_ro[t * o_in * 2..(t + 1) * o_in * 2];
             // SAFETY: Each `t in 0..t_total` owns disjoint slices of `q_all`, `gate_all`, `iq_all`,
-            // and `(si, local_t)` slices of pre-resized `k_cache` / `v_cache`.
+            // and unique `(si, local_t)` head-major slots inside uniquely-owned pages of `k_cache` / `v_cache`.
             let q_t = unsafe { std::slice::from_raw_parts_mut({ q_ptr }.0.add(t * o_in), o_in) };
             let gate_t =
                 unsafe { std::slice::from_raw_parts_mut({ gate_ptr }.0.add(t * o_in), o_in) };
@@ -6426,9 +6637,9 @@ fn step_qsa_multi(
 
             let mut k_tmp = [0.0_f32; 512];
             let k_t = &k_ro[t * kv_out..(t + 1) * kv_out];
-            let k_dst_all = unsafe {
-                std::slice::from_raw_parts_mut(k_base_ptr.0.add(local_t * kv_out), kv_out)
-            };
+            let k_pos = k_base + local_t;
+            let k_page_ptr = k_ptrs[(k_pos >> QSA_KV_PAGE_SHIFT) - k_first_p].0;
+            let k_in_p = k_pos & QSA_KV_PAGE_MASK;
             for kh in 0..n_kv {
                 let k_dst_f32 = &mut k_tmp[..hd];
                 rmsnorm_one_centered(
@@ -6439,12 +6650,21 @@ fn step_qsa_multi(
                     k_dst_f32,
                 );
                 apply_partial_rope_in_place(k_dst_f32, cos, sin);
-                f32_slice_to_f16(k_dst_f32, &mut k_dst_all[kh * hd..(kh + 1) * hd]);
+                let k_off = (kh * QSA_KV_PAGE_TOKENS + k_in_p) * hd;
+                // SAFETY: `(k_pos, kh)` is strictly disjoint across all `t` and all slots.
+                let k_dst = unsafe { std::slice::from_raw_parts_mut(k_page_ptr.add(k_off), hd) };
+                f32_slice_to_f16(k_dst_f32, k_dst);
             }
-            let v_dst_all = unsafe {
-                std::slice::from_raw_parts_mut(v_base_ptr.0.add(local_t * kv_out), kv_out)
-            };
-            f32_slice_to_f16(&v_ro[t * kv_out..(t + 1) * kv_out], v_dst_all);
+            let v_t = &v_ro[t * kv_out..(t + 1) * kv_out];
+            let v_pos = v_base + local_t;
+            let v_page_ptr = v_ptrs[(v_pos >> QSA_KV_PAGE_SHIFT) - v_first_p].0;
+            let v_in_p = v_pos & QSA_KV_PAGE_MASK;
+            for kh in 0..n_kv {
+                let v_off = (kh * QSA_KV_PAGE_TOKENS + v_in_p) * hd;
+                // SAFETY: `(v_pos, kh)` is strictly disjoint across all `t` and all slots.
+                let v_dst = unsafe { std::slice::from_raw_parts_mut(v_page_ptr.add(v_off), hd) };
+                f32_slice_to_f16(&v_t[kh * hd..(kh + 1) * hd], v_dst);
+            }
 
             let iqk_t = &iqk_ro[t * i_qk_out..(t + 1) * i_qk_out];
             let iq_t =
@@ -6875,12 +7095,12 @@ fn step_qsa_multi(
     }
 
     // Phase B: Unified GQA-8 Split-KV FlashDecoding + Dense/Sparse Union-KV Multi-Query Batching.
-    let kv_refs: Vec<(&[u16], &[u16])> = slots
+    let kv_refs: Vec<(&PagedKvCache, &PagedKvCache)> = slots
         .iter()
         .map(|slot| match &slot.cache.attn_states[layer_idx] {
             AttnState::Full {
                 k_cache, v_cache, ..
-            } => (k_cache.as_slice(), v_cache.as_slice()),
+            } => (k_cache, v_cache),
             _ => unreachable!("layer type mismatch between model and cache"),
         })
         .collect();
@@ -7044,7 +7264,6 @@ fn step_qsa_multi(
                     m_q,
                     hd,
                     k_cache,
-                    kv_out,
                     kvh,
                     sel_chunk,
                     masks_chunk,
@@ -7092,7 +7311,6 @@ fn step_qsa_multi(
                             &scores_buf,
                             cl,
                             v_cache,
-                            kv_out,
                             kvh,
                             sel_chunk,
                         );
@@ -7153,7 +7371,6 @@ fn step_qsa_multi(
                         &scores_buf,
                         cl,
                         v_cache,
-                        kv_out,
                         kvh,
                         sel_chunk,
                     );
@@ -7219,7 +7436,7 @@ fn step_qsa_multi(
                     let q_grp = &q_ro[q_base..q_base + 8 * hd];
                     let mut dots = [0.0_f32; 8];
                     for (idx, &kt) in sel.iter().enumerate() {
-                        let k_vec = &k_cache[kt * kv_out + kvh * hd..kt * kv_out + (kvh + 1) * hd];
+                        let k_vec = k_cache.row_slice(kt, kvh);
                         dot_f16_f32_8q(q_grp, hd, k_vec, &mut dots);
                         for g in 0..8 {
                             scores_buf[g * sl + idx] = dots[g] * scale;
@@ -7231,7 +7448,7 @@ fn step_qsa_multi(
                     out_group.fill(0.0);
                     let mut ws = [0.0_f32; 8];
                     for (idx, &kt) in sel.iter().enumerate() {
-                        let v_vec = &v_cache[kt * kv_out + kvh * hd..kt * kv_out + (kvh + 1) * hd];
+                        let v_vec = v_cache.row_slice(kt, kvh);
                         for g in 0..8 {
                             ws[g] = scores_buf[g * sl + idx];
                         }
@@ -7239,7 +7456,7 @@ fn step_qsa_multi(
                     }
                 } else {
                     for (idx, &kt) in sel.iter().enumerate() {
-                        let k_vec = &k_cache[kt * kv_out + kvh * hd..kt * kv_out + (kvh + 1) * hd];
+                        let k_vec = k_cache.row_slice(kt, kvh);
                         for g in 0..kv_groups {
                             let q_vec = &q_ro[q_base + g * hd..q_base + (g + 1) * hd];
                             scores_buf[g * sl + idx] = dot_f16_f32(q_vec, k_vec) * scale;
@@ -7250,7 +7467,7 @@ fn step_qsa_multi(
                     }
                     out_group.fill(0.0);
                     for (idx, &kt) in sel.iter().enumerate() {
-                        let v_vec = &v_cache[kt * kv_out + kvh * hd..kt * kv_out + (kvh + 1) * hd];
+                        let v_vec = v_cache.row_slice(kt, kvh);
                         for g in 0..kv_groups {
                             axpy_f16_f32(
                                 &mut out_group[g * hd..(g + 1) * hd],
@@ -7281,13 +7498,13 @@ fn step_qsa_multi(
                 let g_vec = &gate_ro[t * o_in + qh * hd..t * o_in + (qh + 1) * hd];
                 scores_buf.resize(sel.len(), 0.0);
                 for (idx, &kt) in sel.iter().enumerate() {
-                    let k_vec = &k_cache[kt * kv_out + kvh * hd..kt * kv_out + (kvh + 1) * hd];
+                    let k_vec = k_cache.row_slice(kt, kvh);
                     scores_buf[idx] = dot_f16_f32(q_vec, k_vec) * scale;
                 }
                 softmax_in_place(&mut scores_buf);
                 out_h.fill(0.0);
                 for (&w, &kt) in scores_buf.iter().zip(sel.iter()) {
-                    let v_vec = &v_cache[kt * kv_out + kvh * hd..kt * kv_out + (kvh + 1) * hd];
+                    let v_vec = v_cache.row_slice(kt, kvh);
                     axpy_f16_f32(out_h, w, v_vec);
                 }
                 mul_sigmoid_in_place(out_h, g_vec);
@@ -8316,22 +8533,16 @@ fn step_qsa(
             .copy_from_slice(&s.qsa_qg_buf[qg_off + hd..qg_off + hd * 2]);
     }
 
-    let k_stride = n_kv * hd;
-    let k_write_start = k_cache.len();
-    k_cache.resize(k_write_start + k_stride, 0);
+    let k_pos = k_cache.reserve_append(1);
     let mut k_tmp = [0.0_f32; 512];
     for kh in 0..n_kv {
         let k_dst_f32 = &mut k_tmp[..hd];
         rmsnorm_one_centered(&s.qsa_k_buf[kh * hd..(kh + 1) * hd], &qsa.k_norm, None, eps, k_dst_f32);
         apply_partial_rope_in_place(k_dst_f32, &s.cos_buf, &s.sin_buf);
-        f32_slice_to_f16(
-            k_dst_f32,
-            &mut k_cache[k_write_start + kh * hd..k_write_start + (kh + 1) * hd],
-        );
+        k_cache.write_head_f32(k_pos, kh, k_dst_f32);
     }
-    let v_write_start = v_cache.len();
-    v_cache.resize(v_write_start + k_stride, 0);
-    f32_slice_to_f16(&s.qsa_v_buf, &mut v_cache[v_write_start..]);
+    let v_pos = v_cache.reserve_append(1);
+    v_cache.write_all_heads_f32(v_pos, &s.qsa_v_buf);
 
     let kv_len = pos + 1;
     let i_hd = cfg.indexer_head_dim;
@@ -8475,14 +8686,14 @@ fn step_qsa(
                 let g_vec = &g_all[qh * hd..(qh + 1) * hd];
                 scores.resize(sel.len(), 0.0);
                 for (idx, &t) in sel.iter().enumerate() {
-                    let k_vec = &k_cache[t * k_stride + kvh * hd..t * k_stride + (kvh + 1) * hd];
+                    let k_vec = k_cache.row_slice(t, kvh);
                     scores[idx] = dot_f16_f32(q_vec, k_vec) * scale;
                 }
                 softmax_in_place(&mut scores);
 
                 out_h.fill(0.0);
                 for (&w, &t) in scores.iter().zip(sel.iter()) {
-                    let v_vec = &v_cache[t * k_stride + kvh * hd..t * k_stride + (kvh + 1) * hd];
+                    let v_vec = v_cache.row_slice(t, kvh);
                     axpy_f16_f32(out_h, w, v_vec);
                 }
                 mul_sigmoid_in_place(out_h, g_vec);
@@ -8495,7 +8706,7 @@ fn step_qsa(
             let q_vec = &q_all[qh * hd..(qh + 1) * hd];
             let g_vec = &g_all[qh * hd..(qh + 1) * hd];
             for (idx, &t) in sel.iter().enumerate() {
-                let k_vec = &k_cache[t * k_stride + kvh * hd..t * k_stride + (kvh + 1) * hd];
+                let k_vec = k_cache.row_slice(t, kvh);
                 s.qsa_attn_scores_buf[idx] = dot_f16_f32(q_vec, k_vec) * scale;
             }
             softmax_in_place(&mut s.qsa_attn_scores_buf);
@@ -8503,7 +8714,7 @@ fn step_qsa(
             let out_h = &mut s.qsa_attn_out_buf[qh * hd..(qh + 1) * hd];
             out_h.fill(0.0);
             for (&w, &t) in s.qsa_attn_scores_buf.iter().zip(sel.iter()) {
-                let v_vec = &v_cache[t * k_stride + kvh * hd..t * k_stride + (kvh + 1) * hd];
+                let v_vec = v_cache.row_slice(t, kvh);
                 axpy_f16_f32(out_h, w, v_vec);
             }
             mul_sigmoid_in_place(out_h, g_vec);
@@ -9746,8 +9957,10 @@ mod tests {
         };
         let q_all: Vec<f32> = (0..N_Q * HD).map(|_| next() * 0.4).collect();
         let gate_all: Vec<f32> = (0..N_Q * HD).map(|_| next() * 1.5).collect();
-        let k_cache: Vec<u16> = (0..KV_LEN * KV_OUT).map(|_| f32_to_f16(next() * 0.4)).collect();
-        let v_cache: Vec<u16> = (0..KV_LEN * KV_OUT).map(|_| f32_to_f16(next() * 0.4)).collect();
+        let k_cache_flat: Vec<u16> = (0..KV_LEN * KV_OUT).map(|_| f32_to_f16(next() * 0.4)).collect();
+        let v_cache_flat: Vec<u16> = (0..KV_LEN * KV_OUT).map(|_| f32_to_f16(next() * 0.4)).collect();
+        let k_cache = PagedKvCache::from_token_major_slice(N_KV, HD, &k_cache_flat);
+        let v_cache = PagedKvCache::from_token_major_slice(N_KV, HD, &v_cache_flat);
         let scale = (HD as f32).sqrt().recip();
 
         let mut split_m = Vec::new();
@@ -9777,7 +9990,7 @@ mod tests {
                 let gv = &gate_all[qh * HD..(qh + 1) * HD];
                 let mut sc = vec![0.0_f32; sel.len()];
                 for (i, &kt) in sel.iter().enumerate() {
-                    let kv = &k_cache[kt * KV_OUT + kvh * HD..][..HD];
+                    let kv = &k_cache_flat[kt * KV_OUT + kvh * HD..][..HD];
                     sc[i] = qv.iter().zip(kv).map(|(&a, &b)| a * f16_to_f32(b)).sum::<f32>() * scale;
                 }
                 let mx = sc.iter().copied().fold(f32::NEG_INFINITY, f32::max);
@@ -9789,7 +10002,7 @@ mod tests {
                 let out_h = &mut expected[qh * HD..(qh + 1) * HD];
                 for (&w, &kt) in sc.iter().zip(&sel) {
                     let wn = w / sm;
-                    let vv = &v_cache[kt * KV_OUT + kvh * HD..][..HD];
+                    let vv = &v_cache_flat[kt * KV_OUT + kvh * HD..][..HD];
                     for (o, &vb) in out_h.iter_mut().zip(vv) {
                         *o += wn * f16_to_f32(vb);
                     }
@@ -9910,8 +10123,10 @@ mod tests {
         // budget=2048 with real sparse Union-KV + Split-KV + Batched Indexer!
         const BASE_POS: usize = 2496;
         const COMP_GROUPS: usize = BASE_POS / 4;
-        let init_k: Vec<u16> = (0..BASE_POS * kv_out).map(|_| f32_to_f16(next() * 0.3)).collect();
-        let init_v: Vec<u16> = (0..BASE_POS * kv_out).map(|_| f32_to_f16(next() * 0.3)).collect();
+        let init_k_flat: Vec<u16> = (0..BASE_POS * kv_out).map(|_| f32_to_f16(next() * 0.3)).collect();
+        let init_v_flat: Vec<u16> = (0..BASE_POS * kv_out).map(|_| f32_to_f16(next() * 0.3)).collect();
+        let init_k = PagedKvCache::from_token_major_slice(n_kv, hd, &init_k_flat);
+        let init_v = PagedKvCache::from_token_major_slice(n_kv, hd, &init_v_flat);
         let init_ck: Vec<f32> = (0..COMP_GROUPS * i_hd).map(|_| next() * 0.3).collect();
 
         let make_cache = || -> DecodeCache {
@@ -9920,8 +10135,8 @@ mod tests {
                 fed_tokens: vec![1; BASE_POS],
                 ple_states: vec![None],
                 attn_states: vec![AttnState::Full {
-                    k_cache: init_k.clone(),
-                    v_cache: init_v.clone(),
+                    k_cache: init_k.clone_active(),
+                    v_cache: init_v.clone_active(),
                     compressed_k: init_ck.clone(),
                     tail_k: vec![0.0; 4 * i_hd],
                     tail_len: 0,
@@ -10041,7 +10256,7 @@ mod tests {
                         let gv = &cache_seq.scratch.qsa_gate_buf[qh * hd..(qh + 1) * hd];
                         let mut sc = vec![0.0_f32; sel.len()];
                         for (i, &kt) in sel.iter().enumerate() {
-                            let kv = &k_cache[kt * kv_out + kvh * hd..][..hd];
+                            let kv = k_cache.row_slice(kt, kvh);
                             sc[i] = qv
                                 .iter()
                                 .zip(kv)
@@ -10058,7 +10273,7 @@ mod tests {
                         let mut out_ref = vec![0.0_f32; hd];
                         for (&w, &kt) in sc.iter().zip(sel) {
                             let wn = w / sm;
-                            let vv = &v_cache[kt * kv_out + kvh * hd..][..hd];
+                            let vv = v_cache.row_slice(kt, kvh);
                             for (o, &vb) in out_ref.iter_mut().zip(vv) {
                                 *o += wn * f16_to_f32(vb);
                             }
@@ -10326,5 +10541,416 @@ mod tests {
                 assert_eq!(got_v.to_bits(), ref_v.to_bits(), "state mismatch ch={ch} s={s}");
             }
         }
+    }
+
+    #[test]
+    fn paged_qsa_kv_cache_long_context_8192_and_cow_isolation() {
+        use crate::config::GateActivation;
+        use crate::ops::{f16_to_f32, f32_to_bf16, f32_to_f16};
+        use crate::safetensors::Bf16Tensor;
+
+        const N_KV: usize = 2;
+        const N_Q: usize = N_KV * 8;
+        const HD: usize = 256;
+        const KV_OUT: usize = N_KV * HD;
+        const MAX_LEN: usize = 8192;
+
+        let mut seed = 0x1234_5678_9abc_def0_u64;
+        let mut next = || -> f32 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 40) as f32) * (1.0 / ((1u64 << 24) as f32)) * 2.0 - 1.0
+        };
+
+        // 1. Incremental growth 0..=8192 across 128 pages: zero relocation of earlier page pointers,
+        //    exact token-major serialization/deserialization at page boundaries & non-multiples.
+        let mut k_paged = PagedKvCache::new(N_KV, HD);
+        let mut v_paged = PagedKvCache::new(N_KV, HD);
+        let mut k_flat_ref = Vec::with_capacity(MAX_LEN * KV_OUT);
+        let mut v_flat_ref = Vec::with_capacity(MAX_LEN * KV_OUT);
+        let mut page0_k_ptr: Option<*const u16> = None;
+        let mut page0_v_ptr: Option<*const u16> = None;
+        let mut row_f32 = vec![0.0_f32; KV_OUT];
+
+        for t in 0..MAX_LEN {
+            let kp = k_paged.reserve_append(1);
+            let vp = v_paged.reserve_append(1);
+            assert_eq!(kp, t);
+            assert_eq!(vp, t);
+            for v in &mut row_f32 {
+                *v = next() * 0.35;
+            }
+            for kh in 0..N_KV {
+                k_paged.write_head_f32(kp, kh, &row_f32[kh * HD..(kh + 1) * HD]);
+            }
+            for &x in &row_f32 {
+                k_flat_ref.push(f32_to_f16(x));
+            }
+            for v in &mut row_f32 {
+                *v = next() * 0.35;
+            }
+            v_paged.write_all_heads_f32(vp, &row_f32);
+            for &x in &row_f32 {
+                v_flat_ref.push(f32_to_f16(x));
+            }
+            if t == 0 {
+                page0_k_ptr = Some(k_paged.pages()[0].as_ptr());
+                page0_v_ptr = Some(v_paged.pages()[0].as_ptr());
+            } else {
+                // Growing past 64, 128, ..., 8192 MUST NEVER reallocate/relocate page 0!
+                assert_eq!(k_paged.pages()[0].as_ptr(), page0_k_ptr.unwrap());
+                assert_eq!(v_paged.pages()[0].as_ptr(), page0_v_ptr.unwrap());
+            }
+            if matches!(t + 1, 1 | 63 | 64 | 65 | 128 | 195 | 1025 | 2049 | 4096 | 8192) {
+                assert_eq!(k_paged.len_tokens(), t + 1);
+                assert_eq!(k_paged.pages().len(), (t + 1).div_ceil(QSA_KV_PAGE_TOKENS));
+                for kh in 0..N_KV {
+                    assert_eq!(
+                        k_paged.row_slice(t, kh),
+                        &k_flat_ref[t * KV_OUT + kh * HD..t * KV_OUT + (kh + 1) * HD]
+                    );
+                    assert_eq!(
+                        v_paged.row_slice(t, kh),
+                        &v_flat_ref[t * KV_OUT + kh * HD..t * KV_OUT + (kh + 1) * HD]
+                    );
+                }
+            }
+        }
+        assert_eq!(k_paged.to_token_major_vec(), k_flat_ref);
+        assert_eq!(v_paged.to_token_major_vec(), v_flat_ref);
+        let k_rebuilt = PagedKvCache::from_token_major_slice(N_KV, HD, &k_flat_ref);
+        assert_eq!(k_rebuilt.to_token_major_vec(), k_flat_ref);
+
+        // 2. Copy-on-Write isolation (`clone_active` / `clone_active_into`) across partial pages.
+        {
+            let mut base = PagedKvCache::from_token_major_slice(N_KV, HD, &k_flat_ref[..100 * KV_OUT]);
+            let snap = base.clone_active();
+            assert_eq!(snap.pages().len(), 2);
+            assert!(Arc::ptr_eq(&base.pages()[0], &snap.pages()[0]));
+            assert!(Arc::ptr_eq(&base.pages()[1], &snap.pages()[1]));
+
+            let mut slot_a = PagedKvCache::new(N_KV, HD);
+            let mut slot_b = PagedKvCache::new(N_KV, HD);
+            snap.clone_active_into(&mut slot_a);
+            snap.clone_active_into(&mut slot_b);
+            assert!(Arc::ptr_eq(&slot_a.pages()[0], &snap.pages()[0]));
+            assert!(Arc::ptr_eq(&slot_b.pages()[1], &snap.pages()[1]));
+
+            // Mutate partial page 1 and grow into page 2 independently in slot_a vs slot_b.
+            let p_a = slot_a.reserve_append(30);
+            let p_b = slot_b.reserve_append(30);
+            assert_eq!(p_a, 100);
+            assert_eq!(p_b, 100);
+            // Full page 0 MUST remain zero-copy shared across base, snap, slot_a, slot_b!
+            assert!(Arc::ptr_eq(&slot_a.pages()[0], &snap.pages()[0]));
+            assert!(Arc::ptr_eq(&slot_b.pages()[0], &snap.pages()[0]));
+            // Partial page 1 MUST have been copied on write and be distinct across snap/slot_a/slot_b!
+            assert!(!Arc::ptr_eq(&slot_a.pages()[1], &snap.pages()[1]));
+            assert!(!Arc::ptr_eq(&slot_b.pages()[1], &snap.pages()[1]));
+            assert!(!Arc::ptr_eq(&slot_a.pages()[1], &slot_b.pages()[1]));
+
+            let fill_a = vec![1.25_f32; KV_OUT];
+            let fill_b = vec![-2.5_f32; KV_OUT];
+            for dt in 0..30 {
+                slot_a.write_all_heads_f32(100 + dt, &fill_a);
+                slot_b.write_all_heads_f32(100 + dt, &fill_b);
+            }
+            // Prefix tokens 0..100 must be identical across snap, slot_a, slot_b.
+            assert_eq!(snap.to_token_major_vec(), k_flat_ref[..100 * KV_OUT]);
+            for t in [0usize, 63, 64, 99] {
+                for kh in 0..N_KV {
+                    assert_eq!(slot_a.row_slice(t, kh), snap.row_slice(t, kh));
+                    assert_eq!(slot_b.row_slice(t, kh), snap.row_slice(t, kh));
+                }
+            }
+            // Divergent tokens 100..130 must be isolated.
+            assert_eq!(slot_a.row_slice(129, 1)[0], f32_to_f16(1.25));
+            assert_eq!(slot_b.row_slice(129, 1)[0], f32_to_f16(-2.5));
+            // Truncate across page boundary (130 -> 62) and re-append cleanly reuses pages.
+            base.truncate_tokens(62);
+            let next_pos = base.reserve_append(5);
+            assert_eq!(next_pos, 62);
+            assert_eq!(base.len_tokens(), 67);
+            assert!(!Arc::ptr_eq(&base.pages()[0], &snap.pages()[0]));
+            assert_eq!(snap.to_token_major_vec(), k_flat_ref[..100 * KV_OUT]);
+        }
+
+        // 3. Split-KV FlashDecoding GQA-8 exact match across kv_len = 1024..=8192 (128 pages).
+        let q_all: Vec<f32> = (0..N_Q * HD).map(|_| next() * 0.4).collect();
+        let gate_all: Vec<f32> = (0..N_Q * HD).map(|_| next() * 1.2).collect();
+        let scale = (HD as f32).sqrt().recip();
+        let mut split_m = Vec::new();
+        let mut split_l = Vec::new();
+        let mut split_acc = Vec::new();
+        for &(ctx_len, sel_len) in &[(1024usize, 1024usize), (2048, 2048), (4096, 2051), (8192, 2063)] {
+            let sel: Vec<usize> = (0..sel_len).map(|i| (i * ctx_len) / sel_len).collect();
+            let mut got = vec![0.0_f32; N_Q * HD];
+            qsa_split_kv_single_8q(
+                &q_all,
+                &gate_all,
+                &k_paged,
+                &v_paged,
+                N_KV,
+                HD,
+                &sel,
+                scale,
+                &mut split_m,
+                &mut split_l,
+                &mut split_acc,
+                &mut got,
+            );
+            let mut expected = vec![0.0_f32; N_Q * HD];
+            for qh in 0..N_Q {
+                let kvh = qh / 8;
+                let qv = &q_all[qh * HD..(qh + 1) * HD];
+                let gv = &gate_all[qh * HD..(qh + 1) * HD];
+                let mut sc = vec![0.0_f32; sel.len()];
+                for (i, &kt) in sel.iter().enumerate() {
+                    let kv = &k_flat_ref[kt * KV_OUT + kvh * HD..][..HD];
+                    sc[i] = qv.iter().zip(kv).map(|(&a, &b)| a * f16_to_f32(b)).sum::<f32>() * scale;
+                }
+                let mx = sc.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let mut sm = 0.0_f32;
+                for v in &mut sc {
+                    *v = (*v - mx).exp();
+                    sm += *v;
+                }
+                let out_h = &mut expected[qh * HD..(qh + 1) * HD];
+                for (&w, &kt) in sc.iter().zip(&sel) {
+                    let wn = w / sm;
+                    let vv = &v_flat_ref[kt * KV_OUT + kvh * HD..][..HD];
+                    for (o, &vb) in out_h.iter_mut().zip(vv) {
+                        *o += wn * f16_to_f32(vb);
+                    }
+                }
+                for (o, &g) in out_h.iter_mut().zip(gv) {
+                    *o *= sigmoid(g);
+                }
+            }
+            let max_d = expected
+                .iter()
+                .zip(&got)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_d < 1e-5,
+                "paged qsa_split_kv_single_8q ctx={ctx_len} sel={sel_len}: max_diff={max_d}"
+            );
+        }
+
+        // 4. `step_qsa_multi` vs `step_qsa` crossing `pos = 8190 -> 8201` (page boundary 127 -> 128,
+        //    Union-KV + Split-KV + Batched Indexer + parallel paged append).
+        let cfg = Qwen4Config {
+            vocab_size: 64,
+            lm_head_vocab_size: 64,
+            hidden_size: 64,
+            num_hidden_layers: 1,
+            layer_types: vec![LayerType::FullAttention],
+            dropped_attn_layers: vec![],
+            rms_norm_eps: 1e-6,
+            hc_count: 1,
+            hc_lowrank: 16,
+            ple_layer_ids: vec![],
+            ple_base_snapshot: None,
+            ple_embed_dim: 16,
+            ple_conv_kernel_size: 4,
+            ngram_size: 2,
+            heads_per_ngram: 1,
+            split_ngram_parts: 1,
+            eos_token_id: 0,
+            linear_conv_kernel_dim: 4,
+            linear_key_head_dim: 16,
+            linear_value_head_dim: 16,
+            linear_num_key_heads: 2,
+            linear_num_value_heads: 2,
+            output_gate_act: GateActivation::Silu,
+            num_attention_heads: N_Q,
+            num_key_value_heads: N_KV,
+            head_dim: HD,
+            partial_rotary_factor: 0.25,
+            rope_theta: 10_000.0,
+            indexer_n_heads: 4,
+            indexer_kv_heads: 1,
+            indexer_head_dim: 128,
+            indexer_budget: 2048,
+            indexer_compress_ratio: 16,
+            num_experts: 2,
+            layer_num_experts: vec![2],
+            num_experts_per_tok: 1,
+            moe_intermediate_size: 32,
+            shared_expert_intermediate_size: 32,
+            norm_topk_prob: true,
+            codebook_scale: None,
+        };
+        let make_lin = |rows: usize, cols: usize, next: &mut dyn FnMut() -> f32| -> LinearWeight {
+            let mut bytes = Vec::with_capacity(rows * cols * 2);
+            for _ in 0..rows * cols {
+                bytes.extend_from_slice(&f32_to_bf16(next() * 0.08).to_le_bytes());
+            }
+            LinearWeight::Bf16(Bf16Tensor::from_bytes_for_test(bytes, vec![rows, cols]))
+        };
+        let h = cfg.hidden_size;
+        let o_in = N_Q * HD;
+        let i_hd = cfg.indexer_head_dim;
+        let i_qk_out = (cfg.indexer_n_heads + cfg.indexer_kv_heads) * i_hd;
+        let qsa = QsaWeights {
+            q_proj: make_lin(o_in * 2, h, &mut next),
+            k_proj: make_lin(KV_OUT, h, &mut next),
+            v_proj: make_lin(KV_OUT, h, &mut next),
+            o_proj: make_lin(h, o_in, &mut next),
+            q_norm: (0..HD).map(|_| next() * 0.1).collect(),
+            k_norm: (0..HD).map(|_| next() * 0.1).collect(),
+            index_qk_proj: make_lin(i_qk_out, h, &mut next),
+            index_q_norm: (0..i_hd).map(|_| next() * 0.1).collect(),
+            index_k_norm: (0..i_hd).map(|_| next() * 0.1).collect(),
+        };
+        let rotary_dim = ((HD as f32) * cfg.partial_rotary_factor) as usize;
+        let rope_inv_freq = compute_rope_inv_freq(rotary_dim, cfg.rope_theta);
+        let rope_half = rope_inv_freq.len();
+
+        // Base at `pos = 8190` (`511` complete groups of 16 + `14` tail tokens) crossing `8192`.
+        const BASE_8K: usize = 8190;
+        const COMP_G: usize = BASE_8K / 16;
+        const TAIL_L: usize = BASE_8K % 16;
+        let init_ck: Vec<f32> = (0..COMP_G * i_hd).map(|_| next() * 0.3).collect();
+        let mut init_tail = vec![0.0_f32; 16 * i_hd];
+        for v in &mut init_tail[..TAIL_L * i_hd] {
+            *v = next() * 0.3;
+        }
+        let mut base_k = k_paged.clone_active();
+        let mut base_v = v_paged.clone_active();
+        base_k.truncate_tokens(BASE_8K);
+        base_v.truncate_tokens(BASE_8K);
+
+        let make_8k_cache = || -> DecodeCache {
+            DecodeCache {
+                pos: BASE_8K,
+                fed_tokens: vec![1; BASE_8K],
+                ple_states: vec![None],
+                attn_states: vec![AttnState::Full {
+                    k_cache: base_k.clone_active(),
+                    v_cache: base_v.clone_active(),
+                    compressed_k: init_ck.clone(),
+                    tail_k: init_tail.clone(),
+                    tail_len: TAIL_L,
+                    tail_start_pos: COMP_G * 16,
+                }],
+                gdn_num_vh: cfg.linear_num_value_heads,
+                gdn_k_head_dim: cfg.linear_key_head_dim,
+                gdn_v_head_dim: cfg.linear_value_head_dim,
+                gdn_conv_dim: cfg.linear_num_key_heads * cfg.linear_key_head_dim * 2
+                    + cfg.linear_num_value_heads * cfg.linear_value_head_dim,
+                gdn_conv_state_len: cfg.linear_conv_kernel_dim.saturating_sub(1),
+                scratch: Scratch {
+                    h_buf: vec![0.0; h],
+                    hc_norm_buf: vec![0.0; h],
+                    hc_norm_rot_buf: vec![0.0; h],
+                    hc_down_buf: vec![0.0; 16],
+                    hc_down_rot_buf: vec![0.0; 16],
+                    hc_inject_buf: vec![0.0; 1],
+                    mixed_buf: vec![0.0; h],
+                    mixed_rot_buf: vec![0.0; h],
+                    sub_out_buf: vec![0.0; h],
+                    cos_buf: vec![0.0; rope_half],
+                    sin_buf: vec![0.0; rope_half],
+                    cos_g_buf: vec![0.0; rope_half],
+                    sin_g_buf: vec![0.0; rope_half],
+                    ple_emb_buf: vec![0.0; 16],
+                    ple_row_buf: vec![0; (cfg.ngram_size - 1) * cfg.heads_per_ngram],
+                    ple_prefetched_layer: None,
+                    ple_key_raw_buf: vec![0.0; h],
+                    ple_key_norm_buf: vec![0.0; h],
+                    ple_query_norm_buf: vec![0.0; h],
+                    ple_val_buf: vec![0.0; h],
+                    ple_gated_buf: vec![0.0; h],
+                    ple_conv_in_buf: vec![0.0; h],
+                    gdn_qkv_buf: vec![0.0; 96],
+                    gdn_z_buf: vec![0.0; 32],
+                    gdn_b_buf: vec![0.0; 2],
+                    gdn_a_buf: vec![0.0; 2],
+                    gdn_heads_out_buf: vec![0.0; 32],
+                    gdn_out_rot_buf: vec![0.0; 32],
+                    qsa_qg_buf: vec![0.0; o_in * 2],
+                    qsa_q_buf: vec![0.0; o_in],
+                    qsa_gate_buf: vec![0.0; o_in],
+                    qsa_k_buf: vec![0.0; KV_OUT],
+                    qsa_v_buf: vec![0.0; KV_OUT],
+                    qsa_iqk_buf: vec![0.0; i_qk_out],
+                    qsa_iq_buf: vec![0.0; cfg.indexer_n_heads * i_hd],
+                    qsa_k_mean_buf: vec![0.0; i_hd],
+                    qsa_k_comp_buf: vec![0.0; i_hd],
+                    qsa_scores_buf: Vec::new(),
+                    qsa_sel_pos_buf: Vec::new(),
+                    qsa_attn_scores_buf: Vec::new(),
+                    qsa_attn_out_buf: vec![0.0; o_in],
+                    qsa_out_rot_buf: vec![0.0; o_in],
+                    qsa_split_m: Vec::new(),
+                    qsa_split_l: Vec::new(),
+                    qsa_split_acc: Vec::new(),
+                    moe_router_buf: vec![0.0; 2],
+                    moe_topk_buf: Vec::new(),
+                    moe_sh_gate_buf: vec![0.0; 32],
+                    moe_sh_gate_rot_buf: vec![0.0; 32],
+                    moe_sh_up_buf: vec![0.0; 32],
+                    moe_sh_out_buf: vec![0.0; h],
+                    moe_exp_gu_buf: vec![0.0; 64],
+                    moe_exp_out_buf: vec![0.0; h],
+                    moe_x_act: QuantAct16::new(),
+                },
+                spec_scratch: None,
+            }
+        };
+
+        let n_tok = 11usize; // crosses 8192 (page 127 -> 128) and compress_ratio=16 boundary!
+        let xs: Vec<f32> = (0..n_tok * h).map(|_| next() * 0.4).collect();
+        let mut c_seq = make_8k_cache();
+        let mut out_seq = Vec::with_capacity(n_tok * h);
+        for t in 0..n_tok {
+            let pos = BASE_8K + t;
+            c_seq.scratch.mixed_buf.copy_from_slice(&xs[t * h..(t + 1) * h]);
+            compute_rope_cos_sin(
+                pos,
+                &rope_inv_freq,
+                &mut c_seq.scratch.cos_buf,
+                &mut c_seq.scratch.sin_buf,
+            );
+            step_qsa(
+                &cfg,
+                &rope_inv_freq,
+                &qsa,
+                pos,
+                &mut c_seq.attn_states[0],
+                &mut c_seq.scratch,
+            );
+            out_seq.extend_from_slice(&c_seq.scratch.sub_out_buf);
+            c_seq.pos += 1;
+        }
+
+        let mut c_bat = make_8k_cache();
+        let mut bs = BatchScratch::new(&cfg, n_tok, rope_half);
+        bs.mixed_all[..n_tok * h].copy_from_slice(&xs);
+        for t in 0..n_tok {
+            compute_rope_cos_sin(
+                BASE_8K + t,
+                &rope_inv_freq,
+                &mut bs.cos_all[t * rope_half..(t + 1) * rope_half],
+                &mut bs.sin_all[t * rope_half..(t + 1) * rope_half],
+            );
+        }
+        let dummy_toks = vec![1u32; n_tok];
+        let mut slots = [SpecSlotForwardItem {
+            cache: &mut c_bat,
+            tokens: &dummy_toks,
+            logits_start: 0,
+            spec_stash: None,
+        }];
+        step_qsa_multi(&cfg, &rope_inv_freq, &qsa, 0, &mut slots, &[(0, n_tok)], n_tok, &mut bs);
+        let max_d = out_seq
+            .iter()
+            .zip(&bs.sub_out_all[..n_tok * h])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(max_d < 1e-5, "step_qsa_multi vs step_qsa at 8190..8201: max_diff={max_d}");
     }
 }

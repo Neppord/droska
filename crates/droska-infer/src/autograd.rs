@@ -16,7 +16,7 @@ use crate::model::{
 use crate::opd::{OpdLossMode, OpdTarget, opd_scalar_rkl_step_into, opd_topk_hybrid_kl_step_into};
 use crate::ops::{
     apply_partial_rope_in_place, axpy_bf16_f32, axpy_f16_f32, axpy_f32, compute_rope_cos_sin,
-    decode_bf16_slice, dot_bf16_f32, dot_f16_f32, f32_to_f16, l2norm_in_place,
+    decode_bf16_slice, dot_bf16_f32, dot_f16_f32, l2norm_in_place,
     rmsnorm_gated_in_place, rmsnorm_one_centered, sigmoid, silu, softmax_in_place, softplus,
     swiglu_slice,
 };
@@ -4599,6 +4599,8 @@ fn qsa_attention_slot_incremental(
     let mut k_tmp = vec![0.0_f32; hd];
     let mut sel_scratch = QsaSelectScratch::new(cfg);
 
+    let _k_base = k_cache.reserve_append(t_len);
+    let _v_base = v_cache.reserve_append(t_len);
     for t in 0..t_len {
         let pos = base_pos + t;
         compute_rope_cos_sin(pos, rope_inv_freq, &mut cos, &mut sin);
@@ -4620,9 +4622,9 @@ fn qsa_attention_slot_incremental(
                 &mut k_tmp,
             );
             apply_partial_rope_in_place(&mut k_tmp, &cos, &sin);
-            k_cache.extend(k_tmp.iter().map(|&v| f32_to_f16(v)));
+            k_cache.write_head_f32(pos, kvh, &k_tmp);
         }
-        v_cache.extend(v_seq[t * kv_out..(t + 1) * kv_out].iter().map(|&v| f32_to_f16(v)));
+        v_cache.write_all_heads_f32(pos, &v_seq[t * kv_out..(t + 1) * kv_out]);
         sels.push(qsa_select_positions(
             cfg,
             rope_inv_freq,
@@ -4655,7 +4657,7 @@ fn qsa_attention_slot_incremental(
             scores.resize(sel.len(), 0.0);
             let q_vec = &q_all[t * o_in + qh * hd..t * o_in + (qh + 1) * hd];
             for (idx, &kt) in sel.iter().enumerate() {
-                let k_vec = &k_cache[kt * kv_out + kvh * hd..kt * kv_out + (kvh + 1) * hd];
+                let k_vec = k_cache.row_slice(kt, kvh);
                 scores[idx] = dot_f16_f32(q_vec, k_vec) * scale;
             }
             softmax_in_place(&mut scores);
@@ -4665,7 +4667,7 @@ fn qsa_attention_slot_incremental(
             };
             out_h.fill(0.0);
             for (&w, &kt) in scores.iter().zip(sel.iter()) {
-                let v_vec = &v_cache[kt * kv_out + kvh * hd..kt * kv_out + (kvh + 1) * hd];
+                let v_vec = v_cache.row_slice(kt, kvh);
                 axpy_f16_f32(out_h, w, v_vec);
             }
             let g_h = &gates[t * o_in + qh * hd..t * o_in + (qh + 1) * hd];

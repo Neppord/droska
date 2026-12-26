@@ -4462,3 +4462,133 @@ fn synthetic_qwen4_fused_lm_head_exact_topk_serve_and_generate_parity() {
     let _ = fs::remove_dir_all(&dir_bf16);
     let _ = fs::remove_dir_all(&dir_w8);
 }
+
+#[test]
+fn synthetic_qwen4_paged_kv_cross_page_drskkv01_snapshot_and_spec_commit() {
+    use droska_infer::model::{PrefixSnapshot, SpecSlotForwardItem, SpecVerifyStash};
+
+    let dir = std::env::temp_dir().join(format!(
+        "droska-syn-paged-kv-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let (model, vocab, hidden) = build_multi_slot_test_model(&dir, 264);
+
+    // 1. Deferred speculative verify + commit crossing the 64-token page boundary (62 -> 67).
+    let prefix62: Vec<u32> = (0..62).map(|i| ((i * 23 + 5) % 250) as u32).collect();
+    let verify5 = [11u32, 29, 47, 83, 101];
+    let follow = [71u32, 133];
+    let mut h_tmp = vec![0.0_f32; hidden];
+    let mut stash = SpecVerifyStash::default();
+    let mut spec_logits = vec![0.0_f32; verify5.len() * vocab];
+    for &commit_len in &[0usize, 2, 5] {
+        let mut c_spec = model.new_cache();
+        model.prefill_tokens_into(&mut c_spec, &prefix62, &mut h_tmp);
+        model.forward_spec_verify_into(&mut c_spec, &verify5, &mut stash, &mut spec_logits);
+        model.commit_spec_verify(&mut c_spec, &stash, commit_len);
+        assert_eq!(c_spec.seq_len(), prefix62.len() + commit_len);
+
+        let mut c_ref = model.new_cache();
+        model.prefill_tokens_into(&mut c_ref, &prefix62, &mut h_tmp);
+        let mut ref_tmp = vec![0.0_f32; vocab];
+        for &tok_id in &verify5[..commit_len] {
+            model.forward_logits_into(&mut c_ref, tok_id, &mut ref_tmp);
+        }
+        let mut got = vec![0.0_f32; vocab];
+        let mut exp = vec![0.0_f32; vocab];
+        for &ft in &follow {
+            model.forward_logits_into(&mut c_spec, ft, &mut got);
+            model.forward_logits_into(&mut c_ref, ft, &mut exp);
+            let max_d = got.iter().zip(&exp).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+            assert!(max_d < 1e-5, "cross-page spec commit_len={commit_len} diff={max_d}");
+        }
+    }
+
+    // 2. DRSKKV01 save/load round-trip across >3 pages (195 tokens, non-multiple of 64).
+    let long195: Vec<u32> = (0..195).map(|i| ((i * 37 + 13) % 250) as u32).collect();
+    let mut c_orig = model.new_cache();
+    model.prefill_tokens_into(&mut c_orig, &long195, &mut h_tmp);
+    let kv_path = dir.join("paged_195.kv");
+    c_orig.save_to_file(&kv_path).unwrap();
+    let mut c_loaded = model.load_cache_from_file(&kv_path).unwrap();
+    assert_eq!(c_loaded.seq_len(), 195);
+    assert_eq!(c_loaded.fed_tokens(), long195.as_slice());
+    let mut l_orig = vec![0.0_f32; vocab];
+    let mut l_loaded = vec![0.0_f32; vocab];
+    for &ft in &[17u32, 92, 203] {
+        model.forward_logits_into(&mut c_orig, ft, &mut l_orig);
+        model.forward_logits_into(&mut c_loaded, ft, &mut l_loaded);
+        for (a, b) in l_orig.iter().zip(&l_loaded) {
+            assert_eq!(a.to_bits(), b.to_bits(), "DRSKKV01 paged reload must be bit-exact");
+        }
+    }
+
+    // 3. PrefixSnapshot CoW restore at pos=100 (partial page 1) into two concurrent slots
+    //    diverging across page boundary 1 -> 2 in the SAME multi-slot forward batch!
+    let prefix100: Vec<u32> = (0..100).map(|i| ((i * 17 + 3) % 250) as u32).collect();
+    let suffix_a: Vec<u32> = (0..35).map(|i| ((i * 11 + 1) % 250) as u32).collect();
+    let suffix_b: Vec<u32> = (0..35).map(|i| ((i * 29 + 9) % 250) as u32).collect();
+    let mut c_base = model.new_cache();
+    model.prefill_tokens_into(&mut c_base, &prefix100, &mut h_tmp);
+    let mut snap = PrefixSnapshot::default();
+    c_base.save_full_snapshot(&mut snap);
+
+    let mut c_a = model.new_cache();
+    let mut c_b = model.new_cache();
+    c_a.restore_full_snapshot(&snap);
+    c_b.restore_full_snapshot(&snap);
+
+    let mut scratch = model.new_multi_slot_scratch(suffix_a.len() + suffix_b.len());
+    let mut bat_logits = vec![0.0_f32; (suffix_a.len() + suffix_b.len()) * vocab];
+    let mut items = [
+        SpecSlotForwardItem {
+            cache: &mut c_a,
+            tokens: &suffix_a,
+            logits_start: 0,
+            spec_stash: None,
+        },
+        SpecSlotForwardItem {
+            cache: &mut c_b,
+            tokens: &suffix_b,
+            logits_start: 0,
+            spec_stash: None,
+        },
+    ];
+    model.forward_multi_slot_with_spec_into(&mut items, &mut scratch, &mut bat_logits);
+
+    // Reference from-scratch runs for A, B, and uncorrupted snapshot probe.
+    let mut c_ref_a = model.new_cache();
+    let mut seq_a = prefix100.clone();
+    seq_a.extend_from_slice(&suffix_a);
+    model.prefill_tokens_into(&mut c_ref_a, &seq_a, &mut h_tmp);
+    let mut l_got_a = vec![0.0_f32; vocab];
+    let mut l_ref_a = vec![0.0_f32; vocab];
+    model.forward_logits_into(&mut c_a, 88, &mut l_got_a);
+    model.forward_logits_into(&mut c_ref_a, 88, &mut l_ref_a);
+    let da = l_got_a.iter().zip(&l_ref_a).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+    assert!(da < 1e-4, "CoW slot A post-diverge diff={da}");
+
+    let mut c_ref_b = model.new_cache();
+    let mut seq_b = prefix100.clone();
+    seq_b.extend_from_slice(&suffix_b);
+    model.prefill_tokens_into(&mut c_ref_b, &seq_b, &mut h_tmp);
+    let mut l_got_b = vec![0.0_f32; vocab];
+    let mut l_ref_b = vec![0.0_f32; vocab];
+    model.forward_logits_into(&mut c_b, 88, &mut l_got_b);
+    model.forward_logits_into(&mut c_ref_b, 88, &mut l_ref_b);
+    let db = l_got_b.iter().zip(&l_ref_b).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+    assert!(db < 1e-4, "CoW slot B post-diverge diff={db}");
+
+    // Snapshot itself must be completely untouched after both slots diverged!
+    let mut c_snap_check = model.new_cache();
+    c_snap_check.restore_full_snapshot(&snap);
+    let mut l_snap = vec![0.0_f32; vocab];
+    let mut l_base = vec![0.0_f32; vocab];
+    model.forward_logits_into(&mut c_snap_check, 44, &mut l_snap);
+    model.forward_logits_into(&mut c_base, 44, &mut l_base);
+    for (a, b) in l_snap.iter().zip(&l_base) {
+        assert_eq!(a.to_bits(), b.to_bits(), "PrefixSnapshot CoW mutated original snapshot!");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
