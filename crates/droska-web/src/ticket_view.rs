@@ -11,7 +11,7 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 
 use crate::api;
-use crate::sidebar::{DrawerSide, MainView, ResizableSidebar, SidebarState};
+use crate::sidebar::{DrawerId, MainView, ResizableSidebar, SidebarState};
 use crate::tool_form::{
     FieldValue, build_args_json, initial_values, parse_tool_params, render_param_field,
 };
@@ -510,7 +510,7 @@ pub fn TicketView(
     view! {
         <main class=move || {
             let st = expect_context::<SidebarState>();
-            let show_drawer = st.right_drawer.get() == Some(crate::sidebar::RightDrawer::Tickets);
+            let show_drawer = st.is_drawer_open(DrawerId::Tickets);
             let show_main = st.main_view.get() == MainView::Tickets;
             match (show_drawer, show_main) {
                 (true, true) => "slot-group",
@@ -519,7 +519,7 @@ pub fn TicketView(
                 (false, false) => "slot-group hide-drawer hide-main",
             }
         }>
-            <ResizableSidebar class="sidebar" side=DrawerSide::Right>
+            <ResizableSidebar class="sidebar" drawer=DrawerId::Tickets>
                 <div class="ticket-toolbar drawer-toolbar">
                     <form class="path-form" on:submit=on_root_submit>
                         <input

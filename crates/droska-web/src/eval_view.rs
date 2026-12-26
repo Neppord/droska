@@ -17,7 +17,7 @@ use crate::mikado_graph::{
     GraphSelection, MikadoGraphSvg, ResolvedSelection, resolve_selection, role_display_name,
     role_short_name, step_icon, ticket_status_label,
 };
-use crate::sidebar::{DrawerSide, MainView, ResizableSidebar, SidebarState};
+use crate::sidebar::{DrawerId, MainView, ResizableSidebar, SidebarState};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InspectorMode {
@@ -676,7 +676,7 @@ pub fn EvalView(on_open_raw_file: Callback<String>) -> impl IntoView {
     view! {
         <div class=move || {
             let st = expect_context::<SidebarState>();
-            let show_drawer = st.right_drawer.get() == Some(crate::sidebar::RightDrawer::Eval);
+            let show_drawer = st.is_drawer_open(DrawerId::Eval);
             let show_main = st.main_view.get() == MainView::Eval;
             match (show_drawer, show_main) {
                 (true, true) => "slot-group",
@@ -685,7 +685,7 @@ pub fn EvalView(on_open_raw_file: Callback<String>) -> impl IntoView {
                 (false, false) => "slot-group hide-drawer hide-main",
             }
         }>
-            <ResizableSidebar class="eval-sidebar" side=DrawerSide::Right>
+            <ResizableSidebar class="eval-sidebar" drawer=DrawerId::Eval>
                 <div class="eval-sidebar-header">
                     <span class="eval-sidebar-title">"Eval Runs"</span>
                     <div class="eval-sidebar-actions">

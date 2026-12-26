@@ -10,22 +10,32 @@ use crate::eval_view::EvalView;
 use crate::file_view::{FileView, OpenFileRequest};
 use crate::format::{format_bytes, is_within_root, scoped_breadcrumbs};
 use crate::mikado_view::MikadoView;
-use crate::sidebar::{DrawerSide, LeftDrawer, MainView, ResizableSidebar, RightDrawer, SidebarState};
+#[cfg(target_arch = "wasm32")]
+use crate::sidebar::element_client_rect;
+use crate::sidebar::{
+    DockZone, DrawerId, DropTarget, MainView, ResizableSidebar, SideSplitResizer, SidebarState,
+};
 use crate::ticket_view::TicketView;
 use crate::tools_view::ToolsView;
 
-fn initial_main_from_url() -> MainView {
+fn initial_route_from_url() -> (MainView, bool) {
     #[cfg(target_arch = "wasm32")]
     {
         window()
             .location()
             .hash()
-            .map(|h| MainView::from_hash(&h))
-            .unwrap_or(MainView::Chat)
+            .map(|h| {
+                if h.trim().trim_start_matches('#').eq_ignore_ascii_case("chat") {
+                    (MainView::Files, true)
+                } else {
+                    (MainView::from_hash(&h), false)
+                }
+            })
+            .unwrap_or((MainView::Files, false))
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        MainView::Chat
+        (MainView::Files, false)
     }
 }
 
@@ -53,14 +63,19 @@ enum DirState {
 
 #[component]
 pub fn App() -> impl IntoView {
+    let (initial_tab, open_chat) = initial_route_from_url();
     AppWithInitialTab(AppWithInitialTabProps {
-        initial_tab: initial_main_from_url(),
+        initial_tab,
+        open_chat,
     })
 }
 
 #[component]
-fn AppWithInitialTab(initial_tab: MainView) -> impl IntoView {
+fn AppWithInitialTab(initial_tab: MainView, open_chat: bool) -> impl IntoView {
     let sidebar_state = SidebarState::new(initial_tab);
+    if open_chat {
+        sidebar_state.open_drawer(DrawerId::Chat);
+    }
     provide_context(sidebar_state);
     Effect::new(move || {
         sync_main_to_url(sidebar_state.main_view.get());
@@ -168,13 +183,13 @@ fn AppWithInitialTab(initial_tab: MainView) -> impl IntoView {
     });
 
     let on_open_raw_file = Callback::new(move |file_path: String| {
-        sidebar_state.left_drawer.set(Some(LeftDrawer::Files));
+        sidebar_state.open_drawer(DrawerId::Files);
         sidebar_state.main_view.set(MainView::Files);
         request_open_file(file_path, None);
     });
 
     let on_open_match = Callback::new(move |(file_path, line): (String, usize)| {
-        sidebar_state.left_drawer.set(Some(LeftDrawer::Files));
+        sidebar_state.open_drawer(DrawerId::Files);
         sidebar_state.main_view.set(MainView::Files);
         request_open_file(file_path, Some(line));
     });
@@ -184,7 +199,7 @@ fn AppWithInitialTab(initial_tab: MainView) -> impl IntoView {
     });
 
     let on_open_tickets_tab = Callback::new(move |()| {
-        sidebar_state.right_drawer.set(Some(RightDrawer::Tickets));
+        sidebar_state.open_drawer(DrawerId::Tickets);
         sidebar_state.main_view.set(MainView::Tickets);
     });
 
@@ -212,68 +227,137 @@ fn AppWithInitialTab(initial_tab: MainView) -> impl IntoView {
         }
     };
 
+    #[cfg(target_arch = "wasm32")]
+    {
+        let move_handle = window_event_listener(leptos::ev::mousemove, move |ev| {
+            let Some(mut drag) = sidebar_state.tab_drag.get_untracked() else {
+                return;
+            };
+            let x = ev.client_x() as f64;
+            let y = ev.client_y() as f64;
+            drag.client_x = x;
+            drag.client_y = y;
+            if !drag.active {
+                let dx = x - drag.start_x;
+                let dy = y - drag.start_y;
+                if (dx * dx + dy * dy).sqrt() > 4.0 {
+                    drag.active = true;
+                }
+            }
+            sidebar_state.tab_drag.set(Some(drag));
+        });
+        let up_handle = window_event_listener(leptos::ev::mouseup, move |_| {
+            let Some(drag) = sidebar_state.tab_drag.get_untracked() else {
+                return;
+            };
+            sidebar_state.tab_drag.set(None);
+            if drag.active {
+                sidebar_state.suppress_tab_click.set(true);
+                set_timeout(
+                    move || {
+                        let _ = sidebar_state.suppress_tab_click.try_set(false);
+                    },
+                    std::time::Duration::from_millis(0),
+                );
+                if let Some(target) = drag.target {
+                    sidebar_state.move_drawer(drag.drawer, target.zone, Some(target.insert_index));
+                }
+            }
+        });
+        let key_handle = window_event_listener(leptos::ev::keydown, move |ev| {
+            if ev.key() == "Escape" && sidebar_state.tab_drag.get_untracked().is_some() {
+                sidebar_state.tab_drag.set(None);
+            }
+        });
+        on_cleanup(move || {
+            move_handle.remove();
+            up_handle.remove();
+            key_handle.remove();
+        });
+    }
+
+    let workbench_style = move || {
+        if sidebar_state.is_side_vertically_split() {
+            let split = sidebar_state.mid_split_pct.get();
+            format!(
+                "grid-template-rows: auto auto auto minmax(80px, {split:.1}fr) 5px minmax(80px, {:.1}fr) auto auto auto;",
+                100.0 - split
+            )
+        } else {
+            "grid-template-rows: auto auto auto minmax(0, 1fr) 0px 0px auto auto auto;".to_owned()
+        }
+    };
+
     view! {
         <div class="app-shell">
-            <header class="topbar">
-                <div class="brand">
-                    <span class="brand-mark">"droska"</span>
-                </div>
-
-                <button
-                    type="button"
+            <div
+                class=move || {
+                    if sidebar_state.is_dragging_active() {
+                        "workbench dock-dragging"
+                    } else {
+                        "workbench"
+                    }
+                }
+                node_ref=sidebar_state.workbench_ref
+                style=workbench_style
+                on:mousemove=move |ev| {
+                    if sidebar_state.is_dragging_active() {
+                        sidebar_state.set_drop_target(
+                            None,
+                            ev.client_x() as f64,
+                            ev.client_y() as f64,
+                        );
+                    }
+                }
+            >
+                <nav
                     class=move || {
-                        if sidebar_state.main_view.get() == MainView::Chat {
-                            "mode-tab active"
+                        let empty = sidebar_state.layout.with(|l| {
+                            l.drawers_in(DockZone::LeftTop).is_empty()
+                                && l.drawers_in(DockZone::LeftBottom).is_empty()
+                        });
+                        if empty {
+                            "gutter gutter-left gutter-empty"
                         } else {
-                            "mode-tab"
+                            "gutter gutter-left"
                         }
                     }
-                    on:click=move |_| sidebar_state.main_view.set(MainView::Chat)
+                    aria-label="Left drawers"
                 >
-                    "Chat"
-                </button>
-            </header>
-
-            <div class="workbench">
-                <nav class="gutter gutter-left" aria-label="Left drawers">
-                    <button
-                        type="button"
-                        class=move || {
-                            if sidebar_state.left_drawer.get() == Some(LeftDrawer::Files) {
-                                "gutter-btn active"
-                            } else {
-                                "gutter-btn"
-                            }
-                        }
-                        title="Files drawer"
-                        on:click=move |_| sidebar_state.toggle_left(LeftDrawer::Files)
-                    >
-                        "Files"
-                    </button>
-                    <button
-                        type="button"
-                        class=move || {
-                            if sidebar_state.left_drawer.get() == Some(LeftDrawer::Tools) {
-                                "gutter-btn active"
-                            } else {
-                                "gutter-btn"
-                            }
-                        }
-                        title="Tools drawer"
-                        on:click=move |_| sidebar_state.toggle_left(LeftDrawer::Tools)
-                    >
-                        "Tools"
-                    </button>
+                    {render_dock_zone(DockZone::LeftTop, "dock-zone dock-zone-left-top", sidebar_state)}
+                    {render_dock_zone(DockZone::LeftBottom, "dock-zone dock-zone-left-bottom", sidebar_state)}
                 </nav>
 
-                <Show when=move || sidebar_state.main_view.get() == MainView::Chat>
-                    <div class="slot-main">
-                        <ChatView workspace_dir=current_dir />
-                    </div>
-                </Show>
+                <nav
+                    class=move || {
+                        let empty = sidebar_state
+                            .layout
+                            .with(|l| l.drawers_in(DockZone::TopCenter).is_empty());
+                        if empty {
+                            "gutter gutter-horizontal gutter-top gutter-empty"
+                        } else {
+                            "gutter gutter-horizontal gutter-top"
+                        }
+                    }
+                    aria-label="Top drawers"
+                >
+                    {render_dock_zone(DockZone::TopCenter, "dock-zone dock-zone-top-center", sidebar_state)}
+                </nav>
 
                 <div class=move || {
-                    let show_drawer = sidebar_state.left_drawer.get() == Some(LeftDrawer::Files);
+                    if sidebar_state.is_drawer_open(DrawerId::Chat) {
+                        "slot-group"
+                    } else {
+                        "slot-group hide-drawer"
+                    }
+                }>
+                    <ResizableSidebar class="sidebar chat-drawer" drawer=DrawerId::Chat>
+                        <ChatView workspace_dir=current_dir />
+                    </ResizableSidebar>
+                </div>
+
+                <div class=move || {
+                    let show_drawer = sidebar_state.is_drawer_open(DrawerId::Files);
                     let show_main = sidebar_state.main_view.get() == MainView::Files;
                     match (show_drawer, show_main) {
                         (true, true) => "slot-group",
@@ -282,7 +366,7 @@ fn AppWithInitialTab(initial_tab: MainView) -> impl IntoView {
                         (false, false) => "slot-group hide-drawer hide-main",
                     }
                 }>
-                <ResizableSidebar class="sidebar" side=DrawerSide::Left>
+                <ResizableSidebar class="sidebar" drawer=DrawerId::Files>
                     <div class="files-path-bar">
                         <button
                             type="button"
@@ -507,7 +591,7 @@ fn AppWithInitialTab(initial_tab: MainView) -> impl IntoView {
                 </div>
 
                 <Show when=move || {
-                    sidebar_state.left_drawer.get() == Some(LeftDrawer::Tools)
+                    sidebar_state.is_drawer_open(DrawerId::Tools)
                         || sidebar_state.main_view.get() == MainView::Tools
                 }>
                     <ToolsView
@@ -517,7 +601,7 @@ fn AppWithInitialTab(initial_tab: MainView) -> impl IntoView {
                 </Show>
 
                 <Show when=move || {
-                    sidebar_state.right_drawer.get() == Some(RightDrawer::Mikado)
+                    sidebar_state.is_drawer_open(DrawerId::Mikado)
                         || sidebar_state.main_view.get() == MainView::Mikado
                 }>
                     <MikadoView
@@ -529,7 +613,7 @@ fn AppWithInitialTab(initial_tab: MainView) -> impl IntoView {
                 </Show>
 
                 <Show when=move || {
-                    sidebar_state.right_drawer.get() == Some(RightDrawer::Tickets)
+                    sidebar_state.is_drawer_open(DrawerId::Tickets)
                         || sidebar_state.main_view.get() == MainView::Tickets
                 }>
                     <TicketView
@@ -540,58 +624,356 @@ fn AppWithInitialTab(initial_tab: MainView) -> impl IntoView {
                 </Show>
 
                 <Show when=move || {
-                    sidebar_state.right_drawer.get() == Some(RightDrawer::Eval)
+                    sidebar_state.is_drawer_open(DrawerId::Eval)
                         || sidebar_state.main_view.get() == MainView::Eval
                 }>
                     <EvalView on_open_raw_file=on_open_raw_file />
                 </Show>
 
-                <nav class="gutter gutter-right" aria-label="Right drawers">
-                    <button
-                        type="button"
-                        class=move || {
-                            if sidebar_state.right_drawer.get() == Some(RightDrawer::Mikado) {
-                                "gutter-btn active"
-                            } else {
-                                "gutter-btn"
-                            }
+                <Show when=move || {
+                    sidebar_state.is_zone_open(DockZone::LeftTop)
+                        && sidebar_state.is_zone_open(DockZone::LeftBottom)
+                }>
+                    <SideSplitResizer col=2 />
+                </Show>
+
+                <Show when=move || {
+                    sidebar_state.is_zone_open(DockZone::RightTop)
+                        && sidebar_state.is_zone_open(DockZone::RightBottom)
+                }>
+                    <SideSplitResizer col=6 />
+                </Show>
+
+                <nav
+                    class=move || {
+                        let empty = sidebar_state
+                            .layout
+                            .with(|l| l.drawers_in(DockZone::BottomCenter).is_empty());
+                        if empty {
+                            "gutter gutter-horizontal gutter-bottom gutter-empty"
+                        } else {
+                            "gutter gutter-horizontal gutter-bottom"
                         }
-                        title="Mikado drawer"
-                        on:click=move |_| sidebar_state.toggle_right(RightDrawer::Mikado)
-                    >
-                        "Mikado"
-                    </button>
-                    <button
-                        type="button"
-                        class=move || {
-                            if sidebar_state.right_drawer.get() == Some(RightDrawer::Tickets) {
-                                "gutter-btn active"
-                            } else {
-                                "gutter-btn"
-                            }
-                        }
-                        title="Tickets drawer"
-                        on:click=move |_| sidebar_state.toggle_right(RightDrawer::Tickets)
-                    >
-                        "Tickets"
-                    </button>
-                    <button
-                        type="button"
-                        class=move || {
-                            if sidebar_state.right_drawer.get() == Some(RightDrawer::Eval) {
-                                "gutter-btn active"
-                            } else {
-                                "gutter-btn"
-                            }
-                        }
-                        title="Eval drawer"
-                        on:click=move |_| sidebar_state.toggle_right(RightDrawer::Eval)
-                    >
-                        "Eval"
-                    </button>
+                    }
+                    aria-label="Bottom drawers"
+                >
+                    {render_dock_zone(DockZone::BottomCenter, "dock-zone dock-zone-bottom-center", sidebar_state)}
                 </nav>
+
+                <nav
+                    class=move || {
+                        let empty = sidebar_state.layout.with(|l| {
+                            l.drawers_in(DockZone::RightTop).is_empty()
+                                && l.drawers_in(DockZone::RightBottom).is_empty()
+                        });
+                        if empty {
+                            "gutter gutter-right gutter-empty"
+                        } else {
+                            "gutter gutter-right"
+                        }
+                    }
+                    aria-label="Right drawers"
+                >
+                    {render_dock_zone(DockZone::RightTop, "dock-zone dock-zone-right-top", sidebar_state)}
+                    {render_dock_zone(DockZone::RightBottom, "dock-zone dock-zone-right-bottom", sidebar_state)}
+                </nav>
+
+                {render_drag_overlays(sidebar_state)}
             </div>
         </div>
+    }
+}
+
+fn render_dock_zone(
+    zone: DockZone,
+    base_class: &'static str,
+    state: SidebarState,
+) -> impl IntoView {
+    let zone_class = move || {
+        let mut cls = String::from(base_class);
+        if let Some(drag) = state.tab_drag.get()
+            && drag.active
+        {
+            let empty = state.layout.with(|l| l.drawers_in(zone).is_empty());
+            if empty {
+                cls.push_str(" drag-hint");
+            }
+            if drag.target.is_some_and(|t| t.zone == zone) {
+                cls.push_str(" drop-hover");
+            }
+        }
+        cls
+    };
+
+    view! {
+        <div
+            class=zone_class
+            data-dock-zone=zone.key()
+            data-zone-label=zone.label()
+            on:mousemove=move |ev| {
+                if !state.is_dragging_active() {
+                    return;
+                }
+                ev.stop_propagation();
+                let len = state.layout.with_untracked(|l| l.drawers_in(zone).len());
+                state.set_drop_target(
+                    Some(DropTarget {
+                        zone,
+                        insert_index: len,
+                    }),
+                    ev.client_x() as f64,
+                    ev.client_y() as f64,
+                );
+            }
+        >
+            {move || {
+                let drawers = state.layout.with(|l| l.drawers_in(zone).to_vec());
+                let len = drawers.len();
+                drawers
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, drawer)| {
+                        let tab_class = move || {
+                            let mut cls = String::from("gutter-btn");
+                            if state.is_drawer_open(drawer) {
+                                cls.push_str(" active");
+                            }
+                            if let Some(drag) = state.tab_drag.get()
+                                && drag.active
+                            {
+                                if drag.drawer == drawer {
+                                    cls.push_str(" dragging-source");
+                                }
+                                if let Some(target) = drag.target
+                                    && target.zone == zone
+                                {
+                                    if target.insert_index == idx {
+                                        cls.push_str(" drop-before");
+                                    } else if idx + 1 == len && target.insert_index == len {
+                                        cls.push_str(" drop-after");
+                                    }
+                                }
+                            }
+                            cls
+                        };
+
+                        view! {
+                            <button
+                                type="button"
+                                class=tab_class
+                                data-drawer=drawer.key()
+                                title=format!("{} drawer (drag to rearrange)", drawer.label())
+                                on:mousedown=move |ev| {
+                                    if ev.button() != 0 {
+                                        return;
+                                    }
+                                    ev.prevent_default();
+                                    ev.stop_propagation();
+                                    state.start_tab_drag(
+                                        drawer,
+                                        ev.client_x() as f64,
+                                        ev.client_y() as f64,
+                                    );
+                                }
+                                on:mousemove=move |ev| {
+                                    if !state.is_dragging_active() {
+                                        return;
+                                    }
+                                    ev.stop_propagation();
+                                    let first_half = {
+                                        #[cfg(target_arch = "wasm32")]
+                                        {
+                                            ev.current_target()
+                                                .and_then(|t| {
+                                                    let js_val: &leptos::wasm_bindgen::JsValue =
+                                                        t.as_ref();
+                                                    element_client_rect(js_val)
+                                                })
+                                                .is_some_and(|(left, top, width, height)| {
+                                                    if zone.is_horizontal() {
+                                                        (ev.client_x() as f64) < left + width / 2.0
+                                                    } else {
+                                                        (ev.client_y() as f64) < top + height / 2.0
+                                                    }
+                                                })
+                                        }
+                                        #[cfg(not(target_arch = "wasm32"))]
+                                        {
+                                            let _ = ev;
+                                            true
+                                        }
+                                    };
+                                    let insert_index = if first_half { idx } else { idx + 1 };
+                                    state.set_drop_target(
+                                        Some(DropTarget { zone, insert_index }),
+                                        ev.client_x() as f64,
+                                        ev.client_y() as f64,
+                                    );
+                                }
+                                on:click=move |_| {
+                                    if state.suppress_tab_click.get_untracked() {
+                                        state.suppress_tab_click.set(false);
+                                        return;
+                                    }
+                                    state.toggle_drawer(drawer);
+                                }
+                            >
+                                {drawer.label()}
+                            </button>
+                        }
+                    })
+                    .collect_view()
+            }}
+        </div>
+    }
+}
+
+fn render_overlay_pad(zone: DockZone, cls: &'static str, state: SidebarState) -> impl IntoView {
+    view! {
+        <div
+            class=move || {
+                let hovered = state
+                    .tab_drag
+                    .with(|d| d.and_then(|s| s.target).is_some_and(|t| t.zone == zone));
+                if hovered {
+                    format!("dock-overlay-zone {cls} drop-hover")
+                } else {
+                    format!("dock-overlay-zone {cls}")
+                }
+            }
+            data-dock-zone=zone.key()
+            on:mousemove=move |ev| {
+                ev.stop_propagation();
+                state.set_drop_target(
+                    Some(DropTarget {
+                        zone,
+                        insert_index: 0,
+                    }),
+                    ev.client_x() as f64,
+                    ev.client_y() as f64,
+                );
+            }
+        >
+            {zone.label()}
+        </div>
+    }
+}
+
+fn render_drag_overlays(state: SidebarState) -> impl IntoView {
+    view! {
+        <Show when=move || state.is_dragging_active()>
+            {move || {
+                let (top_empty, bottom_empty, left_empty, right_empty) =
+                    state.layout.with(|l| {
+                        (
+                            l.drawers_in(DockZone::TopCenter).is_empty(),
+                            l.drawers_in(DockZone::BottomCenter).is_empty(),
+                            l.drawers_in(DockZone::LeftTop).is_empty()
+                                && l.drawers_in(DockZone::LeftBottom).is_empty(),
+                            l.drawers_in(DockZone::RightTop).is_empty()
+                                && l.drawers_in(DockZone::RightBottom).is_empty(),
+                        )
+                    });
+                view! {
+                    <>
+                        {top_empty.then(|| render_overlay_pad(DockZone::TopCenter, "dock-overlay-top", state))}
+                        {bottom_empty.then(|| render_overlay_pad(DockZone::BottomCenter, "dock-overlay-bottom", state))}
+                        {left_empty.then(|| view! {
+                            <>
+                                {render_overlay_pad(DockZone::LeftTop, "dock-overlay-left-top", state)}
+                                {render_overlay_pad(DockZone::LeftBottom, "dock-overlay-left-bottom", state)}
+                            </>
+                        })}
+                        {right_empty.then(|| view! {
+                            <>
+                                {render_overlay_pad(DockZone::RightTop, "dock-overlay-right-top", state)}
+                                {render_overlay_pad(DockZone::RightBottom, "dock-overlay-right-bottom", state)}
+                            </>
+                        })}
+                        {move || {
+                            let drag = state.tab_drag.get()?;
+                            if !drag.active {
+                                return None;
+                            }
+                            let target = drag.target?;
+                            let preview_cls = match target.zone {
+                                DockZone::LeftTop => "dock-preview-box dock-preview-left-top",
+                                DockZone::LeftBottom => "dock-preview-box dock-preview-left-bottom",
+                                DockZone::RightTop => "dock-preview-box dock-preview-right-top",
+                                DockZone::RightBottom => "dock-preview-box dock-preview-right-bottom",
+                                DockZone::TopCenter => "dock-preview-box dock-preview-top",
+                                DockZone::BottomCenter => "dock-preview-box dock-preview-bottom",
+                            };
+                            Some(view! { <div class=preview_cls /> })
+                        }}
+                        {move || {
+                            let drag = state.tab_drag.get()?;
+                            if !drag.active {
+                                return None;
+                            }
+                            let text = match drag.target {
+                                Some(t) => format!("{} → {}", drag.drawer.label(), t.zone.label()),
+                                None => drag.drawer.label().to_owned(),
+                            };
+                            let (gx, gy) = {
+                                #[cfg(target_arch = "wasm32")]
+                                {
+                                    let vw = window()
+                                        .inner_width()
+                                        .ok()
+                                        .and_then(|v| v.as_f64())
+                                        .unwrap_or(1280.0);
+                                    let vh = window()
+                                        .inner_height()
+                                        .ok()
+                                        .and_then(|v| v.as_f64())
+                                        .unwrap_or(800.0);
+                                    let x = if drag.client_x + 170.0 > vw {
+                                        (drag.client_x - 12.0).max(8.0)
+                                    } else {
+                                        drag.client_x + 12.0
+                                    };
+                                    let y = if drag.client_y + 42.0 > vh {
+                                        (drag.client_y - 32.0).max(8.0)
+                                    } else {
+                                        drag.client_y + 10.0
+                                    };
+                                    (x, y)
+                                }
+                                #[cfg(not(target_arch = "wasm32"))]
+                                {
+                                    (drag.client_x + 12.0, drag.client_y + 10.0)
+                                }
+                            };
+                            let flip_x = {
+                                #[cfg(target_arch = "wasm32")]
+                                {
+                                    let vw = window()
+                                        .inner_width()
+                                        .ok()
+                                        .and_then(|v| v.as_f64())
+                                        .unwrap_or(1280.0);
+                                    drag.client_x + 170.0 > vw
+                                }
+                                #[cfg(not(target_arch = "wasm32"))]
+                                {
+                                    false
+                                }
+                            };
+                            let transform = if flip_x {
+                                " transform: translateX(-100%);"
+                            } else {
+                                ""
+                            };
+                            let style = format!("left: {gx:.0}px; top: {gy:.0}px;{transform}");
+                            Some(view! {
+                                <div class="dock-drag-ghost" style=style>{text}</div>
+                            })
+                        }}
+                    </>
+                }
+            }}
+        </Show>
     }
 }
 
@@ -668,13 +1050,15 @@ mod tests {
     }
 
     fn render_app_html() -> String {
-        render_app_tab_html(MainView::Chat)
+        render_app_tab_html(MainView::Files)
     }
 
     fn render_app_tab_html(initial_tab: MainView) -> String {
         let _ = Executor::init_custom_executor(NoopExecutor);
         let owner = Owner::new();
-        owner.with(|| untrack(|| view! { <AppWithInitialTab initial_tab=initial_tab /> }.to_html()))
+        owner.with(|| {
+            untrack(|| view! { <AppWithInitialTab initial_tab=initial_tab open_chat=false /> }.to_html())
+        })
     }
 
     fn extract_element<'a>(
@@ -733,16 +1117,14 @@ mod tests {
     #[test]
     fn hidden_files_toggle_is_eye_button_next_to_filter() {
         let html = render_app_tab_html(MainView::Files);
-        let topbar = extract_element(&html, "<header class=\"topbar\"", "</header>")
-            .expect("topbar should render");
+        assert!(
+            !html.contains("class=\"topbar\"") && !html.contains("<header"),
+            "topbar header should be removed"
+        );
         let filter_bar = extract_element(&html, "<div class=\"filter-bar\"", "</div>")
             .expect("filter-bar should render");
 
         let mut failures = Vec::new();
-
-        if topbar.contains("aria-pressed=") || topbar.contains("toggle-btn") {
-            failures.push("hidden-files toggle button is still in .topbar next to the file path");
-        }
 
         assert!(
             filter_bar.contains("filter-input"),
@@ -777,26 +1159,34 @@ mod tests {
     }
 
     #[test]
-    fn topbar_renders_files_tools_and_ticket_tabs() {
+    fn gutters_render_all_six_drawer_tabs_without_topbar() {
         let html = render_app_html();
+        assert!(!html.contains("class=\"topbar\""), "topbar should not render");
+        assert!(!html.contains("brand-mark"), "brand-mark should not render");
         let left_pos = html.find("gutter-left").expect("left gutter should render");
+        let top_pos = html.find("gutter-top").expect("top gutter should render");
         let right_pos = html.find("gutter-right").expect("right gutter should render");
         let left_chunk = &html[left_pos..html[left_pos..].find("</nav>").unwrap() + left_pos];
+        let top_chunk = &html[top_pos..html[top_pos..].find("</nav>").unwrap() + top_pos];
         let right_chunk = &html[right_pos..html[right_pos..].find("</nav>").unwrap() + right_pos];
         let left_text = strip_tags(left_chunk);
+        let top_text = strip_tags(top_chunk);
         let right_text = strip_tags(right_chunk);
+        assert!(
+            !top_chunk[..top_chunk.find('>').unwrap()].contains("gutter-empty"),
+            "top gutter should not be empty when Chat is docked there"
+        );
         assert!(left_text.contains("Files"), "missing Files drawer: {left_text}");
         assert!(left_text.contains("Tools"), "missing Tools drawer: {left_text}");
+        assert!(top_text.contains("Chat"), "missing Chat drawer in top gutter: {top_text}");
         assert!(right_text.contains("Mikado"), "missing Mikado drawer: {right_text}");
         assert!(right_text.contains("Tickets"), "missing Tickets drawer: {right_text}");
         assert!(right_text.contains("Eval"), "missing Eval drawer: {right_text}");
-        assert!(html.contains(">Chat<"), "missing Chat button");
     }
 
     #[test]
     fn active_tab_hash_roundtrip() {
         for view in [
-            MainView::Chat,
             MainView::Files,
             MainView::Tools,
             MainView::Mikado,
@@ -805,7 +1195,8 @@ mod tests {
         ] {
             assert_eq!(MainView::from_hash(view.as_hash()), view);
         }
-        assert_eq!(MainView::from_hash(""), MainView::Chat);
-        assert_eq!(MainView::from_hash("#unknown"), MainView::Chat);
+        assert_eq!(MainView::from_hash(""), MainView::Files);
+        assert_eq!(MainView::from_hash("#chat"), MainView::Files);
+        assert_eq!(MainView::from_hash("#unknown"), MainView::Files);
     }
 }

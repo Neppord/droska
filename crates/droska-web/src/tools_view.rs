@@ -6,7 +6,7 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 
 use crate::api;
-use crate::sidebar::{DrawerSide, MainView, ResizableSidebar, SidebarState};
+use crate::sidebar::{DrawerId, MainView, ResizableSidebar, SidebarState};
 
 const WEB_BASH_TIMEOUT_MS: u64 = 30_000;
 
@@ -196,7 +196,7 @@ pub fn ToolsView(
 
     let sidebar_state = expect_context::<SidebarState>();
     let group_cls = move || {
-        let show_drawer = sidebar_state.left_drawer.get() == Some(crate::sidebar::LeftDrawer::Tools);
+        let show_drawer = sidebar_state.is_drawer_open(DrawerId::Tools);
         let show_main = sidebar_state.main_view.get() == MainView::Tools;
         match (show_drawer, show_main) {
             (true, true) => "slot-group",
@@ -208,7 +208,7 @@ pub fn ToolsView(
 
     view! {
         <main class=group_cls>
-            <ResizableSidebar class="sidebar" side=DrawerSide::Left>
+            <ResizableSidebar class="sidebar" drawer=DrawerId::Tools>
                 <div class="ticket-list-meta">"Tool Catalog"</div>
                 <div class="entry-list tools-catalog">
                     {move || match catalog_state.get() {

@@ -246,7 +246,7 @@ pub fn ChatView(workspace_dir: RwSignal<String>) -> impl IntoView {
     let is_running = move || active_job.with(Option::is_some);
 
     view! {
-        <main class="chat-shell">
+        <div class="chat-shell">
             <div class="chat-header">
                 <div class="chat-header-meta">
                     <span class="chat-title">"Ask about this project"</span>
@@ -379,7 +379,7 @@ pub fn ChatView(workspace_dir: RwSignal<String>) -> impl IntoView {
             <form class="chat-composer" on:submit=on_submit>
                 <textarea
                     class="chat-input"
-                    rows="2"
+                    rows="1"
                     placeholder="Ask about files, architecture, tests, git state… (Enter to send, Shift+Enter for newline)"
                     disabled=is_running
                     prop:value=move || draft.get()
@@ -407,7 +407,7 @@ pub fn ChatView(workspace_dir: RwSignal<String>) -> impl IntoView {
                     </button>
                 </Show>
             </form>
-        </main>
+        </div>
     }
 }
 

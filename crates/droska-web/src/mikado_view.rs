@@ -14,7 +14,7 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 
 use crate::api;
-use crate::sidebar::{DrawerSide, MainView, ResizableSidebar, SidebarState};
+use crate::sidebar::{DrawerId, MainView, ResizableSidebar, SidebarState};
 use crate::tool_form::{
     FieldValue, build_args_json, initial_values, parse_tool_params, render_param_field,
 };
@@ -805,7 +805,7 @@ pub fn MikadoView(
     view! {
         <main class=move || {
             let st = expect_context::<SidebarState>();
-            let show_drawer = st.right_drawer.get() == Some(crate::sidebar::RightDrawer::Mikado);
+            let show_drawer = st.is_drawer_open(DrawerId::Mikado);
             let show_main = st.main_view.get() == MainView::Mikado;
             match (show_drawer, show_main) {
                 (true, true) => "slot-group",
@@ -814,7 +814,7 @@ pub fn MikadoView(
                 (false, false) => "slot-group hide-drawer hide-main",
             }
         }>
-            <ResizableSidebar class="sidebar ticket-sidebar" side=DrawerSide::Right>
+            <ResizableSidebar class="sidebar ticket-sidebar" drawer=DrawerId::Mikado>
                 <div class="ticket-toolbar drawer-toolbar">
                     <form class="path-form" on:submit=on_repo_submit>
                         <input

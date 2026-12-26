@@ -92,6 +92,7 @@ cargo run --profile release-fast -p droska-cli --bin droska -- serve
 
 ## Strategy, Case Study, & Roadmap
 
+- See [docs/color-scheme.md](docs/color-scheme.md) for the active **Twilight Darcula** UI color scheme and geometry tokens used by `droska-web`.
 - See [docs/woot-strategy.md](docs/woot-strategy.md) for the official **Wizard of Oz Tooling (WoOT)** strategy and 3-role state machine.
 - See [docs/sim-collaboration-case-study.md](docs/sim-collaboration-case-study.md) for a walkthrough of how human and agent collaborated via `droska`'s live SIM loop to build and refine the protocol while implementing the eye-icon hidden-files toggle.
 - **Next milestones**:

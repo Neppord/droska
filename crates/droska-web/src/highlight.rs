@@ -2085,12 +2085,12 @@ line 2\"#;
         assert!(has_token(&html_lines, TokenKind::Key, "class"));
         assert!(has_token(&html_lines, TokenKind::String, "\"x\""));
 
-        let css = ".btn { color: #ffdb82; padding: 8px; --bg: #140b18; }";
+        let css = ".btn { color: #e08c48; padding: 8px; --bg: #141117; }";
         assert_roundtrip(Language::Css, css);
         let css_lines = highlight_lines(Language::Css, css);
         assert!(has_token(&css_lines, TokenKind::Type, ".btn"));
         assert!(has_token(&css_lines, TokenKind::Key, "color"));
-        assert!(has_token(&css_lines, TokenKind::Number, "#ffdb82"));
+        assert!(has_token(&css_lines, TokenKind::Number, "#e08c48"));
         assert!(has_token(&css_lines, TokenKind::Key, "--bg"));
 
         let sh = "# hi\nexport FOO=\"$BAR\"\n";
