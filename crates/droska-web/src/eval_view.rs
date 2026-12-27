@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use droska_protocol::{TranscriptMessageRole, TranscriptOutcome};
 use droska_ui_proto::{
-    EvalChallengeLog, EvalChallengeProgress, EvalChallengeTranscript, EvalRunDetail,
-    EvalRunSummary, EvalRunsList, EvalTaskStatus,
+    EvalChallengeLog, EvalChallengeProgress, EvalChallengeTranscript, EvalFinishReason,
+    EvalRunDetail, EvalRunSummary, EvalRunsList, EvalTaskStatus,
 };
 use leptos::html::{Div, Pre};
 use leptos::prelude::*;
@@ -33,6 +33,10 @@ enum ChallengeFilter {
     Passed,
     Failed,
     Pending,
+    Timeout,
+    TurnsExhausted,
+    ContextExhausted,
+    Error,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -156,6 +160,66 @@ fn run_overall_eta(summary: &EvalRunSummary) -> String {
             Some(eta) => format!("ETA {}", format_duration_sec(eta)),
             None => "ETA --".to_owned(),
         }
+    }
+}
+
+fn finish_reason_pill(reason: EvalFinishReason) -> (&'static str, &'static str, &'static str) {
+    match reason {
+        EvalFinishReason::Completed => (
+            "Clean",
+            "eval-finish-pill eval-finish-clean",
+            "Finished cleanly (exit 0, clean worktree)",
+        ),
+        EvalFinishReason::Timeout => (
+            "Time",
+            "eval-finish-pill eval-finish-timeout",
+            "Wall-clock timeout reached before completion",
+        ),
+        EvalFinishReason::TurnsExhausted => (
+            "Turns",
+            "eval-finish-pill eval-finish-turns",
+            "Turn or tick limit exhausted before completion",
+        ),
+        EvalFinishReason::ContextExhausted => (
+            "Context",
+            "eval-finish-pill eval-finish-context",
+            "Context or max_tokens limit exhausted before completion",
+        ),
+        EvalFinishReason::Error => (
+            "Error",
+            "eval-finish-pill eval-finish-error",
+            "Terminated abnormally due to error or stall",
+        ),
+    }
+}
+
+fn format_finish_summary(summary: &EvalRunSummary) -> String {
+    if summary.completed_tasks == 0 {
+        return "—".to_owned();
+    }
+    let mut parts = vec![format!(
+        "{}/{} clean",
+        summary.finished_clean_tasks, summary.completed_tasks
+    )];
+    if summary.timeout_tasks > 0 {
+        parts.push(format!("{} time", summary.timeout_tasks));
+    }
+    if summary.turns_exhausted_tasks > 0 {
+        parts.push(format!("{} turns", summary.turns_exhausted_tasks));
+    }
+    if summary.context_exhausted_tasks > 0 {
+        parts.push(format!("{} ctx", summary.context_exhausted_tasks));
+    }
+    if summary.error_tasks > 0 {
+        parts.push(format!("{} err", summary.error_tasks));
+    }
+    parts.join(" · ")
+}
+
+fn format_total_tg(summary: &EvalRunSummary) -> String {
+    match summary.total_tg_tok_per_sec {
+        Some(v) => format!("{v:.1} t/s ({}/{})", summary.active_tg_slots, summary.running_tasks),
+        None => "—".to_owned(),
     }
 }
 
@@ -701,6 +765,18 @@ pub fn EvalView(
                             ChallengeFilter::Passed => c.status == EvalTaskStatus::Passed,
                             ChallengeFilter::Failed => c.status == EvalTaskStatus::Failed,
                             ChallengeFilter::Pending => c.status == EvalTaskStatus::Pending,
+                            ChallengeFilter::Timeout => {
+                                c.finish_reason == Some(EvalFinishReason::Timeout)
+                            }
+                            ChallengeFilter::TurnsExhausted => {
+                                c.finish_reason == Some(EvalFinishReason::TurnsExhausted)
+                            }
+                            ChallengeFilter::ContextExhausted => {
+                                c.finish_reason == Some(EvalFinishReason::ContextExhausted)
+                            }
+                            ChallengeFilter::Error => {
+                                c.finish_reason == Some(EvalFinishReason::Error)
+                            }
                         })
                         .filter(|c| {
                             q.is_empty()
@@ -942,6 +1018,21 @@ pub fn EvalView(
                                     }}
                                 </div>
                             </div>
+                            <div
+                                class="eval-kpi-card"
+                                title="Clean completions vs timeout / turns / context / error"
+                            >
+                                <div class="eval-kpi-label">"Finish"</div>
+                                <div class="eval-kpi-value">
+                                    {move || {
+                                        summary_memo.with(|s| {
+                                            s.as_ref()
+                                                .map(format_finish_summary)
+                                                .unwrap_or_else(|| "—".to_owned())
+                                        })
+                                    }}
+                                </div>
+                            </div>
                             <div class="eval-kpi-card">
                                 <div class="eval-kpi-label">"Avg"</div>
                                 <div class="eval-kpi-value">
@@ -1016,6 +1107,21 @@ pub fn EvalView(
                                     }}
                                 </div>
                             </div>
+                            <div
+                                class="eval-kpi-card"
+                                title="Live aggregate token generation across currently decoding slots (active/running)"
+                            >
+                                <div class="eval-kpi-label">"Total TG"</div>
+                                <div class="eval-kpi-value">
+                                    {move || {
+                                        summary_memo.with(|s| {
+                                            s.as_ref()
+                                                .map(format_total_tg)
+                                                .unwrap_or_else(|| "—".to_owned())
+                                        })
+                                    }}
+                                </div>
+                            </div>
                             <div class="eval-kpi-card">
                                 <div class="eval-kpi-label">"PLD"</div>
                                 <div class="eval-kpi-value">
@@ -1077,19 +1183,69 @@ pub fn EvalView(
                                             {move || {
                                                 let count = summary_memo.with(|s| {
                                                     s.as_ref().map(|x| match tab {
-                                                        ChallengeFilter::All => x.total_tasks,
-                                                        ChallengeFilter::Running => x.running_tasks,
-                                                        ChallengeFilter::Passed => x.passed_tasks,
-                                                        ChallengeFilter::Failed => x.failed_tasks,
-                                                        ChallengeFilter::Pending => x.pending_tasks,
-                                                    }).unwrap_or(0)
-                                                });
-                                                format!("{label} ({count})")
-                                            }}
+                                                    ChallengeFilter::All => x.total_tasks,
+                                                    ChallengeFilter::Running => x.running_tasks,
+                                                    ChallengeFilter::Passed => x.passed_tasks,
+                                                    ChallengeFilter::Failed => x.failed_tasks,
+                                                    ChallengeFilter::Pending => x.pending_tasks,
+                                                    ChallengeFilter::Timeout => x.timeout_tasks,
+                                                    ChallengeFilter::TurnsExhausted => {
+                                                        x.turns_exhausted_tasks
+                                                    }
+                                                    ChallengeFilter::ContextExhausted => {
+                                                        x.context_exhausted_tasks
+                                                    }
+                                                    ChallengeFilter::Error => x.error_tasks,
+                                                }).unwrap_or(0)
+                                            });
+                                            format!("{label} ({count})")
+                                        }}
+                                    </button>
+                                }
+                            })
+                            .collect_view()}
+                            {[
+                                (ChallengeFilter::Timeout, "Timeout"),
+                                (ChallengeFilter::TurnsExhausted, "Turns"),
+                                (ChallengeFilter::ContextExhausted, "Context"),
+                                (ChallengeFilter::Error, "Error"),
+                            ]
+                            .into_iter()
+                            .map(|(tab, label)| {
+                                let count_for_tab = move || {
+                                    summary_memo.with(|s| {
+                                        s.as_ref().map(|x| match tab {
+                                            ChallengeFilter::Timeout => x.timeout_tasks,
+                                            ChallengeFilter::TurnsExhausted => {
+                                                x.turns_exhausted_tasks
+                                            }
+                                            ChallengeFilter::ContextExhausted => {
+                                                x.context_exhausted_tasks
+                                            }
+                                            ChallengeFilter::Error => x.error_tasks,
+                                            _ => 0,
+                                        }).unwrap_or(0)
+                                    })
+                                };
+                                view! {
+                                    <Show when=move || { count_for_tab() > 0 || filter.get() == tab }>
+                                        <button
+                                            type="button"
+                                            class=move || {
+                                                if filter.get() == tab {
+                                                    "eval-filter-btn active"
+                                                } else {
+                                                    "eval-filter-btn"
+                                                }
+                                            }
+                                            on:click=move |_| filter.set(tab)
+                                        >
+                                            {move || format!("{label} ({})", count_for_tab())}
                                         </button>
-                                    }
-                                })
-                                .collect_view()}
+                                    </Show>
+                                }
+                            })
+                            .collect_view()}
                             </div>
                             <input
                                 type="text"
@@ -1220,6 +1376,35 @@ pub fn EvalView(
                                                     <Show when=move || row_data.with(|r| r.as_ref().and_then(|c| c.phase.as_ref()).is_some())>
                                                         <span class="eval-phase-pill">
                                                             {move || row_data.with(|r| r.as_ref().and_then(|c| c.phase.clone()).unwrap_or_default())}
+                                                        </span>
+                                                    </Show>
+                                                    <Show when=move || row_data.with(|r| r.as_ref().and_then(|c| c.finish_reason).is_some())>
+                                                        <span
+                                                            class=move || {
+                                                                row_data.with(|r| {
+                                                                    r.as_ref()
+                                                                        .and_then(|c| c.finish_reason)
+                                                                        .map(|reason| finish_reason_pill(reason).1)
+                                                                        .unwrap_or("eval-finish-pill")
+                                                                })
+                                                            }
+                                                            title=move || {
+                                                                row_data.with(|r| {
+                                                                    r.as_ref()
+                                                                        .and_then(|c| c.finish_reason)
+                                                                        .map(|reason| finish_reason_pill(reason).2)
+                                                                        .unwrap_or("")
+                                                                })
+                                                            }
+                                                        >
+                                                            {move || {
+                                                                row_data.with(|r| {
+                                                                    r.as_ref()
+                                                                        .and_then(|c| c.finish_reason)
+                                                                        .map(|reason| finish_reason_pill(reason).0)
+                                                                        .unwrap_or("")
+                                                                })
+                                                            }}
                                                         </span>
                                                     </Show>
                                                 </div>
@@ -1825,5 +2010,104 @@ pub fn EvalView(
                 }}
             </main>
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_summary() -> EvalRunSummary {
+        EvalRunSummary {
+            run_name: "demo".to_owned(),
+            benchmark: "humaneval".to_owned(),
+            target: "model_dir=/x".to_owned(),
+            total_tasks: 25,
+            completed_tasks: 0,
+            passed_tasks: 0,
+            failed_tasks: 0,
+            running_tasks: 0,
+            pending_tasks: 25,
+            finished_clean_tasks: 0,
+            timeout_tasks: 0,
+            turns_exhausted_tasks: 0,
+            context_exhausted_tasks: 0,
+            error_tasks: 0,
+            progress_pct: 0.0,
+            pass_rate_pct: None,
+            avg_duration_sec: None,
+            eta_sec: None,
+            elapsed_sec: None,
+            total_tickets: 0,
+            total_transcripts: 0,
+            avg_pp_tok_per_sec: None,
+            avg_tg_tok_per_sec: None,
+            total_tg_tok_per_sec: None,
+            active_tg_slots: 0,
+            avg_draft_accept_len: None,
+            draft_accept_rate_pct: None,
+            total_queue_sec: 0.0,
+            queue_pct: None,
+            jobs: 9,
+            updated_at_unix: 0.0,
+        }
+    }
+
+    #[test]
+    fn finish_reason_pill_maps_all_variants() {
+        assert_eq!(
+            finish_reason_pill(EvalFinishReason::Completed).0,
+            "Clean"
+        );
+        assert_eq!(
+            finish_reason_pill(EvalFinishReason::Completed).1,
+            "eval-finish-pill eval-finish-clean"
+        );
+        assert_eq!(finish_reason_pill(EvalFinishReason::Timeout).0, "Time");
+        assert_eq!(
+            finish_reason_pill(EvalFinishReason::TurnsExhausted).0,
+            "Turns"
+        );
+        assert_eq!(
+            finish_reason_pill(EvalFinishReason::ContextExhausted).0,
+            "Context"
+        );
+        assert_eq!(finish_reason_pill(EvalFinishReason::Error).0, "Error");
+    }
+
+    #[test]
+    fn format_finish_summary_handles_empty_clean_and_mixed() {
+        let mut s = sample_summary();
+        assert_eq!(format_finish_summary(&s), "—");
+
+        s.completed_tasks = 10;
+        s.finished_clean_tasks = 10;
+        assert_eq!(format_finish_summary(&s), "10/10 clean");
+
+        s.completed_tasks = 25;
+        s.finished_clean_tasks = 18;
+        s.timeout_tasks = 4;
+        s.turns_exhausted_tasks = 1;
+        s.context_exhausted_tasks = 1;
+        s.error_tasks = 1;
+        assert_eq!(
+            format_finish_summary(&s),
+            "18/25 clean · 4 time · 1 turns · 1 ctx · 1 err"
+        );
+    }
+
+    #[test]
+    fn format_total_tg_handles_idle_decoding_and_prefill() {
+        let mut s = sample_summary();
+        assert_eq!(format_total_tg(&s), "—");
+
+        s.running_tasks = 9;
+        s.active_tg_slots = 8;
+        s.total_tg_tok_per_sec = Some(30.24);
+        assert_eq!(format_total_tg(&s), "30.2 t/s (8/9)");
+
+        s.active_tg_slots = 0;
+        s.total_tg_tok_per_sec = Some(0.0);
+        assert_eq!(format_total_tg(&s), "0.0 t/s (0/9)");
     }
 }

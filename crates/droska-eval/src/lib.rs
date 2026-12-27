@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use droska_store::ticket;
 use droska_ui_proto::{
     EvalChallengeLog, EvalChallengeProgress, EvalChallengeTranscript, EvalChallengeTranscripts,
-    EvalRunDetail, EvalRunSummary, EvalRunsList, EvalTaskStatus,
+    EvalFinishReason, EvalRunDetail, EvalRunSummary, EvalRunsList, EvalTaskStatus,
 };
 use serde::Deserialize;
 
@@ -401,6 +401,89 @@ fn is_record_passed(rec: &ResultRecord) -> bool {
         && rec.clean_worktree.unwrap_or(true)
 }
 
+fn classify_text_stop_reason(text: &str) -> Option<EvalFinishReason> {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("timed out") {
+        return Some(EvalFinishReason::Timeout);
+    }
+    if lower.contains("hit max_tokens")
+        || lower.contains("max_tokens before stop")
+        || lower.contains("truncated due to max_tokens")
+        || lower.contains("finish_reason=length")
+        || lower.contains("finish_reason: length")
+        || lower.contains("\"finish_reason\":\"length\"")
+        || lower.contains("context length")
+        || lower.contains("context_length")
+        || lower.contains("context window")
+        || lower.contains("context limit")
+        || lower.contains("maximum context")
+        || lower.contains("prompt too long")
+        || lower.contains("prompt is too long")
+        || lower.contains("exceeds context")
+        || lower.contains("max_seq_len")
+        || (lower.contains("kv cache")
+            && (lower.contains("full") || lower.contains("exceeds") || lower.contains("overflow")))
+    {
+        return Some(EvalFinishReason::ContextExhausted);
+    }
+    if lower.contains("--max-ticks")
+        || (lower.contains("exceeded ") && lower.contains(" turns without"))
+        || lower.contains("turn_budget_exhausted")
+        || lower.contains("revision budget exhausted")
+        || lower.contains("turn limit")
+    {
+        return Some(EvalFinishReason::TurnsExhausted);
+    }
+    None
+}
+
+fn extract_log_fatal_line(log_file: &Path) -> Option<String> {
+    let text = read_log_tail(log_file, LOG_TAIL_MAX_BYTES).ok()?;
+    for line in text.lines().rev() {
+        let trimmed = line.trim();
+        for prefix in ["[mikado-loop] ", "[ticket-loop] ", "[sim-loop] "] {
+            if let Some(pos) = trimmed.rfind(prefix) {
+                let candidate = &trimmed[pos..];
+                if candidate.contains(" failed ") {
+                    return Some(candidate.to_owned());
+                }
+            }
+        }
+        if let Some(pos) = trimmed.rfind("[droska-loop] ") {
+            let candidate = &trimmed[pos..];
+            if candidate.contains("panicked:") {
+                return Some(candidate.to_owned());
+            }
+        }
+        if trimmed.starts_with("error: ") && !trimmed.contains("event loop stalled") {
+            return Some(trimmed.to_owned());
+        }
+    }
+    None
+}
+
+fn classify_finish_reason(rec: &ResultRecord, log_file: &Path) -> (EvalFinishReason, Option<String>) {
+    if rec.droska_exit_code.is_none_or(|rc| rc == 0)
+        && rec.droska_error.is_none()
+        && rec.clean_worktree.unwrap_or(true)
+    {
+        return (EvalFinishReason::Completed, None);
+    }
+    if let Some(err) = rec.droska_error.as_deref()
+        && let Some(reason) = classify_text_stop_reason(err)
+    {
+        return (reason, None);
+    }
+    if rec.droska_exit_code == Some(-1) && rec.droska_error.is_none() {
+        return (EvalFinishReason::Timeout, None);
+    }
+    if let Some(line) = extract_log_fatal_line(log_file) {
+        let reason = classify_text_stop_reason(&line).unwrap_or(EvalFinishReason::Error);
+        return (reason, Some(line));
+    }
+    (EvalFinishReason::Error, None)
+}
+
 fn load_results(run_dir: &Path) -> BTreeMap<String, ResultRecord> {
     let mut out = BTreeMap::new();
     let Ok(raw) = fs::read_to_string(run_dir.join("results.jsonl")) else {
@@ -620,9 +703,16 @@ pub fn load_eval_run_detail(
 
     let mut running_tasks = 0usize;
     let mut pending_tasks = 0usize;
+    let mut finished_clean_tasks = 0usize;
+    let mut timeout_tasks = 0usize;
+    let mut turns_exhausted_tasks = 0usize;
+    let mut context_exhausted_tasks = 0usize;
+    let mut error_tasks = 0usize;
     let mut total_tickets = 0usize;
     let mut total_transcripts = 0usize;
     let mut total_speed = SpeedAccum::default();
+    let mut live_tg_sum = 0.0_f64;
+    let mut active_tg_slots = 0usize;
     let mut sum_running_frac = 0.0_f64;
     let mut sum_running_eta = 0.0_f64;
     let mut challenges = Vec::with_capacity(ordered_ids.len());
@@ -642,13 +732,34 @@ pub fn load_eval_run_detail(
             let speed = parse_qwen4_speed_stats(&log_file);
             total_speed.add(speed);
             let passed = is_record_passed(rec);
+            let (finish_reason, fatal_log_line) = classify_finish_reason(rec, &log_file);
+            match finish_reason {
+                EvalFinishReason::Completed => finished_clean_tasks += 1,
+                EvalFinishReason::Timeout => timeout_tasks += 1,
+                EvalFinishReason::TurnsExhausted => turns_exhausted_tasks += 1,
+                EvalFinishReason::ContextExhausted => context_exhausted_tasks += 1,
+                EvalFinishReason::Error => error_tasks += 1,
+            }
             let error = if passed {
                 None
             } else {
                 rec.grade_error
                     .as_deref()
-                    .or(rec.droska_error.as_deref())
                     .map(|s| s.lines().last().unwrap_or(s).to_owned())
+                    .or_else(|| {
+                        if rec
+                            .droska_error
+                            .as_deref()
+                            .is_some_and(|e| e.contains("event loop stalled"))
+                            && let Some(line) = fatal_log_line
+                        {
+                            Some(line)
+                        } else {
+                            rec.droska_error
+                                .as_deref()
+                                .map(|s| s.lines().last().unwrap_or(s).to_owned())
+                        }
+                    })
                     .or_else(|| {
                         (rec.clean_worktree == Some(false)).then(|| "dirty worktree".to_owned())
                     })
@@ -671,6 +782,7 @@ pub fn load_eval_run_detail(
                 } else {
                     EvalTaskStatus::Failed
                 },
+                finish_reason: Some(finish_reason),
                 phase: None,
                 duration_sec: Some(rec.duration_sec),
                 elapsed_sec: None,
@@ -697,9 +809,19 @@ pub fn load_eval_run_detail(
             let elapsed = (now_unix - act.started_at_unix).max(0.0);
             let phase = parse_live_phase(&log_file);
             let mut speed = parse_qwen4_speed_stats(&log_file);
+            let stats_dir_exists = run_dir.join("active").join(format!("{slug}.stats.d")).is_dir();
             if let Some((live, live_mtime)) = load_live_stats(&run_dir, &slug) {
                 speed.add(live);
                 updated_at_unix = updated_at_unix.max(live_mtime);
+                if let Some(tps) = live.tg_tok_per_sec() {
+                    live_tg_sum += tps;
+                    active_tg_slots += 1;
+                }
+            } else if !stats_dir_exists
+                && let Some(tps) = speed.tg_tok_per_sec()
+            {
+                live_tg_sum += tps;
+                active_tg_slots += 1;
             }
             total_speed.add(speed);
             let repo_dir = run_dir.join("repos").join(&slug);
@@ -727,6 +849,7 @@ pub fn load_eval_run_detail(
                     entry_point
                 },
                 status: EvalTaskStatus::Running,
+                finish_reason: None,
                 phase: Some(phase),
                 duration_sec: None,
                 elapsed_sec: Some(elapsed),
@@ -755,6 +878,7 @@ pub fn load_eval_run_detail(
                 slug,
                 entry_point,
                 status: EvalTaskStatus::Pending,
+                finish_reason: None,
                 phase: None,
                 duration_sec: None,
                 elapsed_sec: None,
@@ -823,6 +947,11 @@ pub fn load_eval_run_detail(
         failed_tasks,
         running_tasks,
         pending_tasks,
+        finished_clean_tasks,
+        timeout_tasks,
+        turns_exhausted_tasks,
+        context_exhausted_tasks,
+        error_tasks,
         progress_pct,
         pass_rate_pct,
         avg_duration_sec,
@@ -832,6 +961,8 @@ pub fn load_eval_run_detail(
         total_transcripts,
         avg_pp_tok_per_sec: total_speed.pp_tok_per_sec(),
         avg_tg_tok_per_sec: total_speed.tg_tok_per_sec(),
+        total_tg_tok_per_sec: (running_tasks > 0).then_some(live_tg_sum),
+        active_tg_slots,
         avg_draft_accept_len: total_speed.mean_draft_accept_len(),
         draft_accept_rate_pct: total_speed.draft_accept_rate_pct(),
         total_queue_sec: total_speed.queue_ms / 1000.0,
@@ -1514,6 +1645,9 @@ mod tests {
         // Weighted summary: pp = 2500 / 150s, tg = 450 / 50s = 9.0 t/s, q = 2.0s / 202s, pld = 48/100 (20 hits => avg 2.40, 48%)
         assert!((detail.summary.avg_pp_tok_per_sec.unwrap() - (2500.0 / 150.0)).abs() < 1e-6);
         assert!((detail.summary.avg_tg_tok_per_sec.unwrap() - 9.0).abs() < 1e-6);
+        assert!((detail.summary.total_tg_tok_per_sec.unwrap() - 5.0).abs() < 1e-6);
+        assert_eq!(detail.summary.active_tg_slots, 1);
+        assert_eq!(detail.summary.finished_clean_tasks, 1);
         assert!((detail.summary.total_queue_sec - 2.0).abs() < 1e-6);
         assert!((detail.summary.queue_pct.unwrap() - (2.0 * 100.0 / 202.0)).abs() < 1e-6);
         assert!((detail.summary.avg_draft_accept_len.unwrap() - 2.4).abs() < 1e-6);
@@ -1638,6 +1772,285 @@ mod tests {
             .unwrap_err(),
             EvalError::NotFound(_)
         ));
+
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn classifies_finish_reasons_independently_of_grading_outcome() {
+        let repo = temp_dir("finish-reasons");
+        let run_dir = repo
+            .join("benchmarks")
+            .join("humaneval")
+            .join("runs")
+            .join("reasons");
+        fs::create_dir_all(run_dir.join("logs")).unwrap();
+
+        let records = vec![
+            serde_json::json!({
+                "task_id": "HumanEval/0",
+                "entry_point": "clean_pass",
+                "droska_exit_code": 0,
+                "passed": true,
+                "duration_sec": 10.0,
+                "clean_worktree": true
+            }),
+            serde_json::json!({
+                "task_id": "HumanEval/1",
+                "entry_point": "clean_fail_assert",
+                "droska_exit_code": 0,
+                "passed": false,
+                "duration_sec": 11.0,
+                "clean_worktree": true,
+                "grade_error": "AssertionError"
+            }),
+            serde_json::json!({
+                "task_id": "HumanEval/2",
+                "entry_point": "clean_fail_grade_timeout",
+                "droska_exit_code": 0,
+                "passed": false,
+                "duration_sec": 12.0,
+                "clean_worktree": true,
+                "grade_error": "docker grading timed out after 30s"
+            }),
+            serde_json::json!({
+                "task_id": "HumanEval/3",
+                "entry_point": "wall_timeout",
+                "droska_exit_code": -1,
+                "passed": false,
+                "duration_sec": 1800.0,
+                "clean_worktree": true,
+                "droska_error": "droska run timed out after 1800s"
+            }),
+            serde_json::json!({
+                "task_id": "HumanEval/4",
+                "entry_point": "max_ticks",
+                "droska_exit_code": 1,
+                "passed": false,
+                "duration_sec": 900.0,
+                "clean_worktree": true,
+                "droska_error": "error: reached --max-ticks limit (25) before completion: pending ticket"
+            }),
+            serde_json::json!({
+                "task_id": "HumanEval/5",
+                "entry_point": "verifier_turns",
+                "droska_exit_code": 1,
+                "passed": false,
+                "duration_sec": 600.0,
+                "clean_worktree": true,
+                "droska_error": "error: event loop stalled with pending ticket t1"
+            }),
+            serde_json::json!({
+                "task_id": "HumanEval/6",
+                "entry_point": "qwen_max_tokens",
+                "droska_exit_code": 1,
+                "passed": false,
+                "duration_sec": 500.0,
+                "clean_worktree": true,
+                "droska_error": "error: event loop stalled with incomplete Mikado goal"
+            }),
+            serde_json::json!({
+                "task_id": "HumanEval/7",
+                "entry_point": "openai_max_tokens",
+                "droska_exit_code": 1,
+                "passed": false,
+                "duration_sec": 400.0,
+                "clean_worktree": true,
+                "droska_error": "error: event loop stalled with pending ticket t2"
+            }),
+            serde_json::json!({
+                "task_id": "HumanEval/8",
+                "entry_point": "contract_violation",
+                "droska_exit_code": 1,
+                "passed": false,
+                "duration_sec": 300.0,
+                "clean_worktree": true,
+                "droska_error": "error: event loop stalled with incomplete Mikado goal"
+            }),
+            serde_json::json!({
+                "task_id": "HumanEval/9",
+                "entry_point": "dirty_wt",
+                "droska_exit_code": 0,
+                "passed": false,
+                "duration_sec": 50.0,
+                "clean_worktree": false
+            }),
+            serde_json::json!({
+                "task_id": "HumanEval/10",
+                "entry_point": "midline_sim_loop",
+                "droska_exit_code": 1,
+                "passed": false,
+                "duration_sec": 450.0,
+                "clean_worktree": true,
+                "droska_error": "error: event loop stalled"
+            }),
+        ];
+        let results_body = records
+            .iter()
+            .map(serde_json::Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        fs::write(run_dir.join("results.jsonl"), results_body).unwrap();
+
+        fs::write(
+            run_dir.join("logs").join("HumanEval_5.droska.log"),
+            "[ticket-loop] Verifying failed for ticket t1 (fix): agent contract violation: Verifier exceeded 16 turns without calling keep or revert\n\
+             error: event loop stalled with pending ticket t1\n",
+        )
+        .unwrap();
+        fs::write(
+            run_dir.join("logs").join("HumanEval_6.droska.log"),
+            "[mikado-loop] CreatingTicket failed for g1/n1: local Qwen4 response hit max_tokens before stop token\n\
+             error: event loop stalled with incomplete Mikado goal\n",
+        )
+        .unwrap();
+        fs::write(
+            run_dir.join("logs").join("HumanEval_7.droska.log"),
+            "[ticket-loop] Verifying failed for ticket t2 (verify): OpenAI response truncated due to max_tokens (finish_reason=length)\n\
+             error: event loop stalled with pending ticket t2\n",
+        )
+        .unwrap();
+        fs::write(
+            run_dir.join("logs").join("HumanEval_8.droska.log"),
+            "<think>Maybe the context window or timed out earlier? No, just check the code.</think>\n\
+             [mikado-loop] CreatingTicket failed for g1/n1: missing non-empty 'ticket_subject'\n\
+             error: event loop stalled with incomplete Mikado goal\n",
+        )
+        .unwrap();
+        fs::write(
+            run_dir.join("logs").join("HumanEval_10.droska.log"),
+            "</tool_call>[sim-loop] RevisingTicket failed for ticket t3: local Qwen4 response hit max_tokens before stop token\n\
+             error: event loop stalled\n",
+        )
+        .unwrap();
+
+        let detail = load_eval_run_detail(&repo, "humaneval", "reasons").unwrap();
+        assert_eq!(detail.challenges.len(), 11);
+        let by_id = |id: &str| {
+            detail
+                .challenges
+                .iter()
+                .find(|c| c.task_id == id)
+                .unwrap()
+        };
+
+        assert_eq!(by_id("HumanEval/0").status, EvalTaskStatus::Passed);
+        assert_eq!(by_id("HumanEval/0").finish_reason, Some(EvalFinishReason::Completed));
+
+        assert_eq!(by_id("HumanEval/1").status, EvalTaskStatus::Failed);
+        assert_eq!(by_id("HumanEval/1").finish_reason, Some(EvalFinishReason::Completed));
+
+        assert_eq!(by_id("HumanEval/2").status, EvalTaskStatus::Failed);
+        assert_eq!(by_id("HumanEval/2").finish_reason, Some(EvalFinishReason::Completed));
+
+        assert_eq!(by_id("HumanEval/3").finish_reason, Some(EvalFinishReason::Timeout));
+        assert_eq!(by_id("HumanEval/4").finish_reason, Some(EvalFinishReason::TurnsExhausted));
+
+        assert_eq!(by_id("HumanEval/5").finish_reason, Some(EvalFinishReason::TurnsExhausted));
+        assert!(
+            by_id("HumanEval/5")
+                .error
+                .as_deref()
+                .unwrap()
+                .starts_with("[ticket-loop] Verifying failed")
+        );
+
+        assert_eq!(by_id("HumanEval/6").finish_reason, Some(EvalFinishReason::ContextExhausted));
+        assert_eq!(by_id("HumanEval/7").finish_reason, Some(EvalFinishReason::ContextExhausted));
+        assert_eq!(by_id("HumanEval/8").finish_reason, Some(EvalFinishReason::Error));
+        assert_eq!(by_id("HumanEval/9").finish_reason, Some(EvalFinishReason::Error));
+        assert_eq!(by_id("HumanEval/10").finish_reason, Some(EvalFinishReason::ContextExhausted));
+        assert!(
+            by_id("HumanEval/10")
+                .error
+                .as_deref()
+                .unwrap()
+                .starts_with("[sim-loop] RevisingTicket failed")
+        );
+
+        assert_eq!(detail.summary.finished_clean_tasks, 3);
+        assert_eq!(detail.summary.timeout_tasks, 1);
+        assert_eq!(detail.summary.turns_exhausted_tasks, 2);
+        assert_eq!(detail.summary.context_exhausted_tasks, 3);
+        assert_eq!(detail.summary.error_tasks, 2);
+        assert_eq!(detail.summary.total_tg_tok_per_sec, None);
+        assert_eq!(detail.summary.active_tg_slots, 0);
+
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn computes_live_total_tg_across_active_decoding_slots() {
+        let repo = temp_dir("live-total-tg");
+        let run_dir = repo
+            .join("benchmarks")
+            .join("humaneval")
+            .join("runs")
+            .join("live");
+        fs::create_dir_all(run_dir.join("logs")).unwrap();
+        fs::create_dir_all(run_dir.join("active")).unwrap();
+        let pid = std::process::id();
+        let started = now_unix_sec() - 20.0;
+
+        for (i, entry) in ["a", "b", "c", "d"].into_iter().enumerate() {
+            fs::write(
+                run_dir.join("active").join(format!("HumanEval_{i}.json")),
+                serde_json::json!({
+                    "task_id": format!("HumanEval/{i}"),
+                    "entry_point": entry,
+                    "started_at_unix": started,
+                    "pid": pid
+                })
+                .to_string(),
+            )
+            .unwrap();
+            fs::create_dir_all(run_dir.join("active").join(format!("HumanEval_{i}.stats.d")))
+                .unwrap();
+        }
+        // Task 0: decoding at 4.0 t/s
+        fs::write(
+            run_dir
+                .join("active")
+                .join("HumanEval_0.stats.d")
+                .join("stats.json"),
+            r#"{"pp_tokens":100,"pp_ms":1000.0,"tg_tokens":40,"tg_ms":10000.0}"#,
+        )
+        .unwrap();
+        // Task 1: decoding at 6.0 t/s
+        fs::write(
+            run_dir
+                .join("active")
+                .join("HumanEval_1.stats.d")
+                .join("stats.json"),
+            r#"{"pp_tokens":100,"pp_ms":1000.0,"tg_tokens":30,"tg_ms":5000.0}"#,
+        )
+        .unwrap();
+        // Task 2: prefill only (older log must NOT contribute to live total)
+        fs::write(
+            run_dir.join("logs").join("HumanEval_2.droska.log"),
+            "[qwen4] pp=500 tok (100.0 tok/s, 5000ms) | tg=100 tok (5.0 tok/s, 20000ms)\n",
+        )
+        .unwrap();
+        fs::write(
+            run_dir
+                .join("active")
+                .join("HumanEval_2.stats.d")
+                .join("stats.json"),
+            r#"{"pp_tokens":500,"pp_ms":2000.0,"tg_tokens":0,"tg_ms":0.0}"#,
+        )
+        .unwrap();
+        // Task 3: stats.d exists without stats.json (between turns / running tool; older log must NOT contribute)
+        fs::write(
+            run_dir.join("logs").join("HumanEval_3.droska.log"),
+            "[qwen4] pp=500 tok (100.0 tok/s, 5000ms) | tg=100 tok (7.0 tok/s, 14285ms)\n",
+        )
+        .unwrap();
+
+        let detail = load_eval_run_detail(&repo, "humaneval", "live").unwrap();
+        assert_eq!(detail.summary.running_tasks, 4);
+        assert_eq!(detail.summary.active_tg_slots, 2);
+        assert!((detail.summary.total_tg_tok_per_sec.unwrap() - 10.0).abs() < 1e-6);
 
         let _ = fs::remove_dir_all(&repo);
     }

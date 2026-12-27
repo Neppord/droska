@@ -2094,7 +2094,8 @@ body {
 
 .eval-pill,
 .eval-badge,
-.eval-phase-pill {
+.eval-phase-pill,
+.eval-finish-pill {
   font-family: var(--font-mono);
   font-size: 10px;
   font-weight: 600;
@@ -2134,6 +2135,35 @@ body {
   background: var(--warn-bg);
   color: var(--warn-text);
   text-transform: none;
+}
+
+.eval-finish-pill {
+  text-transform: none;
+}
+
+.eval-finish-clean {
+  background: rgba(58, 125, 92, 0.16);
+  color: var(--success-text);
+}
+
+.eval-finish-timeout {
+  background: var(--warn-bg);
+  color: var(--warn-text);
+}
+
+.eval-finish-turns {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.eval-finish-context {
+  background: var(--purple-soft);
+  color: var(--p-purple);
+}
+
+.eval-finish-error {
+  background: var(--error-bg);
+  color: var(--error-text);
 }
 
 .eval-overall-bar {

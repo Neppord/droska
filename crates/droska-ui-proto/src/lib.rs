@@ -132,6 +132,17 @@ pub enum EvalTaskStatus {
     Failed,
 }
 
+/// How a completed evaluation challenge terminated, independent of grading outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvalFinishReason {
+    Completed,
+    Timeout,
+    TurnsExhausted,
+    ContextExhausted,
+    Error,
+}
+
 /// Live progress and timing metrics for one challenge inside an eval run.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EvalChallengeProgress {
@@ -139,6 +150,8 @@ pub struct EvalChallengeProgress {
     pub slug: String,
     pub entry_point: String,
     pub status: EvalTaskStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish_reason: Option<EvalFinishReason>,
     pub phase: Option<String>,
     pub duration_sec: Option<f64>,
     pub elapsed_sec: Option<f64>,
@@ -182,6 +195,16 @@ pub struct EvalRunSummary {
     pub failed_tasks: usize,
     pub running_tasks: usize,
     pub pending_tasks: usize,
+    #[serde(default)]
+    pub finished_clean_tasks: usize,
+    #[serde(default)]
+    pub timeout_tasks: usize,
+    #[serde(default)]
+    pub turns_exhausted_tasks: usize,
+    #[serde(default)]
+    pub context_exhausted_tasks: usize,
+    #[serde(default)]
+    pub error_tasks: usize,
     pub progress_pct: f64,
     pub pass_rate_pct: Option<f64>,
     pub avg_duration_sec: Option<f64>,
@@ -193,6 +216,10 @@ pub struct EvalRunSummary {
     pub avg_pp_tok_per_sec: Option<f64>,
     #[serde(default)]
     pub avg_tg_tok_per_sec: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_tg_tok_per_sec: Option<f64>,
+    #[serde(default)]
+    pub active_tg_slots: usize,
     #[serde(default)]
     pub avg_draft_accept_len: Option<f64>,
     #[serde(default)]
@@ -1277,5 +1304,155 @@ mod tests {
             serde_json::from_value::<ToolJobStatus>(err_val).unwrap(),
             err
         );
+    }
+
+    #[test]
+    fn eval_finish_reason_and_summary_roundtrip() {
+        for (reason, expected) in [
+            (EvalFinishReason::Completed, "completed"),
+            (EvalFinishReason::Timeout, "timeout"),
+            (EvalFinishReason::TurnsExhausted, "turns_exhausted"),
+            (EvalFinishReason::ContextExhausted, "context_exhausted"),
+            (EvalFinishReason::Error, "error"),
+        ] {
+            let val = serde_json::to_value(reason).unwrap();
+            assert_eq!(val, expected);
+            assert_eq!(
+                serde_json::from_value::<EvalFinishReason>(val).unwrap(),
+                reason
+            );
+        }
+
+        let challenge = EvalChallengeProgress {
+            task_id: "HumanEval/0".to_owned(),
+            slug: "HumanEval_0".to_owned(),
+            entry_point: "has_close_elements".to_owned(),
+            status: EvalTaskStatus::Failed,
+            finish_reason: Some(EvalFinishReason::TurnsExhausted),
+            phase: None,
+            duration_sec: Some(42.5),
+            elapsed_sec: None,
+            eta_sec: Some(0.0),
+            progress_pct: 100.0,
+            tickets: 1,
+            transcripts: 3,
+            pp_tok_per_sec: Some(150.0),
+            tg_tok_per_sec: Some(4.2),
+            queue_sec: 1.2,
+            prompt_tokens: 1000,
+            generated_tokens: 200,
+            draft_accepted: 0,
+            draft_proposed: 0,
+            draft_steps: 0,
+            mean_draft_accept_len: None,
+            clean_worktree: Some(true),
+            droska_exit_code: Some(1),
+            error: Some("exceeded 25 ticks".to_owned()),
+            log_path: Some("/tmp/HumanEval_0.droska.log".to_owned()),
+        };
+        let c_val = serde_json::to_value(&challenge).unwrap();
+        assert_eq!(c_val["finish_reason"], "turns_exhausted");
+        assert_eq!(
+            serde_json::from_value::<EvalChallengeProgress>(c_val).unwrap(),
+            challenge
+        );
+
+        let summary = EvalRunSummary {
+            run_name: "demo".to_owned(),
+            benchmark: "humaneval".to_owned(),
+            target: "model_dir=/x".to_owned(),
+            total_tasks: 10,
+            completed_tasks: 6,
+            passed_tasks: 2,
+            failed_tasks: 4,
+            running_tasks: 2,
+            pending_tasks: 2,
+            finished_clean_tasks: 3,
+            timeout_tasks: 1,
+            turns_exhausted_tasks: 1,
+            context_exhausted_tasks: 1,
+            error_tasks: 0,
+            progress_pct: 65.0,
+            pass_rate_pct: Some(33.3),
+            avg_duration_sec: Some(120.0),
+            eta_sec: Some(240.0),
+            elapsed_sec: Some(360.0),
+            total_tickets: 12,
+            total_transcripts: 30,
+            avg_pp_tok_per_sec: Some(180.0),
+            avg_tg_tok_per_sec: Some(4.0),
+            total_tg_tok_per_sec: Some(8.0),
+            active_tg_slots: 2,
+            avg_draft_accept_len: None,
+            draft_accept_rate_pct: None,
+            total_queue_sec: 5.0,
+            queue_pct: Some(2.0),
+            jobs: 2,
+            updated_at_unix: 1000.0,
+        };
+        let s_val = serde_json::to_value(&summary).unwrap();
+        assert_eq!(s_val["finished_clean_tasks"], 3);
+        assert_eq!(s_val["timeout_tasks"], 1);
+        assert_eq!(s_val["turns_exhausted_tasks"], 1);
+        assert_eq!(s_val["context_exhausted_tasks"], 1);
+        assert_eq!(s_val["error_tasks"], 0);
+        assert_eq!(s_val["total_tg_tok_per_sec"], 8.0);
+        assert_eq!(s_val["active_tg_slots"], 2);
+        assert_eq!(
+            serde_json::from_value::<EvalRunSummary>(s_val).unwrap(),
+            summary
+        );
+    }
+
+    #[test]
+    fn eval_legacy_json_defaults_finish_reason_and_total_tg() {
+        let legacy_challenge = serde_json::json!({
+            "task_id": "HumanEval/1",
+            "slug": "HumanEval_1",
+            "entry_point": "fn1",
+            "status": "passed",
+            "phase": null,
+            "duration_sec": 12.0,
+            "elapsed_sec": null,
+            "eta_sec": 0.0,
+            "progress_pct": 100.0,
+            "tickets": 1,
+            "transcripts": 2,
+            "clean_worktree": true,
+            "droska_exit_code": 0,
+            "error": null,
+            "log_path": null
+        });
+        let challenge: EvalChallengeProgress = serde_json::from_value(legacy_challenge).unwrap();
+        assert_eq!(challenge.finish_reason, None);
+
+        let legacy_summary = serde_json::json!({
+            "run_name": "legacy",
+            "benchmark": "humaneval",
+            "target": "legacy run",
+            "total_tasks": 1,
+            "completed_tasks": 1,
+            "passed_tasks": 1,
+            "failed_tasks": 0,
+            "running_tasks": 0,
+            "pending_tasks": 0,
+            "progress_pct": 100.0,
+            "pass_rate_pct": 100.0,
+            "avg_duration_sec": 12.0,
+            "eta_sec": 0.0,
+            "elapsed_sec": 12.0,
+            "total_tickets": 1,
+            "total_transcripts": 2,
+            "jobs": 1,
+            "updated_at_unix": 500.0
+        });
+        let summary: EvalRunSummary = serde_json::from_value(legacy_summary).unwrap();
+        assert_eq!(summary.finished_clean_tasks, 0);
+        assert_eq!(summary.timeout_tasks, 0);
+        assert_eq!(summary.turns_exhausted_tasks, 0);
+        assert_eq!(summary.context_exhausted_tasks, 0);
+        assert_eq!(summary.error_tasks, 0);
+        assert_eq!(summary.total_tg_tok_per_sec, None);
+        assert_eq!(summary.active_tg_slots, 0);
     }
 }
