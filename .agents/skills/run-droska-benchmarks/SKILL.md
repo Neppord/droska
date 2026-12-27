@@ -43,6 +43,36 @@ PYTHONDONTWRITEBYTECODE=1 ZE_AFFINITY_MASK="" RAYON_NUM_THREADS=16 \
 ```
 Hosts `droska-infer serve --listen unix:<sock> --max-slots <jobs>` so all task containers share one resident model in host RAM. For full 164-task runs, remove `--limit` and scale `--task-timeout` linearly with `--jobs` (see [humaneval-sandbox-and-tuning.md](./references/humaneval-sandbox-and-tuning.md)).
 
+### Progressive Proxy (`--stride 8 → 4 → 1`)
+
+Do **not** use `--limit 32` (`HumanEval/0..31`) as a quality proxy: HumanEval is roughly ordered easiest-to-hardest, so the first 32 tasks can overestimate full 164-task pass@1 by ~2×. Use `--stride` (`tasks[start::stride][:limit]`) with the **same `--run-name`** so prior completed tasks in `results.jsonl` are reused automatically:
+
+```bash
+# 1. Quick proxy (21 tasks: 0, 8, 16, ..., 160)
+... python3 scripts/eval_humaneval.py --run-name my-run --model-dir /path/to/model --stride 8 --jobs 21 --task-timeout 2400
+
+# 2. Standard single-wave proxy (41 tasks, strict superset of stride=8, ~same wall time due to MoE batching)
+... python3 scripts/eval_humaneval.py --run-name my-run --model-dir /path/to/model --stride 4 --jobs 41 --task-timeout 2400
+
+# 3. Full confirmation (123 new -> 164 total)
+... python3 scripts/eval_humaneval.py --run-name my-run --model-dir /path/to/model --stride 1 --jobs 48 --task-timeout 7200
+```
+
+### Shared-Machine Single-CCD 3D V-Cache Isolation (7950X3D)
+
+When running local Qwen4 evals alongside XPU training or desktop work, pin the run to CCD0 (96 MiB 3D V-Cache):
+
+```bash
+taskset -c 0-7,16-23 env PYTHONDONTWRITEBYTECODE=1 ZE_AFFINITY_MASK="" RAYON_NUM_THREADS=8 nice -n 19 \
+  python3 scripts/eval_humaneval.py \
+  --run-name my-run \
+  --model-dir /path/to/packed_model \
+  --droska-bin "$PWD/target/release/droska" \
+  --stride 4 --jobs 41 --max-ticks 25 --task-timeout 2400
+```
+
+Both `taskset -c 0-7,16-23` and `RAYON_NUM_THREADS=8` are required so `droska-infer`'s `pool.rs` does not pin workers onto CCD1 (`8-15,24-31`), leaving CCD1 free for XPU training and desktop work.
+
 ### `pi` CLI backend (default)
 ```bash
 PYTHONDONTWRITEBYTECODE=1 python3 scripts/eval_humaneval.py \
@@ -77,7 +107,7 @@ Open `http://127.0.0.1:3000` and switch to the **Eval** tab to view per-challeng
 
 ## 4. Resume, Retry, and Diagnose
 
-- **Resume:** Re-run the exact same `--run-name`; completed task IDs in `benchmarks/humaneval/runs/<run_name>/results.jsonl` are skipped automatically.
+- **Resume:** Re-run the exact same `--run-name`; completed task IDs in `benchmarks/humaneval/runs/<run_name>/results.jsonl` are skipped automatically. Progressive escalation (`--stride 8` → `--stride 4` → `--stride 1`) works seamlessly via resume on the same `--run-name`.
 - **Retry failed/timed-out tasks:** Filter those lines out of `results.jsonl` (keep the lines you want cached), then re-run with the same `--run-name`.
 - **Inspect a task failure:**
   - Agent & tool log: `benchmarks/humaneval/runs/<run_name>/logs/<slug>.droska.log` (container paths appear as `/workspace/...`).

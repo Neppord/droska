@@ -27,10 +27,11 @@ A task counts as `PASS` only when **all three** hold: Docker grading succeeds, c
 
 ## 2. Slot, Thread, and Timeout Sizing
 
-- **`RAYON_NUM_THREADS`:** Set to physical CPU core count (no SMT). On dual-CCD Ryzen 9 7950X3D, `16` physical cores beat `24` and `32` SMT threads by 20–43%.
+- **`RAYON_NUM_THREADS`:** Set to physical CPU core count (no SMT). On a dedicated dual-CCD Ryzen 9 7950X3D, `16` physical cores beat `24` and `32` SMT threads by 20–43%. On a shared host (e.g., alongside XPU training or desktop work), isolate strictly to CCD0 (96 MiB 3D V-Cache) using `taskset -c 0-7,16-23 env RAYON_NUM_THREADS=8 nice -n 19` — both `taskset` and `RAYON_NUM_THREADS=8` are required because `pool.rs` orders CCD0 physical cores `0..7` first and calls `sched_setaffinity` per worker, which would otherwise pin extra workers onto CCD1 (`8-15,24-31`).
 - **`ZE_AFFINITY_MASK=""`:** Set for CPU-only local Qwen4 runs so Intel XPU runtimes are not initialized unnecessarily.
-- **`--jobs` (slots) vs RAM:** Each active container is capped at `1g` (typically much smaller), and the shared `droska-infer serve` process holds one copy of the model weights plus KV/GDN/PLE state per slot. Higher slot counts amortize MoE weight reads across tokens.
-- **`--task-timeout`:** Because `droska-infer serve` schedules 1 PP at a time and batches concurrent TG slots, wall time per task grows with `--jobs`. Scale timeout linearly with slot count (e.g., `300s` at `--jobs 1` → `1200s` at `--jobs 4` → `9600s` at `--jobs 32`).
+- **`--jobs` (slots) vs RAM:** Each active container is capped at `1g` (typically much smaller), and the shared `droska-infer serve` process holds one copy of the model weights plus KV/GDN/PLE state per slot. Higher slot counts (`--jobs 32–64`) strongly amortize MoE weight reads, raising active expert utilization from ~`67%` at `9` slots to `97%–99.7%` and delivering `2.3×–3.7×` aggregate decode throughput. Using `--stride 4 --jobs 41` fits all 41 proxy tasks in a single wave.
+- **`--stride`:** Selects `tasks[start::stride][:limit]`, avoiding the ~2× optimistic difficulty bias of `--limit 32` (`HumanEval/0..31`) while covering `0..163` uniformly. Because `{0, 8, 16, ...} ⊂ {0, 4, 8, 12, ...} ⊂ {0..163}`, re-running the same `--run-name` supports zero-waste `8 → 4 → 1` escalation via `results.jsonl` resume.
+- **`--task-timeout`:** Because `droska-infer serve` schedules 1 PP at a time and batches concurrent TG slots, wall time per task grows with `--jobs`. Practical settings: `2400s` for single-wave `--stride 4`/`8` proxies (enough for healthy solutions while cutting `<think>` loops early) and `7200s` for full `48–64`-slot runs (or scale linearly from `300s` at `--jobs 1`).
 - **`--max-ticks`:** Default `25` is plenty for HumanEval single-function problems; raise only when testing longer multi-step goals.
 
 ## 3. Run Directory Layout
@@ -39,7 +40,7 @@ Under `benchmarks/humaneval/runs/<run_name>/`:
 
 | Path | Purpose |
 |---|---|
-| `manifest.json` | Run metadata (`sandbox`, `target`, `jobs`, `max_ticks`, `task_timeout_sec`, task list). |
+| `manifest.json` | Run metadata (`sandbox`, `target`, `jobs`, `stride`, `max_ticks`, `task_timeout_sec`, task list). |
 | `results.jsonl` | One JSON line per completed task (`passed`, `duration_sec`, `tickets`, `transcripts`, `clean_worktree`, `grade_error`, `droska_error`). Used for resume. |
 | `active/<slug>.json` | Live marker for running task (PID + start time). |
 | `active/<slug>.stats.d/stats.json` | Live atomic `pp`/`tg`/`queue`/`pld` stats mounted read-write into that task's container only. |
