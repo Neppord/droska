@@ -2418,12 +2418,30 @@ body {
 }
 
 .eval-challenge-bar {
+  position: relative;
   width: 100%;
-  height: 12px;
+  height: 16px;
   border-radius: 3px;
   background: var(--bg-inset);
   border: 1px solid var(--border-subtle);
   overflow: hidden;
+}
+
+.eval-bar-label {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 1;
+  padding: 0 5px;
+  border-radius: 2px;
+  background: rgba(20, 17, 23, 0.64);
+  color: var(--text-primary);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.2;
+  white-space: nowrap;
+  pointer-events: none;
 }
 
 .eval-challenge-error {

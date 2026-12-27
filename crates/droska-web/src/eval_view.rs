@@ -152,14 +152,51 @@ fn run_status_pill(summary: &EvalRunSummary) -> (&'static str, &'static str) {
     }
 }
 
-fn run_overall_eta(summary: &EvalRunSummary) -> String {
-    if summary.running_tasks == 0 && summary.pending_tasks == 0 {
-        "Done".to_owned()
+fn run_header_status_text(summary: &EvalRunSummary) -> String {
+    if summary.running_tasks > 0 {
+        format!(
+            "{}/{} done · {} running",
+            summary.completed_tasks, summary.total_tasks, summary.running_tasks
+        )
+    } else if summary.pending_tasks > 0 {
+        format!(
+            "{}/{} done · {} pending",
+            summary.completed_tasks, summary.total_tasks, summary.pending_tasks
+        )
     } else {
-        match summary.eta_sec {
-            Some(eta) => format!("ETA {}", format_duration_sec(eta)),
-            None => "ETA --".to_owned(),
+        format!("{}/{} done", summary.completed_tasks, summary.total_tasks)
+    }
+}
+
+fn format_grouped_usize(n: usize) -> String {
+    let digits = n.to_string();
+    let len = digits.len();
+    let mut out = String::with_capacity(len + (len - 1) / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (len - i).is_multiple_of(3) {
+            out.push(',');
         }
+        out.push(ch);
+    }
+    out
+}
+
+fn challenge_tokens_label(c: &EvalChallengeProgress) -> Option<String> {
+    let total = c.prompt_tokens + c.generated_tokens;
+    (total > 0).then(|| format!("{} tok", format_grouped_usize(total)))
+}
+
+fn challenge_tokens_tooltip(c: &EvalChallengeProgress) -> String {
+    let total = c.prompt_tokens + c.generated_tokens;
+    if total > 0 {
+        format!(
+            "{} tokens (PP: {} + TG: {})",
+            format_grouped_usize(total),
+            format_grouped_usize(c.prompt_tokens),
+            format_grouped_usize(c.generated_tokens)
+        )
+    } else {
+        String::new()
     }
 }
 
@@ -372,17 +409,11 @@ fn challenge_timing_text(c: &EvalChallengeProgress) -> String {
             .duration_sec
             .map(format_duration_sec)
             .unwrap_or_else(|| "done".to_owned()),
-        EvalTaskStatus::Running => {
-            let elapsed = c.elapsed_sec.map(format_duration_sec).unwrap_or_default();
-            match c.eta_sec {
-                Some(eta) => format!("{elapsed} · ETA {}", format_duration_sec(eta)),
-                None => format!("{elapsed} · ETA --"),
-            }
-        }
-        EvalTaskStatus::Pending => match c.eta_sec {
-            Some(eta) => format!("ETA ~{}", format_duration_sec(eta)),
-            None => "queued".to_owned(),
-        },
+        EvalTaskStatus::Running => c
+            .elapsed_sec
+            .map(format_duration_sec)
+            .unwrap_or_else(|| "running".to_owned()),
+        EvalTaskStatus::Pending => "queued".to_owned(),
     }
 }
 
@@ -902,10 +933,7 @@ pub fn EvalView(
                                                             r.as_ref()
                                                                 .map(|x| {
                                                                     if x.running_tasks > 0 {
-                                                                        match x.eta_sec {
-                                                                            Some(eta) => format!("ETA {}", format_duration_sec(eta)),
-                                                                            None => "Running".to_owned(),
-                                                                        }
+                                                                        format!("{} running", x.running_tasks)
                                                                     } else if x.pending_tasks == 0 && x.total_tasks > 0 {
                                                                         "Done".to_owned()
                                                                     } else {
@@ -986,16 +1014,7 @@ pub fn EvalView(
                                 <span class="eval-muted">
                                     {move || {
                                         summary_memo.with(|s| {
-                                            s.as_ref()
-                                                .map(|x| {
-                                                    format!(
-                                                        "{}/{} done · {}",
-                                                        x.completed_tasks,
-                                                        x.total_tasks,
-                                                        run_overall_eta(x)
-                                                    )
-                                                })
-                                                .unwrap_or_default()
+                                            s.as_ref().map(run_header_status_text).unwrap_or_default()
                                         })
                                     }}
                                 </span>
@@ -1055,16 +1074,6 @@ pub fn EvalView(
                                                 .and_then(|x| x.elapsed_sec)
                                                 .map(format_duration_sec)
                                                 .unwrap_or_else(|| "—".to_owned())
-                                        })
-                                    }}
-                                </div>
-                            </div>
-                            <div class="eval-kpi-card">
-                                <div class="eval-kpi-label">"ETA"</div>
-                                <div class="eval-kpi-value">
-                                    {move || {
-                                        summary_memo.with(|s| {
-                                            s.as_ref().map(run_overall_eta).unwrap_or_else(|| "ETA --".to_owned())
                                         })
                                     }}
                                 </div>
@@ -1409,7 +1418,10 @@ pub fn EvalView(
                                                     </Show>
                                                 </div>
                                                 <div class="eval-challenge-bar-wrap">
-                                                    <div class="eval-challenge-bar">
+                                                    <div
+                                                        class="eval-challenge-bar"
+                                                        title=move || row_data.with(|r| r.as_ref().map(challenge_tokens_tooltip).unwrap_or_default())
+                                                    >
                                                         <div
                                                             class=move || {
                                                                 row_data.with(|r| match r.as_ref().map(|c| c.status) {
@@ -1426,6 +1438,11 @@ pub fn EvalView(
                                                                 format!("width: {pct:.1}%")
                                                             }
                                                         ></div>
+                                                        <Show when=move || row_data.with(|r| r.as_ref().and_then(challenge_tokens_label).is_some())>
+                                                            <span class="eval-bar-label eval-mono">
+                                                                {move || row_data.with(|r| r.as_ref().and_then(challenge_tokens_label).unwrap_or_default())}
+                                                            </span>
+                                                        </Show>
                                                     </div>
                                                     <Show when=move || row_data.with(|r| r.as_ref().and_then(|c| c.error.as_ref()).is_some())>
                                                         <div
@@ -2036,7 +2053,6 @@ mod tests {
             progress_pct: 0.0,
             pass_rate_pct: None,
             avg_duration_sec: None,
-            eta_sec: None,
             elapsed_sec: None,
             total_tickets: 0,
             total_transcripts: 0,
@@ -2109,5 +2125,86 @@ mod tests {
         s.active_tg_slots = 0;
         s.total_tg_tok_per_sec = Some(0.0);
         assert_eq!(format_total_tg(&s), "0.0 t/s (0/9)");
+    }
+
+    fn sample_challenge(status: EvalTaskStatus) -> EvalChallengeProgress {
+        EvalChallengeProgress {
+            task_id: "HumanEval/0".to_owned(),
+            slug: "HumanEval_0".to_owned(),
+            entry_point: "f".to_owned(),
+            status,
+            finish_reason: None,
+            phase: None,
+            duration_sec: None,
+            elapsed_sec: None,
+            progress_pct: 0.0,
+            tickets: 0,
+            transcripts: 0,
+            pp_tok_per_sec: None,
+            tg_tok_per_sec: None,
+            queue_sec: 0.0,
+            prompt_tokens: 0,
+            generated_tokens: 0,
+            draft_accepted: 0,
+            draft_proposed: 0,
+            draft_steps: 0,
+            mean_draft_accept_len: None,
+            clean_worktree: None,
+            droska_exit_code: None,
+            error: None,
+            log_path: None,
+        }
+    }
+
+    #[test]
+    fn format_grouped_usize_inserts_commas() {
+        assert_eq!(format_grouped_usize(0), "0");
+        assert_eq!(format_grouped_usize(849), "849");
+        assert_eq!(format_grouped_usize(2767), "2,767");
+        assert_eq!(format_grouped_usize(21590), "21,590");
+        assert_eq!(format_grouped_usize(1_234_567), "1,234,567");
+    }
+
+    #[test]
+    fn challenge_tokens_label_and_tooltip_sum_pp_and_tg() {
+        let mut c = sample_challenge(EvalTaskStatus::Running);
+        assert_eq!(challenge_tokens_label(&c), None);
+        assert_eq!(challenge_tokens_tooltip(&c), "");
+
+        c.prompt_tokens = 1918;
+        c.generated_tokens = 849;
+        assert_eq!(challenge_tokens_label(&c).as_deref(), Some("2,767 tok"));
+        assert_eq!(
+            challenge_tokens_tooltip(&c),
+            "2,767 tokens (PP: 1,918 + TG: 849)"
+        );
+    }
+
+    #[test]
+    fn challenge_timing_and_header_status_omit_eta() {
+        let mut c = sample_challenge(EvalTaskStatus::Pending);
+        assert_eq!(challenge_timing_text(&c), "queued");
+
+        c.status = EvalTaskStatus::Running;
+        assert_eq!(challenge_timing_text(&c), "running");
+        c.elapsed_sec = Some(75.0);
+        assert_eq!(challenge_timing_text(&c), "1m 15s");
+
+        c.status = EvalTaskStatus::Passed;
+        c.duration_sec = Some(120.0);
+        assert_eq!(challenge_timing_text(&c), "2m 00s");
+
+        let mut s = sample_summary();
+        s.total_tasks = 10;
+        s.completed_tasks = 3;
+        s.running_tasks = 2;
+        s.pending_tasks = 5;
+        assert_eq!(run_header_status_text(&s), "3/10 done · 2 running");
+
+        s.running_tasks = 0;
+        assert_eq!(run_header_status_text(&s), "3/10 done · 5 pending");
+
+        s.pending_tasks = 0;
+        assert_eq!(run_header_status_text(&s), "3/10 done");
     }
 }

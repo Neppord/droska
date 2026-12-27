@@ -586,7 +586,7 @@ pub fn list_eval_runs(initial_dir: &Path) -> EvalRunsList {
     }
 }
 
-/// Load full summary and per-challenge ETA progress for one evaluation run.
+/// Load full summary and per-challenge progress for one evaluation run.
 pub fn load_eval_run_detail(
     initial_dir: &Path,
     benchmark: &str,
@@ -714,7 +714,6 @@ pub fn load_eval_run_detail(
     let mut live_tg_sum = 0.0_f64;
     let mut active_tg_slots = 0usize;
     let mut sum_running_frac = 0.0_f64;
-    let mut sum_running_eta = 0.0_f64;
     let mut challenges = Vec::with_capacity(ordered_ids.len());
 
     for tid in ordered_ids {
@@ -786,7 +785,6 @@ pub fn load_eval_run_detail(
                 phase: None,
                 duration_sec: Some(rec.duration_sec),
                 elapsed_sec: None,
-                eta_sec: Some(0.0),
                 progress_pct: 100.0,
                 tickets: rec.tickets,
                 transcripts: rec.transcripts,
@@ -830,14 +828,9 @@ pub fn load_eval_run_detail(
                 count_files_with_ext(&repo_dir.join(".droska").join("transcripts"), "json");
             total_tickets += tickets;
             total_transcripts += transcripts;
-            let (progress_pct, eta_sec) = match avg_duration_sec {
-                Some(avg) if avg > 0.0 => {
-                    let pct = ((elapsed / avg) * 100.0).clamp(2.0, 99.0);
-                    let eta = (avg - elapsed).max(0.0);
-                    sum_running_eta += eta;
-                    (pct, Some(eta))
-                }
-                _ => (phase_fallback_pct(&phase), None),
+            let progress_pct = match avg_duration_sec {
+                Some(avg) if avg > 0.0 => ((elapsed / avg) * 100.0).clamp(2.0, 99.0),
+                _ => phase_fallback_pct(&phase),
             };
             sum_running_frac += progress_pct / 100.0;
             challenges.push(EvalChallengeProgress {
@@ -853,7 +846,6 @@ pub fn load_eval_run_detail(
                 phase: Some(phase),
                 duration_sec: None,
                 elapsed_sec: Some(elapsed),
-                eta_sec,
                 progress_pct,
                 tickets,
                 transcripts,
@@ -882,7 +874,6 @@ pub fn load_eval_run_detail(
                 phase: None,
                 duration_sec: None,
                 elapsed_sec: None,
-                eta_sec: avg_duration_sec,
                 progress_pct: 0.0,
                 tickets: 0,
                 transcripts: 0,
@@ -912,11 +903,6 @@ pub fn load_eval_run_detail(
     };
     let pass_rate_pct = (completed_tasks > 0)
         .then_some((passed_tasks as f64) / (completed_tasks as f64) * 100.0);
-    let eta_sec = if pending_tasks == 0 && running_tasks == 0 {
-        Some(0.0)
-    } else {
-        avg_duration_sec.map(|avg| ((pending_tasks as f64) * avg + sum_running_eta) / (jobs as f64))
-    };
     let elapsed_sec = if running_tasks > 0
         && let Some(st) = manifest.as_ref().and_then(|m| m.started_at_unix)
     {
@@ -955,7 +941,6 @@ pub fn load_eval_run_detail(
         progress_pct,
         pass_rate_pct,
         avg_duration_sec,
-        eta_sec,
         elapsed_sec,
         total_tickets,
         total_transcripts,
@@ -1130,7 +1115,7 @@ mod tests {
     }
 
     #[test]
-    fn loads_manifest_completed_active_and_pending_with_eta_and_phase() {
+    fn loads_manifest_completed_active_and_pending_with_progress_and_phase() {
         let repo = temp_dir("manifest");
         let run_dir = repo
             .join("benchmarks")
@@ -1242,13 +1227,10 @@ mod tests {
         assert!(
             detail.challenges[1].progress_pct >= 20.0 && detail.challenges[1].progress_pct <= 40.0
         );
-        assert!(detail.challenges[1].eta_sec.unwrap() > 40.0);
         assert_eq!(detail.challenges[1].tickets, 1);
         assert_eq!(detail.challenges[1].transcripts, 1);
         assert_eq!(detail.challenges[2].status, EvalTaskStatus::Pending);
         assert_eq!(detail.challenges[2].progress_pct, 0.0);
-        assert_eq!(detail.challenges[2].eta_sec, Some(80.0));
-        assert!(detail.summary.eta_sec.unwrap() > 120.0);
 
         let log = load_eval_challenge_log(&repo, "humaneval", "demo", "HumanEval_1").unwrap();
         assert!(log.log_tail.contains("[verifier]"));

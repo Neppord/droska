@@ -155,7 +155,6 @@ pub struct EvalChallengeProgress {
     pub phase: Option<String>,
     pub duration_sec: Option<f64>,
     pub elapsed_sec: Option<f64>,
-    pub eta_sec: Option<f64>,
     pub progress_pct: f64,
     pub tickets: usize,
     pub transcripts: usize,
@@ -183,7 +182,7 @@ pub struct EvalChallengeProgress {
     pub log_path: Option<String>,
 }
 
-/// Aggregate progress and ETA summary for one evaluation run.
+/// Aggregate progress and timing summary for one evaluation run.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EvalRunSummary {
     pub run_name: String,
@@ -208,7 +207,6 @@ pub struct EvalRunSummary {
     pub progress_pct: f64,
     pub pass_rate_pct: Option<f64>,
     pub avg_duration_sec: Option<f64>,
-    pub eta_sec: Option<f64>,
     pub elapsed_sec: Option<f64>,
     pub total_tickets: usize,
     pub total_transcripts: usize,
@@ -1332,7 +1330,6 @@ mod tests {
             phase: None,
             duration_sec: Some(42.5),
             elapsed_sec: None,
-            eta_sec: Some(0.0),
             progress_pct: 100.0,
             tickets: 1,
             transcripts: 3,
@@ -1375,7 +1372,6 @@ mod tests {
             progress_pct: 65.0,
             pass_rate_pct: Some(33.3),
             avg_duration_sec: Some(120.0),
-            eta_sec: Some(240.0),
             elapsed_sec: Some(360.0),
             total_tickets: 12,
             total_transcripts: 30,
