@@ -406,6 +406,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--run-name", default="helium")
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--start", type=int, default=0)
+    parser.add_argument("--stride", type=int, default=1)
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--model-dir", default=None)
     parser.add_argument("--api-base", default=None)
@@ -520,6 +521,19 @@ def start_backend_server(
     return proc
 
 
+def select_tasks(
+    tasks: list[dict], start: int, stride: int, limit: int | None
+) -> list[dict]:
+    if start < 0:
+        raise SystemExit(f"error: --start must be >= 0, got {start}")
+    if stride < 1:
+        raise SystemExit(f"error: --stride must be >= 1, got {stride}")
+    if limit is not None and limit < 0:
+        raise SystemExit(f"error: --limit must be >= 0, got {limit}")
+    selected = tasks[start::stride]
+    return selected[:limit] if limit is not None else selected
+
+
 def main() -> None:
     args = parse_args()
     if args.model_dir is not None and args.api_base is not None:
@@ -531,8 +545,7 @@ def main() -> None:
     tasks = ensure_dataset()
     ensure_docker_image()
 
-    end = args.start + args.limit if args.limit is not None else len(tasks)
-    selected = tasks[args.start : end]
+    selected = select_tasks(tasks, args.start, args.stride, args.limit)
 
     run_dir = RUNS_DIR / args.run_name
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -558,6 +571,7 @@ def main() -> None:
             "max_ticks": args.max_ticks,
             "task_timeout_sec": args.task_timeout,
             "jobs": args.jobs,
+            "stride": args.stride,
             "tasks": [
                 {"task_id": p["task_id"], "entry_point": p["entry_point"]}
                 for p in selected
@@ -567,7 +581,7 @@ def main() -> None:
     print(
         f"Run '{args.run_name}': {len(selected)} selected, "
         f"{len(selected) - len(pending)} cached, {len(pending)} pending "
-        f"(sandbox=docker:network=none, {target_desc}, max_ticks={args.max_ticks}, jobs={args.jobs})",
+        f"(sandbox=docker:network=none, {target_desc}, max_ticks={args.max_ticks}, jobs={args.jobs}, stride={args.stride})",
         flush=True,
     )
 
