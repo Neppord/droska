@@ -1747,7 +1747,7 @@ mod tests {
         assert!(!backend.seen_system.contains("reply with"));
         assert!(!backend.seen_system.contains("ticket_"));
 
-        // Verify harness-formatted markdown execution_summary and .tickets/<id>.md round-trip
+        // Verify harness-formatted markdown execution_summary and .droska/tickets/<id>.md round-trip
         assert!(summary_in_outcome.contains("### Command"));
         assert!(summary_in_outcome.contains(cmd));
         assert!(summary_in_outcome.contains("### Exit Code"));

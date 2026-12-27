@@ -11,9 +11,9 @@ use droska_store::frontmatter::{serialize_yaml_frontmatter, split_frontmatter};
 use crate::{RustToolContext, ToolRegistry, map_io_error};
 
 /// Repository directory storing Markdown + YAML frontmatter Wizard tool definitions.
-pub const WIZARDS_DIR_NAME: &str = ".wizards";
+pub const WIZARDS_DIR_NAME: &str = ".droska/wizards";
 
-/// Parsed Wizard tool definition loaded from `<repo_root>/.wizards/<name>.md`.
+/// Parsed Wizard tool definition loaded from `<repo_root>/.droska/wizards/<name>.md`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LoadedWizardTool {
     pub name: String,
@@ -33,7 +33,7 @@ struct WizardFrontmatter {
     parameters: serde_json::Value,
 }
 
-/// Validated, trimmed arguments ready to persist a `.wizards/<name>.md` tool definition.
+/// Validated, trimmed arguments ready to persist a `.droska/wizards/<name>.md` tool definition.
 pub struct ValidatedWizardToolArgs {
     pub name: String,
     pub description: String,
@@ -383,7 +383,7 @@ fn create_generated_tool(
     })
 }
 
-/// Create a new single-shot Wizard-backed tool definition under `.wizards/<name>.md` and reload the registry.
+/// Create a new single-shot Wizard-backed tool definition under `.droska/wizards/<name>.md` and reload the registry.
 pub fn create_single_shot_wizard_tool(
     ctx: RustToolContext<'_>,
     args: &CreateWizardToolArgs,
@@ -391,7 +391,7 @@ pub fn create_single_shot_wizard_tool(
     create_generated_tool(ToolBackendKind::SingleShotWizard, ctx, args)
 }
 
-/// Create a new multi-shot Wizard-backed tool definition under `.wizards/<name>.md` and reload the registry.
+/// Create a new multi-shot Wizard-backed tool definition under `.droska/wizards/<name>.md` and reload the registry.
 pub fn create_multi_shot_wizard_tool(
     ctx: RustToolContext<'_>,
     args: &CreateWizardToolArgs,
@@ -469,7 +469,7 @@ mod tests {
         )
         .unwrap();
 
-        let rename_path = dir.join(".wizards/rename_file.md");
+        let rename_path = dir.join(".droska/wizards/rename_file.md");
         assert_eq!(rename_out.name, "rename_file");
         assert_eq!(rename_out.tool_file, rename_path.to_string_lossy());
         assert!(rename_path.is_file());
@@ -535,7 +535,7 @@ Line 2 with \x07 bell and `backticks`."
         )
         .unwrap();
 
-        let md_path = dir.join(".wizards/tricky_strings.md");
+        let md_path = dir.join(".droska/wizards/tricky_strings.md");
         let raw = fs::read_to_string(&md_path).unwrap();
         let parsed = parse_wizard_markdown("tricky_strings", &md_path, &raw).unwrap();
         assert_eq!(parsed.parameters, params);
@@ -609,7 +609,7 @@ Line 2 with \x07 bell and `backticks`."
         }
 
         // Duplicate on-disk file even if not yet loaded into registry
-        let wizards_dir = dir.join(".wizards");
+        let wizards_dir = dir.join(".droska/wizards");
         fs::create_dir_all(&wizards_dir).unwrap();
         fs::write(wizards_dir.join("on_disk_only.md"), "---\nname: on_disk_only\n---\n\nhi\n")
             .unwrap();
@@ -718,7 +718,7 @@ Line 2 with \x07 bell and `backticks`."
         )
         .unwrap();
 
-        let md_path = dir.join(".wizards/example_cli_wizard.md");
+        let md_path = dir.join(".droska/wizards/example_cli_wizard.md");
         assert_eq!(out.name, "example_cli_wizard");
         assert_eq!(out.tool_file, md_path.to_string_lossy());
         assert!(md_path.is_file());

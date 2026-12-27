@@ -282,7 +282,7 @@ impl ToolRegistry {
         }
     }
 
-    /// Create a registry pre-populated with fixed built-in Rust and Wizard tools (isolated from `.wizards/`).
+    /// Create a registry pre-populated with fixed built-in Rust and Wizard tools (isolated from `.droska/wizards/`).
     pub fn with_builtin_tools(wizard: Option<Arc<dyn WizardExecutor>>) -> Self {
         let mut reg = Self::new(wizard);
         reg.register_builtins()
@@ -290,7 +290,7 @@ impl ToolRegistry {
         reg
     }
 
-    /// Create a built-in registry and load repository `.wizards/*.md` tool definitions and `.droska.yml` from `root`.
+    /// Create a built-in registry and load repository `.droska/wizards/*.md` tool definitions and `.droska.yml` from `root`.
     pub fn with_builtin_tools_for_repo(
         root: &Path,
         wizard: Option<Arc<dyn WizardExecutor>>,
@@ -368,7 +368,7 @@ impl ToolRegistry {
         guard.repo_root.clone()
     }
 
-    /// Atomically reload `.wizards/*.md` definitions under `root`, replacing previously reloaded wizard tools.
+    /// Atomically reload `.droska/wizards/*.md` definitions under `root`, replacing previously reloaded wizard tools.
     pub fn reload_wizards(&self, root: &Path) -> Result<usize, ToolError> {
         let repo_root = resolve_repo_root(root);
         let wizards_dir = repo_root.join(WIZARDS_DIR_NAME);
@@ -1236,7 +1236,7 @@ impl ToolRegistry {
 
         self.register_multi_shot_wizard(
             "droska__promote_wizard_to_native",
-            "Convert an existing Markdown wizard tool (.wizards/<wizard_name>.md) into a native compiled Rust tool in droska-protocol and droska-tools, register it in ToolRegistry, add unit tests, and remove the wizard Markdown file.",
+            "Convert an existing Markdown wizard tool (.droska/wizards/<wizard_name>.md) into a native compiled Rust tool in droska-protocol and droska-tools, register it in ToolRegistry, add unit tests, and remove the wizard Markdown file.",
             serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -1246,7 +1246,7 @@ impl ToolRegistry {
                     },
                     "repo_root": {
                         "type": "string",
-                        "description": "Repository root path containing Cargo.toml, crates/, and .wizards/."
+                        "description": "Repository root path containing Cargo.toml, crates/, and .droska/wizards/."
                     }
                 },
                 "required": ["wizard_name", "repo_root"]
@@ -1263,12 +1263,12 @@ impl ToolRegistry {
                 "bash".to_owned(),
             ],
             "Promote the wizard tool `<wizard_name>` in `<repo_root>` to a native Rust tool:\n\
-             1. Read `<repo_root>/.wizards/<wizard_name>.md` (or inspect `crates/droska-tools/src/registry.rs` if it is a built-in wizard) to extract its exact `name`, `description`, `parameters` JSON schema, `allowed_tools` / read-vs-write tags, and behavioral instructions.\n\
+             1. Read `<repo_root>/.droska/wizards/<wizard_name>.md` (or inspect `crates/droska-tools/src/registry.rs` if it is a built-in wizard) to extract its exact `name`, `description`, `parameters` JSON schema, `allowed_tools` / read-vs-write tags, and behavioral instructions.\n\
              2. Call `droska__list_wizard_examples` with `root: <repo_root>`, `wizard_name: <wizard_name>`, and `include_examples: true` (and `droska__get_wizard_example` as needed) to inspect recorded invocations, observed input/output fields, command templates/subtool sequences, error modes, and workspace diffs.\n\
              3. Add typed `*Args` and `*Output` structs plus `ToolCall` and `ToolOutput` variants to `crates/droska-protocol/src/lib.rs` (matching the existing JSON schema and observed payloads, deriving `Debug, Clone, PartialEq, Eq, Serialize, Deserialize`).\n\
              4. Implement the deterministic native Rust handler in `crates/droska-tools/src/<wizard_name>.rs` handling all observed behaviors and error modes with unit tests derived from the recorded examples, and declare `mod <wizard_name>;` in `crates/droska-tools/src/lib.rs`.\n\
              5. Register the native tool via `self.register_rust(...)` in `crates/droska-tools/src/registry.rs` with the matching schema and `ToolTag`s.\n\
-             6. Remove `<repo_root>/.wizards/<wizard_name>.md` (or the built-in wizard registration) so there is no duplicate tool name.\n\
+             6. Remove `<repo_root>/.droska/wizards/<wizard_name>.md` (or the built-in wizard registration) so there is no duplicate tool name.\n\
              7. Run `cargo test --workspace` via `bash` and verify all tests pass with zero warnings.",
         )?;
 
@@ -1304,7 +1304,7 @@ impl ToolRegistry {
 
         self.register_rust(
             "droska__create_single_shot_wizard_tool",
-            "Create a new single-shot Wizard tool (executes strictly one command) as Markdown with YAML frontmatter under .wizards/<name>.md and immediately reload the tool registry (no compilation).",
+            "Create a new single-shot Wizard tool (executes strictly one command) as Markdown with YAML frontmatter under .droska/wizards/<name>.md and immediately reload the tool registry (no compilation).",
             creator_schema("Existing registered tools (e.g. [\"bash\"]) that the single-shot Wizard is allowed to invoke."),
             vec![ToolTag::Read, ToolTag::Write],
             typed_ctx_handler(|ctx, args: CreateWizardToolArgs| {
@@ -1314,7 +1314,7 @@ impl ToolRegistry {
 
         self.register_rust(
             "droska__create_multi_shot_wizard_tool",
-            "Create a new multi-shot Wizard tool (allowed to inspect state and run multiple commands using only its declared allowed_tools) as Markdown with YAML frontmatter under .wizards/<name>.md and immediately reload the tool registry (no compilation).",
+            "Create a new multi-shot Wizard tool (allowed to inspect state and run multiple commands using only its declared allowed_tools) as Markdown with YAML frontmatter under .droska/wizards/<name>.md and immediately reload the tool registry (no compilation).",
             creator_schema("Existing registered tools (e.g. [\"list_dir\", \"read_file\", \"grep\", \"recursive_grep\", \"bash\"]) that the multi-shot Wizard is allowed to invoke."),
             vec![ToolTag::Read, ToolTag::Write],
             typed_ctx_handler(|ctx, args: CreateWizardToolArgs| {
@@ -1881,7 +1881,7 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
-        let wizards_dir = dir.join(".wizards");
+        let wizards_dir = dir.join(".droska/wizards");
         std::fs::create_dir_all(&wizards_dir).unwrap();
 
         // Alphabetically earlier multi-shot wizard referencing a read-only single-shot wizard.
@@ -2004,8 +2004,8 @@ mod tests {
             .unwrap();
         assert_eq!(bash_out["stdout"], "ok\n");
 
-        // Dynamic .wizards/*.md tools remain visible automatically even when unlisted.
-        let wizards_dir = dir.join(".wizards");
+        // Dynamic .droska/wizards/*.md tools remain visible automatically even when unlisted.
+        let wizards_dir = dir.join(".droska/wizards");
         std::fs::create_dir_all(&wizards_dir).unwrap();
         std::fs::write(
             wizards_dir.join("custom_helper.md"),

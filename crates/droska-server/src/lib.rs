@@ -2205,7 +2205,7 @@ mod tests {
         let root = dir.path.to_string_lossy().into_owned();
         let app = router(dir.path.join("dist"), dir.path.clone(), None);
 
-        // Dirty worktree blocks opening a ticket with Conflict and leaves .tickets/ uncreated
+        // Dirty worktree blocks opening a ticket with Conflict and leaves .droska/tickets/ uncreated
         let stray = dir.path.join("uncommitted.txt");
         fs::write(&stray, "dirty\n").unwrap();
         let dirty_open = post_ticket(
@@ -2567,7 +2567,7 @@ mod tests {
                 subject: "Verify TCP route".to_owned(),
                 rationale: "Check end-to-end TCP ticket creation.".to_owned(),
                 tool_call: None,
-                predicted_outcome: "Creates .tickets file".to_owned(),
+                predicted_outcome: "Creates .droska/tickets file".to_owned(),
                 parents: None,
                 model: None,
             }),
@@ -3773,7 +3773,7 @@ mod tests {
                         "instructions": "Move `from` to `to` using mv."
                     }),
                 }),
-                predicted_outcome: ".wizards/rename_file.md is created and hot-reloaded".to_owned(),
+                predicted_outcome: ".droska/wizards/rename_file.md is created and hot-reloaded".to_owned(),
                 parents: None,
                 model: None,
             }),
@@ -3792,7 +3792,7 @@ mod tests {
             }
         );
 
-        let rename_path = dir.path.join(".wizards/rename_file.md");
+        let rename_path = dir.path.join(".droska/wizards/rename_file.md");
         assert!(rename_path.is_file());
         let rename_src = fs::read_to_string(&rename_path).unwrap();
         assert!(rename_src.contains("name: rename_file"));
@@ -3896,13 +3896,13 @@ mod tests {
         let reg = Arc::new(ToolRegistry::with_builtin_tools(Some(exec.clone())));
         let loop_ctl = DroskaEventLoop::new(dir.path.clone(), Arc::clone(&reg), None, None);
 
-        // Ticket 1 creates .wizards/add_marker.md in pure Rust without calling WizardExecutor.
+        // Ticket 1 creates .droska/wizards/add_marker.md in pure Rust without calling WizardExecutor.
         let t1 = match droska_store::ticket::dispatch(
             Role::Human,
             &TicketAction::Open(TicketOpenArgs {
                 root: root.clone(),
                 subject: "Create add_marker multi-shot wizard".to_owned(),
-                rationale: "Define add_marker in .wizards/.".to_owned(),
+                rationale: "Define add_marker in .droska/wizards/.".to_owned(),
                 tool_call: Some(droska_protocol::TicketToolCall {
                     tool: "droska__create_multi_shot_wizard_tool".to_owned(),
                     args: serde_json::json!({
@@ -3936,7 +3936,7 @@ mod tests {
             }
         );
         assert_eq!(exec.invocations.load(Ordering::Relaxed), 0);
-        assert!(dir.path.join(".wizards/add_marker.md").is_file());
+        assert!(dir.path.join(".droska/wizards/add_marker.md").is_file());
         let desc = reg.descriptor("add_marker").unwrap();
         assert_eq!(desc.backend, droska_protocol::ToolBackendKind::MultiShotWizard);
 

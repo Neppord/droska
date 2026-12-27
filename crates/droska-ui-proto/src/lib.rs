@@ -728,7 +728,7 @@ mod tests {
 
         let ticket = Ticket {
             id: "20261214T214500Z-a1b2c3".to_owned(),
-            file_path: "/tmp/repo/.tickets/20261214T214500Z-a1b2c3.md".to_owned(),
+            file_path: "/tmp/repo/.droska/tickets/20261214T214500Z-a1b2c3.md".to_owned(),
             parents: vec![],
             children: vec![],
             is_tip: true,
@@ -919,7 +919,7 @@ mod tests {
             last_reverted_ticket: Some("20261215T183030Z-fedcba".to_owned()),
             tickets: vec!["20261215T183030Z-fedcba".to_owned()],
             is_ready_leaf: false,
-            file_path: "/tmp/repo/.mikado/20261215T183000Z-abcdef.md".to_owned(),
+            file_path: "/tmp/repo/.droska/mikado/20261215T183000Z-abcdef.md".to_owned(),
             created_at: "2026-12-15T18:30:00Z".to_owned(),
             updated_at: "2026-12-15T18:31:00Z".to_owned(),
             completed_at: None,
@@ -945,7 +945,7 @@ mod tests {
             last_reverted_ticket: None,
             tickets: Vec::new(),
             is_ready_leaf: true,
-            file_path: "/tmp/repo/.mikado/20261215T183100Z-123456.md".to_owned(),
+            file_path: "/tmp/repo/.droska/mikado/20261215T183100Z-123456.md".to_owned(),
             created_at: "2026-12-15T18:31:00Z".to_owned(),
             updated_at: "2026-12-15T18:31:00Z".to_owned(),
             completed_at: None,

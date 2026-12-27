@@ -116,22 +116,29 @@ pub(crate) fn validate_write_target(
     cwd: Option<&Path>,
 ) -> Result<PathBuf, ToolError> {
     let normalized = normalize_target_path(path)?;
-    for comp in normalized.components() {
+    let components: Vec<_> = normalized.components().collect();
+    for (idx, comp) in components.iter().enumerate() {
         if let Component::Normal(name) = comp {
-            if name == ".git" {
+            if *name == ".git" {
                 return Err(ToolError {
                     code: ToolErrorCode::PermissionDenied,
                     message: format!("refusing to modify .git path '{}'", normalized.display()),
                 });
             }
-            if role != Role::Human && name == ".droska" {
-                return Err(ToolError {
-                    code: ToolErrorCode::PermissionDenied,
-                    message: format!(
-                        "role {role:?} is not permitted to modify protected metadata path '{}'",
-                        normalized.display()
-                    ),
-                });
+            if role != Role::Human && *name == ".droska" {
+                let is_wizards_dir = matches!(
+                    components.get(idx + 1),
+                    Some(Component::Normal(next)) if *next == "wizards"
+                );
+                if !is_wizards_dir {
+                    return Err(ToolError {
+                        code: ToolErrorCode::PermissionDenied,
+                        message: format!(
+                            "role {role:?} is not permitted to modify protected metadata path '{}'",
+                            normalized.display()
+                        ),
+                    });
+                }
             }
         }
     }

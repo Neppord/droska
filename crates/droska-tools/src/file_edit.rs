@@ -151,7 +151,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(git_err.code, ToolErrorCode::PermissionDenied);
 
-        // .tickets writes rejected for non-Human roles.
+        // Protected .droska/ metadata writes (e.g. .droska/tickets/) rejected for non-Human roles.
         let ticket_err = write_file_in(
             &WriteFileArgs {
                 path: ".droska/tickets/ticket.md".to_owned(),
@@ -162,6 +162,43 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(ticket_err.code, ToolErrorCode::PermissionDenied);
+
+        let mikado_err = write_file_in(
+            &WriteFileArgs {
+                path: ".droska/mikado/goal.md".to_owned(),
+                content: "bad".to_owned(),
+            },
+            Role::ToolExecutor,
+            Some(&root),
+        )
+        .unwrap_err();
+        assert_eq!(mikado_err.code, ToolErrorCode::PermissionDenied);
+
+        // .droska/wizards/ is workspace-editable for ToolExecutor.
+        write_file_in(
+            &WriteFileArgs {
+                path: ".droska/wizards/custom.md".to_owned(),
+                content: "wizard def".to_owned(),
+            },
+            Role::ToolExecutor,
+            Some(&root),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join(".droska/wizards/custom.md")).unwrap(),
+            "wizard def"
+        );
+
+        let traversal_err = write_file_in(
+            &WriteFileArgs {
+                path: ".droska/wizards/../tickets/escape.md".to_owned(),
+                content: "bad".to_owned(),
+            },
+            Role::ToolExecutor,
+            Some(&root),
+        )
+        .unwrap_err();
+        assert_eq!(traversal_err.code, ToolErrorCode::PermissionDenied);
 
         // Escape outside cwd rejected for non-Human roles.
         let esc_err = write_file_in(

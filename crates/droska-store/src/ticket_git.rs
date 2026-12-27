@@ -414,7 +414,14 @@ pub fn commit_action_since(
     let open_commit = find_open_commit(repo_root, ticket_id)?;
     let protected_dirty = run_git(
         repo_root,
-        &["status", "--porcelain=v1", "--untracked-files=all", "--", ".droska"],
+        &[
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=all",
+            "--",
+            ".droska",
+            ":(exclude).droska/wizards",
+        ],
         false,
     )?;
     if !protected_dirty.trim().is_empty() {
@@ -427,11 +434,7 @@ pub fn commit_action_since(
         });
     }
 
-    run_git(
-        repo_root,
-        &["add", "-A", "--", ".", ":(exclude).droska"],
-        false,
-    )?;
+    run_git(repo_root, &["add", "-A", "--", "."], false)?;
     let fixup_arg = format!("--fixup={open_commit}");
     let msg = format!(
         "{TRAILER_TICKET} {ticket_id}\n{TRAILER_PHASE} action\n{TRAILER_ACTION_BASE} {base_head}"
@@ -749,6 +752,43 @@ mod tests {
             fs::read_to_string(dir.join(".droska/transcripts/tr1.json")).unwrap(),
             "{}\n"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commit_action_allows_droska_wizards_but_rejects_protected_droska_metadata() {
+        let dir = temp_git_repo("wizards-vs-protected");
+        let ticket_id = "20261228T000000Z-dddddd";
+        fs::write(
+            dir.join(".droska/tickets").join(format!("{ticket_id}.md")),
+            "body",
+        )
+        .unwrap();
+        let open_sha = commit_open(&dir, ticket_id, "Open", "open").unwrap();
+
+        let pre_action = head_sha(&dir).unwrap();
+        fs::create_dir_all(dir.join(".droska/wizards")).unwrap();
+        fs::write(dir.join(".droska/wizards/my_tool.md"), "wizard\n").unwrap();
+        commit_action_since(&dir, ticket_id, &pre_action).unwrap();
+
+        let diff = action_diff(&dir, ticket_id).unwrap();
+        assert!(diff.diff_stat.contains(".droska/wizards/my_tool.md"));
+
+        reset_to_open_commit(&dir, &open_sha, ticket_id).unwrap();
+        assert!(!dir.join(".droska/wizards/my_tool.md").exists());
+
+        for (rel_path, parent) in [
+            (".droska/tickets/tamper.md", ".droska/tickets"),
+            (".droska/mikado/tamper.md", ".droska/mikado"),
+            (".droska/evil.txt", ".droska"),
+        ] {
+            fs::create_dir_all(dir.join(parent)).unwrap();
+            fs::write(dir.join(rel_path), "bad\n").unwrap();
+            let err = commit_action_since(&dir, ticket_id, &open_sha).unwrap_err();
+            assert_eq!(err.code, ToolErrorCode::Conflict, "path={rel_path}");
+            fs::remove_file(dir.join(rel_path)).unwrap();
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

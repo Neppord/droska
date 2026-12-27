@@ -2,6 +2,8 @@
 
 This document captures how we built `droska`'s Self-Improvement Memory (SIM) protocol and immediately tested it end-to-end on a real UI task — discovering a real schema flaw mid-flight, refining the protocol together, and completing the feature through strict TDD with one SIM ticket per edit action.
 
+> **Note:** This historical walkthrough refers to `.sim/` as it existed on 2026-12-14. Ticket storage has since moved into `.droska/tickets/` alongside `.droska/mikado/`, `.droska/transcripts/`, `.droska/wizards/`, `.droska/wizard_examples/`, and `.droska/models/`.
+
 ---
 
 ## Goal

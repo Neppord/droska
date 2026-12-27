@@ -1461,7 +1461,7 @@ mod tests {
             fs::read_to_string(repo.path.join("app.rs")).unwrap(),
             "pub fn v() -> i32 { 1 }\n"
         );
-        // `.mikado/<goal_id>.md` survived the ticket revert!
+        // `.droska/mikado/<goal_id>.md` survived the ticket revert!
         assert!(repo.path.join(format!(".droska/mikado/{goal_id}.md")).is_file());
 
         // sync_active_experiment transitions root node to DiscoveringPrerequisites
@@ -1767,7 +1767,7 @@ mod tests {
             ToolErrorCode::PermissionDenied
         );
 
-        // StartExperiment followed by manual ticket revert (NO commit_action) still preserves .mikado/ commits!
+        // StartExperiment followed by manual ticket revert (NO commit_action) still preserves .droska/mikado/ commits!
         let exp = match dispatch(
             Role::Requester,
             &MikadoAction::StartExperiment(MikadoStartExperimentArgs {
@@ -1775,10 +1775,10 @@ mod tests {
                 goal_id: goal_id.clone(),
                 node_id: other_leaf_id.clone(),
                 subject: "Manual experiment without action commit".to_owned(),
-                rationale: "Ensure manual ticket revert preserves start_experiment .mikado commit."
+                rationale: "Ensure manual ticket revert preserves start_experiment .droska/mikado commit."
                     .to_owned(),
                 tool_call: None,
-                predicted_outcome: "Preserves .mikado".to_owned(),
+                predicted_outcome: "Preserves .droska/mikado".to_owned(),
                 model: None,
             }),
         )
@@ -1838,7 +1838,7 @@ mod tests {
         assert_eq!(reverted_ticket.status, TicketStatus::Reverted);
         assert_eq!(reverted_ticket.reverted_by, Some(Actor::Agent));
 
-        // Both `.mikado/` files and active_ticket record survived the manual ticket revert
+        // Both `.droska/mikado/` files and active_ticket record survived the manual ticket revert
         let synced = sync_active_experiment(&repo.path).unwrap().unwrap();
         assert_eq!(
             synced.loop_state,

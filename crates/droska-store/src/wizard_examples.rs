@@ -508,7 +508,6 @@ fn git_status_entries(repo_root: &Path) -> Option<BTreeMap<String, PreFileState>
             "--untracked-files=all",
             "--",
             ".",
-            ":(exclude).droska",
         ])
         .output()
         .ok()?;
@@ -518,6 +517,11 @@ fn git_status_entries(repo_root: &Path) -> Option<BTreeMap<String, PreFileState>
     let raw_map = parse_porcelain_z(&out.stdout);
     let mut result = BTreeMap::new();
     for (rel_path, xy) in raw_map {
+        if rel_path == ".droska"
+            || (rel_path.starts_with(".droska/") && !rel_path.starts_with(".droska/wizards/"))
+        {
+            continue;
+        }
         let size_and_mtime = file_size_and_mtime(&repo_root.join(&rel_path));
         result.insert(rel_path, PreFileState { xy, size_and_mtime });
     }

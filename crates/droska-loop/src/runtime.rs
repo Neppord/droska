@@ -48,7 +48,7 @@ pub struct AgentRuntime {
 pub fn load_repo_wizards(registry: &ToolRegistry, root: &Path) {
     if let Err(err) = registry.reload_wizards(root) {
         eprintln!(
-            "[droska] failed loading .wizards from {}: {}",
+            "[droska] failed loading .droska/wizards from {}: {}",
             root.display(),
             err.message
         );

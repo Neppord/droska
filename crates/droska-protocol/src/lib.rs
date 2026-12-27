@@ -383,7 +383,7 @@ pub struct TicketToolCall {
     pub args: serde_json::Value,
 }
 
-/// Arguments for opening a new `.tickets/<id>.md` ticket before an edit action.
+/// Arguments for opening a new `.droska/tickets/<id>.md` ticket before an edit action.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TicketOpenArgs {
     pub root: String,
@@ -466,7 +466,7 @@ pub struct TicketGetArgs {
     pub id: String,
 }
 
-/// Arguments for listing and searching tickets under `<root>/.tickets/`.
+/// Arguments for listing and searching tickets under `<root>/.droska/tickets/`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TicketListArgs {
     pub root: String,
@@ -512,7 +512,7 @@ pub struct Ticket {
     pub revert_summary: Option<String>,
 }
 
-/// Count of tickets sharing a subject within `<root>/.tickets/`.
+/// Count of tickets sharing a subject within `<root>/.droska/tickets/`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TicketSubjectSummary {
     pub subject: String,
@@ -615,7 +615,7 @@ pub enum MikadoLoopState {
     },
 }
 
-/// Full Mikado node metadata and description loaded from `.mikado/<id>.md`.
+/// Full Mikado node metadata and description loaded from `.droska/mikado/<id>.md`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MikadoNode {
     pub id: String,
@@ -1740,7 +1740,7 @@ mod tests {
             result: ToolResult::Ok {
                 output: ToolOutput::CreateSingleShotWizardTool(CreateWizardToolOutput {
                     name: "rename_file".to_owned(),
-                    tool_file: "/repo/.wizards/rename_file.md".to_owned(),
+                    tool_file: "/repo/.droska/wizards/rename_file.md".to_owned(),
                 }),
             },
         };
@@ -1800,7 +1800,7 @@ mod tests {
             result: ToolResult::Ok {
                 output: ToolOutput::CreateMultiShotWizardTool(CreateWizardToolOutput {
                     name: "add_cli_option".to_owned(),
-                    tool_file: "/repo/.wizards/add_cli_option.md".to_owned(),
+                    tool_file: "/repo/.droska/wizards/add_cli_option.md".to_owned(),
                 }),
             },
         };

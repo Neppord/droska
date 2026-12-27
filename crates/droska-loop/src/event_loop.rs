@@ -1590,7 +1590,7 @@ mod tests {
             }
         );
 
-        // 4. Revert runs afterwards, removing broken.txt while preserving .mikado/ prerequisites.
+        // 4. Revert runs afterwards, removing broken.txt while preserving .droska/mikado/ prerequisites.
         assert_eq!(
             loop_ctl.step_once(),
             LoopTick::Processed {
