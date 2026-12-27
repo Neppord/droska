@@ -3,10 +3,13 @@
 **droska** is a local coding harness, inference engine, and training platform written in Rust. It is built around tight integration for small local models and one core invariant:
 
 > **Humans should always be able to use the exact same tools an agent can use.**
-
 Running human actions and agent actions through a single shared tool boundary makes every step transparent, makes intervention seamless without switching applications, and generates structured, high-signal trajectories for research and model training.
 
 ---
+
+> **Agents and Humans are good at different things.**
+Agents read super fast, and has no issue making sense of complicated text.
+Humans are good at being critical against what is written and therefore can tolerate missleading advice.
 
 ## Workspace Architecture
 
