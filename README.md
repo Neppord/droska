@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/droska-logo.png" alt="droska" width="200" />
+</p>
+
 # droska
 
 **droska** is a local coding harness, inference engine, and training platform written in Rust. It is built around tight integration for small local models and one core invariant:
