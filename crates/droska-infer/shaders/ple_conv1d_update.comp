@@ -1,0 +1,73 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf {
+    uint data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer U64Buf {
+    uint64_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32RoBuf {
+    float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf {
+    float data[];
+};
+
+layout(push_constant) uniform PC {
+    uint64_t conv_in_addr;
+    uint64_t gated_addr;
+    uint64_t conv1d_t_addr;
+    uint64_t h_addr;
+    uint64_t slot_ranges_addr;   // [slot * 2 + 0] = start_t, [slot * 2 + 1] = len
+    uint64_t slot_ring_addrs_addr;
+    uint64_t slot_ring_heads_addr;
+    uint hc_hidden;
+    uint k_size;
+    uint dilation;
+    uint state_len;
+    uint num_slots;
+    uint _pad;
+} pc;
+
+void main() {
+    uint ch = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    uint s = gl_WorkGroupID.y;
+    if (ch >= pc.hc_hidden || s >= pc.num_slots) {
+        return;
+    }
+
+    U32Buf ranges = U32Buf(pc.slot_ranges_addr);
+    uint start_t = ranges.data[s * 2u];
+    uint slot_len = ranges.data[s * 2u + 1u];
+    uint64_t ring_addr = U64Buf(pc.slot_ring_addrs_addr).data[s];
+    uint head = U32Buf(pc.slot_ring_heads_addr).data[s];
+
+    F32RoBuf conv_in = F32RoBuf(pc.conv_in_addr);
+    F32RoBuf gated = F32RoBuf(pc.gated_addr);
+    F32RoBuf w_t = F32RoBuf(pc.conv1d_t_addr);
+    F32Buf h = F32Buf(pc.h_addr);
+    F32Buf ring = F32Buf(ring_addr);
+
+    uint cur_w_idx = (pc.k_size - 1u) * pc.hc_hidden + ch;
+    float w_cur = w_t.data[cur_w_idx];
+
+    for (uint lt = 0u; lt < slot_len; lt++) {
+        uint idx = (start_t + lt) * pc.hc_hidden + ch;
+        float x_cur = conv_in.data[idx];
+        float acc = w_cur * x_cur;
+        if (pc.state_len > 0u) {
+            for (uint j = 0u; j < pc.k_size - 1u; j++) {
+                uint rslot = (head + j * pc.dilation) % pc.state_len;
+                acc += w_t.data[j * pc.hc_hidden + ch] * ring.data[rslot * pc.hc_hidden + ch];
+            }
+            ring.data[head * pc.hc_hidden + ch] = x_cur;
+            head = (head + 1u) % pc.state_len;
+        }
+        float c_out = acc / (1.0 + exp(-acc));
+        h.data[idx] += gated.data[idx] + c_out;
+    }
+}

@@ -1,0 +1,54 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf {
+    uint data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32RoBuf {
+    float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32OutBuf {
+    float data[];
+};
+
+layout(push_constant) uniform PC {
+    uint64_t sh_out_addr;
+    uint64_t sh_scale_addr;
+    uint64_t exp_out_addr;
+    uint64_t topk_w_addr;
+    uint64_t pair_to_sorted_addr; // 0 = direct (t * k_exp + k)
+    uint64_t sub_out_addr;
+    uint hidden;
+    uint k_exp;
+    uint batch;
+    uint _pad;
+} pc;
+
+void main() {
+    uint d = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    uint t = gl_WorkGroupID.y;
+    if (d >= pc.hidden || t >= pc.batch) {
+        return;
+    }
+    float sh_sc = F32RoBuf(pc.sh_scale_addr).data[t];
+    float acc = sh_sc * F32RoBuf(pc.sh_out_addr).data[t * pc.hidden + d];
+
+    F32RoBuf topk_w = F32RoBuf(pc.topk_w_addr);
+    F32RoBuf exp_out = F32RoBuf(pc.exp_out_addr);
+    U32Buf p2s = U32Buf(pc.pair_to_sorted_addr);
+
+    for (uint k = 0u; k < pc.k_exp; k++) {
+        uint pair_idx = t * pc.k_exp + k;
+        float w = topk_w.data[pair_idx];
+        if (w != 0.0) {
+            uint pos = (pc.pair_to_sorted_addr == 0ul) ? pair_idx : p2s.data[pair_idx];
+            if (pos != 0xFFFFFFFFu) {
+                acc = fma(w, exp_out.data[pos * pc.hidden + d], acc);
+            }
+        }
+    }
+    F32OutBuf(pc.sub_out_addr).data[t * pc.hidden + d] = acc;
+}

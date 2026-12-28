@@ -1,0 +1,126 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf {
+    uint data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer U64Buf {
+    uint64_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32RoBuf {
+    float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf {
+    float data[];
+};
+
+layout(push_constant) uniform PC {
+    uint64_t iqk_addr;
+    uint64_t index_k_norm_addr;
+    uint64_t rope_inv_freq_addr;
+    uint64_t slot_ranges_addr;
+    uint64_t slot_meta_addr;       // per slot: { base_pos, tail_len, tail_start_pos, comp_k_len }
+    uint64_t slot_tail_addrs_addr;
+    uint64_t slot_comp_addrs_addr;
+    uint i_nq;
+    uint i_hd;
+    uint compress_ratio;
+    uint rope_half;
+    uint num_slots;
+    float eps;
+} pc;
+
+shared float s_mean[256];
+shared float s_red[128];
+
+void main() {
+    uint s = gl_WorkGroupID.x;
+    if (s >= pc.num_slots) {
+        return;
+    }
+    uint tid = gl_LocalInvocationID.x;
+
+    U32Buf ranges = U32Buf(pc.slot_ranges_addr);
+    uint start_t = ranges.data[s * 2u];
+    uint slot_len = ranges.data[s * 2u + 1u];
+
+    U32Buf meta = U32Buf(pc.slot_meta_addr);
+    uint base_pos = meta.data[s * 4u];
+    uint tail_len = meta.data[s * 4u + 1u];
+    uint tail_start_pos = meta.data[s * 4u + 2u];
+    uint comp_len = meta.data[s * 4u + 3u];
+
+    uint i_qk_out = (pc.i_nq + 1u) * pc.i_hd;
+    uint ik_off = pc.i_nq * pc.i_hd;
+
+    F32RoBuf iqk = F32RoBuf(pc.iqk_addr);
+    F32RoBuf k_norm = F32RoBuf(pc.index_k_norm_addr);
+    F32RoBuf inv_freq = F32RoBuf(pc.rope_inv_freq_addr);
+    F32Buf tail_k = F32Buf(U64Buf(pc.slot_tail_addrs_addr).data[s]);
+    F32Buf comp_k = F32Buf(U64Buf(pc.slot_comp_addrs_addr).data[s]);
+
+    for (uint lt = 0u; lt < slot_len; lt++) {
+        uint pos = base_pos + lt;
+        uint t = start_t + lt;
+        if (tail_len == 0u) {
+            tail_start_pos = pos;
+        }
+        uint dst_off = tail_len * pc.i_hd;
+        uint src_off = t * i_qk_out + ik_off;
+        for (uint d = tid; d < pc.i_hd; d += 128u) {
+            tail_k.data[dst_off + d] = iqk.data[src_off + d];
+        }
+        tail_len += 1u;
+        barrier();
+
+        if (tail_len == pc.compress_ratio) {
+            float inv_r = 1.0 / float(pc.compress_ratio);
+            float sq = 0.0;
+            for (uint d = tid; d < pc.i_hd; d += 128u) {
+                float sum = 0.0;
+                for (uint r = 0u; r < pc.compress_ratio; r++) {
+                    sum += tail_k.data[r * pc.i_hd + d];
+                }
+                float m = sum * inv_r;
+                s_mean[d] = m;
+                sq = fma(m, m, sq);
+            }
+            s_red[tid] = sq;
+            barrier();
+            for (uint stride = 64u; stride > 0u; stride >>= 1u) {
+                if (tid < stride) {
+                    s_red[tid] += s_red[tid + stride];
+                }
+                barrier();
+            }
+            float inv_rms = inversesqrt(s_red[0] / float(pc.i_hd) + pc.eps);
+            for (uint d = tid; d < pc.i_hd; d += 128u) {
+                s_mean[d] = (s_mean[d] * inv_rms) * (1.0 + k_norm.data[d]);
+            }
+            barrier();
+
+            uint c_off = comp_len * pc.i_hd;
+            float p_f = float(tail_start_pos);
+            for (uint d = tid; d < pc.i_hd; d += 128u) {
+                float val;
+                if (d < pc.rope_half) {
+                    float ang = p_f * inv_freq.data[d];
+                    val = s_mean[d] * cos(ang) - s_mean[pc.rope_half + d] * sin(ang);
+                } else if (d < 2u * pc.rope_half) {
+                    uint i = d - pc.rope_half;
+                    float ang = p_f * inv_freq.data[i];
+                    val = s_mean[d] * cos(ang) + s_mean[i] * sin(ang);
+                } else {
+                    val = s_mean[d];
+                }
+                comp_k.data[c_off + d] = val;
+            }
+            comp_len += 1u;
+            tail_len = 0u;
+            barrier();
+        }
+    }
+}

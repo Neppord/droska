@@ -1,0 +1,71 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf {
+    uint data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer U64Buf {
+    uint64_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32RoBuf {
+    float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf {
+    float data[];
+};
+
+layout(push_constant) uniform PC {
+    uint64_t qkv_addr;
+    uint64_t conv1d_soa_addr;
+    uint64_t slot_ranges_addr;
+    uint64_t slot_state_addrs_addr;
+    uint conv_dim;
+    uint k_size;
+    uint num_slots;
+    uint _pad;
+} pc;
+
+void main() {
+    uint ch = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    uint s = gl_WorkGroupID.y;
+    if (ch >= pc.conv_dim || s >= pc.num_slots) {
+        return;
+    }
+
+    U32Buf ranges = U32Buf(pc.slot_ranges_addr);
+    uint start_t = ranges.data[s * 2u];
+    uint slot_len = ranges.data[s * 2u + 1u];
+    uint64_t st_addr = U64Buf(pc.slot_state_addrs_addr).data[s];
+
+    F32Buf qkv = F32Buf(pc.qkv_addr);
+    F32RoBuf w = F32RoBuf(pc.conv1d_soa_addr);
+    F32Buf st = F32Buf(st_addr);
+
+    uint state_len = pc.k_size - 1u;
+    float hist[8];
+    for (uint j = 0u; j < state_len; j++) {
+        hist[j] = st.data[j * pc.conv_dim + ch];
+    }
+    float w_cur = w.data[state_len * pc.conv_dim + ch];
+
+    for (uint lt = 0u; lt < slot_len; lt++) {
+        uint idx = (start_t + lt) * pc.conv_dim + ch;
+        float x_cur = qkv.data[idx];
+        float acc = w_cur * x_cur;
+        for (uint j = 0u; j < state_len; j++) {
+            acc += w.data[j * pc.conv_dim + ch] * hist[j];
+        }
+        for (uint j = 0u; j + 1u < state_len; j++) {
+            hist[j] = hist[j + 1u];
+        }
+        hist[state_len - 1u] = x_cur;
+        qkv.data[idx] = acc / (1.0 + exp(-acc));
+    }
+
+    for (uint j = 0u; j < state_len; j++) {
+        st.data[j * pc.conv_dim + ch] = hist[j];
+    }
+}

@@ -1,0 +1,146 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// Exact 4-pass 8-bit MSB radix-select over non-negative FP32 indexer scores (`scores >= 0.0`).
+// Tie-breaks by lower group ID `g`, then outputs selected group IDs in ascending `g` order.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf {
+    uint data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32RoBuf {
+    float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer U32OutBuf {
+    uint data[];
+};
+
+layout(push_constant) uniform PC {
+    uint64_t scores_addr;
+    uint64_t token_pos_addr;
+    uint64_t sel_groups_out_addr;
+    uint compress_ratio;
+    uint group_budget;
+    uint max_groups;
+    uint batch;
+} pc;
+
+shared uint s_hist[256];
+shared uint s_gt[256];
+shared uint s_eq[256];
+shared uint s_keep[256];
+shared uint s_chosen_bin;
+shared uint s_rem;
+
+uint score_key(float v) {
+    return (v <= 0.0 || isnan(v)) ? 0u : floatBitsToUint(v);
+}
+
+void main() {
+    uint t = gl_WorkGroupID.x;
+    if (t >= pc.batch) {
+        return;
+    }
+    uint kv_len = U32Buf(pc.token_pos_addr).data[t] + 1u;
+    uint n = kv_len / pc.compress_ratio;
+    if (n <= pc.group_budget || pc.group_budget == 0u) {
+        return;
+    }
+
+    uint tid = gl_LocalInvocationID.x;
+    F32RoBuf scores = F32RoBuf(pc.scores_addr);
+    U32OutBuf out_g = U32OutBuf(pc.sel_groups_out_addr);
+    uint s_off = t * pc.max_groups;
+    uint out_off = t * pc.group_budget;
+
+    uint prefix = 0u;
+    uint mask = 0u;
+    uint remaining = pc.group_budget;
+
+    for (uint pass = 0u; pass < 4u; pass++) {
+        uint shift = (3u - pass) * 8u;
+        s_hist[tid] = 0u;
+        barrier();
+
+        for (uint g = tid; g < n; g += 256u) {
+            uint k = score_key(scores.data[s_off + g]);
+            if ((k & mask) == prefix) {
+                atomicAdd(s_hist[(k >> shift) & 0xFFu], 1u);
+            }
+        }
+        barrier();
+
+        if (tid == 0u) {
+            uint cum = 0u;
+            uint chosen = 0u;
+            uint new_rem = remaining;
+            for (int bin = 255; bin >= 0; bin--) {
+                uint c = s_hist[bin];
+                if (cum + c >= remaining) {
+                    chosen = uint(bin);
+                    new_rem = remaining - cum;
+                    break;
+                }
+                cum += c;
+            }
+            s_chosen_bin = chosen;
+            s_rem = new_rem;
+        }
+        barrier();
+
+        prefix |= (s_chosen_bin << shift);
+        mask |= (0xFFu << shift);
+        remaining = s_rem;
+    }
+
+    uint thresh = prefix;
+    uint tie_quota = remaining;
+
+    // Partition [0, n) into 256 contiguous blocks so lower `g` always precedes higher `g`.
+    uint blk = (n + 255u) >> 8u;
+    uint g0 = min(n, tid * blk);
+    uint g1 = min(n, g0 + blk);
+
+    uint c_gt = 0u;
+    uint c_eq = 0u;
+    for (uint g = g0; g < g1; g++) {
+        uint k = score_key(scores.data[s_off + g]);
+        if (k > thresh) {
+            c_gt += 1u;
+        } else if (k == thresh) {
+            c_eq += 1u;
+        }
+    }
+    s_gt[tid] = c_gt;
+    s_eq[tid] = c_eq;
+    barrier();
+
+    if (tid == 0u) {
+        uint eq_off = 0u;
+        uint out_cursor = 0u;
+        for (uint i = 0u; i < 256u; i++) {
+            uint eq_take = (eq_off < tie_quota) ? min(s_eq[i], tie_quota - eq_off) : 0u;
+            s_eq[i] = eq_take;
+            s_keep[i] = out_cursor;
+            eq_off += eq_take;
+            out_cursor += s_gt[i] + eq_take;
+        }
+    }
+    barrier();
+
+    uint my_tie_rem = s_eq[tid];
+    uint my_out = s_keep[tid];
+    uint taken_eq = 0u;
+    for (uint g = g0; g < g1; g++) {
+        uint k = score_key(scores.data[s_off + g]);
+        if (k > thresh) {
+            out_g.data[out_off + my_out] = g;
+            my_out += 1u;
+        } else if (k == thresh && taken_eq < my_tie_rem) {
+            out_g.data[out_off + my_out] = g;
+            my_out += 1u;
+            taken_eq += 1u;
+        }
+    }
+}

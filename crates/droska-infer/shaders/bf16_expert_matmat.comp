@@ -1,0 +1,92 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// Indirect grouped expert BF16 matmat: M_TILE=16 rows x N_TILE=8 pairs, K_TILE=32 pairs (64 elems).
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf {
+    uint data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32Buf {
+    float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32OutBuf {
+    float data[];
+};
+
+layout(push_constant) uniform PC {
+    uint64_t w_addr;
+    uint64_t tile_work_addr;
+    uint64_t tok_idx_addr;     // 0 = contiguous pos, else tok_idx[pos]
+    uint64_t x_addr;
+    uint64_t out_addr;
+    uint rows;
+    uint cols;
+} pc;
+
+shared uint s_w[16][32];
+shared float s_x[8][64];
+
+void main() {
+    uint tx = gl_LocalInvocationID.x;
+    uint ty = gl_LocalInvocationID.y;
+    uint tid = ty * 16u + tx;
+
+    uint tile_idx = gl_WorkGroupID.y;
+    U32Buf tw = U32Buf(pc.tile_work_addr);
+    uint exp_id = tw.data[tile_idx * 3u];
+    uint start_pos = tw.data[tile_idx * 3u + 1u];
+    uint count = tw.data[tile_idx * 3u + 2u];
+
+    uint row_base = gl_WorkGroupID.x * 16u;
+    uint row = row_base + tx;
+    uint pos = start_pos + ty;
+
+    uint pairs = pc.cols >> 1u;
+    uint w_exp_base = exp_id * pc.rows * pairs;
+
+    U32Buf w = U32Buf(pc.w_addr);
+    U32Buf tok_idx = U32Buf(pc.tok_idx_addr);
+    F32Buf x = F32Buf(pc.x_addr);
+
+    float acc = 0.0;
+    for (uint p0 = 0u; p0 < pairs; p0 += 32u) {
+        uint p_lim = min(32u, pairs - p0);
+        uint c_lim = p_lim << 1u;
+        for (uint i = tid; i < 512u; i += 128u) {
+            uint mr = i >> 5u;
+            uint kp = i & 31u;
+            uint gr = row_base + mr;
+            s_w[mr][kp] = (gr < pc.rows && kp < p_lim)
+                ? w.data[w_exp_base + gr * pairs + p0 + kp]
+                : 0u;
+        }
+        for (uint i = tid; i < 512u; i += 128u) {
+            uint nt = i >> 6u;
+            uint kc = i & 63u;
+            if (nt < count && kc < c_lim) {
+                uint p_cur = start_pos + nt;
+                uint x_row = (pc.tok_idx_addr != 0ul) ? tok_idx.data[p_cur] : p_cur;
+                s_x[nt][kc] = x.data[x_row * pc.cols + (p0 << 1u) + kc];
+            } else {
+                s_x[nt][kc] = 0.0;
+            }
+        }
+        barrier();
+
+        for (uint kp = 0u; kp < p_lim; kp++) {
+            uint packed = s_w[tx][kp];
+            float w0 = uintBitsToFloat((packed & 0xFFFFu) << 16u);
+            float w1 = uintBitsToFloat(packed & 0xFFFF0000u);
+            uint c = kp << 1u;
+            acc = fma(w0, s_x[ty][c], acc);
+            acc = fma(w1, s_x[ty][c + 1u], acc);
+        }
+        barrier();
+    }
+
+    if (row < pc.rows && ty < count) {
+        F32OutBuf(pc.out_addr).data[pos * pc.rows + row] = acc;
+    }
+}

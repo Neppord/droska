@@ -1,0 +1,26 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf {
+    float data[];
+};
+
+layout(push_constant) uniform PC {
+    uint64_t x_addr;
+    uint count;
+    float scale;
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.count) {
+        return;
+    }
+    F32Buf x = F32Buf(pc.x_addr);
+    float v = x.data[i] * pc.scale;
+    float s = v / (1.0 + exp(-v));
+    x.data[i] = s;
+}

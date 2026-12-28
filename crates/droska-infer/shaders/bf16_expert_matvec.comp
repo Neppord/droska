@@ -1,0 +1,73 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf {
+    uint data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32Buf {
+    float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32OutBuf {
+    float data[];
+};
+
+layout(push_constant) uniform PC {
+    uint64_t w_addr;
+    uint64_t topk_ids_addr;
+    uint64_t x_addr;
+    uint64_t out_addr;
+    uint rows;
+    uint cols;
+    uint k_exp;
+    uint gather_input;         // 1 = use x[0] for all p (gate_up), 0 = use x[p] (down)
+} pc;
+
+shared float s_sub[16];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint p = gl_WorkGroupID.y;
+    if (row >= pc.rows || p >= pc.k_exp) {
+        return;
+    }
+    uint exp_id = U32Buf(pc.topk_ids_addr).data[p];
+    if (exp_id == 0xFFFFFFFFu) {
+        return;
+    }
+
+    uint tid = gl_LocalInvocationID.x;
+    uint pairs = pc.cols >> 1u;
+    uint base_pair = (exp_id * pc.rows + row) * pairs;
+    uint x_off = (pc.gather_input != 0u) ? 0u : (p * pc.cols);
+
+    U32Buf w = U32Buf(pc.w_addr);
+    F32Buf x = F32Buf(pc.x_addr);
+
+    float acc = 0.0;
+    for (uint pi = tid; pi < pairs; pi += 64u) {
+        uint packed = w.data[base_pair + pi];
+        float w0 = uintBitsToFloat((packed & 0xFFFFu) << 16u);
+        float w1 = uintBitsToFloat(packed & 0xFFFF0000u);
+        uint c = x_off + (pi << 1u);
+        acc = fma(w0, x.data[c], acc);
+        acc = fma(w1, x.data[c + 1u], acc);
+    }
+
+    float ssum = subgroupAdd(acc);
+    if (gl_SubgroupInvocationID == 0u) {
+        s_sub[gl_SubgroupID] = ssum;
+    }
+    barrier();
+
+    if (tid == 0u) {
+        float total = 0.0;
+        for (uint sg = 0u; sg < gl_NumSubgroups; sg++) {
+            total += s_sub[sg];
+        }
+        F32OutBuf(pc.out_addr).data[p * pc.rows + row] = total;
+    }
+}

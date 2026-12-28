@@ -1,0 +1,95 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// Tile: M_TILE=16 rows x N_TILE=8 batch tokens, K_TILE=64 elements (1 W4 group).
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16Buf {
+    uint16_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf {
+    uint data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32Buf {
+    float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32OutBuf {
+    float data[];
+};
+
+layout(push_constant) uniform PC {
+    uint64_t scales_addr;
+    uint64_t nibbles_addr;
+    uint64_t x_addr;
+    uint64_t out_addr;
+    uint rows;
+    uint cols;
+    uint batch;
+    uint _pad;
+} pc;
+
+shared float s_w[16][64];
+shared float s_x[8][64];
+
+void main() {
+    uint tx = gl_LocalInvocationID.x;
+    uint ty = gl_LocalInvocationID.y;
+    uint tid = ty * 16u + tx;
+
+    uint row_base = gl_WorkGroupID.x * 16u;
+    uint tok_base = gl_WorkGroupID.y * 8u;
+    uint row = row_base + tx;
+    uint tok = tok_base + ty;
+
+    uint n_groups = pc.cols >> 6u;
+    uint n_words = n_groups << 3u;
+    U16Buf scales = U16Buf(pc.scales_addr);
+    U32Buf nibbles = U32Buf(pc.nibbles_addr);
+    F32Buf x = F32Buf(pc.x_addr);
+
+    float acc = 0.0;
+    for (uint g = 0u; g < n_groups; g++) {
+        // 128 threads = 16 rows x 8 u32 words (exact 1 word per thread).
+        uint mr = tid >> 3u;
+        uint w_in_g = tid & 7u;
+        uint gr = row_base + mr;
+        uint col_l = w_in_g << 2u;
+        if (gr < pc.rows) {
+            float sc = uintBitsToFloat(uint(scales.data[gr * n_groups + g]) << 16u);
+            uint word = nibbles.data[gr * n_words + (g << 3u) + w_in_g];
+            for (uint j = 0u; j < 4u; j++) {
+                uint b = (word >> (j * 8u)) & 0xFFu;
+                s_w[mr][col_l + j] = float(int(b & 0xFu) - 8) * sc;
+                s_w[mr][col_l + j + 32u] = float(int(b >> 4u) - 8) * sc;
+            }
+        } else {
+            for (uint j = 0u; j < 4u; j++) {
+                s_w[mr][col_l + j] = 0.0;
+                s_w[mr][col_l + j + 32u] = 0.0;
+            }
+        }
+
+        // 128 threads load 8 x 64 floats (4 per thread).
+        uint k_base = g << 6u;
+        for (uint i = tid; i < 512u; i += 128u) {
+            uint nt = i >> 6u;
+            uint lk = i & 63u;
+            uint gt = tok_base + nt;
+            s_x[nt][lk] = (gt < pc.batch)
+                ? x.data[gt * pc.cols + k_base + lk]
+                : 0.0;
+        }
+        barrier();
+
+        for (uint lk = 0u; lk < 64u; lk++) {
+            acc = fma(s_w[tx][lk], s_x[ty][lk], acc);
+        }
+        barrier();
+    }
+
+    if (row < pc.rows && tok < pc.batch) {
+        F32OutBuf(pc.out_addr).data[tok * pc.rows + row] = acc;
+    }
+}

@@ -1,0 +1,108 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// Single-workgroup GPU MoE token-by-expert grouper emitting TileWork[] + VkDispatchIndirectCommand.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32RoBuf {
+    uint data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer U32OutBuf {
+    uint data[];
+};
+
+layout(push_constant) uniform PC {
+    uint64_t topk_ids_addr;
+    uint64_t sorted_tok_addr;
+    uint64_t sorted_exp_addr;
+    uint64_t pair_to_sorted_addr;
+    uint64_t tile_work_addr;
+    uint64_t total_active_addr;
+    uint64_t indirect_gu_addr;
+    uint64_t indirect_dn_addr;
+    uint num_experts;
+    uint total_pairs;
+    uint k_exp;
+    uint gu_gx;
+    uint dn_gx;
+    uint _pad;
+} pc;
+
+shared uint s_counts[512];
+shared uint s_offsets[512];
+shared uint s_tile_off[512];
+shared uint s_cursor[512];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    for (uint e = tid; e < pc.num_experts; e += 256u) {
+        s_counts[e] = 0u;
+        s_cursor[e] = 0u;
+    }
+    barrier();
+
+    U32RoBuf topk_ids = U32RoBuf(pc.topk_ids_addr);
+    for (uint p = tid; p < pc.total_pairs; p += 256u) {
+        uint exp_id = topk_ids.data[p];
+        if (exp_id != 0xFFFFFFFFu) {
+            atomicAdd(s_counts[exp_id], 1u);
+        }
+    }
+    barrier();
+
+    if (tid == 0u) {
+        uint pos_off = 0u;
+        uint tile_off = 0u;
+        for (uint e = 0u; e < pc.num_experts; e++) {
+            uint cnt = s_counts[e];
+            s_offsets[e] = pos_off;
+            s_tile_off[e] = tile_off;
+            pos_off += cnt;
+            tile_off += (cnt + 7u) >> 3u;
+        }
+        U32OutBuf(pc.total_active_addr).data[0] = pos_off;
+
+        U32OutBuf ind_gu = U32OutBuf(pc.indirect_gu_addr);
+        ind_gu.data[0] = pc.gu_gx;
+        ind_gu.data[1] = tile_off;
+        ind_gu.data[2] = 1u;
+
+        U32OutBuf ind_dn = U32OutBuf(pc.indirect_dn_addr);
+        ind_dn.data[0] = pc.dn_gx;
+        ind_dn.data[1] = tile_off;
+        ind_dn.data[2] = 1u;
+    }
+    barrier();
+
+    U32OutBuf tw = U32OutBuf(pc.tile_work_addr);
+    for (uint e = tid; e < pc.num_experts; e += 256u) {
+        uint cnt = s_counts[e];
+        uint n_tiles = (cnt + 7u) >> 3u;
+        uint base_pos = s_offsets[e];
+        uint base_tile = s_tile_off[e];
+        for (uint ti = 0u; ti < n_tiles; ti++) {
+            uint off = (base_tile + ti) * 3u;
+            uint start = ti * 8u;
+            tw.data[off] = e;
+            tw.data[off + 1u] = base_pos + start;
+            tw.data[off + 2u] = min(8u, cnt - start);
+        }
+    }
+
+    U32OutBuf sorted_tok = U32OutBuf(pc.sorted_tok_addr);
+    U32OutBuf sorted_exp = U32OutBuf(pc.sorted_exp_addr);
+    U32OutBuf p2s = U32OutBuf(pc.pair_to_sorted_addr);
+    for (uint p = tid; p < pc.total_pairs; p += 256u) {
+        uint exp_id = topk_ids.data[p];
+        if (exp_id != 0xFFFFFFFFu) {
+            uint local = atomicAdd(s_cursor[exp_id], 1u);
+            uint dst = s_offsets[exp_id] + local;
+            sorted_tok.data[dst] = p / pc.k_exp;
+            sorted_exp.data[dst] = exp_id;
+            p2s.data[p] = dst;
+        } else {
+            p2s.data[p] = 0xFFFFFFFFu;
+        }
+    }
+}

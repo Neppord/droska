@@ -1,0 +1,80 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16Buf {
+    uint16_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf {
+    uint data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32Buf {
+    float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32OutBuf {
+    float data[];
+};
+
+layout(push_constant) uniform PC {
+    uint64_t scales_addr;
+    uint64_t nibbles_addr;
+    uint64_t x_addr;
+    uint64_t out_addr;
+    uint rows;
+    uint cols;
+} pc;
+
+shared float s_sub[16];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= pc.rows) {
+        return;
+    }
+    uint tid = gl_LocalInvocationID.x;
+    uint n_groups = pc.cols >> 6u;
+    uint n_words = n_groups << 3u; // 8 u32 words (32 B) per 64-weight group.
+
+    U16Buf scales = U16Buf(pc.scales_addr);
+    U32Buf nibbles = U32Buf(pc.nibbles_addr);
+    F32Buf x = F32Buf(pc.x_addr);
+
+    float acc = 0.0;
+    uint sc_row = row * n_groups;
+    uint nb_row = row * n_words;
+
+    for (uint wi = tid; wi < n_words; wi += 64u) {
+        uint g = wi >> 3u;
+        uint w_in_g = wi & 7u;
+        float sc = uintBitsToFloat(uint(scales.data[sc_row + g]) << 16u);
+        uint word = nibbles.data[nb_row + wi];
+        uint base = (g << 6u) + (w_in_g << 2u);
+        float gsum = 0.0;
+        for (uint j = 0u; j < 4u; j++) {
+            uint b = (word >> (j * 8u)) & 0xFFu;
+            float lo = float(int(b & 0xFu) - 8);
+            float hi = float(int(b >> 4u) - 8);
+            gsum = fma(lo, x.data[base + j], gsum);
+            gsum = fma(hi, x.data[base + j + 32u], gsum);
+        }
+        acc = fma(gsum, sc, acc);
+    }
+
+    float ssum = subgroupAdd(acc);
+    if (gl_SubgroupInvocationID == 0u) {
+        s_sub[gl_SubgroupID] = ssum;
+    }
+    barrier();
+
+    if (tid == 0u) {
+        float total = 0.0;
+        for (uint sg = 0u; sg < gl_NumSubgroups; sg++) {
+            total += s_sub[sg];
+        }
+        F32OutBuf(pc.out_addr).data[row] = total;
+    }
+}

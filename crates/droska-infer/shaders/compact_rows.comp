@@ -1,0 +1,31 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf {
+    uint data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer U32OutBuf {
+    uint data[];
+};
+
+layout(push_constant) uniform PC {
+    uint64_t src_addr;
+    uint64_t dst_addr;
+    uint64_t src_idx_addr;
+    uint row_words;
+    uint num_rows;
+} pc;
+
+void main() {
+    uint d = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    uint r = gl_WorkGroupID.y;
+    if (d >= pc.row_words || r >= pc.num_rows) {
+        return;
+    }
+    uint src_r = U32Buf(pc.src_idx_addr).data[r];
+    U32OutBuf(pc.dst_addr).data[r * pc.row_words + d] =
+        U32Buf(pc.src_addr).data[src_r * pc.row_words + d];
+}

@@ -1,0 +1,47 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf {
+    uint data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32Buf {
+    float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32OutBuf {
+    float data[];
+};
+
+layout(push_constant) uniform PC {
+    uint64_t gate_addr;
+    uint64_t up_addr;          // 0 = interleaved [2 * dim] in gate_addr
+    uint64_t count_addr;       // 0 = use num_rows, else U32Buf[0]
+    uint64_t out_addr;
+    uint dim;
+    uint num_rows;
+} pc;
+
+void main() {
+    uint d = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.y;
+    uint limit = (pc.count_addr != 0ul) ? U32Buf(pc.count_addr).data[0] : pc.num_rows;
+    if (d >= pc.dim || row >= limit) {
+        return;
+    }
+    F32Buf gate_buf = F32Buf(pc.gate_addr);
+    float g;
+    float u;
+    if (pc.up_addr == 0ul) {
+        uint base = row * (pc.dim * 2u) + d;
+        g = gate_buf.data[base];
+        u = gate_buf.data[base + pc.dim];
+    } else {
+        uint base = row * pc.dim + d;
+        g = gate_buf.data[base];
+        u = F32Buf(pc.up_addr).data[base];
+    }
+    float sg = g / (1.0 + exp(-g));
+    F32OutBuf(pc.out_addr).data[row * pc.dim + d] = sg * u;
+}

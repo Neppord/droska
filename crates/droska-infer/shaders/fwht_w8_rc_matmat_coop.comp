@@ -1,0 +1,117 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+
+layout(constant_id = 0) const uint COOP_M = 8u;
+layout(constant_id = 1) const uint COOP_N = 16u;
+layout(constant_id = 2) const uint COOP_K = 32u;
+layout(constant_id = 3) const uint WG_SIZE = 16u;
+
+layout(local_size_x_id = 3, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer I8Buf {
+    int8_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf {
+    uint data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32Buf {
+    float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32OutBuf {
+    float data[];
+};
+
+layout(push_constant) uniform PC {
+    uint64_t w_addr;
+    uint64_t rs_addr;
+    uint64_t qx_addr;
+    uint64_t sx_addr;
+    uint64_t out_addr;
+    uint64_t tile_work_addr;   // 0 = dense matmat, else indirect expert TileWork[]
+    uint rows;
+    uint cols;
+    uint batch;
+    uint _pad;
+} pc;
+
+shared int8_t s_a[16 * 64];
+shared int8_t s_b[64 * 16];
+shared int32_t s_c[16 * 16];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint row_base = gl_WorkGroupID.x * COOP_M;
+
+    uint exp_id = 0u;
+    uint tok_base = gl_WorkGroupID.y * COOP_N;
+    uint count = (tok_base < pc.batch) ? min(COOP_N, pc.batch - tok_base) : 0u;
+    if (pc.tile_work_addr != 0ul) {
+        U32Buf tw = U32Buf(pc.tile_work_addr);
+        uint tile_idx = gl_WorkGroupID.y;
+        exp_id = tw.data[tile_idx * 3u];
+        tok_base = tw.data[tile_idx * 3u + 1u];
+        count = tw.data[tile_idx * 3u + 2u];
+    }
+
+    uint w_exp_base = exp_id * pc.rows * pc.cols;
+    I8Buf w = I8Buf(pc.w_addr);
+    I8Buf qx = I8Buf(pc.qx_addr);
+
+    coopmat<int32_t, gl_ScopeSubgroup, COOP_M, COOP_N, gl_MatrixUseAccumulator> matC =
+        coopmat<int32_t, gl_ScopeSubgroup, COOP_M, COOP_N, gl_MatrixUseAccumulator>(0);
+
+    uint a_elems = COOP_M * COOP_K;
+    uint b_elems = COOP_K * COOP_N;
+
+    for (uint k0 = 0u; k0 < pc.cols; k0 += COOP_K) {
+        for (uint i = tid; i < a_elems; i += WG_SIZE) {
+            uint mr = i / COOP_K;
+            uint kk = i % COOP_K;
+            uint gr = row_base + mr;
+            uint gk = k0 + kk;
+            s_a[i] = (gr < pc.rows && gk < pc.cols)
+                ? w.data[w_exp_base + gr * pc.cols + gk]
+                : int8_t(0);
+        }
+        for (uint i = tid; i < b_elems; i += WG_SIZE) {
+            uint kk = i / COOP_N;
+            uint nt = i % COOP_N;
+            uint gk = k0 + kk;
+            s_b[i] = (nt < count && gk < pc.cols)
+                ? qx.data[(tok_base + nt) * pc.cols + gk]
+                : int8_t(0);
+        }
+        barrier();
+
+        coopmat<int8_t, gl_ScopeSubgroup, COOP_M, COOP_K, gl_MatrixUseA> matA;
+        coopmat<int8_t, gl_ScopeSubgroup, COOP_K, COOP_N, gl_MatrixUseB> matB;
+        coopMatLoad(matA, s_a, 0u, COOP_K, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(matB, s_b, 0u, COOP_N, gl_CooperativeMatrixLayoutRowMajor);
+        matC = coopMatMulAdd(matA, matB, matC);
+        barrier();
+    }
+
+    coopMatStore(matC, s_c, 0u, COOP_N, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+
+    F32Buf rs = F32Buf(pc.rs_addr);
+    F32Buf sx = F32Buf(pc.sx_addr);
+    F32OutBuf out_buf = F32OutBuf(pc.out_addr);
+    uint c_elems = COOP_M * COOP_N;
+    for (uint i = tid; i < c_elems; i += WG_SIZE) {
+        uint mr = i / COOP_N;
+        uint nt = i % COOP_N;
+        uint gr = row_base + mr;
+        if (gr < pc.rows && nt < count) {
+            uint pos = tok_base + nt;
+            float rsc = rs.data[exp_id * pc.rows + gr];
+            float sxc = sx.data[pos];
+            out_buf.data[pos * pc.rows + gr] = float(s_c[i]) * (rsc * sxc);
+        }
+    }
+}

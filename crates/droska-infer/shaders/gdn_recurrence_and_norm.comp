@@ -1,0 +1,131 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf {
+    uint data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer U64Buf {
+    uint64_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32RoBuf {
+    float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf {
+    float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32OutBuf {
+    float data[];
+};
+
+layout(push_constant) uniform PC {
+    uint64_t qkv_addr;
+    uint64_t z_addr;
+    uint64_t b_addr;
+    uint64_t a_addr;
+    uint64_t neg_exp_a_addr;
+    uint64_t dt_bias_addr;
+    uint64_t norm_w_addr;
+    uint64_t out_addr;
+    uint64_t slot_ranges_addr;
+    uint64_t slot_rec_addrs_addr;
+    uint n_kh;
+    uint nv;
+    uint k_head_dim;
+    uint v_head_dim;
+    uint conv_dim;
+    uint num_slots;
+    uint gate_act;             // 0 = sigmoid, 1 = silu
+    float eps;
+} pc;
+
+shared float s_q[256];
+shared float s_k[256];
+shared float s_out[256];
+shared float s_red[128];
+
+void main() {
+    uint vh = gl_WorkGroupID.x;
+    uint s = gl_WorkGroupID.y;
+    if (vh >= pc.nv || s >= pc.num_slots) {
+        return;
+    }
+    uint tid = gl_LocalInvocationID.x;
+    uint v_per_k = pc.nv / pc.n_kh;
+    uint kh = vh / v_per_k;
+    uint key_dim = pc.n_kh * pc.k_head_dim;
+    uint val_dim = pc.nv * pc.v_head_dim;
+    uint head_stride = pc.k_head_dim * pc.v_head_dim;
+
+    U32Buf ranges = U32Buf(pc.slot_ranges_addr);
+    uint start_t = ranges.data[s * 2u];
+    uint slot_len = ranges.data[s * 2u + 1u];
+    uint64_t rec_addr = U64Buf(pc.slot_rec_addrs_addr).data[s] + uint64_t(vh * head_stride) * 4ul;
+
+    F32RoBuf qkv = F32RoBuf(pc.qkv_addr);
+    F32RoBuf z = F32RoBuf(pc.z_addr);
+    F32RoBuf b_buf = F32RoBuf(pc.b_addr);
+    F32RoBuf a_buf = F32RoBuf(pc.a_addr);
+    F32RoBuf norm_w = F32RoBuf(pc.norm_w_addr);
+    F32Buf rec = F32Buf(rec_addr);
+    F32OutBuf out_buf = F32OutBuf(pc.out_addr);
+
+    float neg_ea = F32RoBuf(pc.neg_exp_a_addr).data[vh];
+    float dtb = F32RoBuf(pc.dt_bias_addr).data[vh];
+
+    for (uint lt = 0u; lt < slot_len; lt++) {
+        uint t = start_t + lt;
+        uint qkv_t = t * pc.conv_dim;
+        for (uint ki = tid; ki < pc.k_head_dim; ki += 128u) {
+            s_q[ki] = qkv.data[qkv_t + kh * pc.k_head_dim + ki];
+            s_k[ki] = qkv.data[qkv_t + key_dim + kh * pc.k_head_dim + ki];
+        }
+        barrier();
+
+        float beta = 1.0 / (1.0 + exp(-b_buf.data[t * pc.nv + vh]));
+        float u = a_buf.data[t * pc.nv + vh] + dtb;
+        float sp = (u > 20.0) ? u : log(1.0 + exp(u));
+        float decay = exp(neg_ea * sp);
+
+        float sq = 0.0;
+        for (uint vj = tid; vj < pc.v_head_dim; vj += 128u) {
+            float kv_mem = 0.0;
+            for (uint ki = 0u; ki < pc.k_head_dim; ki++) {
+                float sv = rec.data[ki * pc.v_head_dim + vj] * decay;
+                rec.data[ki * pc.v_head_dim + vj] = sv;
+                kv_mem = fma(sv, s_k[ki], kv_mem);
+            }
+            float v_val = qkv.data[qkv_t + key_dim * 2u + vh * pc.v_head_dim + vj];
+            float delta = (v_val - kv_mem) * beta;
+            float ov = 0.0;
+            for (uint ki = 0u; ki < pc.k_head_dim; ki++) {
+                float upd = fma(s_k[ki], delta, rec.data[ki * pc.v_head_dim + vj]);
+                rec.data[ki * pc.v_head_dim + vj] = upd;
+                ov = fma(upd, s_q[ki], ov);
+            }
+            s_out[vj] = ov;
+            sq = fma(ov, ov, sq);
+        }
+        s_red[tid] = sq;
+        barrier();
+
+        for (uint stride = 64u; stride > 0u; stride >>= 1u) {
+            if (tid < stride) {
+                s_red[tid] += s_red[tid + stride];
+            }
+            barrier();
+        }
+
+        float inv_rms = inversesqrt(s_red[0] / float(pc.v_head_dim) + pc.eps);
+        uint out_off = t * val_dim + vh * pc.v_head_dim;
+        for (uint vj = tid; vj < pc.v_head_dim; vj += 128u) {
+            float gv = z.data[out_off + vj];
+            float sig = 1.0 / (1.0 + exp(-gv));
+            float act = (pc.gate_act == 1u) ? (gv * sig) : sig;
+            out_buf.data[out_off + vj] = (s_out[vj] * inv_rms) * norm_w.data[vj] * act;
+        }
+        barrier();
+    }
+}

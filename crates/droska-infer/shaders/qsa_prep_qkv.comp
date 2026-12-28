@@ -1,0 +1,171 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf {
+    uint data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer U64Buf {
+    uint64_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32RoBuf {
+    float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32OutBuf {
+    float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F16OutBuf {
+    float16_t data[];
+};
+
+// 16 x uint64_t = 128 B exact. `meta_addr` points to 8 uints:
+// [0]=hd, [1]=n_q, [2]=n_kv, [3]=i_nq, [4]=i_hd, [5]=rope_half, [6]=batch, [7]=floatBitsToUint(eps).
+layout(push_constant) uniform PC {
+    uint64_t qg_addr;
+    uint64_t k_addr;
+    uint64_t v_addr;
+    uint64_t iqk_addr;
+    uint64_t q_norm_addr;
+    uint64_t k_norm_addr;
+    uint64_t iq_norm_addr;
+    uint64_t rope_inv_freq_addr;
+    uint64_t token_pos_addr;
+    uint64_t token_slot_addr;
+    uint64_t slot_k_pt_addrs_addr;
+    uint64_t slot_v_pt_addrs_addr;
+    uint64_t q_out_addr;
+    uint64_t gate_out_addr;
+    uint64_t iq_out_addr;
+    uint64_t meta_addr;
+} pc;
+
+shared float s_vec[512];
+shared float s_red[128];
+
+void norm_and_rope(
+    uint tid,
+    uint dim,
+    uint rope_half,
+    float pos_f,
+    float eps,
+    uint64_t norm_addr,
+    uint64_t inv_freq_addr
+) {
+    float sq = 0.0;
+    for (uint d = tid; d < dim; d += 128u) {
+        float v = s_vec[d];
+        sq = fma(v, v, sq);
+    }
+    s_red[tid] = sq;
+    barrier();
+    for (uint stride = 64u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            s_red[tid] += s_red[tid + stride];
+        }
+        barrier();
+    }
+    float inv_rms = inversesqrt(s_red[0] / float(dim) + eps);
+    F32RoBuf nw = F32RoBuf(norm_addr);
+    for (uint d = tid; d < dim; d += 128u) {
+        s_vec[d] = (s_vec[d] * inv_rms) * (1.0 + nw.data[d]);
+    }
+    barrier();
+
+    F32RoBuf inv_freq = F32RoBuf(inv_freq_addr);
+    for (uint i = tid; i < rope_half; i += 128u) {
+        float ang = pos_f * inv_freq.data[i];
+        float c = cos(ang);
+        float s = sin(ang);
+        float x1 = s_vec[i];
+        float x2 = s_vec[rope_half + i];
+        s_vec[i] = x1 * c - x2 * s;
+        s_vec[rope_half + i] = x2 * c + x1 * s;
+    }
+    barrier();
+}
+
+void main() {
+    U32Buf meta = U32Buf(pc.meta_addr);
+    uint hd = meta.data[0];
+    uint n_q = meta.data[1];
+    uint n_kv = meta.data[2];
+    uint i_nq = meta.data[3];
+    uint i_hd = meta.data[4];
+    uint rope_half = meta.data[5];
+    uint batch = meta.data[6];
+    float eps = uintBitsToFloat(meta.data[7]);
+
+    uint hw = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    uint total_hw = n_q + 2u * n_kv + i_nq;
+    if (hw >= total_hw || t >= batch) {
+        return;
+    }
+
+    uint tid = gl_LocalInvocationID.x;
+    uint pos = U32Buf(pc.token_pos_addr).data[t];
+    float pos_f = float(pos);
+
+    if (hw < n_q) {
+        uint qh = hw;
+        uint qg_off = (t * n_q + qh) * (hd * 2u);
+        uint out_off = (t * n_q + qh) * hd;
+        F32RoBuf qg = F32RoBuf(pc.qg_addr);
+        F32OutBuf gate_out = F32OutBuf(pc.gate_out_addr);
+        for (uint d = tid; d < hd; d += 128u) {
+            s_vec[d] = qg.data[qg_off + d];
+            gate_out.data[out_off + d] = qg.data[qg_off + hd + d];
+        }
+        barrier();
+        norm_and_rope(tid, hd, rope_half, pos_f, eps, pc.q_norm_addr, pc.rope_inv_freq_addr);
+        F32OutBuf q_out = F32OutBuf(pc.q_out_addr);
+        for (uint d = tid; d < hd; d += 128u) {
+            q_out.data[out_off + d] = s_vec[d];
+        }
+    } else if (hw < n_q + n_kv) {
+        uint kh = hw - n_q;
+        uint k_off = (t * n_kv + kh) * hd;
+        F32RoBuf k_buf = F32RoBuf(pc.k_addr);
+        for (uint d = tid; d < hd; d += 128u) {
+            s_vec[d] = k_buf.data[k_off + d];
+        }
+        barrier();
+        norm_and_rope(tid, hd, rope_half, pos_f, eps, pc.k_norm_addr, pc.rope_inv_freq_addr);
+        uint slot = U32Buf(pc.token_slot_addr).data[t];
+        U64Buf k_pt = U64Buf(U64Buf(pc.slot_k_pt_addrs_addr).data[slot]);
+        F16OutBuf kp = F16OutBuf(k_pt.data[pos >> 6u]);
+        uint dst_off = (kh * 64u + (pos & 63u)) * hd;
+        for (uint d = tid; d < hd; d += 128u) {
+            kp.data[dst_off + d] = float16_t(clamp(s_vec[d], -65504.0, 65504.0));
+        }
+    } else if (hw < n_q + 2u * n_kv) {
+        uint vh = hw - (n_q + n_kv);
+        uint v_off = (t * n_kv + vh) * hd;
+        uint slot = U32Buf(pc.token_slot_addr).data[t];
+        U64Buf v_pt = U64Buf(U64Buf(pc.slot_v_pt_addrs_addr).data[slot]);
+        F16OutBuf vp = F16OutBuf(v_pt.data[pos >> 6u]);
+        F32RoBuf v_buf = F32RoBuf(pc.v_addr);
+        uint dst_off = (vh * 64u + (pos & 63u)) * hd;
+        for (uint d = tid; d < hd; d += 128u) {
+            vp.data[dst_off + d] = float16_t(clamp(v_buf.data[v_off + d], -65504.0, 65504.0));
+        }
+    } else {
+        uint ih = hw - (n_q + 2u * n_kv);
+        uint iqk_off = t * ((i_nq + 1u) * i_hd) + ih * i_hd;
+        uint out_off = (t * i_nq + ih) * i_hd;
+        F32RoBuf iqk = F32RoBuf(pc.iqk_addr);
+        for (uint d = tid; d < i_hd; d += 128u) {
+            s_vec[d] = iqk.data[iqk_off + d];
+        }
+        barrier();
+        norm_and_rope(tid, i_hd, rope_half, pos_f, eps, pc.iq_norm_addr, pc.rope_inv_freq_addr);
+        F32OutBuf iq_out = F32OutBuf(pc.iq_out_addr);
+        for (uint d = tid; d < i_hd; d += 128u) {
+            iq_out.data[out_off + d] = s_vec[d];
+        }
+    }
+}

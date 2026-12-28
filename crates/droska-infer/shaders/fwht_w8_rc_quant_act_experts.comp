@@ -1,0 +1,124 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32Buf {
+    float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf {
+    uint data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer I32Buf {
+    int data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32OutBuf {
+    float data[];
+};
+
+layout(push_constant) uniform PC {
+    uint64_t x_addr;
+    uint64_t col_scale_addr;
+    uint64_t exp_ids_addr;
+    uint64_t tok_idx_addr;     // 0 = contiguous pos (or p / k_exp in mode 0), else tok_idx[pos]
+    uint64_t count_addr;       // mode 1: meta[0] = total_active; unused in mode 0
+    uint64_t q_out_addr;
+    uint64_t sx_out_addr;
+    uint cols;
+    uint num_pairs;
+    uint k_exp;
+    uint mode;                 // 0 = direct (B=1), 1 = grouped (B>=2)
+} pc;
+
+shared float s_red[256];
+
+void main() {
+    uint p = gl_WorkGroupID.x;
+    uint limit = (pc.mode == 1u) ? U32Buf(pc.count_addr).data[0] : pc.num_pairs;
+    if (p >= limit) {
+        return;
+    }
+    uint exp_id = U32Buf(pc.exp_ids_addr).data[p];
+    if (exp_id == 0xFFFFFFFFu) {
+        return;
+    }
+
+    uint x_row;
+    if (pc.mode == 0u) {
+        x_row = (pc.tok_idx_addr != 0ul) ? (p / pc.k_exp) : p;
+    } else {
+        x_row = (pc.tok_idx_addr != 0ul) ? U32Buf(pc.tok_idx_addr).data[p] : p;
+    }
+
+    uint tid = gl_LocalInvocationID.x;
+    uint x_off = x_row * pc.cols;
+    uint cs_off = exp_id * pc.cols;
+
+    F32Buf x = F32Buf(pc.x_addr);
+    F32Buf cs = F32Buf(pc.col_scale_addr);
+    I32Buf q_out = I32Buf(pc.q_out_addr);
+    F32OutBuf sx_out = F32OutBuf(pc.sx_out_addr);
+
+    float local_max = 0.0;
+    for (uint j = tid; j < pc.cols; j += 256u) {
+        precise float u = x.data[x_off + j] * cs.data[cs_off + j];
+        float au = abs(u);
+        if (au > local_max) {
+            local_max = au;
+        }
+    }
+    s_red[tid] = local_max;
+    barrier();
+
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            float other = s_red[tid + stride];
+            if (other > s_red[tid]) {
+                s_red[tid] = other;
+            }
+        }
+        barrier();
+    }
+
+    float max_abs = s_red[0];
+    float inv_sx = (max_abs > 0.0 && !isnan(max_abs) && !isinf(max_abs))
+        ? (127.0 / max_abs)
+        : 0.0;
+    if (isinf(inv_sx)) {
+        inv_sx = 0.0;
+    }
+    float s_x = (inv_sx > 0.0) ? (max_abs / 127.0) : 0.0;
+    if (tid == 0u) {
+        sx_out.data[p] = s_x;
+    }
+
+    uint n_quads = pc.cols >> 2u;
+    uint q_off = p * n_quads;
+    if (inv_sx == 0.0) {
+        for (uint q = tid; q < n_quads; q += 256u) {
+            q_out.data[q_off + q] = 0;
+        }
+        return;
+    }
+
+    for (uint q = tid; q < n_quads; q += 256u) {
+        uint j = q << 2u;
+        precise float u0 = x.data[x_off + j] * cs.data[cs_off + j];
+        precise float u1 = x.data[x_off + j + 1u] * cs.data[cs_off + j + 1u];
+        precise float u2 = x.data[x_off + j + 2u] * cs.data[cs_off + j + 2u];
+        precise float u3 = x.data[x_off + j + 3u] * cs.data[cs_off + j + 3u];
+        precise float v0 = clamp(u0 * inv_sx, -127.0, 127.0);
+        precise float v1 = clamp(u1 * inv_sx, -127.0, 127.0);
+        precise float v2 = clamp(u2 * inv_sx, -127.0, 127.0);
+        precise float v3 = clamp(u3 * inv_sx, -127.0, 127.0);
+        int i0 = int(roundEven(v0));
+        int i1 = int(roundEven(v1));
+        int i2 = int(roundEven(v2));
+        int i3 = int(roundEven(v3));
+        q_out.data[q_off + q] = (i0 & 0xFF)
+            | ((i1 & 0xFF) << 8)
+            | ((i2 & 0xFF) << 16)
+            | ((i3 & 0xFF) << 24);
+    }
+}

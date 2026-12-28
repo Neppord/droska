@@ -9,10 +9,10 @@ use droska_infer::autograd::{BackboneLoraConfig, BackboneLoraOptimizer, Qwen4Bac
 use droska_infer::error::InferError;
 use droska_infer::generate::{SamplingConfig, generate};
 use droska_infer::merge::{MergeOutputFormat, merge_adapter_into_checkpoint};
-use droska_infer::model::Qwen4Model;
+use droska_infer::model::{InferenceBackend, Qwen4Model};
 use droska_infer::opd::{OpdLossMode, OpdTarget, ScoredOpdRollout, resolve_opd_target};
 use droska_infer::pool;
-use droska_infer::serve::{MoeRoutingConfig, run_server_with_options};
+use droska_infer::serve::{MoeRoutingConfig, run_server_with_backend};
 use droska_infer::tokenizer::{ChatMessage, Qwen4Tokenizer, ReasoningEffort};
 use droska_infer::{DEFAULT_MODEL_REPO, resolve_hf_snapshot};
 
@@ -35,6 +35,7 @@ enum Command {
         max_slots: usize,
         adapter: Option<PathBuf>,
         moe_routing: MoeRoutingConfig,
+        backend: InferenceBackend,
     },
     TrainOpd(TrainOpdArgs),
     MergeAdapter {
@@ -65,7 +66,65 @@ struct CliArgs {
     max_tokens: usize,
     temperature: Option<f32>,
     moe_routing: MoeRoutingConfig,
+    backend: InferenceBackend,
     prompt: String,
+}
+
+fn parse_backend_flag(
+    flag: &str,
+    args: &mut impl Iterator<Item = String>,
+    backend_name: &mut Option<String>,
+    vulkan_device: &mut Option<String>,
+) -> Result<bool, InferError> {
+    match flag {
+        "--backend" => {
+            let val = args.next().ok_or_else(|| {
+                InferError::InvalidConfig("--backend requires cpu|vulkan".into())
+            })?;
+            if val != "cpu" && val != "vulkan" {
+                return Err(InferError::InvalidConfig(format!(
+                    "invalid --backend '{val}', expected cpu|vulkan"
+                )));
+            }
+            *backend_name = Some(val);
+            Ok(true)
+        }
+        "--vulkan-device" => {
+            let val = args.next().ok_or_else(|| {
+                InferError::InvalidConfig("--vulkan-device requires <index|name|auto>".into())
+            })?;
+            if val.trim().is_empty() {
+                return Err(InferError::InvalidConfig(
+                    "--vulkan-device must not be empty".into(),
+                ));
+            }
+            *vulkan_device = Some(val);
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn finalize_backend(
+    backend_name: Option<String>,
+    vulkan_device: Option<String>,
+) -> Result<InferenceBackend, InferError> {
+    match backend_name.as_deref().unwrap_or("cpu") {
+        "cpu" => {
+            if vulkan_device.is_some() {
+                return Err(InferError::InvalidConfig(
+                    "--vulkan-device cannot be used with --backend cpu".into(),
+                ));
+            }
+            Ok(InferenceBackend::Cpu)
+        }
+        "vulkan" => Ok(InferenceBackend::Vulkan {
+            device: vulkan_device.unwrap_or_else(|| "auto".to_owned()),
+        }),
+        other => Err(InferError::InvalidConfig(format!(
+            "invalid --backend '{other}', expected cpu|vulkan"
+        ))),
+    }
 }
 
 fn parse_moe_routing_flag(
@@ -132,8 +191,12 @@ fn parse_args() -> Result<Command, InferError> {
         let mut max_slots = DEFAULT_MAX_SLOTS;
         let mut adapter = None;
         let mut moe_routing = MoeRoutingConfig::default();
+        let mut backend_name = None;
+        let mut vulkan_device = None;
         while let Some(arg) = args.next() {
-            if parse_moe_routing_flag(&arg, &mut args, &mut moe_routing)? {
+            if parse_moe_routing_flag(&arg, &mut args, &mut moe_routing)?
+                || parse_backend_flag(&arg, &mut args, &mut backend_name, &mut vulkan_device)?
+            {
                 continue;
             }
             match arg.as_str() {
@@ -174,12 +237,14 @@ fn parse_args() -> Result<Command, InferError> {
                 }
             }
         }
+        let backend = finalize_backend(backend_name, vulkan_device)?;
         return Ok(Command::Serve {
             model_dir,
             listen,
             max_slots,
             adapter,
             moe_routing,
+            backend,
         });
     }
 
@@ -199,10 +264,14 @@ fn parse_args() -> Result<Command, InferError> {
     let mut max_tokens = DEFAULT_MAX_TOKENS;
     let mut temperature = None;
     let mut moe_routing = MoeRoutingConfig::default();
+    let mut backend_name = None;
+    let mut vulkan_device = None;
     let mut prompt = None;
 
     while let Some(arg) = args.next() {
-        if parse_moe_routing_flag(&arg, &mut args, &mut moe_routing)? {
+        if parse_moe_routing_flag(&arg, &mut args, &mut moe_routing)?
+            || parse_backend_flag(&arg, &mut args, &mut backend_name, &mut vulkan_device)?
+        {
             continue;
         }
         match arg.as_str() {
@@ -263,10 +332,11 @@ fn parse_args() -> Result<Command, InferError> {
 
     let prompt = prompt.ok_or_else(|| {
         InferError::InvalidConfig(
-            "usage:\n  droska-infer serve [--model-dir PATH] [--listen HOST:PORT|unix:PATH] [--max-slots N] [--adapter FILE] [--active-experts N] [--expert-mass-threshold F] [--min-active-experts N]\n  droska-infer train-opd --model-dir PATH --rollouts FILE --out-adapter FILE [--in-adapter FILE] --mode scalar-rkl|topk-hybrid [--fkl-weight F] [--temperature F] [--rank N] [--alpha F] [--lr F] [--max-grad-norm F] [--steps N]\n  droska-infer merge-adapter --model-dir PATH --adapter FILE --out-dir PATH [--format preserve|bf16|w8]\n  droska-infer [--model-dir PATH] [--raw] [--reasoning-effort off|low|high|xhigh] [--max-tokens N] [--temperature F] [--active-experts N] [--expert-mass-threshold F] [--min-active-experts N] <PROMPT>"
+            "usage:\n  droska-infer serve [--model-dir PATH] [--listen HOST:PORT|unix:PATH] [--max-slots N] [--adapter FILE] [--backend cpu|vulkan] [--vulkan-device INDEX|NAME|auto] [--active-experts N] [--expert-mass-threshold F] [--min-active-experts N]\n  droska-infer train-opd --model-dir PATH --rollouts FILE --out-adapter FILE [--in-adapter FILE] --mode scalar-rkl|topk-hybrid [--fkl-weight F] [--temperature F] [--rank N] [--alpha F] [--lr F] [--max-grad-norm F] [--steps N]\n  droska-infer merge-adapter --model-dir PATH --adapter FILE --out-dir PATH [--format preserve|bf16|w8]\n  droska-infer [--model-dir PATH] [--raw] [--reasoning-effort off|low|high|xhigh] [--max-tokens N] [--temperature F] [--backend cpu|vulkan] [--vulkan-device INDEX|NAME|auto] [--active-experts N] [--expert-mass-threshold F] [--min-active-experts N] <PROMPT>"
                 .into(),
         )
     })?;
+    let backend = finalize_backend(backend_name, vulkan_device)?;
 
     Ok(Command::Generate(CliArgs {
         model_dir,
@@ -275,6 +345,7 @@ fn parse_args() -> Result<Command, InferError> {
         max_tokens,
         temperature,
         moe_routing,
+        backend,
         prompt,
     }))
 }
@@ -630,17 +701,19 @@ fn run() -> Result<(), InferError> {
             max_slots,
             adapter,
             moe_routing,
+            backend,
         } => {
             let model_dir = match model_dir {
                 Some(dir) => dir,
                 None => resolve_hf_snapshot(DEFAULT_MODEL_REPO)?,
             };
-            return run_server_with_options(
+            return run_server_with_backend(
                 &model_dir,
                 &listen,
                 max_slots,
                 adapter.as_deref(),
                 moe_routing,
+                &backend,
             );
         }
         Command::TrainOpd(args) => return run_train_opd(args),
@@ -672,7 +745,7 @@ fn run() -> Result<(), InferError> {
     droska_infer::pool::pin_current_to_core0();
     let load_start = Instant::now();
     let tokenizer = Qwen4Tokenizer::load(&model_dir)?;
-    let model = Qwen4Model::load(&model_dir)?;
+    let model = Qwen4Model::load_with_backend(&model_dir, &cli.backend)?;
     let load_s = load_start.elapsed().as_secs_f64();
 
     let prompt_tokens = if cli.raw {

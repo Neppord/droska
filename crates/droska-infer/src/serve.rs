@@ -23,8 +23,8 @@ use crate::generate::{
 use crate::lmhead_topk::{LmHeadTopkReq, LmHeadTopkScratch};
 use crate::lora::Qwen4LoraAdapter;
 use crate::model::{
-    DecodeCache, DecodeCacheCheckpoint, MultiSlotScratch, PrefixSnapshot, Qwen4Model,
-    SlotForwardItem, SpecSlotForwardItem, SpecVerifyStash,
+    DecodeCache, DecodeCacheCheckpoint, InferenceBackend, MultiSlotScratch, PrefixSnapshot,
+    Qwen4Model, SlotForwardItem, SpecSlotForwardItem, SpecVerifyStash,
 };
 use crate::mtp::{MTP_MAX_DRAFT_TOKENS, MtpDraftPlan, draft_mtp_tokens};
 use crate::tokenizer::{ChatMessage, Qwen4Tokenizer, ReasoningEffort};
@@ -1171,6 +1171,12 @@ fn handle_reload_adapter(
             }
         }
         Some(p) => match LoadedAdapter::load(Path::new(&p), model) {
+            Ok(adapter) if model.is_vulkan() && matches!(adapter, LoadedAdapter::LoraV2(_)) => {
+                ServerEvent::Error {
+                    message: "backbone LoRA (DRSKLR02) is not supported on the Vulkan backend"
+                        .to_owned(),
+                }
+            }
             Ok(adapter) => {
                 let format = adapter.format_name().to_owned();
                 *active_adapter = Some(adapter);
@@ -1904,6 +1910,7 @@ fn scheduler_loop(
         // (`runnable_tg <= 2`) with no concurrent PP chunk or backbone-LoRA adapter.
         let allow_adaptive_pld = runnable_tg <= SERVE_ADAPTIVE_PLD_MAX_TG_SLOTS
             && pp_queue.is_empty()
+            && !model.is_vulkan()
             && !matches!(active_adapter, Some(LoadedAdapter::LoraV2(_)));
         let mut first_skipped_tg: Option<usize> = None;
         let mut next_tg_cursor = tg_cursor;
@@ -3224,13 +3231,38 @@ pub fn run_server_with_options(
     initial_adapter: Option<&Path>,
     default_moe_routing: MoeRoutingConfig,
 ) -> Result<(), InferError> {
+    run_server_with_backend(
+        model_dir,
+        listen_addr,
+        max_slots,
+        initial_adapter,
+        default_moe_routing,
+        &InferenceBackend::Cpu,
+    )
+}
+
+/// Load Qwen4 from `model_dir` on `backend`, validate `initial_adapter` and `default_moe_routing`
+/// before binding or printing `READY`, and serve forever.
+pub fn run_server_with_backend(
+    model_dir: &Path,
+    listen_addr: &str,
+    max_slots: usize,
+    initial_adapter: Option<&Path>,
+    default_moe_routing: MoeRoutingConfig,
+    backend: &InferenceBackend,
+) -> Result<(), InferError> {
     let load_start = Instant::now();
     let tokenizer = Arc::new(Qwen4Tokenizer::load(model_dir)?);
-    let model = Arc::new(Qwen4Model::load(model_dir)?);
+    let model = Arc::new(Qwen4Model::load_with_backend(model_dir, backend)?);
     default_moe_routing.validate(model.config.num_experts_per_tok)?;
     let loaded_adapter = match initial_adapter {
         Some(path) => {
             let adapter = LoadedAdapter::load(path, &model)?;
+            if model.is_vulkan() && matches!(adapter, LoadedAdapter::LoraV2(_)) {
+                return Err(InferError::InvalidConfig(
+                    "backbone LoRA (DRSKLR02) is not supported on the Vulkan backend".into(),
+                ));
+            }
             eprintln!(
                 "[droska-infer] loaded {} adapter from {}",
                 adapter.format_name(),

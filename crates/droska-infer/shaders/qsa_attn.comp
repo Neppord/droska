@@ -1,0 +1,147 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf {
+    uint data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer U64Buf {
+    uint64_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32RoBuf {
+    float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16RoBuf {
+    float16_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32OutBuf {
+    float data[];
+};
+
+layout(push_constant) uniform PC {
+    uint64_t q_addr;
+    uint64_t gate_addr;
+    uint64_t sel_groups_addr;
+    uint64_t token_pos_addr;
+    uint64_t token_slot_addr;
+    uint64_t slot_k_pt_addrs_addr;
+    uint64_t slot_v_pt_addrs_addr;
+    uint64_t out_addr;
+    uint n_q;
+    uint n_kv;
+    uint head_dim;
+    uint compress_ratio;
+    uint group_budget;
+    uint batch;
+} pc;
+
+shared float s_sub[16];
+shared float s_score;
+
+void main() {
+    uint qh = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    if (qh >= pc.n_q || t >= pc.batch) {
+        return;
+    }
+    uint tid = gl_LocalInvocationID.x;
+    uint kv_groups = pc.n_q / pc.n_kv;
+    uint kvh = qh / kv_groups;
+
+    uint kv_len = U32Buf(pc.token_pos_addr).data[t] + 1u;
+    uint slot = U32Buf(pc.token_slot_addr).data[t];
+    U64Buf k_pt = U64Buf(U64Buf(pc.slot_k_pt_addrs_addr).data[slot]);
+    U64Buf v_pt = U64Buf(U64Buf(pc.slot_v_pt_addrs_addr).data[slot]);
+    U32Buf sel_g = U32Buf(pc.sel_groups_addr);
+    F32RoBuf q_buf = F32RoBuf(pc.q_addr);
+    F32RoBuf gate_buf = F32RoBuf(pc.gate_addr);
+
+    uint comp_groups = kv_len / pc.compress_ratio;
+    bool is_sparse = (comp_groups > pc.group_budget);
+    uint budget_toks = pc.group_budget * pc.compress_ratio;
+    uint tail_start = comp_groups * pc.compress_ratio;
+    uint total_sel = is_sparse ? (budget_toks + (kv_len - tail_start)) : kv_len;
+
+    uint q_off = (t * pc.n_q + qh) * pc.head_dim;
+    float scale = inversesqrt(float(pc.head_dim));
+
+    float q_reg[8];
+    float acc[8];
+    for (uint j = 0u; j < 8u; j++) {
+        uint d = tid + j * 64u;
+        q_reg[j] = (d < pc.head_dim) ? q_buf.data[q_off + d] : 0.0;
+        acc[j] = 0.0;
+    }
+
+    float m = -3.402823466e+38;
+    float l = 0.0;
+    uint g_off = t * pc.group_budget;
+
+    for (uint idx = 0u; idx < total_sel; idx++) {
+        uint pos;
+        if (!is_sparse) {
+            pos = idx;
+        } else if (idx < budget_toks) {
+            uint g = sel_g.data[g_off + idx / pc.compress_ratio];
+            pos = g * pc.compress_ratio + (idx % pc.compress_ratio);
+        } else {
+            pos = tail_start + (idx - budget_toks);
+        }
+
+        uint page = pos >> 6u;
+        uint in_p = pos & 63u;
+        uint elem_off = (kvh * 64u + in_p) * pc.head_dim;
+        F16RoBuf kp = F16RoBuf(k_pt.data[page]);
+        F16RoBuf vp = F16RoBuf(v_pt.data[page]);
+
+        float dot = 0.0;
+        for (uint j = 0u; j < 8u; j++) {
+            uint d = tid + j * 64u;
+            if (d < pc.head_dim) {
+                dot = fma(q_reg[j], float(kp.data[elem_off + d]), dot);
+            }
+        }
+        float ssum = subgroupAdd(dot);
+        if (gl_SubgroupInvocationID == 0u) {
+            s_sub[gl_SubgroupID] = ssum;
+        }
+        barrier();
+        if (tid == 0u) {
+            float tot = 0.0;
+            for (uint sg = 0u; sg < gl_NumSubgroups; sg++) {
+                tot += s_sub[sg];
+            }
+            s_score = tot * scale;
+        }
+        barrier();
+
+        float sc = s_score;
+        float m_new = max(m, sc);
+        float alpha = (idx == 0u) ? 0.0 : exp(m - m_new);
+        float p = exp(sc - m_new);
+        l = fma(l, alpha, p);
+        for (uint j = 0u; j < 8u; j++) {
+            uint d = tid + j * 64u;
+            if (d < pc.head_dim) {
+                acc[j] = fma(acc[j], alpha, p * float(vp.data[elem_off + d]));
+            }
+        }
+        m = m_new;
+    }
+
+    float inv_l = (l > 0.0) ? (1.0 / l) : 0.0;
+    F32OutBuf out_buf = F32OutBuf(pc.out_addr);
+    for (uint j = 0u; j < 8u; j++) {
+        uint d = tid + j * 64u;
+        if (d < pc.head_dim) {
+            float gval = gate_buf.data[q_off + d];
+            float sig = 1.0 / (1.0 + exp(-gval));
+            out_buf.data[q_off + d] = (acc[j] * inv_l) * sig;
+        }
+    }
+}

@@ -1,0 +1,57 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32Buf {
+    float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32OutBuf {
+    float data[];
+};
+
+layout(push_constant) uniform PC {
+    uint64_t w_addr;
+    uint64_t norm_addr;
+    uint64_t out_addr;
+    uint hc_count;
+    uint hc_hidden;
+    uint batch;
+    float inv_hc;
+} pc;
+
+shared float s_red[256];
+
+void main() {
+    uint c = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    if (c >= pc.hc_count || t >= pc.batch) {
+        return;
+    }
+    uint tid = gl_LocalInvocationID.x;
+    uint w_off = c * pc.hc_hidden;
+    uint x_off = t * pc.hc_hidden;
+
+    F32Buf w = F32Buf(pc.w_addr);
+    F32Buf x = F32Buf(pc.norm_addr);
+
+    float sum = 0.0;
+    for (uint i = tid; i < pc.hc_hidden; i += 256u) {
+        sum = fma(w.data[w_off + i], x.data[x_off + i], sum);
+    }
+    s_red[tid] = sum;
+    barrier();
+
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            s_red[tid] += s_red[tid + stride];
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        float v = s_red[0] * pc.inv_hc;
+        F32OutBuf(pc.out_addr).data[t * pc.hc_count + c] = 2.0 / (1.0 + exp(-v));
+    }
+}

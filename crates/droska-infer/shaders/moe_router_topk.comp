@@ -1,0 +1,161 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// Exact token-alpha MoE router (arXiv:2612.13386): softmax -> top-k_exp -> full-k denom -> optional
+// truncation by active_experts / mass_threshold without renormalizing over r.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32RoBuf {
+    float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32RoBuf {
+    uint data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer U32OutBuf {
+    uint data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32OutBuf {
+    float data[];
+};
+
+layout(push_constant) uniform PC {
+    uint64_t router_addr;
+    uint64_t routing_cfg_addr;   // per token: { active_experts, min_active_experts, float mass_threshold }
+    uint64_t topk_ids_out_addr;
+    uint64_t topk_w_out_addr;
+    uint num_experts;
+    uint k_exp;
+    uint norm_topk_prob;
+    uint batch;
+} pc;
+
+shared float s_probs[512];
+shared float s_red_val[256];
+shared uint s_red_idx[256];
+
+void main() {
+    uint t = gl_WorkGroupID.x;
+    if (t >= pc.batch) {
+        return;
+    }
+    uint tid = gl_LocalInvocationID.x;
+    F32RoBuf logits = F32RoBuf(pc.router_addr);
+    uint off = t * pc.num_experts;
+
+    // 1. Softmax over 0..num_experts.
+    float lmax = -3.402823466e+38;
+    for (uint e = tid; e < pc.num_experts; e += 256u) {
+        float v = logits.data[off + e];
+        lmax = max(lmax, v);
+    }
+    s_red_val[tid] = lmax;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            s_red_val[tid] = max(s_red_val[tid], s_red_val[tid + stride]);
+        }
+        barrier();
+    }
+    float row_max = s_red_val[0];
+
+    float lsum = 0.0;
+    for (uint e = tid; e < pc.num_experts; e += 256u) {
+        float ex = exp(logits.data[off + e] - row_max);
+        s_probs[e] = ex;
+        lsum += ex;
+    }
+    s_red_val[tid] = lsum;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            s_red_val[tid] += s_red_val[tid + stride];
+        }
+        barrier();
+    }
+    float inv_sum = 1.0 / s_red_val[0];
+    for (uint e = tid; e < pc.num_experts; e += 256u) {
+        s_probs[e] *= inv_sum;
+    }
+    barrier();
+
+    // 2. Top-k_exp descending, tie-breaking by lower expert index.
+    uint top_id[32];
+    float top_w[32];
+    for (uint r = 0u; r < pc.k_exp; r++) {
+        float best_v = -1.0;
+        uint best_i = 0xFFFFFFFFu;
+        for (uint e = tid; e < pc.num_experts; e += 256u) {
+            float pv = s_probs[e];
+            if (pv > best_v || (pv == best_v && e < best_i)) {
+                best_v = pv;
+                best_i = e;
+            }
+        }
+        s_red_val[tid] = best_v;
+        s_red_idx[tid] = best_i;
+        barrier();
+        for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+            if (tid < stride) {
+                float ov = s_red_val[tid + stride];
+                uint oi = s_red_idx[tid + stride];
+                float cv = s_red_val[tid];
+                uint ci = s_red_idx[tid];
+                if (ov > cv || (ov == cv && oi < ci)) {
+                    s_red_val[tid] = ov;
+                    s_red_idx[tid] = oi;
+                }
+            }
+            barrier();
+        }
+        uint picked = s_red_idx[0];
+        float picked_w = s_red_val[0];
+        if (tid == 0u) {
+            top_id[r] = picked;
+            top_w[r] = picked_w;
+            s_probs[picked] = -1.0;
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        float denom = 0.0;
+        for (uint r = 0u; r < pc.k_exp; r++) {
+            denom += top_w[r];
+        }
+
+        U32RoBuf rcfg = U32RoBuf(pc.routing_cfg_addr);
+        uint active_exp = rcfg.data[t * 3u];
+        uint min_active = rcfg.data[t * 3u + 1u];
+        float mass_thr = uintBitsToFloat(rcfg.data[t * 3u + 2u]);
+
+        uint max_r = (active_exp > 0u) ? min(active_exp, pc.k_exp) : pc.k_exp;
+        uint keep = max_r;
+        if (mass_thr > 0.0) {
+            uint min_r = (min_active > 0u) ? min(min_active, max_r) : 1u;
+            float target = mass_thr * denom;
+            float cum = 0.0;
+            for (uint r = 0u; r < max_r; r++) {
+                cum += top_w[r];
+                if (r + 1u >= min_r && cum >= target) {
+                    keep = r + 1u;
+                    break;
+                }
+            }
+        }
+
+        float inv_d = (pc.norm_topk_prob != 0u) ? (1.0 / denom) : 1.0;
+        U32OutBuf out_id = U32OutBuf(pc.topk_ids_out_addr);
+        F32OutBuf out_w = F32OutBuf(pc.topk_w_out_addr);
+        uint out_off = t * pc.k_exp;
+        for (uint r = 0u; r < pc.k_exp; r++) {
+            if (r < keep) {
+                out_id.data[out_off + r] = top_id[r];
+                out_w.data[out_off + r] = top_w[r] * inv_d;
+            } else {
+                out_id.data[out_off + r] = 0xFFFFFFFFu;
+                out_w.data[out_off + r] = 0.0;
+            }
+        }
+    }
+}

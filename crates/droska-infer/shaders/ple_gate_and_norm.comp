@@ -1,0 +1,112 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32Buf {
+    float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32OutBuf {
+    float data[];
+};
+
+layout(push_constant) uniform PC {
+    uint64_t key_raw_addr;
+    uint64_t h_addr;
+    uint64_t val_addr;
+    uint64_t norm_key_addr;
+    uint64_t norm_query_addr;
+    uint64_t norm_conv_addr;
+    uint64_t gated_out_addr;
+    uint64_t conv_in_out_addr;
+    uint hidden;
+    uint hc_count;
+    uint batch;
+    float eps;
+} pc;
+
+shared float s_red0[256];
+shared float s_red1[256];
+
+void main() {
+    uint c = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    if (c >= pc.hc_count || t >= pc.batch) {
+        return;
+    }
+    uint tid = gl_LocalInvocationID.x;
+    uint hc_off = (t * pc.hc_count + c) * pc.hidden;
+    uint w_off = c * pc.hidden;
+    uint v_off = t * pc.hidden;
+
+    F32Buf key_raw = F32Buf(pc.key_raw_addr);
+    F32Buf h = F32Buf(pc.h_addr);
+    F32Buf val = F32Buf(pc.val_addr);
+    F32Buf nk = F32Buf(pc.norm_key_addr);
+    F32Buf nq = F32Buf(pc.norm_query_addr);
+    F32Buf nc = F32Buf(pc.norm_conv_addr);
+    F32OutBuf gated_out = F32OutBuf(pc.gated_out_addr);
+    F32OutBuf conv_in_out = F32OutBuf(pc.conv_in_out_addr);
+
+    float sq_k = 0.0;
+    float sq_q = 0.0;
+    for (uint d = tid; d < pc.hidden; d += 256u) {
+        float kv = key_raw.data[hc_off + d];
+        float qv = h.data[hc_off + d];
+        sq_k = fma(kv, kv, sq_k);
+        sq_q = fma(qv, qv, sq_q);
+    }
+    s_red0[tid] = sq_k;
+    s_red1[tid] = sq_q;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            s_red0[tid] += s_red0[tid + stride];
+            s_red1[tid] += s_red1[tid + stride];
+        }
+        barrier();
+    }
+    float inv_k = inversesqrt(s_red0[0] / float(pc.hidden) + pc.eps);
+    float inv_q = inversesqrt(s_red1[0] / float(pc.hidden) + pc.eps);
+
+    float dot_kq = 0.0;
+    for (uint d = tid; d < pc.hidden; d += 256u) {
+        float kn = (key_raw.data[hc_off + d] * inv_k) * (1.0 + nk.data[w_off + d]);
+        float qn = (h.data[hc_off + d] * inv_q) * (1.0 + nq.data[w_off + d]);
+        dot_kq = fma(kn, qn, dot_kq);
+    }
+    s_red0[tid] = dot_kq;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            s_red0[tid] += s_red0[tid + stride];
+        }
+        barrier();
+    }
+
+    float raw_gate = s_red0[0] * inversesqrt(float(pc.hidden));
+    float sign = (raw_gate > 0.0) ? 1.0 : ((raw_gate < 0.0) ? -1.0 : 0.0);
+    float shaped = 1.0 / (1.0 + exp(-(sqrt(max(abs(raw_gate), 1e-6)) * sign)));
+
+    float sq_g = 0.0;
+    for (uint d = tid; d < pc.hidden; d += 256u) {
+        float gv = shaped * val.data[v_off + d];
+        gated_out.data[hc_off + d] = gv;
+        sq_g = fma(gv, gv, sq_g);
+    }
+    s_red0[tid] = sq_g;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            s_red0[tid] += s_red0[tid + stride];
+        }
+        barrier();
+    }
+
+    float inv_g = inversesqrt(s_red0[0] / float(pc.hidden) + pc.eps);
+    for (uint d = tid; d < pc.hidden; d += 256u) {
+        float gv = shaped * val.data[v_off + d];
+        conv_in_out.data[hc_off + d] = (gv * inv_g) * (1.0 + nc.data[w_off + d]);
+    }
+}

@@ -6277,3 +6277,637 @@ fn synthetic_qwen4_fwht_w8_rc_end_to_end_and_mixed_bundle() {
         assert!(rel < 0.05, "{label}: lm_head transpose adjoint rel err {rel} (lhs={lhs} rhs={rhs})");
     }
 }
+
+#[cfg(feature = "vulkan")]
+mod vulkan_tests {
+    use super::*;
+    use droska_infer::model::{
+        DecodeCacheCheckpoint, MoeRoutingConfig, PrefixSnapshot, SlotForwardItem, SpecVerifyStash,
+    };
+    use droska_infer::quant::{W8_BLOCK_BYTES, W8_GROUP, w8_row_bytes};
+
+    fn vk_cos_sim(a: &[f32], b: &[f32]) -> f64 {
+        let (mut d, mut na, mut nb) = (0.0_f64, 0.0_f64, 0.0_f64);
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            d += (x as f64) * (y as f64);
+            na += (x as f64) * (x as f64);
+            nb += (y as f64) * (y as f64);
+        }
+        d / (na.sqrt() * nb.sqrt())
+    }
+
+    fn vk_max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+        assert_eq!(a.len(), b.len());
+        a.iter()
+            .zip(b.iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0_f32, f32::max)
+    }
+
+    fn vk_argmax(v: &[f32]) -> usize {
+        v.iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1).then_with(|| b.0.cmp(&a.0)))
+            .unwrap()
+            .0
+    }
+
+    fn add_w8_g64_tensor(
+        tb: &mut TensorBuilder,
+        name: &str,
+        outer_shape: &[usize],
+        cols: usize,
+        seed: u64,
+    ) {
+        let total_rows: usize = outer_shape.iter().product();
+        let rb = w8_row_bytes(cols);
+        let mut packed = vec![0u8; total_rows * rb];
+        let mut s = seed ^ 0xA1B2_C3D4_E5F6_0718;
+        for r in 0..total_rows {
+            for g in 0..(cols / W8_GROUP) {
+                let off = r * rb + g * W8_BLOCK_BYTES;
+                let s_bits = f32_to_bf16((next_rand(&mut s) * 0.004 + 0.0005).max(1e-4));
+                packed[off..off + 2].copy_from_slice(&s_bits.to_le_bytes());
+                for j in 0..W8_GROUP {
+                    let q = ((next_rand(&mut s) - 0.5) * 240.0).round().clamp(-127.0, 127.0) as i8;
+                    packed[off + 2 + j] = q as u8;
+                }
+            }
+        }
+        let mut q_shape = outer_shape.to_vec();
+        q_shape.push(rb);
+        tb.add_u8(format!("{name}.w8_g64"), q_shape, packed);
+    }
+
+    #[derive(Clone, Copy)]
+    enum VkQuantMode {
+        FullRc,
+        MixedRcW4,
+        FullW8G64,
+        WithRegD4,
+    }
+
+    fn build_vk_pareto_checkpoint(dir: &Path, ple_dir: &Path, mode: VkQuantMode) {
+        let vocab = 64usize;
+        let lm_vocab = 32usize;
+        let kept_ids: Vec<i64> = (0..lm_vocab).map(|i| (i * 2) as i64).collect();
+        let base = if matches!(mode, VkQuantMode::WithRegD4) { 256usize } else { 64usize };
+        let hidden = base;
+        let hc_count = 2usize;
+        let hc_hidden = hc_count * hidden;
+        let hc_lowrank = base;
+        let n_layers = 4usize;
+        let layer_num_experts = [3usize, 5, 4, 6];
+        let k_exp = 3usize;
+        let i_moe = base;
+        let i_sh = base;
+        let ple_dim = 16usize;
+        let n_q = 2usize;
+        let n_kv = 1usize;
+        let hd = base / 2;
+        let i_nq = 2usize;
+        let i_kv = 1usize;
+        let i_hd = hd;
+        let i_comp = 2usize;
+        let i_budget = 8usize;
+        let l_conv_k = 2usize;
+        let l_nk = 1usize;
+        let l_nv = 1usize;
+        let l_dk = base;
+        let l_dv = base;
+        let conv_dim = l_nk * l_dk * 2 + l_nv * l_dv;
+        let val_dim = l_nv * l_dv;
+
+        let cb_scale = 0.0193_f32;
+        let mut cb_seed = 0x4242_1337_u64;
+        let c_i8: Vec<i8> = (0..128 * 4)
+            .map(|_| ((next_rand(&mut cb_seed) - 0.5) * 254.0).round().clamp(-127.0, 127.0) as i8)
+            .collect();
+        let cb = FwhtRegD4Codebook::from_i8(&c_i8, cb_scale).unwrap();
+
+        let text_cfg = serde_json::json!({
+            "vocab_size": vocab,
+            "lm_head_vocab_size": lm_vocab,
+            "hidden_size": hidden,
+            "num_hidden_layers": n_layers,
+            "layer_types": ["linear_attention", "linear_attention", "full_attention", "full_attention"],
+            "dropped_attn_layers": [3],
+            "rms_norm_eps": 1e-6,
+            "hc_count": hc_count,
+            "hc_lowrank": hc_lowrank,
+            "ple_layer_ids": [2],
+            "ple_base_snapshot": ple_dir.to_str().unwrap(),
+            "ple_embed_dim": ple_dim,
+            "ple_conv_kernel_size": 4,
+            "ngram_size": 3,
+            "heads_per_ngram": 2,
+            "split_ngram_parts": 2,
+            "eos_token_id": 62,
+            "linear_conv_kernel_dim": l_conv_k,
+            "linear_key_head_dim": l_dk,
+            "linear_value_head_dim": l_dv,
+            "linear_num_key_heads": l_nk,
+            "linear_num_value_heads": l_nv,
+            "output_gate_type": "sigmoid",
+            "num_attention_heads": n_q,
+            "num_key_value_heads": n_kv,
+            "head_dim": hd,
+            "partial_rotary_factor": 0.5,
+            "rope_parameters": { "rope_theta": 10000.0, "partial_rotary_factor": 0.5 },
+            "indexer_n_heads": i_nq,
+            "indexer_kv_heads": i_kv,
+            "indexer_head_dim": i_hd,
+            "indexer_budget": i_budget,
+            "indexer_compress_ratio": i_comp,
+            "num_experts": 4,
+            "layer_num_experts": layer_num_experts,
+            "num_experts_per_tok": k_exp,
+            "moe_intermediate_size": i_moe,
+            "shared_expert_intermediate_size": i_sh,
+            "quantization": { "codebook_scale": cb_scale }
+        });
+        let cfg = serde_json::json!({
+            "architectures": ["Qwen4MoeForConditionalGeneration"],
+            "text_config": text_cfg
+        });
+        fs::write(dir.join("config.json"), cfg.to_string()).unwrap();
+        fs::write(
+            dir.join("generation_config.json"),
+            serde_json::json!({ "eos_token_id": [62] }).to_string(),
+        )
+        .unwrap();
+
+        if !ple_dir.join("model.safetensors").exists() {
+            let mut tb_ple = TensorBuilder::new();
+            let head_dim = ple_dim / ((3 - 1) * 2);
+            tb_ple.add_bf16(
+                "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight",
+                vec![24, head_dim],
+                9001,
+            );
+            tb_ple.add_bf16(
+                "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_1.weight",
+                vec![24, head_dim],
+                9002,
+            );
+            tb_ple.write(&ple_dir.join("model.safetensors"));
+        }
+
+        let mut tb = TensorBuilder::new();
+        let mut dummy = TensorBuilder::new();
+        let mut seed = 777u64;
+        let mut next_seed = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            seed
+        };
+        let add_lin = |tb: &mut TensorBuilder,
+                       dummy: &mut TensorBuilder,
+                       name: &str,
+                       outer: &[usize],
+                       cols: usize,
+                       s: u64| match mode {
+            VkQuantMode::FullRc | VkQuantMode::MixedRcW4 => {
+                add_fwht_w8_rc_pair(tb, dummy, name, outer, cols, s);
+            }
+            VkQuantMode::FullW8G64 => {
+                add_w8_g64_tensor(tb, name, outer, cols, s);
+            }
+            VkQuantMode::WithRegD4 => {
+                add_reg_d4_pair(tb, dummy, name, outer, cols, s, &cb);
+            }
+        };
+        let add_exp = |tb: &mut TensorBuilder,
+                       dummy: &mut TensorBuilder,
+                       name: &str,
+                       outer: &[usize],
+                       cols: usize,
+                       s: u64| match mode {
+            VkQuantMode::FullRc => {
+                add_fwht_w8_rc_pair(tb, dummy, name, outer, cols, s);
+            }
+            VkQuantMode::MixedRcW4 => {
+                add_w4_pair(tb, dummy, name, outer, cols, s);
+            }
+            VkQuantMode::FullW8G64 => {
+                add_w8_g64_tensor(tb, name, outer, cols, s);
+            }
+            VkQuantMode::WithRegD4 => {
+                add_reg_d4_pair(tb, dummy, name, outer, cols, s, &cb);
+            }
+        };
+
+        tb.add_bf16("model.language_model.embed_tokens.weight", vec![vocab, hidden], next_seed());
+        add_lin(&mut tb, &mut dummy, "lm_head.weight", &[lm_vocab], hidden, next_seed());
+        tb.add_i64("lm_head.kept_ids", &kept_ids);
+
+        tb.add_bf16("model.language_model.hyper_connection_mixer.hc_norm.weight", vec![hc_hidden], next_seed());
+        add_lin(&mut tb, &mut dummy, "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight", &[hc_lowrank], hc_hidden, next_seed());
+        add_lin(&mut tb, &mut dummy, "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight", &[hc_hidden], hc_lowrank, next_seed());
+
+        for (l, &n_exp) in layer_num_experts.iter().enumerate() {
+            let lp = format!("model.language_model.layers.{l}");
+            for hc in ["attn_hyper_connection", "mlp_hyper_connection"] {
+                if hc == "attn_hyper_connection" && l == 3 {
+                    continue;
+                }
+                tb.add_bf16(format!("{lp}.{hc}.hc_norm.weight"), vec![hc_hidden], next_seed());
+                add_lin(&mut tb, &mut dummy, &format!("{lp}.{hc}.input_mix_weight_down.weight"), &[hc_lowrank], hc_hidden, next_seed());
+                add_lin(&mut tb, &mut dummy, &format!("{lp}.{hc}.input_mix_weight_up.weight"), &[hc_hidden], hc_lowrank, next_seed());
+                tb.add_bf16(format!("{lp}.{hc}.block_inject_weight.weight"), vec![hc_count, hc_hidden], next_seed());
+            }
+
+            if l == 1 {
+                tb.add_bf16(format!("{lp}.ple.key_proj.weight"), vec![hc_hidden, ple_dim], next_seed());
+                tb.add_bf16(format!("{lp}.ple.value_proj.weight"), vec![hidden, ple_dim], next_seed());
+                tb.add_bf16(format!("{lp}.ple.norm_key.weight"), vec![hc_hidden], next_seed());
+                tb.add_bf16(format!("{lp}.ple.norm_query.weight"), vec![hc_hidden], next_seed());
+                tb.add_bf16(format!("{lp}.ple.norm_conv.weight"), vec![hc_hidden], next_seed());
+                tb.add_bf16(format!("{lp}.ple.conv1d.weight"), vec![hc_hidden, 1, 4], next_seed());
+                tb.add_i64(format!("{lp}.ple.ple_embedding.layer_multipliers"), &[101, 203, 307]);
+                tb.add_i64(format!("{lp}.ple.ple_embedding.ngram_heads_vocab_sizes"), &[7, 11, 13, 17]);
+                tb.add_i64(format!("{lp}.ple.ple_embedding.ngram_heads_offsets"), &[0, 7, 18, 31]);
+            }
+
+            if l < 2 {
+                let p = format!("{lp}.linear_attn");
+                add_lin(&mut tb, &mut dummy, &format!("{p}.in_proj_qkv.weight"), &[conv_dim], hidden, next_seed());
+                add_lin(&mut tb, &mut dummy, &format!("{p}.in_proj_z.weight"), &[val_dim], hidden, next_seed());
+                tb.add_bf16(format!("{p}.in_proj_b.weight"), vec![l_nv, hidden], next_seed());
+                tb.add_bf16(format!("{p}.in_proj_a.weight"), vec![l_nv, hidden], next_seed());
+                tb.add_bf16(format!("{p}.conv1d.weight"), vec![conv_dim, 1, l_conv_k], next_seed());
+                tb.add_bf16(format!("{p}.A_log"), vec![l_nv], next_seed());
+                tb.add_bf16(format!("{p}.dt_bias"), vec![l_nv], next_seed());
+                tb.add_bf16(format!("{p}.norm.weight"), vec![l_dv], next_seed());
+                add_lin(&mut tb, &mut dummy, &format!("{p}.out_proj.weight"), &[hidden], val_dim, next_seed());
+            } else if l == 2 {
+                let p = format!("{lp}.self_attn");
+                add_lin(&mut tb, &mut dummy, &format!("{p}.q_proj.weight"), &[n_q * hd * 2], hidden, next_seed());
+                add_lin(&mut tb, &mut dummy, &format!("{p}.k_proj.weight"), &[n_kv * hd], hidden, next_seed());
+                add_lin(&mut tb, &mut dummy, &format!("{p}.v_proj.weight"), &[n_kv * hd], hidden, next_seed());
+                add_lin(&mut tb, &mut dummy, &format!("{p}.o_proj.weight"), &[hidden], n_q * hd, next_seed());
+                tb.add_bf16(format!("{p}.q_norm.weight"), vec![hd], next_seed());
+                tb.add_bf16(format!("{p}.k_norm.weight"), vec![hd], next_seed());
+                tb.add_bf16(format!("{p}.indexer.index_qk_proj.weight"), vec![(i_nq + i_kv) * i_hd, hidden], next_seed());
+                tb.add_bf16(format!("{p}.indexer.q_layernorm.weight"), vec![i_hd], next_seed());
+                tb.add_bf16(format!("{p}.indexer.k_layernorm.weight"), vec![i_hd], next_seed());
+            }
+
+            let mp = format!("{lp}.mlp");
+            tb.add_bf16(format!("{mp}.gate.weight"), vec![n_exp, hidden], next_seed());
+            add_exp(&mut tb, &mut dummy, &format!("{mp}.experts.gate_up_proj"), &[n_exp, 2 * i_moe], hidden, next_seed());
+            add_exp(&mut tb, &mut dummy, &format!("{mp}.experts.down_proj"), &[n_exp, hidden], i_moe, next_seed());
+            add_lin(&mut tb, &mut dummy, &format!("{mp}.shared_expert.gate_proj.weight"), &[i_sh], hidden, next_seed());
+            add_lin(&mut tb, &mut dummy, &format!("{mp}.shared_expert.up_proj.weight"), &[i_sh], hidden, next_seed());
+            add_lin(&mut tb, &mut dummy, &format!("{mp}.shared_expert.down_proj.weight"), &[hidden], i_sh, next_seed());
+            tb.add_bf16(format!("{mp}.shared_expert_gate.weight"), vec![1, hidden], next_seed());
+        }
+        tb.write(&dir.join("model.safetensors"));
+    }
+
+    #[test]
+    fn vulkan_synthetic_qwen4_bf16_b1_and_sparse_qsa_parity() {
+        let dir = common::TestTempDir::new("vk_bf16_sparse");
+        build_synthetic_checkpoint(&dir);
+
+        let m_cpu = Qwen4Model::load(&dir).unwrap();
+        let m_gpu = Qwen4Model::load_vulkan_with_validation(&dir, "0", true).unwrap();
+        let vocab = m_cpu.config.lm_head_vocab_size;
+
+        // 16 tokens crosses indexer_budget=8 (compress_ratio=4 -> 4 groups > 2).
+        let prompt = [1u32, 5, 12, 31, 7, 9, 2, 18, 22, 4, 15, 29, 3, 11, 20, 6];
+
+        let mut c_cpu = m_cpu.new_cache();
+        let mut c_gpu_seq = m_gpu.new_cache();
+        let mut cpu_seq = vec![0.0_f32; prompt.len() * vocab];
+        let mut gpu_seq = vec![0.0_f32; prompt.len() * vocab];
+        for (i, &tok) in prompt.iter().enumerate() {
+            m_cpu.forward_logits_into(&mut c_cpu, tok, &mut cpu_seq[i * vocab..(i + 1) * vocab]);
+            m_gpu.forward_logits_into(&mut c_gpu_seq, tok, &mut gpu_seq[i * vocab..(i + 1) * vocab]);
+        }
+
+        let cos_seq = vk_cos_sim(&cpu_seq, &gpu_seq);
+        let diff_seq = vk_max_abs_diff(&cpu_seq, &gpu_seq);
+        assert!(cos_seq > 0.9999, "bf16 seq cos={cos_seq}");
+        assert!(diff_seq < 5e-3, "bf16 seq diff={diff_seq}");
+
+        let mut c_gpu_bat = m_gpu.new_cache();
+        let mut gpu_bat = vec![0.0_f32; prompt.len() * vocab];
+        m_gpu.forward_logits_batch_into(&mut c_gpu_bat, &prompt, &mut gpu_bat);
+        let cos_bat = vk_cos_sim(&cpu_seq, &gpu_bat);
+        let diff_bat = vk_max_abs_diff(&cpu_seq, &gpu_bat);
+        assert!(cos_bat > 0.9999, "bf16 bat cos={cos_bat}");
+        assert!(diff_bat < 5e-3, "bf16 bat diff={diff_bat}");
+
+        // 4 greedy decode steps after sparse prefill must match CPU token-for-token.
+        let mut last_cpu = cpu_seq[(prompt.len() - 1) * vocab..].to_vec();
+        let mut last_gpu = gpu_bat[(prompt.len() - 1) * vocab..].to_vec();
+        for step in 0..4 {
+            let t_cpu = vk_argmax(&last_cpu) as u32;
+            let t_gpu = vk_argmax(&last_gpu) as u32;
+            assert_eq!(t_cpu, t_gpu, "bf16 greedy mismatch at step {step}");
+            m_cpu.forward_logits_into(&mut c_cpu, t_cpu, &mut last_cpu);
+            m_gpu.forward_logits_into(&mut c_gpu_bat, t_gpu, &mut last_gpu);
+            assert!(vk_cos_sim(&last_cpu, &last_gpu) > 0.9999);
+            assert!(vk_max_abs_diff(&last_cpu, &last_gpu) < 5e-3);
+        }
+        assert_eq!(m_gpu.vulkan_validation_error_count(), 0);
+    }
+
+    #[test]
+    fn vulkan_synthetic_qwen4_fwht_w8_rc_w4_w8g64_pareto_drop_token_alpha_parity() {
+        let ple_dir = common::TestTempDir::new("vk_pareto_ple");
+        let dir_rc = common::TestTempDir::new("vk_pareto_rc");
+        let dir_mix = common::TestTempDir::new("vk_pareto_mix");
+        let dir_w8 = common::TestTempDir::new("vk_pareto_w8");
+        let dir_d4 = common::TestTempDir::new("vk_pareto_d4");
+
+        let prompt = [
+            1u32, 7, 15, 22, 3, 9, 41, 12, 5, 28, 33, 60, 4, 19,
+        ];
+        let routings = [
+            ("default", MoeRoutingConfig::default()),
+            (
+                "active_2",
+                MoeRoutingConfig {
+                    active_experts: Some(2),
+                    expert_mass_threshold: None,
+                    min_active_experts: None,
+                },
+            ),
+            (
+                "mass_065",
+                MoeRoutingConfig {
+                    active_experts: None,
+                    expert_mass_threshold: Some(0.65),
+                    min_active_experts: Some(1),
+                },
+            ),
+        ];
+
+        for (dir, mode, label) in [
+            (&*dir_rc, VkQuantMode::FullRc, "full_rc"),
+            (&*dir_mix, VkQuantMode::MixedRcW4, "mixed_rc_w4"),
+            (&*dir_w8, VkQuantMode::FullW8G64, "full_w8g64"),
+        ] {
+            build_vk_pareto_checkpoint(dir, &ple_dir, mode);
+            let m_cpu = if matches!(mode, VkQuantMode::FullW8G64) {
+                // Exercise `.w8` (W8R16) sidecar generation and Vulkan `unpack_w8_r16_for_gpu`.
+                let _ = Qwen4Model::load(dir).unwrap();
+                // Compare FP32-activation Vulkan W8G64 kernels against exact FP32-activation CPU W8G64.
+                Qwen4Model::load_for_training(dir).unwrap()
+            } else {
+                Qwen4Model::load(dir).unwrap()
+            };
+            let m_gpu = Qwen4Model::load_vulkan_with_validation(dir, "0", true).unwrap();
+            let vocab = m_cpu.config.lm_head_vocab_size;
+            assert_eq!(m_cpu.kept_ids(), m_gpu.kept_ids());
+            let kept = m_gpu.kept_ids().unwrap();
+
+            for (rlabel, rcfg) in routings {
+                let mut c_cpu = m_cpu.new_cache_with_routing(rcfg).unwrap();
+                let mut c_gpu_seq = m_gpu.new_cache_with_routing(rcfg).unwrap();
+                let mut cpu_out = vec![0.0_f32; prompt.len() * vocab];
+                let mut gpu_seq = vec![0.0_f32; prompt.len() * vocab];
+                for (i, &tok) in prompt.iter().enumerate() {
+                    m_cpu.forward_logits_into(&mut c_cpu, tok, &mut cpu_out[i * vocab..(i + 1) * vocab]);
+                    m_gpu.forward_logits_into(&mut c_gpu_seq, tok, &mut gpu_seq[i * vocab..(i + 1) * vocab]);
+                }
+
+                let mut c_gpu_bat = m_gpu.new_cache_with_routing(rcfg).unwrap();
+                let mut gpu_bat = vec![0.0_f32; prompt.len() * vocab];
+                m_gpu.forward_logits_batch_into(&mut c_gpu_bat, &prompt, &mut gpu_bat);
+
+                let cos_s = vk_cos_sim(&cpu_out, &gpu_seq);
+                let cos_b = vk_cos_sim(&cpu_out, &gpu_bat);
+                if matches!(mode, VkQuantMode::FullW8G64) {
+                    assert!(cos_s > 0.9999, "{label}/{rlabel} seq cos={cos_s}");
+                    assert!(cos_b > 0.9999, "{label}/{rlabel} bat cos={cos_b}");
+                    assert!(
+                        vk_max_abs_diff(&cpu_out, &gpu_seq) < 5e-3,
+                        "{label}/{rlabel} seq diff too high"
+                    );
+                    assert!(
+                        vk_max_abs_diff(&cpu_out, &gpu_bat) < 5e-3,
+                        "{label}/{rlabel} bat diff too high"
+                    );
+                } else {
+                    assert!(cos_s > 0.999, "{label}/{rlabel} seq cos={cos_s}");
+                    assert!(cos_b > 0.999, "{label}/{rlabel} bat cos={cos_b}");
+                }
+                for t in 0..prompt.len() {
+                    let lc = vk_argmax(&cpu_out[t * vocab..(t + 1) * vocab]);
+                    let ls = vk_argmax(&gpu_seq[t * vocab..(t + 1) * vocab]);
+                    let lb = vk_argmax(&gpu_bat[t * vocab..(t + 1) * vocab]);
+                    assert_eq!(lc, ls, "{label}/{rlabel} seq greedy mismatch at t={t}");
+                    assert_eq!(lc, lb, "{label}/{rlabel} bat greedy mismatch at t={t}");
+                    let gid = m_gpu.map_local_to_global(lb as u32);
+                    assert_eq!(gid, m_cpu.map_local_to_global(lc as u32));
+                    assert!(kept.contains(&gid));
+                }
+            }
+            assert_eq!(m_gpu.vulkan_validation_error_count(), 0, "{label} validation errors");
+        }
+
+        // FwhtRegD4G32 must be rejected cleanly on Vulkan with InvalidWeights.
+        build_vk_pareto_checkpoint(&dir_d4, &ple_dir, VkQuantMode::WithRegD4);
+        match Qwen4Model::load_vulkan_with_validation(&dir_d4, "0", true) {
+            Err(InferError::InvalidWeights(_)) => {}
+            Err(other) => panic!("expected InvalidWeights for FwhtRegD4G32, got {other:?}"),
+            Ok(_) => panic!("expected error loading FwhtRegD4G32 on Vulkan"),
+        }
+    }
+
+    #[test]
+    fn vulkan_synthetic_qwen4_multi_slot_batched_prefix_checkpoint_parity() {
+        let ple_dir = common::TestTempDir::new("vk_ms_ple");
+        let dir = common::TestTempDir::new("vk_ms_mix");
+        build_vk_pareto_checkpoint(&dir, &ple_dir, VkQuantMode::MixedRcW4);
+
+        let m_cpu = Qwen4Model::load(&dir).unwrap();
+        let m_gpu = Qwen4Model::load_vulkan_with_validation(&dir, "0", true).unwrap();
+        let vocab = m_cpu.config.lm_head_vocab_size;
+
+        // 1. S=8 mixed chunked prefill + single-token decode + per-slot MoeRoutingConfig.
+        let slot_seqs: [Vec<u32>; 8] = [
+            vec![1, 4, 9, 12, 15, 18],
+            vec![2, 7, 11, 13, 17],
+            vec![3, 8, 14, 21],
+            vec![5, 10, 19],
+            vec![6, 20],
+            vec![23],
+            vec![25, 27, 29, 31],
+            vec![33, 35, 37],
+        ];
+        let slot_cfgs = [
+            MoeRoutingConfig::default(),
+            MoeRoutingConfig { active_experts: Some(2), expert_mass_threshold: None, min_active_experts: None },
+            MoeRoutingConfig { active_experts: None, expert_mass_threshold: Some(0.65), min_active_experts: Some(1) },
+            MoeRoutingConfig::default(),
+            MoeRoutingConfig { active_experts: Some(1), expert_mass_threshold: None, min_active_experts: None },
+            MoeRoutingConfig { active_experts: Some(2), expert_mass_threshold: Some(0.75), min_active_experts: Some(1) },
+            MoeRoutingConfig::default(),
+            MoeRoutingConfig { active_experts: None, expert_mass_threshold: Some(0.55), min_active_experts: Some(1) },
+        ];
+        let logits_starts = [3usize, 2, 1, 0, 1, 0, 2, 0];
+
+        let mut cpu_caches: Vec<_> = slot_cfgs.iter().map(|&c| m_cpu.new_cache_with_routing(c).unwrap()).collect();
+        let mut gpu_ms_caches: Vec<_> = slot_cfgs.iter().map(|&c| m_gpu.new_cache_with_routing(c).unwrap()).collect();
+        let mut gpu_single_caches: Vec<_> = slot_cfgs.iter().map(|&c| m_gpu.new_cache_with_routing(c).unwrap()).collect();
+
+        let mut cpu_expected = Vec::new();
+        let mut gpu_single_expected = Vec::new();
+        for s in 0..8 {
+            let mut tmp_c = vec![0.0_f32; vocab];
+            let mut tmp_g = vec![0.0_f32; vocab];
+            for (i, &tok) in slot_seqs[s].iter().enumerate() {
+                m_cpu.forward_logits_into(&mut cpu_caches[s], tok, &mut tmp_c);
+                m_gpu.forward_logits_into(&mut gpu_single_caches[s], tok, &mut tmp_g);
+                if i >= logits_starts[s] {
+                    cpu_expected.extend_from_slice(&tmp_c);
+                    gpu_single_expected.extend_from_slice(&tmp_g);
+                }
+            }
+        }
+
+        let mut ms_scratch = m_gpu.new_multi_slot_scratch(64);
+        let mut gpu_ms_out = vec![0.0_f32; cpu_expected.len()];
+        {
+            let mut c_iter = gpu_ms_caches.iter_mut();
+            let mut items: Vec<SlotForwardItem<'_>> = (0..8)
+                .map(|s| SlotForwardItem {
+                    cache: c_iter.next().unwrap(),
+                    tokens: &slot_seqs[s],
+                    logits_start: logits_starts[s],
+                })
+                .collect();
+            m_gpu.forward_multi_slot_into(&mut items, &mut ms_scratch, &mut gpu_ms_out);
+        }
+
+        let cos_ms_cpu = vk_cos_sim(&cpu_expected, &gpu_ms_out);
+        let cos_ms_single = vk_cos_sim(&gpu_single_expected, &gpu_ms_out);
+        let diff_ms_cpu = vk_max_abs_diff(&cpu_expected, &gpu_ms_out);
+        let diff_ms_single = vk_max_abs_diff(&gpu_single_expected, &gpu_ms_out);
+        assert!(cos_ms_cpu > 0.999, "multi-slot vs cpu cos={cos_ms_cpu}");
+        assert!(cos_ms_single > 0.999, "multi-slot vs single cos={cos_ms_single}");
+        assert!(diff_ms_cpu < 5e-2, "multi-slot vs cpu diff={diff_ms_cpu}");
+        assert!(diff_ms_single < 5e-2, "multi-slot vs single diff={diff_ms_single}");
+        let n_rows = cpu_expected.len() / vocab;
+        for row in 0..n_rows {
+            let ac = vk_argmax(&cpu_expected[row * vocab..(row + 1) * vocab]);
+            let a1 = vk_argmax(&gpu_single_expected[row * vocab..(row + 1) * vocab]);
+            let am = vk_argmax(&gpu_ms_out[row * vocab..(row + 1) * vocab]);
+            assert_eq!(ac, a1, "multi-slot cpu vs single argmax mismatch row={row}");
+            assert_eq!(ac, am, "multi-slot cpu vs ms argmax mismatch row={row}");
+        }
+
+        // 2. PrefixSnapshot cross-slot save at pos=10 + CoW diverging continuations + restore check.
+        let prefix10 = [1u32, 3, 5, 7, 9, 11, 13, 15, 17, 19];
+        let cont_a = [2u32, 4, 6, 8, 10, 12, 14, 16];
+        let cont_b = [21u32, 23, 25, 27, 29, 31, 33, 35];
+
+        let mut c_base = m_gpu.new_cache();
+        let mut base_logits = vec![0.0_f32; prefix10.len() * vocab];
+        m_gpu.forward_logits_batch_into(&mut c_base, &prefix10, &mut base_logits);
+        let mut snap = PrefixSnapshot::default();
+        c_base.save_full_snapshot(&mut snap);
+
+        let mut c_a = m_gpu.new_cache();
+        let mut c_b = m_gpu.new_cache();
+        c_a.restore_full_snapshot(&snap);
+        c_b.restore_full_snapshot(&snap);
+
+        let mut out_a = vec![0.0_f32; cont_a.len() * vocab];
+        let mut out_b = vec![0.0_f32; cont_b.len() * vocab];
+        m_gpu.forward_logits_batch_into(&mut c_a, &cont_a, &mut out_a);
+        m_gpu.forward_logits_batch_into(&mut c_b, &cont_b, &mut out_b);
+
+        let mut ref_a = m_cpu.new_cache();
+        let mut ref_b = m_cpu.new_cache();
+        let mut dummy = vec![0.0_f32; prefix10.len() * vocab];
+        m_cpu.forward_logits_batch_into(&mut ref_a, &prefix10, &mut dummy);
+        m_cpu.forward_logits_batch_into(&mut ref_b, &prefix10, &mut dummy);
+        let mut ref_out_a = vec![0.0_f32; cont_a.len() * vocab];
+        let mut ref_out_b = vec![0.0_f32; cont_b.len() * vocab];
+        m_cpu.forward_logits_batch_into(&mut ref_a, &cont_a, &mut ref_out_a);
+        m_cpu.forward_logits_batch_into(&mut ref_b, &cont_b, &mut ref_out_b);
+
+        assert!(vk_cos_sim(&ref_out_a, &out_a) > 0.999);
+        assert!(vk_max_abs_diff(&ref_out_a, &out_a) < 5e-2);
+        assert!(vk_cos_sim(&ref_out_b, &out_b) > 0.999);
+        assert!(vk_max_abs_diff(&ref_out_b, &out_b) < 5e-2);
+        for t in 0..cont_a.len() {
+            assert_eq!(
+                vk_argmax(&ref_out_a[t * vocab..(t + 1) * vocab]),
+                vk_argmax(&out_a[t * vocab..(t + 1) * vocab]),
+                "PrefixSnapshot cont_a argmax mismatch t={t}"
+            );
+            assert_eq!(
+                vk_argmax(&ref_out_b[t * vocab..(t + 1) * vocab]),
+                vk_argmax(&out_b[t * vocab..(t + 1) * vocab]),
+                "PrefixSnapshot cont_b argmax mismatch t={t}"
+            );
+        }
+
+        // Snapshot itself must remain uncorrupted by CoW writes in c_a / c_b.
+        let mut c_re = m_gpu.new_cache();
+        c_re.restore_full_snapshot(&snap);
+        let mut out_re_a = vec![0.0_f32; cont_a.len() * vocab];
+        m_gpu.forward_logits_batch_into(&mut c_re, &cont_a, &mut out_re_a);
+        assert_eq!(out_a, out_re_a, "PrefixSnapshot CoW corrupted original snapshot");
+
+        // 3. DecodeCacheCheckpoint save/restore rollback + replay.
+        let mut ckpt = DecodeCacheCheckpoint::default();
+        c_re.restore_full_snapshot(&snap);
+        c_re.save_checkpoint(&mut ckpt);
+        let mut play1 = vec![0.0_f32; 4 * vocab];
+        m_gpu.forward_logits_batch_into(&mut c_re, &cont_a[..4], &mut play1);
+        c_re.restore_checkpoint(&ckpt);
+        assert_eq!(c_re.seq_len(), prefix10.len());
+        let mut play2 = vec![0.0_f32; 4 * vocab];
+        m_gpu.forward_logits_batch_into(&mut c_re, &cont_a[..4], &mut play2);
+        assert_eq!(play1, play2, "DecodeCacheCheckpoint replay mismatch");
+
+        // 4. forward_spec_verify_into + commit_spec_verify (partial commit=2 and full commit=5).
+        let verify = [40u32, 42, 44, 46, 48];
+        let follow = [50u32, 52];
+        let mut stash = SpecVerifyStash::default();
+        let mut spec_logits = vec![0.0_f32; verify.len() * vocab];
+        for &commit_len in &[2usize, verify.len()] {
+            let mut c_spec = m_gpu.new_cache();
+            c_spec.restore_full_snapshot(&snap);
+            m_gpu.forward_spec_verify_into(&mut c_spec, &verify, &mut stash, &mut spec_logits);
+            assert_eq!(c_spec.seq_len(), prefix10.len());
+
+            m_gpu.commit_spec_verify(&mut c_spec, &stash, commit_len);
+            assert_eq!(c_spec.seq_len(), prefix10.len() + commit_len);
+
+            let mut c_ref = m_cpu.new_cache();
+            m_cpu.forward_logits_batch_into(&mut c_ref, &prefix10, &mut dummy);
+            let mut ref_tmp = vec![0.0_f32; vocab];
+            for &vt in &verify[..commit_len] {
+                m_cpu.forward_logits_into(&mut c_ref, vt, &mut ref_tmp);
+            }
+            let mut got_f = vec![0.0_f32; vocab];
+            let mut ref_f = vec![0.0_f32; vocab];
+            for &ft in &follow {
+                m_gpu.forward_logits_into(&mut c_spec, ft, &mut got_f);
+                m_cpu.forward_logits_into(&mut c_ref, ft, &mut ref_f);
+                assert!(
+                    vk_cos_sim(&ref_f, &got_f) > 0.999,
+                    "spec commit={commit_len} follow cos mismatch"
+                );
+                assert!(
+                    vk_max_abs_diff(&ref_f, &got_f) < 5e-2,
+                    "spec commit={commit_len} follow diff mismatch"
+                );
+                assert_eq!(
+                    vk_argmax(&ref_f),
+                    vk_argmax(&got_f),
+                    "spec commit={commit_len} follow argmax mismatch"
+                );
+            }
+        }
+
+        assert_eq!(m_gpu.vulkan_validation_error_count(), 0);
+    }
+}

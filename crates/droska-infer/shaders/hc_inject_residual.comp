@@ -1,0 +1,72 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf {
+    float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32RoBuf {
+    float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32OutBuf {
+    float data[];
+};
+
+layout(push_constant) uniform PC {
+    uint64_t h_addr;
+    uint64_t sub_out_addr;
+    uint64_t inject_w_addr;
+    uint64_t next_norm_w_addr; // 0 = inject only; non-zero = fused 1-centered RMSNorm
+    uint64_t norm_out_addr;
+    uint hidden;
+    uint hc_count;
+    uint batch;
+    float eps;
+} pc;
+
+shared float s_red[256];
+
+void main() {
+    uint c = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    if (c >= pc.hc_count || t >= pc.batch) {
+        return;
+    }
+    uint tid = gl_LocalInvocationID.x;
+    uint h_off = (t * pc.hc_count + c) * pc.hidden;
+    uint s_off = t * pc.hidden;
+    float w_inj = F32RoBuf(pc.inject_w_addr).data[t * pc.hc_count + c];
+
+    F32Buf h = F32Buf(pc.h_addr);
+    F32RoBuf sub = F32RoBuf(pc.sub_out_addr);
+
+    float sum_sq = 0.0;
+    for (uint d = tid; d < pc.hidden; d += 256u) {
+        float v = fma(w_inj, sub.data[s_off + d], h.data[h_off + d]);
+        h.data[h_off + d] = v;
+        sum_sq = fma(v, v, sum_sq);
+    }
+    if (pc.next_norm_w_addr == 0ul) {
+        return;
+    }
+
+    s_red[tid] = sum_sq;
+    barrier();
+
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            s_red[tid] += s_red[tid + stride];
+        }
+        barrier();
+    }
+
+    float inv_rms = inversesqrt(s_red[0] / float(pc.hidden) + pc.eps);
+    uint nw_off = c * pc.hidden;
+    F32RoBuf nw = F32RoBuf(pc.next_norm_w_addr);
+    F32OutBuf nout = F32OutBuf(pc.norm_out_addr);
+    for (uint d = tid; d < pc.hidden; d += 256u) {
+        nout.data[h_off + d] = (h.data[h_off + d] * inv_rms) * (1.0 + nw.data[nw_off + d]);
+    }
+}

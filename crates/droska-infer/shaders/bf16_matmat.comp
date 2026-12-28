@@ -1,0 +1,84 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// Tile: M_TILE=16 rows x N_TILE=8 batch tokens, K_TILE=32 elements (16 BF16 pairs).
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf {
+    uint data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32Buf {
+    float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32OutBuf {
+    float data[];
+};
+
+layout(push_constant) uniform PC {
+    uint64_t w_addr;
+    uint64_t x_addr;
+    uint64_t out_addr;
+    uint rows;
+    uint cols;
+    uint batch;
+    uint _pad;
+} pc;
+
+shared float s_w[16][32];
+shared float s_x[8][32];
+
+void main() {
+    uint tx = gl_LocalInvocationID.x;
+    uint ty = gl_LocalInvocationID.y;
+    uint tid = ty * 16u + tx;
+
+    uint row_base = gl_WorkGroupID.x * 16u;
+    uint tok_base = gl_WorkGroupID.y * 8u;
+    uint row = row_base + tx;
+    uint tok = tok_base + ty;
+
+    uint pairs = pc.cols >> 1u;
+    U32Buf w = U32Buf(pc.w_addr);
+    F32Buf x = F32Buf(pc.x_addr);
+
+    float acc = 0.0;
+    for (uint k0 = 0u; k0 < pc.cols; k0 += 32u) {
+        uint k_lim = min(32u, pc.cols - k0);
+        uint p_lim = k_lim >> 1u;
+
+        // 128 threads load 16 x 16 BF16 pairs (2 pairs = 4 floats per thread).
+        for (uint i = tid; i < 256u; i += 128u) {
+            uint mr = i >> 4u;
+            uint lp = i & 15u;
+            uint gr = row_base + mr;
+            if (gr < pc.rows && lp < p_lim) {
+                uint packed = w.data[gr * pairs + (k0 >> 1u) + lp];
+                s_w[mr][lp * 2u] = uintBitsToFloat((packed & 0xFFFFu) << 16u);
+                s_w[mr][lp * 2u + 1u] = uintBitsToFloat(packed & 0xFFFF0000u);
+            } else {
+                s_w[mr][lp * 2u] = 0.0;
+                s_w[mr][lp * 2u + 1u] = 0.0;
+            }
+        }
+        // 128 threads load 8 x 32 floats (2 per thread).
+        for (uint i = tid; i < 256u; i += 128u) {
+            uint nt = i >> 5u;
+            uint lk = i & 31u;
+            uint gt = tok_base + nt;
+            s_x[nt][lk] = (gt < pc.batch && lk < k_lim)
+                ? x.data[gt * pc.cols + k0 + lk]
+                : 0.0;
+        }
+        barrier();
+
+        for (uint lk = 0u; lk < k_lim; lk++) {
+            acc = fma(s_w[tx][lk], s_x[ty][lk], acc);
+        }
+        barrier();
+    }
+
+    if (row < pc.rows && tok < pc.batch) {
+        F32OutBuf(pc.out_addr).data[tok * pc.rows + row] = acc;
+    }
+}

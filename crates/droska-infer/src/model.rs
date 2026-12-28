@@ -418,7 +418,17 @@ pub(crate) struct DecoderLayerWeights {
     pub(crate) mlp: MoeWeights,
 }
 
-/// CPU inference model for Qwen4-MoE with zero-copy mmap weights.
+/// Execution backend selector for `Qwen4Model`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum InferenceBackend {
+    #[default]
+    Cpu,
+    Vulkan {
+        device: String,
+    },
+}
+
+/// Inference model for Qwen4-MoE with zero-copy mmap CPU weights or GPU-resident Vulkan VRAM weights.
 pub struct Qwen4Model {
     pub config: Qwen4Config,
     pub gen_config: GenerationConfig,
@@ -432,6 +442,8 @@ pub struct Qwen4Model {
     pub(crate) rope_inv_freq: Vec<f32>,
     pub(crate) mtp: Option<crate::mtp::MtpLayer>,
     dispatch: ModelDispatchProfile,
+    #[cfg(feature = "vulkan")]
+    pub(crate) vulkan: Option<Arc<Mutex<crate::vulkan::VulkanEngine>>>,
 }
 
 const PLE_SHARED_CACHE_MAX_SLOTS: usize = 65_536;
@@ -962,6 +974,8 @@ pub struct DecodeCacheCheckpoint {
     ple_states: Vec<Option<PleCheckpoint>>,
     attn_states: Vec<AttnCheckpoint>,
     mtp: Option<crate::mtp::MtpCheckpoint>,
+    #[cfg(feature = "vulkan")]
+    gpu_ckpt: Option<crate::vulkan::GpuCheckpoint>,
 }
 
 enum AttnFullSnapshot {
@@ -989,6 +1003,8 @@ pub struct PrefixSnapshot {
     ple_states: Vec<Option<PleCheckpoint>>,
     attn_states: Vec<AttnFullSnapshot>,
     mtp: Option<crate::mtp::MtpFullSnapshot>,
+    #[cfg(feature = "vulkan")]
+    gpu_snap: Option<crate::vulkan::GpuPrefixSnapshot>,
 }
 
 impl PrefixSnapshot {
@@ -1009,6 +1025,8 @@ impl PrefixSnapshot {
             ple_states: Vec::new(),
             attn_states: Vec::new(),
             mtp: None,
+            #[cfg(feature = "vulkan")]
+            gpu_snap: None,
         }
     }
 }
@@ -1028,6 +1046,8 @@ pub struct DecodeCache {
     gdn_conv_state_len: usize,
     pub(crate) scratch: Scratch,
     pub(crate) spec_scratch: Option<BatchScratch>,
+    #[cfg(feature = "vulkan")]
+    pub(crate) gpu_state: Option<crate::vulkan::GpuDecodeState>,
 }
 
 const KV_CACHE_MAGIC: &[u8; 8] = b"DRSKKV01";
@@ -1282,6 +1302,11 @@ impl DecodeCache {
             ple.conv_state.fill(0.0);
             ple.conv_ring_head = 0;
         }
+        #[cfg(feature = "vulkan")]
+        if let Some(gpu) = self.gpu_state.as_mut() {
+            gpu.reset();
+            return;
+        }
         for attn in &mut self.attn_states {
             match attn {
                 AttnState::Linear {
@@ -1339,6 +1364,13 @@ impl DecodeCache {
                     }
                 }
             }
+        }
+
+        #[cfg(feature = "vulkan")]
+        if let Some(gpu) = self.gpu_state.as_ref() {
+            let gckpt = out.gpu_ckpt.get_or_insert_with(Default::default);
+            gpu.save_checkpoint(gckpt);
+            return;
         }
 
         out.attn_states
@@ -1422,6 +1454,11 @@ impl DecodeCache {
                 ple.conv_ring_head = cp.conv_ring_head;
             }
         }
+        #[cfg(feature = "vulkan")]
+        if let Some(gpu) = self.gpu_state.as_mut() {
+            gpu.restore_checkpoint(ckpt.gpu_ckpt.as_ref().expect("gpu_ckpt missing"));
+            return;
+        }
         assert_eq!(self.attn_states.len(), ckpt.attn_states.len());
         let src_states = &ckpt.attn_states;
         pool::par_chunks_mut(&mut self.attn_states, 1, |i, dst_slice| {
@@ -1490,6 +1527,11 @@ impl DecodeCache {
                 std::mem::swap(&mut ple.conv_state, &mut cp.conv_state);
                 ple.conv_ring_head = cp.conv_ring_head;
             }
+        }
+        #[cfg(feature = "vulkan")]
+        if let Some(gpu) = self.gpu_state.as_mut() {
+            gpu.restore_checkpoint(ckpt.gpu_ckpt.as_ref().expect("gpu_ckpt missing"));
+            return;
         }
         assert_eq!(self.attn_states.len(), ckpt.attn_states.len());
         for (dst, src) in self.attn_states.iter_mut().zip(ckpt.attn_states.iter_mut()) {
@@ -1570,6 +1612,13 @@ impl DecodeCache {
                     }
                 }
             }
+        }
+
+        #[cfg(feature = "vulkan")]
+        if let Some(gpu) = self.gpu_state.as_ref() {
+            let gsnap = out.gpu_snap.get_or_insert_with(Default::default);
+            gpu.save_full_snapshot(gsnap);
+            return;
         }
 
         out.attn_states
@@ -1656,6 +1705,11 @@ impl DecodeCache {
                 (None, None) => {}
                 _ => unreachable!("prefix snapshot PLE layer mismatch"),
             }
+        }
+        #[cfg(feature = "vulkan")]
+        if let Some(gpu) = self.gpu_state.as_mut() {
+            gpu.restore_full_snapshot(snap.gpu_snap.as_ref().expect("gpu_snap missing"));
+            return;
         }
         assert_eq!(self.attn_states.len(), snap.attn_states.len());
         let src_states = &snap.attn_states;
@@ -2284,6 +2338,86 @@ impl Qwen4Model {
         Self::load_with_options(snapshot_dir, true)
     }
 
+    /// Load Qwen4-MoE weights targeting the specified [`InferenceBackend`].
+    pub fn load_with_backend(
+        snapshot_dir: &Path,
+        backend: &InferenceBackend,
+    ) -> Result<Self, InferError> {
+        match backend {
+            InferenceBackend::Cpu => Self::load(snapshot_dir),
+            InferenceBackend::Vulkan { device } => {
+                #[cfg(feature = "vulkan")]
+                {
+                    Self::load_vulkan(snapshot_dir, device)
+                }
+                #[cfg(not(feature = "vulkan"))]
+                {
+                    let _ = device;
+                    Err(InferError::InvalidConfig(
+                        "Vulkan backend requested but droska-infer was built without `--features vulkan`"
+                            .into(),
+                    ))
+                }
+            }
+        }
+    }
+
+    /// Load Qwen4-MoE weights into device-local Vulkan VRAM on `device`.
+    #[cfg(feature = "vulkan")]
+    pub fn load_vulkan(snapshot_dir: &Path, device: &str) -> Result<Self, InferError> {
+        Self::load_vulkan_with_validation(snapshot_dir, device, false)
+    }
+
+    /// Load Qwen4-MoE weights into device-local Vulkan VRAM on `device`, optionally enabling validation layers.
+    #[cfg(feature = "vulkan")]
+    pub fn load_vulkan_with_validation(
+        snapshot_dir: &Path,
+        device: &str,
+        enable_validation: bool,
+    ) -> Result<Self, InferError> {
+        let mut model = Self::load_with_options(snapshot_dir, false)?;
+        model.mtp = None;
+        let selector = crate::vulkan::VulkanDeviceSelector::parse(device)?;
+        let engine = crate::vulkan::VulkanEngine::new(&selector, enable_validation, &model)?;
+        let caps = &engine.ctx.capabilities;
+        let w_mib = engine.weights_vram_bytes() as f64 / (1024.0 * 1024.0);
+        eprintln!(
+            "[droska-infer] vulkan ready on dev {} '{}' (weights={w_mib:.1} MiB, subgroup={}, coop_int8={:?})",
+            caps.index, caps.name, caps.subgroup_size, caps.coop_int8
+        );
+        model.vulkan = Some(Arc::new(Mutex::new(engine)));
+        Ok(model)
+    }
+
+    /// Return `true` when this model executes on the GPU-resident Vulkan backend.
+    #[inline]
+    pub fn is_vulkan(&self) -> bool {
+        #[cfg(feature = "vulkan")]
+        {
+            self.vulkan.is_some()
+        }
+        #[cfg(not(feature = "vulkan"))]
+        {
+            false
+        }
+    }
+
+    /// Return the number of Vulkan validation errors seen since load (`0` on CPU or when disabled).
+    #[cfg(feature = "vulkan")]
+    pub fn vulkan_validation_error_count(&self) -> usize {
+        self.vulkan
+            .as_ref()
+            .map_or(0, |e| e.lock().unwrap_or_else(|x| x.into_inner()).ctx.validation_error_count())
+    }
+
+    /// Return detected Vulkan device capabilities when loaded on Vulkan.
+    #[cfg(feature = "vulkan")]
+    pub fn vulkan_capabilities(&self) -> Option<crate::vulkan::VulkanCapabilities> {
+        self.vulkan
+            .as_ref()
+            .map(|e| e.lock().unwrap_or_else(|x| x.into_inner()).ctx.capabilities.clone())
+    }
+
     /// Load Qwen4-MoE weights for OPD training without building `w8_r16` inference repack buffers.
     pub fn load_for_training(snapshot_dir: &Path) -> Result<Self, InferError> {
         Self::load_with_options(snapshot_dir, false)
@@ -2570,6 +2704,8 @@ impl Qwen4Model {
             rope_inv_freq,
             mtp,
             dispatch,
+            #[cfg(feature = "vulkan")]
+            vulkan: None,
         })
     }
 
@@ -2662,7 +2798,11 @@ impl Qwen4Model {
                 layer.ple.as_ref().map(|_| PleState {
                     hist: vec![cfg.eos_token_id; cfg.ngram_size - 1],
                     hist_len: 0,
-                    conv_state: vec![0.0; hc_hidden * ple_conv_state_len],
+                    conv_state: if self.is_vulkan() {
+                        Vec::new()
+                    } else {
+                        vec![0.0; hc_hidden * ple_conv_state_len]
+                    },
                     conv_state_len: ple_conv_state_len,
                     conv_ring_head: 0,
                 })
@@ -2671,25 +2811,34 @@ impl Qwen4Model {
 
         let gdn_state_len = cfg.linear_conv_kernel_dim - 1;
         let gdn_rec_len = cfg.linear_num_value_heads * cfg.linear_key_head_dim * cfg.linear_value_head_dim;
-        let attn_states = cfg
-            .layer_types
-            .iter()
-            .map(|&lt| match lt {
-                LayerType::LinearAttention => AttnState::Linear {
-                    conv_state: vec![0.0; gdn_conv_dim * gdn_state_len],
-                    recurrent_state: vec![0.0; gdn_rec_len],
-                },
-                LayerType::FullAttention => AttnState::Full {
-                    k_cache: PagedKvCache::new(cfg.num_key_value_heads, cfg.head_dim),
-                    v_cache: PagedKvCache::new(cfg.num_key_value_heads, cfg.head_dim),
-                    compressed_k: Vec::new(),
-                    tail_k: vec![0.0; cfg.indexer_compress_ratio * cfg.indexer_head_dim],
-                    tail_len: 0,
-                    tail_start_pos: 0,
-                },
-                LayerType::MlpOnly => AttnState::None,
-            })
-            .collect();
+        let attn_states = if self.is_vulkan() {
+            Vec::new()
+        } else {
+            cfg.layer_types
+                .iter()
+                .map(|&lt| match lt {
+                    LayerType::LinearAttention => AttnState::Linear {
+                        conv_state: vec![0.0; gdn_conv_dim * gdn_state_len],
+                        recurrent_state: vec![0.0; gdn_rec_len],
+                    },
+                    LayerType::FullAttention => AttnState::Full {
+                        k_cache: PagedKvCache::new(cfg.num_key_value_heads, cfg.head_dim),
+                        v_cache: PagedKvCache::new(cfg.num_key_value_heads, cfg.head_dim),
+                        compressed_k: Vec::new(),
+                        tail_k: vec![0.0; cfg.indexer_compress_ratio * cfg.indexer_head_dim],
+                        tail_len: 0,
+                        tail_start_pos: 0,
+                    },
+                    LayerType::MlpOnly => AttnState::None,
+                })
+                .collect()
+        };
+
+        #[cfg(feature = "vulkan")]
+        let gpu_state = self.vulkan.as_ref().map(|eng| {
+            crate::vulkan::GpuDecodeState::new(eng.clone())
+                .expect("failed to allocate Vulkan per-slot state buffers")
+        });
 
         DecodeCache {
             pos: 0,
@@ -2760,6 +2909,8 @@ impl Qwen4Model {
                 moe_x_act: QuantAct16::new(),
             },
             spec_scratch: None,
+            #[cfg(feature = "vulkan")]
+            gpu_state,
         }
     }
 
@@ -3034,6 +3185,21 @@ impl Qwen4Model {
 
     /// Run a single-token decode step, writing the final hidden state into `out_hidden` (`[hidden_size]`).
     pub fn forward_hidden_into(&self, cache: &mut DecodeCache, token_id: u32, out_hidden: &mut [f32]) {
+        #[cfg(feature = "vulkan")]
+        if let Some(vk) = &self.vulkan {
+            let toks = [token_id];
+            let mut items = [SpecSlotForwardItem {
+                cache,
+                tokens: &toks,
+                logits_start: 0,
+                spec_stash: None,
+            }];
+            vk.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .forward_multi_slot_core(self, &mut items, Some(out_hidden), None)
+                .expect("Vulkan forward_hidden_into failed");
+            return;
+        }
         self.forward_hidden_traced_into(cache, token_id, out_hidden, None, |_, _| {});
     }
 
@@ -3218,6 +3384,14 @@ impl Qwen4Model {
 
     /// Project a hidden state `[hidden_size]` through `lm_head` into `out_logits` (`[lm_head_vocab_size]`).
     pub fn logits_into(&self, hidden: &[f32], out_logits: &mut [f32]) {
+        #[cfg(feature = "vulkan")]
+        if let Some(vk) = &self.vulkan {
+            vk.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .logits_batch_into(hidden, 1, out_logits)
+                .expect("Vulkan logits_into failed");
+            return;
+        }
         if self.lm_head.is_fwht() {
             let mut x_rot = vec![0.0_f32; hidden.len()];
             fwht_f32(hidden, &mut x_rot);
@@ -3232,6 +3406,14 @@ impl Qwen4Model {
         let h = self.config.hidden_size;
         assert_eq!(hidden.len(), n_rows * h);
         assert_eq!(out_logits.len(), n_rows * self.config.lm_head_vocab_size);
+        #[cfg(feature = "vulkan")]
+        if let Some(vk) = &self.vulkan {
+            vk.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .logits_batch_into(hidden, n_rows, out_logits)
+                .expect("Vulkan logits_batch_into failed");
+            return;
+        }
         if self.lm_head.is_fwht() {
             let mut x_rot = vec![0.0_f32; hidden.len()];
             fwht_f32_batch(hidden, h, n_rows, &mut x_rot);
@@ -3487,6 +3669,21 @@ impl Qwen4Model {
 
     /// Run a single-token forward pass and write vocabulary logits `[lm_head_vocab_size]` into `out_logits`.
     pub fn forward_logits_into(&self, cache: &mut DecodeCache, token_id: u32, out_logits: &mut [f32]) {
+        #[cfg(feature = "vulkan")]
+        if let Some(vk) = &self.vulkan {
+            let toks = [token_id];
+            let mut items = [SpecSlotForwardItem {
+                cache,
+                tokens: &toks,
+                logits_start: 0,
+                spec_stash: None,
+            }];
+            vk.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .forward_multi_slot_core(self, &mut items, None, Some(out_logits))
+                .expect("Vulkan forward_logits_into failed");
+            return;
+        }
         let mut hidden = [0.0_f32; 8192];
         let h = self.config.hidden_size;
         if h <= hidden.len() {
@@ -3536,7 +3733,7 @@ impl Qwen4Model {
         logits
     }
 
-    fn last_stateful_layer(&self) -> Option<usize> {
+    pub(crate) fn last_stateful_layer(&self) -> Option<usize> {
         self.layers
             .iter()
             .enumerate()
@@ -3684,6 +3881,31 @@ impl Qwen4Model {
             on_chunk_done(1);
             return;
         }
+        #[cfg(feature = "vulkan")]
+        if let Some(vk) = &self.vulkan {
+            let mut eng = vk.lock().unwrap_or_else(|e| e.into_inner());
+            let mut processed = 0usize;
+            for chunk in token_ids.chunks(PREFILL_CHUNK) {
+                let is_last = processed + chunk.len() == token_ids.len();
+                let logits_start = if is_last { chunk.len() - 1 } else { chunk.len() };
+                let mut items = [SpecSlotForwardItem {
+                    cache,
+                    tokens: chunk,
+                    logits_start,
+                    spec_stash: None,
+                }];
+                let oh = if is_last {
+                    Some(&mut *out_last_hidden)
+                } else {
+                    None
+                };
+                eng.forward_multi_slot_core(self, &mut items, oh, None)
+                    .expect("Vulkan prefill_tokens_with_progress_into failed");
+                processed += chunk.len();
+                on_chunk_done(processed);
+            }
+            return;
+        }
         let Some(last_stateful) = self.last_stateful_layer() else {
             let prefix_len = token_ids.len() - 1;
             cache.pos += prefix_len;
@@ -3787,6 +4009,29 @@ impl Qwen4Model {
             self.forward_logits_into(cache, token_ids[0], out_logits_batch);
             return;
         }
+        #[cfg(feature = "vulkan")]
+        if let Some(vk) = &self.vulkan {
+            let mut eng = vk.lock().unwrap_or_else(|e| e.into_inner());
+            let mut row_off = 0usize;
+            for chunk in token_ids.chunks(PREFILL_CHUNK) {
+                let t_len = chunk.len();
+                let mut items = [SpecSlotForwardItem {
+                    cache,
+                    tokens: chunk,
+                    logits_start: 0,
+                    spec_stash: None,
+                }];
+                eng.forward_multi_slot_core(
+                    self,
+                    &mut items,
+                    None,
+                    Some(&mut out_logits_batch[row_off..row_off + t_len * vocab]),
+                )
+                .expect("Vulkan forward_logits_batch_into failed");
+                row_off += t_len * vocab;
+            }
+            return;
+        }
         let cfg = &self.config;
         let hidden = cfg.hidden_size;
         let hc_hidden = cfg.hc_count * hidden;
@@ -3884,6 +4129,49 @@ impl Qwen4Model {
             self.forward_hidden_into(cache, prefill[0], &mut out_hidden[..hidden]);
             for row in 1..sorted_positions.len() {
                 out_hidden.copy_within(0..hidden, row * hidden);
+            }
+            return;
+        }
+        #[cfg(feature = "vulkan")]
+        if let Some(vk) = &self.vulkan {
+            let mut eng = vk.lock().unwrap_or_else(|e| e.into_inner());
+            let mut chunk_start = 0usize;
+            let mut pos_idx = 0usize;
+            let mut chunk_hidden = Vec::new();
+            for chunk in prefill.chunks(PREFILL_CHUNK) {
+                let t_len = chunk.len();
+                let chunk_end = chunk_start + t_len;
+                let has_pos =
+                    pos_idx < sorted_positions.len() && sorted_positions[pos_idx] < chunk_end;
+                let logits_start = if has_pos { 0 } else { t_len };
+                if has_pos {
+                    chunk_hidden.resize(t_len * hidden, 0.0);
+                }
+                let mut items = [SpecSlotForwardItem {
+                    cache,
+                    tokens: chunk,
+                    logits_start,
+                    spec_stash: None,
+                }];
+                eng.forward_multi_slot_core(
+                    self,
+                    &mut items,
+                    has_pos.then_some(chunk_hidden.as_mut_slice()),
+                    None,
+                )
+                .expect("Vulkan forward_hidden_at_positions_into failed");
+                while pos_idx < sorted_positions.len() && sorted_positions[pos_idx] < chunk_end {
+                    let p = sorted_positions[pos_idx];
+                    assert!(
+                        p >= chunk_start,
+                        "sorted_positions must be non-decreasing (saw {p} after {chunk_start})"
+                    );
+                    let local_t = p - chunk_start;
+                    out_hidden[pos_idx * hidden..(pos_idx + 1) * hidden]
+                        .copy_from_slice(&chunk_hidden[local_t * hidden..(local_t + 1) * hidden]);
+                    pos_idx += 1;
+                }
+                chunk_start = chunk_end;
             }
             return;
         }
@@ -4119,6 +4407,38 @@ impl Qwen4Model {
             "commit_spec_verify cache.pos {} != stash base_pos {}",
             cache.pos, stash.base_pos
         );
+        #[cfg(feature = "vulkan")]
+        if let Some(vk) = &self.vulkan {
+            let ckpt = stash.gpu_ckpt.as_ref().expect("gpu_ckpt missing on spec stash");
+            let ple_meta = stash.ple_meta.as_ref().expect("ple_meta missing on spec stash");
+            if commit_len == total_len {
+                cache.pos += commit_len;
+                cache.fed_tokens.extend_from_slice(&stash.tokens[..commit_len]);
+                return;
+            }
+            for (ple_opt, meta_opt) in cache.ple_states.iter_mut().zip(ple_meta.iter()) {
+                if let (Some(ple), Some((hist, hist_len, head))) = (ple_opt.as_mut(), meta_opt.as_ref()) {
+                    ple.hist.clone_from(hist);
+                    ple.hist_len = *hist_len;
+                    ple.conv_ring_head = *head;
+                }
+            }
+            let gpu = cache.gpu_state.as_mut().expect("gpu_state missing");
+            gpu.restore_checkpoint(ckpt);
+            if commit_len > 0 {
+                let mut items = [SpecSlotForwardItem {
+                    cache,
+                    tokens: &stash.tokens[..commit_len],
+                    logits_start: commit_len,
+                    spec_stash: None,
+                }];
+                vk.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .forward_multi_slot_core(self, &mut items, None, None)
+                    .expect("Vulkan commit_spec_verify replay failed");
+            }
+            return;
+        }
         let cfg = &self.config;
         let hc_hidden = cfg.hc_count * cfg.hidden_size;
 
@@ -4361,6 +4681,28 @@ impl Qwen4Model {
             if let Some(oh) = out_hidden {
                 assert!(oh.is_empty());
             }
+            return;
+        }
+        #[cfg(feature = "vulkan")]
+        if let Some(vk) = &self.vulkan {
+            for slot in slots.iter_mut() {
+                if let Some(stash) = slot.spec_stash.as_deref_mut() {
+                    stash.ple_meta = Some(
+                        slot.cache
+                            .ple_states
+                            .iter()
+                            .map(|o| {
+                                o.as_ref()
+                                    .map(|p| (p.hist.clone(), p.hist_len, p.conv_ring_head))
+                            })
+                            .collect(),
+                    );
+                }
+            }
+            vk.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .forward_multi_slot_core(self, slots, out_hidden, out_logits)
+                .expect("Vulkan forward_multi_slot_core failed");
             return;
         }
         let cfg = &self.config;
@@ -4665,13 +5007,20 @@ struct QsaSpecStash {
 /// full 40-layer replay passes).
 #[derive(Default)]
 pub struct SpecVerifyStash {
-    base_pos: usize,
-    tokens: Vec<u32>,
+    pub(crate) base_pos: usize,
+    pub(crate) tokens: Vec<u32>,
     ple_layers: Vec<Option<PleSpecStash>>,
     gdn_layers: Vec<Option<GdnSpecStash>>,
     qsa_layers: Vec<Option<QsaSpecStash>>,
     mtp_hidden: Vec<f32>,
+    #[cfg(feature = "vulkan")]
+    pub(crate) gpu_ckpt: Option<crate::vulkan::GpuCheckpoint>,
+    #[cfg(feature = "vulkan")]
+    pub(crate) ple_meta: Option<Vec<Option<PleSpecMeta>>>,
 }
+
+#[cfg(feature = "vulkan")]
+type PleSpecMeta = (Vec<u32>, usize, usize);
 
 impl SpecVerifyStash {
     pub fn len(&self) -> usize {
@@ -4721,7 +5070,7 @@ fn ple_advance_hist(
 }
 
 #[inline]
-fn ple_compute_token_rows(
+pub(crate) fn ple_compute_token_rows(
     cfg: &Qwen4Config,
     ple: &PleWeights,
     hist: &mut [u32],
@@ -10819,6 +11168,8 @@ mod tests {
                     tail_start_pos: 0,
                 }],
                 mtp: None,
+                #[cfg(feature = "vulkan")]
+                gpu_state: None,
                 moe_routing: MoeRoutingConfig::default(),
                 gdn_num_vh: cfg.linear_num_value_heads,
                 gdn_k_head_dim: cfg.linear_key_head_dim,
@@ -11508,6 +11859,8 @@ mod tests {
                     tail_start_pos: COMP_G * 16,
                 }],
                 mtp: None,
+                #[cfg(feature = "vulkan")]
+                gpu_state: None,
                 moe_routing: MoeRoutingConfig::default(),
                 gdn_num_vh: cfg.linear_num_value_heads,
                 gdn_k_head_dim: cfg.linear_key_head_dim,

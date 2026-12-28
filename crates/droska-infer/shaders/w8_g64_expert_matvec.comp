@@ -1,0 +1,88 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16Buf {
+    uint16_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf {
+    uint data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32Buf {
+    int data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32Buf {
+    float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32OutBuf {
+    float data[];
+};
+
+layout(push_constant) uniform PC {
+    uint64_t scales_addr;
+    uint64_t weights_addr;
+    uint64_t topk_ids_addr;
+    uint64_t x_addr;
+    uint64_t out_addr;
+    uint rows;
+    uint cols;
+    uint k_exp;
+    uint gather_input;
+} pc;
+
+shared float s_sub[16];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint p = gl_WorkGroupID.y;
+    if (row >= pc.rows || p >= pc.k_exp) {
+        return;
+    }
+    uint exp_id = U32Buf(pc.topk_ids_addr).data[p];
+    if (exp_id == 0xFFFFFFFFu) {
+        return;
+    }
+
+    uint tid = gl_LocalInvocationID.x;
+    uint n_groups = pc.cols >> 6u;
+    uint n_words = n_groups << 4u;
+    uint sc_row = (exp_id * pc.rows + row) * n_groups;
+    uint w_row = (exp_id * pc.rows + row) * n_words;
+    uint x_off = (pc.gather_input != 0u) ? 0u : (p * pc.cols);
+
+    U16Buf scales = U16Buf(pc.scales_addr);
+    I32Buf weights = I32Buf(pc.weights_addr);
+    F32Buf x = F32Buf(pc.x_addr);
+
+    float acc = 0.0;
+    for (uint wi = tid; wi < n_words; wi += 64u) {
+        uint g = wi >> 4u;
+        float sc = uintBitsToFloat(uint(scales.data[sc_row + g]) << 16u);
+        int word = weights.data[w_row + wi];
+        uint c = x_off + (wi << 2u);
+        float gsum = 0.0;
+        gsum = fma(float(bitfieldExtract(word, 0, 8)), x.data[c], gsum);
+        gsum = fma(float(bitfieldExtract(word, 8, 8)), x.data[c + 1u], gsum);
+        gsum = fma(float(bitfieldExtract(word, 16, 8)), x.data[c + 2u], gsum);
+        gsum = fma(float(bitfieldExtract(word, 24, 8)), x.data[c + 3u], gsum);
+        acc = fma(gsum, sc, acc);
+    }
+
+    float ssum = subgroupAdd(acc);
+    if (gl_SubgroupInvocationID == 0u) {
+        s_sub[gl_SubgroupID] = ssum;
+    }
+    barrier();
+
+    if (tid == 0u) {
+        float total = 0.0;
+        for (uint sg = 0u; sg < gl_NumSubgroups; sg++) {
+            total += s_sub[sg];
+        }
+        F32OutBuf(pc.out_addr).data[p * pc.rows + row] = total;
+    }
+}
