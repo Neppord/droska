@@ -100,33 +100,177 @@ impl LoadedAdapter {
     }
 }
 
-struct SlotPool {
-    free: Mutex<Vec<usize>>,
+type RoutingKey = (usize, usize, Option<u32>);
+type PrefixCacheKey = (u64, RoutingKey, usize);
+
+fn split_worker_slots(max_slots: usize, num_workers: usize) -> Result<Vec<usize>, InferError> {
+    if num_workers == 0 {
+        return Err(InferError::InvalidConfig("at least one worker is required".into()));
+    }
+    if max_slots < num_workers {
+        return Err(InferError::InvalidConfig(format!(
+            "max_slots ({max_slots}) must be >= worker count ({num_workers})"
+        )));
+    }
+    let base = max_slots / num_workers;
+    let rem = max_slots % num_workers;
+    Ok((0..num_workers)
+        .map(|w| base + usize::from(w < rem))
+        .collect())
+}
+
+struct WorkerSlotState {
+    capacity: usize,
+    free: Vec<usize>,
+    in_flight_scores: usize,
+    prefix_keys: Vec<PrefixCacheKey>,
+}
+
+struct WorkerPoolState {
+    workers: Vec<WorkerSlotState>,
+    rr_cursor: usize,
+}
+
+struct WorkerPool {
+    state: Mutex<WorkerPoolState>,
     cv: Condvar,
 }
 
-impl SlotPool {
-    fn new(max_slots: usize) -> Self {
+struct ScoreWorkerGuard<'a> {
+    pool: &'a WorkerPool,
+    worker_idx: usize,
+}
+
+impl Drop for ScoreWorkerGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.workers[self.worker_idx].in_flight_scores -= 1;
+    }
+}
+
+struct WorkerRouter {
+    pool: Arc<WorkerPool>,
+    worker_txs: Vec<Sender<SchedCmd>>,
+    reload_lock: Mutex<()>,
+}
+
+impl WorkerPool {
+    fn new(worker_caps: &[usize]) -> Self {
+        assert!(!worker_caps.is_empty(), "WorkerPool requires >= 1 worker");
+        let workers = worker_caps
+            .iter()
+            .map(|&cap| {
+                assert!(cap > 0, "worker capacity must be >= 1");
+                WorkerSlotState {
+                    capacity: cap,
+                    free: (0..cap).rev().collect(),
+                    in_flight_scores: 0,
+                    prefix_keys: Vec::new(),
+                }
+            })
+            .collect();
         Self {
-            free: Mutex::new((0..max_slots).rev().collect()),
+            state: Mutex::new(WorkerPoolState {
+                workers,
+                rr_cursor: 0,
+            }),
             cv: Condvar::new(),
         }
     }
 
-    fn acquire(&self) -> usize {
-        let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
-        loop {
-            if let Some(id) = free.pop() {
-                return id;
+    #[cfg(test)]
+    fn single(max_slots: usize) -> Self {
+        Self::new(&[max_slots])
+    }
+
+    fn matched_prefix_len(
+        keys: &[PrefixCacheKey],
+        lookup_boundaries: &[(usize, u64)],
+        prompt_len: usize,
+        routing_key: RoutingKey,
+    ) -> usize {
+        for &(end, hash) in lookup_boundaries.iter().rev() {
+            if end == 0 || end >= prompt_len {
+                continue;
             }
-            free = self.cv.wait(free).unwrap_or_else(|e| e.into_inner());
+            if keys.contains(&(hash, routing_key, end)) {
+                return end;
+            }
+        }
+        0
+    }
+
+    fn acquire(
+        &self,
+        lookup_boundaries: &[(usize, u64)],
+        prompt_len: usize,
+        routing_key: RoutingKey,
+    ) -> (usize, usize) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let n = st.workers.len();
+        loop {
+            let rr = st.rr_cursor;
+            let mut best: Option<(usize, usize, usize, usize)> = None;
+            for (w_idx, w) in st.workers.iter().enumerate() {
+                if w.free.is_empty() {
+                    continue;
+                }
+                let occupied = w.capacity - w.free.len();
+                let prefix_len =
+                    Self::matched_prefix_len(&w.prefix_keys, lookup_boundaries, prompt_len, routing_key);
+                let dist = (w_idx + n - rr) % n;
+                let better = match best {
+                    None => true,
+                    Some((b_occ, b_pref, b_dist, _)) => {
+                        (occupied, std::cmp::Reverse(prefix_len), dist)
+                            < (b_occ, std::cmp::Reverse(b_pref), b_dist)
+                    }
+                };
+                if better {
+                    best = Some((occupied, prefix_len, dist, w_idx));
+                }
+            }
+            if let Some((_, _, _, w_idx)) = best {
+                st.rr_cursor = (w_idx + 1) % n;
+                let slot_id = st.workers[w_idx].free.pop().expect("non-empty free list");
+                return (w_idx, slot_id);
+            }
+            st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
         }
     }
 
-    fn release(&self, slot_id: usize) {
-        let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
-        free.push(slot_id);
+    fn release(&self, worker_idx: usize, slot_id: usize) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.workers[worker_idx].free.push(slot_id);
         self.cv.notify_one();
+    }
+
+    fn sync_prefix_keys(&self, worker_idx: usize, keys: Vec<PrefixCacheKey>) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.workers[worker_idx].prefix_keys = keys;
+    }
+
+    fn acquire_score_worker(&self) -> ScoreWorkerGuard<'_> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let n = st.workers.len();
+        let rr = st.rr_cursor;
+        let mut best_w = 0usize;
+        let mut best_key = (usize::MAX, usize::MAX);
+        for (w_idx, w) in st.workers.iter().enumerate() {
+            let load = (w.capacity - w.free.len()) + w.in_flight_scores;
+            let dist = (w_idx + n - rr) % n;
+            let key = (load, dist);
+            if key < best_key {
+                best_key = key;
+                best_w = w_idx;
+            }
+        }
+        st.rr_cursor = (best_w + 1) % n;
+        st.workers[best_w].in_flight_scores += 1;
+        ScoreWorkerGuard {
+            pool: self,
+            worker_idx: best_w,
+        }
     }
 }
 
@@ -351,6 +495,13 @@ impl PrefixCache {
 
     fn clear(&mut self) {
         self.entries.clear();
+    }
+
+    fn keys_snapshot(&self) -> Vec<PrefixCacheKey> {
+        self.entries
+            .iter()
+            .map(|e| (e.hash, e.routing_key, e.snapshot.fed_tokens().len()))
+            .collect()
     }
 
     fn next_tick(&mut self) -> u64 {
@@ -915,17 +1066,18 @@ fn abort_slot_compute(
     }
 }
 
-/// Tear down any remaining slot state and unconditionally return `slot_id` to `SlotPool`
+/// Tear down any remaining slot state and unconditionally return `slot_id` to `WorkerPool`
 /// (including when an earlier `StartTurn` failed before initializing `slots[slot_id]`).
 fn drop_slot(
+    worker_idx: usize,
     slot_id: usize,
     slots: &mut [Option<Slot>],
     pp_queue: &mut PrefillQueue,
-    pool: &SlotPool,
+    pool: &WorkerPool,
     caches: &mut CachePools,
 ) {
     abort_slot_compute(slot_id, slots, pp_queue, caches);
-    pool.release(slot_id);
+    pool.release(worker_idx, slot_id);
 }
 
 fn validate_serve_eos_vocab(model: &Qwen4Model) -> Result<(), InferError> {
@@ -1149,13 +1301,16 @@ fn handle_score_sequence(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_reload_adapter(
+    worker_idx: usize,
     path: Option<String>,
     model: &Qwen4Model,
     active_adapter: &mut Option<LoadedAdapter>,
     adapter_epoch: &mut u64,
     caches: &mut CachePools,
     prefix_cache: &mut PrefixCache,
+    pool: &WorkerPool,
     reply: Sender<ServerEvent>,
 ) {
     let ev = match path {
@@ -1165,6 +1320,7 @@ fn handle_reload_adapter(
             caches.free_caches.clear();
             caches.free_checkpoints.clear();
             prefix_cache.clear();
+            pool.sync_prefix_keys(worker_idx, Vec::new());
             ServerEvent::AdapterReloaded {
                 path: None,
                 format: None,
@@ -1184,6 +1340,7 @@ fn handle_reload_adapter(
                 caches.free_caches.clear();
                 caches.free_checkpoints.clear();
                 prefix_cache.clear();
+                pool.sync_prefix_keys(worker_idx, Vec::new());
                 ServerEvent::AdapterReloaded {
                     path: Some(p),
                     format: Some(format),
@@ -1199,20 +1356,21 @@ fn handle_reload_adapter(
 
 #[allow(clippy::too_many_arguments)]
 fn handle_cmd(
+    worker_idx: usize,
     cmd: SchedCmd,
     model: &Qwen4Model,
     active_adapter: Option<&LoadedAdapter>,
     adapter_epoch: u64,
     slots: &mut [Option<Slot>],
     pp_queue: &mut PrefillQueue,
-    pool: &SlotPool,
+    pool: &WorkerPool,
     caches: &mut CachePools,
     prefix_cache: &mut PrefixCache,
 ) -> bool {
     match cmd {
         SchedCmd::Shutdown => return false,
         SchedCmd::DropSlot { slot_id } => {
-            drop_slot(slot_id, slots, pp_queue, pool, caches);
+            drop_slot(worker_idx, slot_id, slots, pp_queue, pool, caches);
         }
         SchedCmd::ScoreSequence {
             token_ids,
@@ -1783,18 +1941,23 @@ fn apply_sampled_token(
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scheduler_loop(
+    worker_idx: usize,
+    worker_count: usize,
     model: Arc<Qwen4Model>,
     tokenizer: Arc<Qwen4Tokenizer>,
     max_slots: usize,
-    pool: Arc<SlotPool>,
+    pool: Arc<WorkerPool>,
     cmd_rx: Receiver<SchedCmd>,
     initial_adapter: Option<LoadedAdapter>,
 ) {
     let vocab = model.config.lm_head_vocab_size;
     let hidden = model.config.hidden_size;
     let k_exp = model.config.num_experts_per_tok;
-    crate::pool::pin_current_to_core0();
+    if worker_count == 1 && !model.is_vulkan() {
+        crate::pool::pin_current_to_core0();
+    }
     let mut slots: Vec<Option<Slot>> = (0..max_slots).map(|_| None).collect();
     let mut pp_queue = PrefillQueue::default();
     let mut tg_cursor: usize = 0;
@@ -1825,7 +1988,7 @@ fn scheduler_loop(
             match cmd_rx.try_recv() {
                 Ok(SchedCmd::Shutdown) | Err(TryRecvError::Disconnected) => return,
                 Ok(SchedCmd::DropSlot { slot_id }) => {
-                    drop_slot(slot_id, &mut slots, &mut pp_queue, &pool, &mut caches);
+                    drop_slot(worker_idx, slot_id, &mut slots, &mut pp_queue, &pool, &mut caches);
                 }
                 Ok(cmd) => pending_cmds.push_back(cmd),
                 Err(TryRecvError::Empty) => break,
@@ -1848,17 +2011,20 @@ fn scheduler_loop(
                 SchedCmd::Shutdown => return,
                 SchedCmd::ReloadAdapter { path, reply } => {
                     handle_reload_adapter(
+                        worker_idx,
                         path,
                         &model,
                         &mut active_adapter,
                         &mut adapter_epoch,
                         &mut caches,
                         &mut prefix_cache,
+                        &pool,
                         reply,
                     );
                 }
                 other => {
                     if !handle_cmd(
+                        worker_idx,
                         other,
                         &model,
                         active_adapter.as_ref(),
@@ -2411,6 +2577,7 @@ fn scheduler_loop(
                     if save_snapshot_after {
                         let routing_key = slot.cache.moe_routing().canonical_key(k_exp);
                         prefix_cache.insert_from_cache(&slot.cache, routing_key);
+                        pool.sync_prefix_keys(worker_idx, prefix_cache.keys_snapshot());
                         if !save_boundaries.is_empty() {
                             save_boundaries.remove(0);
                         }
@@ -2664,10 +2831,9 @@ fn handle_client<R: Read, W: Write>(
     max_slots: usize,
     num_experts_per_tok: usize,
     default_moe_routing: MoeRoutingConfig,
-    pool: Arc<SlotPool>,
-    cmd_tx: Sender<SchedCmd>,
+    router: Arc<WorkerRouter>,
 ) {
-    let mut acquired_slot: Option<usize> = None;
+    let mut acquired_slot: Option<(usize, usize)> = None;
     let mut session_effort: Option<ReasoningEffort> = None;
     let mut line = String::new();
     let mut write_buf: Vec<u8> = Vec::with_capacity(512);
@@ -2776,9 +2942,15 @@ fn handle_client<R: Read, W: Write>(
                 };
                 session_effort = Some(parsed_effort);
                 let enqueued_at = Instant::now();
-                let slot_id = *acquired_slot.get_or_insert_with(|| pool.acquire());
+                let (worker_idx, slot_id) = *acquired_slot.get_or_insert_with(|| {
+                    router.pool.acquire(
+                        &lookup_boundaries,
+                        prompt_ids.len(),
+                        moe_routing.canonical_key(num_experts_per_tok),
+                    )
+                });
                 let (ev_tx, ev_rx) = mpsc::channel();
-                if cmd_tx
+                if router.worker_txs[worker_idx]
                     .send(SchedCmd::StartTurn {
                         slot_id,
                         prompt_ids,
@@ -2831,8 +3003,9 @@ fn handle_client<R: Read, W: Write>(
                     }
                     continue;
                 }
+                let score_guard = router.pool.acquire_score_worker();
                 let (ev_tx, ev_rx) = mpsc::channel();
-                if cmd_tx
+                if router.worker_txs[score_guard.worker_idx]
                     .send(SchedCmd::ScoreSequence {
                         token_ids,
                         score_positions,
@@ -2847,24 +3020,52 @@ fn handle_client<R: Read, W: Write>(
                 if !forward_turn_events(&mut writer, &mut write_buf, ev_rx) {
                     break;
                 }
+                drop(score_guard);
             }
             ClientRequest::ReloadAdapter { path } => {
-                let (ev_tx, ev_rx) = mpsc::channel();
-                if cmd_tx
-                    .send(SchedCmd::ReloadAdapter {
-                        path,
-                        reply: ev_tx,
-                    })
-                    .is_err()
-                {
+                let _reload_guard = router.reload_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let mut rxs = Vec::with_capacity(router.worker_txs.len());
+                let mut send_failed = false;
+                for tx in &router.worker_txs {
+                    let (ev_tx, ev_rx) = mpsc::channel();
+                    if tx
+                        .send(SchedCmd::ReloadAdapter {
+                            path: path.clone(),
+                            reply: ev_tx,
+                        })
+                        .is_err()
+                    {
+                        send_failed = true;
+                        break;
+                    }
+                    rxs.push(ev_rx);
+                }
+                if send_failed {
                     break;
                 }
-                if !forward_turn_events(&mut writer, &mut write_buf, ev_rx) {
+                let mut first_err: Option<ServerEvent> = None;
+                let mut ok_ev: Option<ServerEvent> = None;
+                for rx in rxs {
+                    let Ok(ev) = rx.recv() else {
+                        send_failed = true;
+                        continue;
+                    };
+                    match ev {
+                        ServerEvent::Error { .. } if first_err.is_none() => first_err = Some(ev),
+                        other => ok_ev = Some(other),
+                    }
+                }
+                if send_failed {
+                    break;
+                }
+                let final_ev = first_err.or(ok_ev).expect("at least one worker reply");
+                if write_event(&mut writer, &mut write_buf, &final_ev).is_err() {
                     break;
                 }
             }
             ClientRequest::ContinueToolResults { outputs, .. } => {
-                let (Some(slot_id), Some(effort)) = (acquired_slot, session_effort) else {
+                let (Some((worker_idx, slot_id)), Some(effort)) = (acquired_slot, session_effort)
+                else {
                     let _ = write_event(
                         &mut writer,
                         &mut write_buf,
@@ -2894,7 +3095,7 @@ fn handle_client<R: Read, W: Write>(
                 };
                 let (ev_tx, ev_rx) = mpsc::channel();
                 let enqueued_at = Instant::now();
-                if cmd_tx
+                if router.worker_txs[worker_idx]
                     .send(SchedCmd::ContinueTurn {
                         slot_id,
                         suffix,
@@ -2910,7 +3111,8 @@ fn handle_client<R: Read, W: Write>(
                 }
             }
             ClientRequest::ContinueUser { message } => {
-                let (Some(slot_id), Some(effort)) = (acquired_slot, session_effort) else {
+                let (Some((worker_idx, slot_id)), Some(effort)) = (acquired_slot, session_effort)
+                else {
                     let _ = write_event(
                         &mut writer,
                         &mut write_buf,
@@ -2939,7 +3141,7 @@ fn handle_client<R: Read, W: Write>(
                 };
                 let (ev_tx, ev_rx) = mpsc::channel();
                 let enqueued_at = Instant::now();
-                if cmd_tx
+                if router.worker_txs[worker_idx]
                     .send(SchedCmd::ContinueTurn {
                         slot_id,
                         suffix,
@@ -2957,8 +3159,8 @@ fn handle_client<R: Read, W: Write>(
         }
     }
 
-    if let Some(slot_id) = acquired_slot {
-        let _ = cmd_tx.send(SchedCmd::DropSlot { slot_id });
+    if let Some((worker_idx, slot_id)) = acquired_slot {
+        let _ = router.worker_txs[worker_idx].send(SchedCmd::DropSlot { slot_id });
     }
 }
 
@@ -3031,6 +3233,101 @@ pub fn start_server_with_model_and_routing(
     )
 }
 
+fn validate_and_spawn_workers(
+    models: Vec<Arc<Qwen4Model>>,
+    tokenizer: &Arc<Qwen4Tokenizer>,
+    max_slots: usize,
+    initial_adapters: Vec<Option<LoadedAdapter>>,
+    default_moe_routing: MoeRoutingConfig,
+) -> Result<(Arc<WorkerRouter>, Vec<JoinHandle<()>>), InferError> {
+    if models.is_empty() {
+        return Err(InferError::InvalidConfig(
+            "server requires at least one model replica".into(),
+        ));
+    }
+    if initial_adapters.len() != models.len() {
+        return Err(InferError::InvalidConfig(format!(
+            "initial_adapters len {} != model replica count {}",
+            initial_adapters.len(),
+            models.len()
+        )));
+    }
+    let first_cfg = &models[0].config;
+    for (idx, m) in models.iter().enumerate() {
+        validate_serve_eos_vocab(m)?;
+        if idx > 0 {
+            let c = &m.config;
+            if c.vocab_size != first_cfg.vocab_size
+                || c.lm_head_vocab_size != first_cfg.lm_head_vocab_size
+                || c.hidden_size != first_cfg.hidden_size
+                || c.num_experts_per_tok != first_cfg.num_experts_per_tok
+            {
+                return Err(InferError::InvalidConfig(format!(
+                    "worker {idx} model config does not match worker 0"
+                )));
+            }
+        }
+    }
+    default_moe_routing.validate(first_cfg.num_experts_per_tok)?;
+    let worker_caps = split_worker_slots(max_slots, models.len())?;
+    let worker_count = models.len();
+    let pool = Arc::new(WorkerPool::new(&worker_caps));
+    let mut worker_txs = Vec::with_capacity(worker_count);
+    let mut sched_handles = Vec::with_capacity(worker_count);
+
+    for (worker_idx, (model, initial_adapter)) in
+        models.into_iter().zip(initial_adapters).enumerate()
+    {
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let sched_pool = Arc::clone(&pool);
+        let sched_tok = Arc::clone(tokenizer);
+        let cap = worker_caps[worker_idx];
+        let handle = thread::spawn(move || {
+            scheduler_loop(
+                worker_idx,
+                worker_count,
+                model,
+                sched_tok,
+                cap,
+                sched_pool,
+                cmd_rx,
+                initial_adapter,
+            );
+        });
+        worker_txs.push(cmd_tx);
+        sched_handles.push(handle);
+    }
+
+    let router = Arc::new(WorkerRouter {
+        pool,
+        worker_txs,
+        reload_lock: Mutex::new(()),
+    });
+    Ok((router, sched_handles))
+}
+
+/// Bound address, listener thread, and per-worker scheduler threads for a multi-worker server.
+pub type MultiWorkerServerHandles<A> = (A, JoinHandle<()>, Vec<JoinHandle<()>>);
+
+/// Start a multi-worker continuous-batching inference server using one replica per worker.
+pub fn start_server_with_models_and_routing(
+    models: Vec<Arc<Qwen4Model>>,
+    tokenizer: Arc<Qwen4Tokenizer>,
+    listen_addr: &str,
+    max_slots: usize,
+    default_moe_routing: MoeRoutingConfig,
+) -> Result<MultiWorkerServerHandles<SocketAddr>, InferError> {
+    let adapters = (0..models.len()).map(|_| None).collect();
+    start_server_with_models_and_adapters(
+        models,
+        tokenizer,
+        listen_addr,
+        max_slots,
+        adapters,
+        default_moe_routing,
+    )
+}
+
 fn start_server_with_model_and_adapter(
     model: Arc<Qwen4Model>,
     tokenizer: Arc<Qwen4Tokenizer>,
@@ -3039,33 +3336,49 @@ fn start_server_with_model_and_adapter(
     initial_adapter: Option<LoadedAdapter>,
     default_moe_routing: MoeRoutingConfig,
 ) -> Result<(SocketAddr, JoinHandle<()>, JoinHandle<()>), InferError> {
-    validate_serve_eos_vocab(&model)?;
-    let num_experts_per_tok = model.config.num_experts_per_tok;
-    default_moe_routing.validate(num_experts_per_tok)?;
-    if max_slots == 0 {
-        return Err(InferError::InvalidConfig("max_slots must be >= 1".into()));
-    }
+    let (addr, accept, mut scheds) = start_server_with_models_and_adapters(
+        vec![model],
+        tokenizer,
+        listen_addr,
+        max_slots,
+        vec![initial_adapter],
+        default_moe_routing,
+    )?;
+    Ok((addr, accept, scheds.remove(0)))
+}
+
+fn start_server_with_models_and_adapters(
+    models: Vec<Arc<Qwen4Model>>,
+    tokenizer: Arc<Qwen4Tokenizer>,
+    listen_addr: &str,
+    max_slots: usize,
+    initial_adapters: Vec<Option<LoadedAdapter>>,
+    default_moe_routing: MoeRoutingConfig,
+) -> Result<MultiWorkerServerHandles<SocketAddr>, InferError> {
+    let num_experts_per_tok = models
+        .first()
+        .ok_or_else(|| InferError::InvalidConfig("server requires at least one model replica".into()))?
+        .config
+        .num_experts_per_tok;
     let listener = TcpListener::bind(listen_addr).map_err(|err| {
         InferError::InvalidConfig(format!("failed to bind {listen_addr}: {err}"))
     })?;
     let bound_addr = listener.local_addr()?;
-    let pool = Arc::new(SlotPool::new(max_slots));
-    let (cmd_tx, cmd_rx) = mpsc::channel();
-
-    let sched_pool = Arc::clone(&pool);
-    let sched_tok = Arc::clone(&tokenizer);
-    let sched_handle = thread::spawn(move || {
-        scheduler_loop(model, sched_tok, max_slots, sched_pool, cmd_rx, initial_adapter);
-    });
+    let (router, sched_handles) = validate_and_spawn_workers(
+        models,
+        &tokenizer,
+        max_slots,
+        initial_adapters,
+        default_moe_routing,
+    )?;
 
     let accept_handle = thread::spawn(move || {
         for incoming in listener.incoming() {
             let Ok(stream) = incoming else {
                 continue;
             };
-            let pool_c = Arc::clone(&pool);
+            let router_c = Arc::clone(&router);
             let tok_c = Arc::clone(&tokenizer);
-            let tx_c = cmd_tx.clone();
             thread::spawn(move || {
                 let _ = stream.set_nodelay(true);
                 let Ok(read_stream) = stream.try_clone() else {
@@ -3078,15 +3391,16 @@ fn start_server_with_model_and_adapter(
                     max_slots,
                     num_experts_per_tok,
                     default_moe_routing,
-                    pool_c,
-                    tx_c,
+                    router_c,
                 );
             });
         }
-        let _ = cmd_tx.send(SchedCmd::Shutdown);
+        for tx in &router.worker_txs {
+            let _ = tx.send(SchedCmd::Shutdown);
+        }
     });
 
-    Ok((bound_addr, accept_handle, sched_handle))
+    Ok((bound_addr, accept_handle, sched_handles))
 }
 
 /// Start a continuous-batching inference server bound to a Unix domain socket.
@@ -3127,22 +3441,21 @@ pub fn start_server_with_model_on_unix_and_routing(
 }
 
 #[cfg(unix)]
-fn start_server_with_model_on_unix_and_adapter(
-    model: Arc<Qwen4Model>,
+fn start_server_with_models_on_unix_and_adapters(
+    models: Vec<Arc<Qwen4Model>>,
     tokenizer: Arc<Qwen4Tokenizer>,
     socket_path: &Path,
     max_slots: usize,
-    initial_adapter: Option<LoadedAdapter>,
+    initial_adapters: Vec<Option<LoadedAdapter>>,
     default_moe_routing: MoeRoutingConfig,
-) -> Result<(PathBuf, JoinHandle<()>, JoinHandle<()>), InferError> {
+) -> Result<MultiWorkerServerHandles<PathBuf>, InferError> {
     use std::os::unix::net::UnixListener;
 
-    validate_serve_eos_vocab(&model)?;
-    let num_experts_per_tok = model.config.num_experts_per_tok;
-    default_moe_routing.validate(num_experts_per_tok)?;
-    if max_slots == 0 {
-        return Err(InferError::InvalidConfig("max_slots must be >= 1".into()));
-    }
+    let num_experts_per_tok = models
+        .first()
+        .ok_or_else(|| InferError::InvalidConfig("server requires at least one model replica".into()))?
+        .config
+        .num_experts_per_tok;
     if let Some(parent) = socket_path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -3155,23 +3468,21 @@ fn start_server_with_model_on_unix_and_adapter(
         InferError::InvalidConfig(format!("failed to bind unix:{}: {err}", socket_path.display()))
     })?;
     let bound_path = socket_path.to_path_buf();
-    let pool = Arc::new(SlotPool::new(max_slots));
-    let (cmd_tx, cmd_rx) = mpsc::channel();
-
-    let sched_pool = Arc::clone(&pool);
-    let sched_tok = Arc::clone(&tokenizer);
-    let sched_handle = thread::spawn(move || {
-        scheduler_loop(model, sched_tok, max_slots, sched_pool, cmd_rx, initial_adapter);
-    });
+    let (router, sched_handles) = validate_and_spawn_workers(
+        models,
+        &tokenizer,
+        max_slots,
+        initial_adapters,
+        default_moe_routing,
+    )?;
 
     let accept_handle = thread::spawn(move || {
         for incoming in listener.incoming() {
             let Ok(stream) = incoming else {
                 continue;
             };
-            let pool_c = Arc::clone(&pool);
+            let router_c = Arc::clone(&router);
             let tok_c = Arc::clone(&tokenizer);
-            let tx_c = cmd_tx.clone();
             thread::spawn(move || {
                 let Ok(read_stream) = stream.try_clone() else {
                     return;
@@ -3183,15 +3494,37 @@ fn start_server_with_model_on_unix_and_adapter(
                     max_slots,
                     num_experts_per_tok,
                     default_moe_routing,
-                    pool_c,
-                    tx_c,
+                    router_c,
                 );
             });
         }
-        let _ = cmd_tx.send(SchedCmd::Shutdown);
+        for tx in &router.worker_txs {
+            let _ = tx.send(SchedCmd::Shutdown);
+        }
     });
 
-    Ok((bound_path, accept_handle, sched_handle))
+    Ok((bound_path, accept_handle, sched_handles))
+}
+
+#[cfg(unix)]
+#[allow(dead_code)]
+fn start_server_with_model_on_unix_and_adapter(
+    model: Arc<Qwen4Model>,
+    tokenizer: Arc<Qwen4Tokenizer>,
+    socket_path: &Path,
+    max_slots: usize,
+    initial_adapter: Option<LoadedAdapter>,
+    default_moe_routing: MoeRoutingConfig,
+) -> Result<(PathBuf, JoinHandle<()>, JoinHandle<()>), InferError> {
+    let (path, accept, mut scheds) = start_server_with_models_on_unix_and_adapters(
+        vec![model],
+        tokenizer,
+        socket_path,
+        max_slots,
+        vec![initial_adapter],
+        default_moe_routing,
+    )?;
+    Ok((path, accept, scheds.remove(0)))
 }
 
 /// Load Qwen4 from `model_dir`, bind `listen_addr` (`HOST:PORT` or `unix:PATH`), print `READY listen=<addr> max_slots=<n>` on stdout, and serve forever.
@@ -3253,27 +3586,35 @@ pub fn run_server_with_backend(
 ) -> Result<(), InferError> {
     let load_start = Instant::now();
     let tokenizer = Arc::new(Qwen4Tokenizer::load(model_dir)?);
-    let model = Arc::new(Qwen4Model::load_with_backend(model_dir, backend)?);
-    default_moe_routing.validate(model.config.num_experts_per_tok)?;
-    let loaded_adapter = match initial_adapter {
-        Some(path) => {
-            let adapter = LoadedAdapter::load(path, &model)?;
-            if model.is_vulkan() && matches!(adapter, LoadedAdapter::LoraV2(_)) {
-                return Err(InferError::InvalidConfig(
-                    "backbone LoRA (DRSKLR02) is not supported on the Vulkan backend".into(),
-                ));
+    let models = Qwen4Model::load_replicas_with_backend(model_dir, backend)?;
+    let num_workers = models.len();
+    let first_model = &models[0];
+    default_moe_routing.validate(first_model.config.num_experts_per_tok)?;
+    let mut loaded_adapters = Vec::with_capacity(num_workers);
+    for (idx, m) in models.iter().enumerate() {
+        let ad = match initial_adapter {
+            Some(path) => {
+                let adapter = LoadedAdapter::load(path, m)?;
+                if m.is_vulkan() && matches!(adapter, LoadedAdapter::LoraV2(_)) {
+                    return Err(InferError::InvalidConfig(
+                        "backbone LoRA (DRSKLR02) is not supported on the Vulkan backend".into(),
+                    ));
+                }
+                if idx == 0 {
+                    eprintln!(
+                        "[droska-infer] loaded {} adapter from {}",
+                        adapter.format_name(),
+                        path.display()
+                    );
+                }
+                Some(adapter)
             }
-            eprintln!(
-                "[droska-infer] loaded {} adapter from {}",
-                adapter.format_name(),
-                path.display()
-            );
-            Some(adapter)
-        }
-        None => None,
-    };
+            None => None,
+        };
+        loaded_adapters.push(ad);
+    }
     let load_s = load_start.elapsed().as_secs_f64();
-    let p = model.dispatch_profile();
+    let p = first_model.dispatch_profile();
     let gdn_mib = p.gdn_state_bytes_per_slot as f64 / (1024.0 * 1024.0);
     let routing_note = if default_moe_routing.is_default() {
         String::new()
@@ -3286,7 +3627,7 @@ pub fn run_server_with_backend(
         )
     };
     eprintln!(
-        "[droska-infer] loaded model from {} in {load_s:.2}s (max_slots={max_slots}, gdn={} [{gdn_mib:.1} MiB/slot], qsa={}, experts={}..{} avg {:.1}, vcache_s={}/{}, mtp={}, sat_s~{}{routing_note})",
+        "[droska-infer] loaded model from {} in {load_s:.2}s (workers={num_workers}, max_slots={max_slots}, gdn={} [{gdn_mib:.1} MiB/slot], qsa={}, experts={}..{} avg {:.1}, vcache_s={}/{}, mtp={}, sat_s~{}{routing_note})",
         model_dir.display(),
         p.active_gdn_layers,
         p.active_qsa_layers,
@@ -3295,28 +3636,28 @@ pub fn run_server_with_backend(
         p.avg_num_experts,
         p.vcache_ccd0_max_slots,
         p.vcache_split_max_slots,
-        model.has_mtp(),
+        first_model.has_mtp(),
         p.recommended_batch_slots
     );
 
-    let (ready_listen, accept_handle, sched_handle) = if let Some(sock_str) =
+    let (ready_listen, accept_handle, sched_handles) = if let Some(sock_str) =
         listen_addr.strip_prefix("unix:")
     {
         #[cfg(unix)]
         {
-            let (bound_path, accept_handle, sched_handle) =
-                start_server_with_model_on_unix_and_adapter(
-                    model,
+            let (bound_path, accept_handle, sched_handles) =
+                start_server_with_models_on_unix_and_adapters(
+                    models,
                     tokenizer,
                     Path::new(sock_str),
                     max_slots,
-                    loaded_adapter,
+                    loaded_adapters,
                     default_moe_routing,
                 )?;
             (
                 format!("unix:{}", bound_path.display()),
                 accept_handle,
-                sched_handle,
+                sched_handles,
             )
         }
         #[cfg(not(unix))]
@@ -3327,21 +3668,23 @@ pub fn run_server_with_backend(
             ));
         }
     } else {
-        let (bound_addr, accept_handle, sched_handle) = start_server_with_model_and_adapter(
-            model,
+        let (bound_addr, accept_handle, sched_handles) = start_server_with_models_and_adapters(
+            models,
             tokenizer,
             listen_addr,
             max_slots,
-            loaded_adapter,
+            loaded_adapters,
             default_moe_routing,
         )?;
-        (bound_addr.to_string(), accept_handle, sched_handle)
+        (bound_addr.to_string(), accept_handle, sched_handles)
     };
     println!("READY listen={ready_listen} max_slots={max_slots}");
     let _ = std::io::stdout().flush();
 
     let _ = accept_handle.join();
-    let _ = sched_handle.join();
+    for h in sched_handles {
+        let _ = h.join();
+    }
     Ok(())
 }
 
@@ -3920,9 +4263,9 @@ mod tests {
 
         // Enqueue [StartTurn(slot 0), Reload(A), ScoreSequence, Reload(B)] into cmd_tx BEFORE
         // starting scheduler_loop so all 4 commands land in the FIFO queue together.
-        let pool = Arc::new(SlotPool::new(1));
+        let pool = Arc::new(WorkerPool::single(1));
         let (cmd_tx, cmd_rx) = mpsc::channel();
-        let sid = pool.acquire();
+        let (_, sid) = pool.acquire(&[], 2, (0, 0, None));
         let (st_tx, st_rx) = mpsc::channel();
         cmd_tx
             .send(SchedCmd::StartTurn {
@@ -3971,7 +4314,7 @@ mod tests {
             let m = Arc::clone(&model);
             let t = Arc::new(tok);
             let p = Arc::clone(&pool);
-            move || scheduler_loop(m, t, 1, p, cmd_rx, None)
+            move || scheduler_loop(0, 1, m, t, 1, p, cmd_rx, None)
         });
 
         // Drain StartTurn events until terminal.
@@ -4172,32 +4515,85 @@ mod tests {
 
     #[test]
     fn drop_slot_releases_pool_on_uninitialized_slot_and_abort_avoids_double_release() {
-        let pool = SlotPool::new(1);
+        let pool = WorkerPool::single(1);
         let mut slots: Vec<Option<Slot>> = vec![None];
         let mut pp_queue = PrefillQueue::default();
         let mut caches = CachePools::default();
 
         // Failed StartTurn init leaves `slots[0] == None`; DropSlot must still release the lease.
-        let sid = pool.acquire();
-        assert_eq!(sid, 0);
-        assert!(pool.free.lock().unwrap().is_empty());
-        drop_slot(sid, &mut slots, &mut pp_queue, &pool, &mut caches);
-        assert_eq!(*pool.free.lock().unwrap(), vec![0]);
+        let (w, sid) = pool.acquire(&[], 1, (0, 0, None));
+        assert_eq!((w, sid), (0, 0));
+        assert!(pool.state.lock().unwrap().workers[0].free.is_empty());
+        drop_slot(0, sid, &mut slots, &mut pp_queue, &pool, &mut caches);
+        assert_eq!(pool.state.lock().unwrap().workers[0].free, vec![0]);
 
         // Mid-turn abort followed by client DropSlot must release `slot_id` exactly once.
-        let sid2 = pool.acquire();
-        assert_eq!(sid2, 0);
+        let (w2, sid2) = pool.acquire(&[], 1, (0, 0, None));
+        assert_eq!((w2, sid2), (0, 0));
         abort_slot_compute(sid2, &mut slots, &mut pp_queue, &mut caches);
         assert!(
-            pool.free.lock().unwrap().is_empty(),
-            "abort_slot_compute must not release SlotPool before DropSlot"
+            pool.state.lock().unwrap().workers[0].free.is_empty(),
+            "abort_slot_compute must not release WorkerPool before DropSlot"
         );
-        drop_slot(sid2, &mut slots, &mut pp_queue, &pool, &mut caches);
+        drop_slot(0, sid2, &mut slots, &mut pp_queue, &pool, &mut caches);
         assert_eq!(
-            *pool.free.lock().unwrap(),
+            pool.state.lock().unwrap().workers[0].free,
             vec![0],
             "DropSlot must release slot_id exactly once"
         );
+    }
+
+    #[test]
+    fn worker_pool_slot_splitting_load_balancing_prefix_affinity_and_wakeups() {
+        assert_eq!(split_worker_slots(41, 2).unwrap(), vec![21, 20]);
+        assert_eq!(split_worker_slots(5, 2).unwrap(), vec![3, 2]);
+        assert_eq!(split_worker_slots(4, 1).unwrap(), vec![4]);
+        assert!(split_worker_slots(1, 2).is_err());
+        assert!(split_worker_slots(2, 0).is_err());
+
+        let pool = Arc::new(WorkerPool::new(&[2, 2]));
+        let rk = (0, 0, None);
+        pool.sync_prefix_keys(1, vec![(111, rk, 10), (222, rk, 25)]);
+        pool.sync_prefix_keys(0, vec![(111, rk, 10)]);
+
+        // Tie on occupied=0: worker 1 wins because it holds the longer cached prefix (len=25 vs 10).
+        let (w0, s0) = pool.acquire(&[(10, 111), (25, 222)], 40, rk);
+        assert_eq!(w0, 1);
+
+        // Now occupied is [0, 1]: least-loaded picks worker 0 even if worker 1 has a longer prefix.
+        let (w1, s1) = pool.acquire(&[(10, 111), (25, 222)], 40, rk);
+        assert_eq!(w1, 0);
+
+        // Tie on occupied=[1, 1] with no prefix hit: round-robin picks worker 1 (since rr_cursor wrapped past 0).
+        let (w2, s2) = pool.acquire(&[], 10, rk);
+        assert_eq!(w2, 1);
+        let (w3, s3) = pool.acquire(&[], 10, rk);
+        assert_eq!(w3, 0);
+
+        // ScoreSequence balancing respects in_flight_scores.
+        pool.release(w0, s0);
+        pool.release(w2, s2);
+        // occupied is now [2, 0]; score worker picks 1 twice before considering 0.
+        let g1 = pool.acquire_score_worker();
+        assert_eq!(g1.worker_idx, 1);
+        let g2 = pool.acquire_score_worker();
+        assert_eq!(g2.worker_idx, 1);
+        let g3 = pool.acquire_score_worker();
+        assert_eq!(g3.worker_idx, 0);
+        drop((g1, g2, g3));
+
+        // Cross-worker Condvar wakeup when all slots are full and worker 1 frees first.
+        let (wa, _sa) = pool.acquire(&[], 5, rk);
+        let (wb, _sb) = pool.acquire(&[], 5, rk);
+        assert_eq!((wa, wb), (1, 1));
+        let p_wait = Arc::clone(&pool);
+        let waiter = thread::spawn(move || p_wait.acquire(&[], 5, rk));
+        thread::sleep(Duration::from_millis(20));
+        pool.release(1, 0);
+        let (w_wake, _s_wake) = waiter.join().unwrap();
+        assert_eq!(w_wake, 1);
+        pool.release(w1, s1);
+        pool.release(w3, s3);
     }
 
     fn build_compacted_serve_test_model(dir: &Path, kept_ids: &[i64], eos_ids: &[usize]) -> Qwen4Model {

@@ -6910,4 +6910,441 @@ mod vulkan_tests {
 
         assert_eq!(m_gpu.vulkan_validation_error_count(), 0);
     }
+
+    #[test]
+    fn vulkan_serve_two_replicas_concurrent_mixed_prefill_decode_parity() {
+        use droska_infer::serve::{
+            ClientRequest, MoeRoutingConfig, ServerEvent, start_server_with_models_and_routing,
+        };
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpStream;
+        use std::sync::Arc;
+        use std::thread;
+        use std::time::Duration;
+
+        let dir = common::TestTempDir::new("vk_serve_2gpu0");
+        build_synthetic_moe_routing_checkpoint(&dir, 264);
+        write_byte_tokenizer_files(&dir);
+
+        // Strictly pin both replicas to GPU0 (RADV) — never touch discrete Intel B70s.
+        let replicas =
+            Qwen4Model::load_vulkan_replicas_with_validation(&dir, &["0".into(), "0".into()], true)
+                .unwrap();
+        assert_eq!(replicas.len(), 2);
+        let ref_model = Arc::new(Qwen4Model::load(&dir).unwrap());
+        let tok = Arc::new(Qwen4Tokenizer::load(&dir).unwrap());
+
+        let (addr, _accept, _scheds) = start_server_with_models_and_routing(
+            replicas.clone(),
+            Arc::clone(&tok),
+            "127.0.0.1:0",
+            5,
+            MoeRoutingConfig::default(),
+        )
+        .unwrap();
+
+        let cases = [
+            ("alpha short".to_owned(), "follow up a", Some(2usize)),
+            ("beta medium prompt ".repeat(4), "follow up b", None),
+            ("gamma long chunked prompt ".repeat(22), "follow up c", Some(2)),
+            ("delta short".to_owned(), "follow up d", None),
+            ("epsilon long chunked prompt ".repeat(20), "follow up e", Some(3)),
+            ("zeta medium prompt ".repeat(5), "follow up f", None),
+        ];
+
+        let mut handles = Vec::new();
+        for (idx, (user_msg, cont_msg, ae)) in cases.into_iter().enumerate() {
+            let user_s = user_msg.to_owned();
+            let cont_s = cont_msg.to_owned();
+            let rm = Arc::clone(&ref_model);
+            let tk = Arc::clone(&tok);
+            handles.push(thread::spawn(move || {
+                let mut stream = TcpStream::connect(addr).unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+
+                let mut send = |req: &ClientRequest| -> ServerEvent {
+                    let payload = serde_json::to_string(req).unwrap() + "\n";
+                    stream.write_all(payload.as_bytes()).unwrap();
+                    stream.flush().unwrap();
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        let n = reader.read_line(&mut line).unwrap();
+                        assert!(n > 0, "client {idx}: unexpected EOF");
+                        let ev: ServerEvent = serde_json::from_str(line.trim()).unwrap();
+                        match ev {
+                            ServerEvent::Chunk { .. } | ServerEvent::Progress { .. } => continue,
+                            other => return other,
+                        }
+                    }
+                };
+
+                match send(&ClientRequest::Ping) {
+                    ServerEvent::Pong { max_slots } => assert_eq!(max_slots, 5),
+                    other => panic!("client {idx}: expected Pong, got {other:?}"),
+                }
+
+                let routing = MoeRoutingConfig {
+                    active_experts: ae,
+                    expert_mass_threshold: None,
+                    min_active_experts: None,
+                };
+                let ev1 = send(&ClientRequest::StartTurn {
+                    system: "multi-gpu test system ".repeat(8),
+                    history: Vec::new(),
+                    user: user_s.clone(),
+                    tools: Vec::new(),
+                    effort: "off".to_owned(),
+                    max_tokens: 3,
+                    temperature: Some(0.0),
+                    return_token_trace: true,
+                    include_logprobs: false,
+                    active_experts: ae,
+                    expert_mass_threshold: None,
+                    min_active_experts: None,
+                });
+                let (trace1, t1_keeps_kv) = match ev1 {
+                    ServerEvent::Done { token_trace, .. } => (token_trace.unwrap(), true),
+                    ServerEvent::TurnError {
+                        token_trace, kind, ..
+                    } => (
+                        token_trace.unwrap(),
+                        !matches!(
+                            kind,
+                            droska_infer::serve::TurnErrorKind::AbortedLoop
+                                | droska_infer::serve::TurnErrorKind::Malformed
+                        ),
+                    ),
+                    other => panic!("client {idx}: turn1 unexpected {other:?}"),
+                };
+
+                let mut c_ref = rm.new_cache_with_routing(routing).unwrap();
+                let mut ref_logits = vec![0.0_f32; trace1.prompt_ids.len() * rm.config.lm_head_vocab_size];
+                rm.forward_logits_batch_into(&mut c_ref, &trace1.prompt_ids, &mut ref_logits);
+                let ref_first = vk_argmax(&ref_logits[(trace1.prompt_ids.len() - 1) * rm.config.lm_head_vocab_size..]) as u32;
+                assert_eq!(trace1.generated_ids[0], ref_first, "client {idx}: turn1 first token mismatch");
+
+                let ev2 = send(&ClientRequest::ContinueUser { message: cont_s });
+                let trace2 = match ev2 {
+                    ServerEvent::Done { token_trace, .. }
+                    | ServerEvent::TurnError { token_trace, .. } => token_trace.unwrap(),
+                    other => panic!("client {idx}: turn2 unexpected {other:?}"),
+                };
+                let mut full2 = Vec::new();
+                if t1_keeps_kv {
+                    full2.extend_from_slice(&trace1.prompt_ids);
+                    full2.extend_from_slice(&trace1.generated_ids);
+                }
+                full2.extend_from_slice(&trace2.prompt_ids);
+                let mut c_ref2 = rm.new_cache_with_routing(routing).unwrap();
+                let mut ref_logits2 = vec![0.0_f32; full2.len() * rm.config.lm_head_vocab_size];
+                rm.forward_logits_batch_into(&mut c_ref2, &full2, &mut ref_logits2);
+                let ref_first2 = vk_argmax(&ref_logits2[(full2.len() - 1) * rm.config.lm_head_vocab_size..]) as u32;
+                assert_eq!(trace2.generated_ids[0], ref_first2, "client {idx}: turn2 first token mismatch");
+
+                let _ = tk;
+                let _ = stream.write_all(b"{\"type\":\"close\"}\n");
+                let _ = stream.flush();
+            }));
+        }
+
+        for h in handles {
+            h.join().unwrap();
+        }
+        for (wi, r) in replicas.iter().enumerate() {
+            assert_eq!(r.vulkan_validation_error_count(), 0, "worker {wi} validation errors");
+        }
+    }
+}
+
+#[test]
+fn serve_multi_worker_concurrent_sessions_prefix_affinity_score_and_reload() {
+    use droska_infer::lora::{LoraConfig, Qwen4LoraAdapter};
+    use droska_infer::serve::{
+        ClientRequest, MoeRoutingConfig, ServerEvent, start_server_with_models_and_routing,
+    };
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpStream;
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::Duration;
+
+    let dir = common::TestTempDir::new("serve_multi_worker_cpu");
+    build_synthetic_moe_routing_checkpoint(&dir, 264);
+    write_byte_tokenizer_files(&dir);
+    let m0 = Arc::new(Qwen4Model::load(&dir).unwrap());
+    let m1 = Arc::new(Qwen4Model::load(&dir).unwrap());
+    let tok = Arc::new(Qwen4Tokenizer::load(&dir).unwrap());
+
+    let (addr, _accept, _scheds) = start_server_with_models_and_routing(
+        vec![Arc::clone(&m0), Arc::clone(&m1)],
+        Arc::clone(&tok),
+        "127.0.0.1:0",
+        5,
+        MoeRoutingConfig::default(),
+    )
+    .unwrap();
+
+    let send_one = |stream: &mut TcpStream,
+                    reader: &mut BufReader<TcpStream>,
+                    req: &ClientRequest|
+     -> ServerEvent {
+        let payload = serde_json::to_string(req).unwrap() + "\n";
+        stream.write_all(payload.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).unwrap();
+            assert!(n > 0, "unexpected EOF");
+            let ev: ServerEvent = serde_json::from_str(line.trim()).unwrap();
+            match ev {
+                ServerEvent::Chunk { .. } | ServerEvent::Progress { .. } => continue,
+                other => return other,
+            }
+        }
+    };
+
+    let shared_sys = "shared multi-worker system prefix ".repeat(12);
+    let mut handles = Vec::new();
+    for idx in 0..6usize {
+        let sys = shared_sys.clone();
+        let rm = Arc::clone(&m0);
+        handles.push(thread::spawn(move || {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+
+            let ping_ev = {
+                let payload = serde_json::to_string(&ClientRequest::Ping).unwrap() + "\n";
+                stream.write_all(payload.as_bytes()).unwrap();
+                stream.flush().unwrap();
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                serde_json::from_str::<ServerEvent>(line.trim()).unwrap()
+            };
+            assert!(matches!(ping_ev, ServerEvent::Pong { max_slots: 5 }));
+
+            let req1 = ClientRequest::StartTurn {
+                system: sys,
+                history: Vec::new(),
+                user: format!("query-{idx}"),
+                tools: Vec::new(),
+                effort: "off".to_owned(),
+                max_tokens: 3,
+                temperature: Some(0.0),
+                return_token_trace: true,
+                include_logprobs: false,
+                active_experts: None,
+                expert_mass_threshold: None,
+                min_active_experts: None,
+            };
+            let payload1 = serde_json::to_string(&req1).unwrap() + "\n";
+            stream.write_all(payload1.as_bytes()).unwrap();
+            stream.flush().unwrap();
+            let mut line = String::new();
+            let ev1 = loop {
+                line.clear();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                let ev: ServerEvent = serde_json::from_str(line.trim()).unwrap();
+                if !matches!(ev, ServerEvent::Chunk { .. } | ServerEvent::Progress { .. }) {
+                    break ev;
+                }
+            };
+            let (t1, t1_keeps_kv) = match ev1 {
+                ServerEvent::Done { token_trace, .. } => (token_trace.unwrap(), true),
+                ServerEvent::TurnError {
+                    token_trace, kind, ..
+                } => (
+                    token_trace.unwrap(),
+                    !matches!(
+                        kind,
+                        droska_infer::serve::TurnErrorKind::AbortedLoop
+                            | droska_infer::serve::TurnErrorKind::Malformed
+                    ),
+                ),
+                other => panic!("client {idx} turn1 unexpected {other:?}"),
+            };
+            let mut c_ref = rm.new_cache();
+            let vocab = rm.config.lm_head_vocab_size;
+            let mut ref_logits = vec![0.0_f32; t1.prompt_ids.len() * vocab];
+            rm.forward_logits_batch_into(&mut c_ref, &t1.prompt_ids, &mut ref_logits);
+            let ref_id = droska_infer::generate::argmax_first(
+                &ref_logits[(t1.prompt_ids.len() - 1) * vocab..],
+            );
+            assert_eq!(t1.generated_ids[0], ref_id, "client {idx} turn1 mismatch");
+
+            let req2 = ClientRequest::ContinueUser {
+                message: format!("follow-{idx}"),
+            };
+            let payload2 = serde_json::to_string(&req2).unwrap() + "\n";
+            stream.write_all(payload2.as_bytes()).unwrap();
+            stream.flush().unwrap();
+            let ev2 = loop {
+                line.clear();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                let ev: ServerEvent = serde_json::from_str(line.trim()).unwrap();
+                if !matches!(ev, ServerEvent::Chunk { .. } | ServerEvent::Progress { .. }) {
+                    break ev;
+                }
+            };
+            let t2 = match ev2 {
+                ServerEvent::Done { token_trace, .. }
+                | ServerEvent::TurnError { token_trace, .. } => token_trace.unwrap(),
+                other => panic!("client {idx} turn2 unexpected {other:?}"),
+            };
+            let mut full2 = Vec::new();
+            if t1_keeps_kv {
+                full2.extend_from_slice(&t1.prompt_ids);
+                full2.extend_from_slice(&t1.generated_ids);
+            }
+            full2.extend_from_slice(&t2.prompt_ids);
+            let mut c_ref2 = rm.new_cache();
+            let mut ref_logits2 = vec![0.0_f32; full2.len() * vocab];
+            rm.forward_logits_batch_into(&mut c_ref2, &full2, &mut ref_logits2);
+            let ref_id2 = droska_infer::generate::argmax_first(
+                &ref_logits2[(full2.len() - 1) * vocab..],
+            );
+            assert_eq!(t2.generated_ids[0], ref_id2, "client {idx} turn2 mismatch");
+
+            let _ = stream.write_all(b"{\"type\":\"close\"}\n");
+            let _ = stream.flush();
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    // ScoreSequence parity + ReloadAdapter (DRSKLR01) broadcast & clear across both workers.
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+
+    let seq = vec![10u32, 20, 30, 40];
+    let vocab = m0.config.lm_head_vocab_size;
+    let score_with_adapter = |ad: Option<&Qwen4LoraAdapter>| -> f32 {
+        let mut c = m0.new_cache();
+        let mut h = vec![0.0_f32; m0.config.hidden_size];
+        for &tok_id in &seq[..3] {
+            m0.forward_hidden_into(&mut c, tok_id, &mut h);
+        }
+        let mut row = vec![0.0_f32; vocab];
+        m0.logits_into(&h, &mut row);
+        if let Some(a) = ad {
+            let _ = a.lm_head.forward_add(&h, &mut row);
+        }
+        let max_v = row.iter().fold(f64::NEG_INFINITY, |m, &v| m.max(v as f64));
+        let sum_e: f64 = row.iter().map(|&v| ((v as f64) - max_v).exp()).sum();
+        ((row[seq[3] as usize] as f64 - max_v) - sum_e.ln()) as f32
+    };
+    let base_score = score_with_adapter(None);
+
+    let mut adapter = Qwen4LoraAdapter::new(
+        &m0,
+        LoraConfig {
+            rank: 4,
+            alpha: 8.0,
+            seed: 42,
+        },
+    );
+    for (i, v) in adapter.lm_head.b.iter_mut().enumerate() {
+        *v = ((i % 13) as f32 - 6.0) * 0.05;
+    }
+    let ad_path = dir.join("mw_v1.drsklr01");
+    adapter.save_to_file(&ad_path).unwrap();
+    let ad_score = score_with_adapter(Some(&adapter));
+    assert!((ad_score - base_score).abs() > 1e-3);
+
+    let ev_base = send_one(
+        &mut stream,
+        &mut reader,
+        &ClientRequest::ScoreSequence {
+            token_ids: seq.clone(),
+            score_positions: vec![2],
+            top_k: 0,
+            active_experts: None,
+            expert_mass_threshold: None,
+            min_active_experts: None,
+        },
+    );
+    match ev_base {
+        ServerEvent::SequenceScores { scores, .. } => {
+            assert!((scores[0].target_logprob - base_score).abs() < 1e-4);
+        }
+        other => panic!("expected SequenceScores (base), got {other:?}"),
+    }
+
+    match send_one(
+        &mut stream,
+        &mut reader,
+        &ClientRequest::ReloadAdapter {
+            path: Some(ad_path.to_str().unwrap().to_owned()),
+        },
+    ) {
+        ServerEvent::AdapterReloaded { format, .. } => {
+            assert_eq!(format.as_deref(), Some("DRSKLR01"));
+        }
+        other => panic!("expected AdapterReloaded, got {other:?}"),
+    }
+
+    // Multiple ScoreSequence calls hit both workers via round-robin; all must reflect the adapter.
+    for call in 0..4usize {
+        match send_one(
+            &mut stream,
+            &mut reader,
+            &ClientRequest::ScoreSequence {
+                token_ids: seq.clone(),
+                score_positions: vec![2],
+                top_k: 0,
+                active_experts: None,
+                expert_mass_threshold: None,
+                min_active_experts: None,
+            },
+        ) {
+            ServerEvent::SequenceScores { scores, .. } => {
+                assert!(
+                    (scores[0].target_logprob - ad_score).abs() < 1e-4,
+                    "call {call}: worker missing reloaded adapter"
+                );
+            }
+            other => panic!("expected SequenceScores (adapter), got {other:?}"),
+        }
+    }
+
+    match send_one(
+        &mut stream,
+        &mut reader,
+        &ClientRequest::ReloadAdapter { path: None },
+    ) {
+        ServerEvent::AdapterReloaded { path, format } => {
+            assert!(path.is_none() && format.is_none());
+        }
+        other => panic!("expected AdapterReloaded clear, got {other:?}"),
+    }
+    for call in 0..4usize {
+        match send_one(
+            &mut stream,
+            &mut reader,
+            &ClientRequest::ScoreSequence {
+                token_ids: seq.clone(),
+                score_positions: vec![2],
+                top_k: 0,
+                active_experts: None,
+                expert_mass_threshold: None,
+                min_active_experts: None,
+            },
+        ) {
+            ServerEvent::SequenceScores { scores, .. } => {
+                assert!(
+                    (scores[0].target_logprob - base_score).abs() < 1e-4,
+                    "call {call}: worker did not clear adapter"
+                );
+            }
+            other => panic!("expected SequenceScores (cleared), got {other:?}"),
+        }
+    }
+
+    let _ = stream.write_all(b"{\"type\":\"close\"}\n");
+    let _ = stream.flush();
 }

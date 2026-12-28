@@ -43,6 +43,53 @@ impl VulkanDeviceSelector {
     }
 }
 
+/// Resolve device specs against enumerated device metadata (`"all"` selects all discrete GPUs,
+/// falling back to all compute-capable GPUs when no discrete GPU is present).
+pub fn resolve_device_selectors_from_infos(
+    specs: &[String],
+    infos: &[VulkanDeviceInfo],
+) -> Result<Vec<VulkanDeviceSelector>, InferError> {
+    if specs.is_empty() {
+        return Err(InferError::InvalidConfig(
+            "--vulkan-device must not be empty".into(),
+        ));
+    }
+    if specs.len() == 1 && specs[0].eq_ignore_ascii_case("all") {
+        let discrete: Vec<VulkanDeviceSelector> = infos
+            .iter()
+            .filter(|d| d.is_discrete)
+            .map(|d| VulkanDeviceSelector::Index(d.index))
+            .collect();
+        if !discrete.is_empty() {
+            return Ok(discrete);
+        }
+        if !infos.is_empty() {
+            return Ok(infos
+                .iter()
+                .map(|d| VulkanDeviceSelector::Index(d.index))
+                .collect());
+        }
+        return Err(InferError::InvalidConfig(
+            "no compute-capable Vulkan devices found".into(),
+        ));
+    }
+    if specs.iter().any(|s| s.eq_ignore_ascii_case("all")) {
+        return Err(InferError::InvalidConfig(
+            "--vulkan-device 'all' cannot be combined with other devices".into(),
+        ));
+    }
+    specs.iter().map(|s| VulkanDeviceSelector::parse(s)).collect()
+}
+
+/// Resolve `--vulkan-device` specs, performing read-only `list_devices()` only for `["all"]`.
+pub fn resolve_device_selectors(specs: &[String]) -> Result<Vec<VulkanDeviceSelector>, InferError> {
+    if specs.len() == 1 && specs[0].eq_ignore_ascii_case("all") {
+        let infos = list_devices()?;
+        return resolve_device_selectors_from_infos(specs, &infos);
+    }
+    resolve_device_selectors_from_infos(specs, &[])
+}
+
 /// Read-only metadata describing a Vulkan physical device (zero `vkCreateDevice` / VRAM allocation).
 #[derive(Debug, Clone)]
 pub struct VulkanDeviceInfo {

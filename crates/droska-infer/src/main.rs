@@ -9,7 +9,7 @@ use droska_infer::autograd::{BackboneLoraConfig, BackboneLoraOptimizer, Qwen4Bac
 use droska_infer::error::InferError;
 use droska_infer::generate::{SamplingConfig, generate};
 use droska_infer::merge::{MergeOutputFormat, merge_adapter_into_checkpoint};
-use droska_infer::model::{InferenceBackend, Qwen4Model};
+use droska_infer::model::{InferenceBackend, Qwen4Model, parse_vulkan_device_specs};
 use droska_infer::opd::{OpdLossMode, OpdTarget, ScoredOpdRollout, resolve_opd_target};
 use droska_infer::pool;
 use droska_infer::serve::{MoeRoutingConfig, run_server_with_backend};
@@ -74,7 +74,7 @@ fn parse_backend_flag(
     flag: &str,
     args: &mut impl Iterator<Item = String>,
     backend_name: &mut Option<String>,
-    vulkan_device: &mut Option<String>,
+    vulkan_devices: &mut Vec<String>,
 ) -> Result<bool, InferError> {
     match flag {
         "--backend" => {
@@ -91,14 +91,11 @@ fn parse_backend_flag(
         }
         "--vulkan-device" => {
             let val = args.next().ok_or_else(|| {
-                InferError::InvalidConfig("--vulkan-device requires <index|name|auto>".into())
+                InferError::InvalidConfig(
+                    "--vulkan-device requires <index[,index...]|name|auto|all>".into(),
+                )
             })?;
-            if val.trim().is_empty() {
-                return Err(InferError::InvalidConfig(
-                    "--vulkan-device must not be empty".into(),
-                ));
-            }
-            *vulkan_device = Some(val);
+            vulkan_devices.extend(parse_vulkan_device_specs(&val)?);
             Ok(true)
         }
         _ => Ok(false),
@@ -107,20 +104,37 @@ fn parse_backend_flag(
 
 fn finalize_backend(
     backend_name: Option<String>,
-    vulkan_device: Option<String>,
+    vulkan_devices: Vec<String>,
+    allow_multi: bool,
 ) -> Result<InferenceBackend, InferError> {
     match backend_name.as_deref().unwrap_or("cpu") {
         "cpu" => {
-            if vulkan_device.is_some() {
+            if !vulkan_devices.is_empty() {
                 return Err(InferError::InvalidConfig(
                     "--vulkan-device cannot be used with --backend cpu".into(),
                 ));
             }
             Ok(InferenceBackend::Cpu)
         }
-        "vulkan" => Ok(InferenceBackend::Vulkan {
-            device: vulkan_device.unwrap_or_else(|| "auto".to_owned()),
-        }),
+        "vulkan" => {
+            let devices = if vulkan_devices.is_empty() {
+                vec!["auto".to_owned()]
+            } else {
+                vulkan_devices
+            };
+            if devices.len() > 1 && devices.iter().any(|s| s.eq_ignore_ascii_case("all")) {
+                return Err(InferError::InvalidConfig(
+                    "--vulkan-device 'all' cannot be combined with other devices".into(),
+                ));
+            }
+            if !allow_multi && (devices.len() > 1 || devices[0].eq_ignore_ascii_case("all")) {
+                return Err(InferError::InvalidConfig(
+                    "multiple --vulkan-device entries or 'all' are only supported with `droska-infer serve`"
+                        .into(),
+                ));
+            }
+            Ok(InferenceBackend::Vulkan { devices })
+        }
         other => Err(InferError::InvalidConfig(format!(
             "invalid --backend '{other}', expected cpu|vulkan"
         ))),
@@ -192,10 +206,10 @@ fn parse_args() -> Result<Command, InferError> {
         let mut adapter = None;
         let mut moe_routing = MoeRoutingConfig::default();
         let mut backend_name = None;
-        let mut vulkan_device = None;
+        let mut vulkan_devices = Vec::new();
         while let Some(arg) = args.next() {
             if parse_moe_routing_flag(&arg, &mut args, &mut moe_routing)?
-                || parse_backend_flag(&arg, &mut args, &mut backend_name, &mut vulkan_device)?
+                || parse_backend_flag(&arg, &mut args, &mut backend_name, &mut vulkan_devices)?
             {
                 continue;
             }
@@ -237,7 +251,7 @@ fn parse_args() -> Result<Command, InferError> {
                 }
             }
         }
-        let backend = finalize_backend(backend_name, vulkan_device)?;
+        let backend = finalize_backend(backend_name, vulkan_devices, true)?;
         return Ok(Command::Serve {
             model_dir,
             listen,
@@ -265,12 +279,12 @@ fn parse_args() -> Result<Command, InferError> {
     let mut temperature = None;
     let mut moe_routing = MoeRoutingConfig::default();
     let mut backend_name = None;
-    let mut vulkan_device = None;
+    let mut vulkan_devices = Vec::new();
     let mut prompt = None;
 
     while let Some(arg) = args.next() {
         if parse_moe_routing_flag(&arg, &mut args, &mut moe_routing)?
-            || parse_backend_flag(&arg, &mut args, &mut backend_name, &mut vulkan_device)?
+            || parse_backend_flag(&arg, &mut args, &mut backend_name, &mut vulkan_devices)?
         {
             continue;
         }
@@ -332,11 +346,11 @@ fn parse_args() -> Result<Command, InferError> {
 
     let prompt = prompt.ok_or_else(|| {
         InferError::InvalidConfig(
-            "usage:\n  droska-infer serve [--model-dir PATH] [--listen HOST:PORT|unix:PATH] [--max-slots N] [--adapter FILE] [--backend cpu|vulkan] [--vulkan-device INDEX|NAME|auto] [--active-experts N] [--expert-mass-threshold F] [--min-active-experts N]\n  droska-infer train-opd --model-dir PATH --rollouts FILE --out-adapter FILE [--in-adapter FILE] --mode scalar-rkl|topk-hybrid [--fkl-weight F] [--temperature F] [--rank N] [--alpha F] [--lr F] [--max-grad-norm F] [--steps N]\n  droska-infer merge-adapter --model-dir PATH --adapter FILE --out-dir PATH [--format preserve|bf16|w8]\n  droska-infer [--model-dir PATH] [--raw] [--reasoning-effort off|low|high|xhigh] [--max-tokens N] [--temperature F] [--backend cpu|vulkan] [--vulkan-device INDEX|NAME|auto] [--active-experts N] [--expert-mass-threshold F] [--min-active-experts N] <PROMPT>"
+            "usage:\n  droska-infer serve [--model-dir PATH] [--listen HOST:PORT|unix:PATH] [--max-slots N] [--adapter FILE] [--backend cpu|vulkan] [--vulkan-device INDEX[,INDEX...]|NAME|auto|all] [--active-experts N] [--expert-mass-threshold F] [--min-active-experts N]\n  droska-infer train-opd --model-dir PATH --rollouts FILE --out-adapter FILE [--in-adapter FILE] --mode scalar-rkl|topk-hybrid [--fkl-weight F] [--temperature F] [--rank N] [--alpha F] [--lr F] [--max-grad-norm F] [--steps N]\n  droska-infer merge-adapter --model-dir PATH --adapter FILE --out-dir PATH [--format preserve|bf16|w8]\n  droska-infer [--model-dir PATH] [--raw] [--reasoning-effort off|low|high|xhigh] [--max-tokens N] [--temperature F] [--backend cpu|vulkan] [--vulkan-device INDEX|NAME|auto] [--active-experts N] [--expert-mass-threshold F] [--min-active-experts N] <PROMPT>"
                 .into(),
         )
     })?;
-    let backend = finalize_backend(backend_name, vulkan_device)?;
+    let backend = finalize_backend(backend_name, vulkan_devices, false)?;
 
     Ok(Command::Generate(CliArgs {
         model_dir,
@@ -790,5 +804,88 @@ fn main() {
     if let Err(err) = run() {
         eprintln!("error: {err}");
         process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_flags(args: &[&str], allow_multi: bool) -> Result<InferenceBackend, InferError> {
+        let mut iter = args.iter().map(|s| (*s).to_owned());
+        let mut backend_name = None;
+        let mut vulkan_devices = Vec::new();
+        while let Some(flag) = iter.next() {
+            assert!(parse_backend_flag(&flag, &mut iter, &mut backend_name, &mut vulkan_devices)?);
+        }
+        finalize_backend(backend_name, vulkan_devices, allow_multi)
+    }
+
+    #[test]
+    fn cli_vulkan_device_flag_variants_and_validation() {
+        assert_eq!(parse_flags(&[], true).unwrap(), InferenceBackend::Cpu);
+        assert_eq!(
+            parse_flags(&["--backend", "vulkan"], true).unwrap(),
+            InferenceBackend::Vulkan {
+                devices: vec!["auto".into()]
+            }
+        );
+        assert_eq!(
+            parse_flags(&["--backend", "vulkan", "--vulkan-device", "0"], false).unwrap(),
+            InferenceBackend::Vulkan {
+                devices: vec!["0".into()]
+            }
+        );
+        assert_eq!(
+            parse_flags(&["--backend", "vulkan", "--vulkan-device", "1,2"], true).unwrap(),
+            InferenceBackend::Vulkan {
+                devices: vec!["1".into(), "2".into()]
+            }
+        );
+        assert_eq!(
+            parse_flags(
+                &[
+                    "--backend",
+                    "vulkan",
+                    "--vulkan-device",
+                    "1",
+                    "--vulkan-device",
+                    "2"
+                ],
+                true
+            )
+            .unwrap(),
+            InferenceBackend::Vulkan {
+                devices: vec!["1".into(), "2".into()]
+            }
+        );
+        assert_eq!(
+            parse_flags(&["--backend", "vulkan", "--vulkan-device", "all"], true).unwrap(),
+            InferenceBackend::Vulkan {
+                devices: vec!["all".into()]
+            }
+        );
+        assert!(parse_flags(&["--backend", "cpu", "--vulkan-device", "0"], true).is_err());
+        assert!(parse_flags(&["--backend", "vulkan", "--vulkan-device", "1,2"], false).is_err());
+        assert!(parse_flags(&["--backend", "vulkan", "--vulkan-device", "all"], false).is_err());
+        assert!(parse_flags(&["--backend", "vulkan", "--vulkan-device", "1,"], true).is_err());
+        assert!(parse_flags(&["--backend", "vulkan", "--vulkan-device", "1,,2"], true).is_err());
+        assert!(
+            parse_flags(&["--backend", "vulkan", "--vulkan-device", "all,1"], true).is_err()
+        );
+        assert!(
+            parse_flags(
+                &[
+                    "--backend",
+                    "vulkan",
+                    "--vulkan-device",
+                    "all",
+                    "--vulkan-device",
+                    "1"
+                ],
+                true
+            )
+            .is_err()
+        );
     }
 }

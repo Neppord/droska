@@ -418,13 +418,39 @@ pub(crate) struct DecoderLayerWeights {
     pub(crate) mlp: MoeWeights,
 }
 
+/// Parse a `--vulkan-device` argument (`"0"`, `"auto"`, `"RADV"`, `"1,2"`, or `"all"`).
+pub fn parse_vulkan_device_specs(raw: &str) -> Result<Vec<String>, InferError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(InferError::InvalidConfig(
+            "--vulkan-device must not be empty".into(),
+        ));
+    }
+    let mut specs = Vec::new();
+    for part in trimmed.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            return Err(InferError::InvalidConfig(format!(
+                "invalid --vulkan-device list '{raw}': empty entry"
+            )));
+        }
+        specs.push(p.to_owned());
+    }
+    if specs.len() > 1 && specs.iter().any(|s| s.eq_ignore_ascii_case("all")) {
+        return Err(InferError::InvalidConfig(
+            "--vulkan-device 'all' cannot be combined with other devices".into(),
+        ));
+    }
+    Ok(specs)
+}
+
 /// Execution backend selector for `Qwen4Model`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum InferenceBackend {
     #[default]
     Cpu,
     Vulkan {
-        device: String,
+        devices: Vec<String>,
     },
 }
 
@@ -2345,14 +2371,44 @@ impl Qwen4Model {
     ) -> Result<Self, InferError> {
         match backend {
             InferenceBackend::Cpu => Self::load(snapshot_dir),
-            InferenceBackend::Vulkan { device } => {
+            InferenceBackend::Vulkan { devices } => {
+                if devices.len() != 1 || devices[0].eq_ignore_ascii_case("all") {
+                    return Err(InferError::InvalidConfig(
+                        "multiple --vulkan-device entries or 'all' are only supported with `droska-infer serve`"
+                            .into(),
+                    ));
+                }
                 #[cfg(feature = "vulkan")]
                 {
-                    Self::load_vulkan(snapshot_dir, device)
+                    Self::load_vulkan(snapshot_dir, &devices[0])
                 }
                 #[cfg(not(feature = "vulkan"))]
                 {
-                    let _ = device;
+                    let _ = devices;
+                    Err(InferError::InvalidConfig(
+                        "Vulkan backend requested but droska-infer was built without `--features vulkan`"
+                            .into(),
+                    ))
+                }
+            }
+        }
+    }
+
+    /// Load one Qwen4-MoE replica per target device for data-parallel serving.
+    pub fn load_replicas_with_backend(
+        snapshot_dir: &Path,
+        backend: &InferenceBackend,
+    ) -> Result<Vec<Arc<Self>>, InferError> {
+        match backend {
+            InferenceBackend::Cpu => Ok(vec![Arc::new(Self::load(snapshot_dir)?)]),
+            InferenceBackend::Vulkan { devices } => {
+                #[cfg(feature = "vulkan")]
+                {
+                    Self::load_vulkan_replicas_with_validation(snapshot_dir, devices, false)
+                }
+                #[cfg(not(feature = "vulkan"))]
+                {
+                    let _ = devices;
                     Err(InferError::InvalidConfig(
                         "Vulkan backend requested but droska-infer was built without `--features vulkan`"
                             .into(),
@@ -2375,10 +2431,38 @@ impl Qwen4Model {
         device: &str,
         enable_validation: bool,
     ) -> Result<Self, InferError> {
+        let selector = crate::vulkan::VulkanDeviceSelector::parse(device)?;
+        Self::load_vulkan_selector_with_validation(snapshot_dir, &selector, enable_validation)
+    }
+
+    /// Load one full Qwen4-MoE replica per entry in `devices` (or all discrete GPUs for `["all"]`).
+    #[cfg(feature = "vulkan")]
+    pub fn load_vulkan_replicas_with_validation(
+        snapshot_dir: &Path,
+        devices: &[String],
+        enable_validation: bool,
+    ) -> Result<Vec<Arc<Self>>, InferError> {
+        let selectors = crate::vulkan::resolve_device_selectors(devices)?;
+        let mut replicas = Vec::with_capacity(selectors.len());
+        for selector in &selectors {
+            replicas.push(Arc::new(Self::load_vulkan_selector_with_validation(
+                snapshot_dir,
+                selector,
+                enable_validation,
+            )?));
+        }
+        Ok(replicas)
+    }
+
+    #[cfg(feature = "vulkan")]
+    fn load_vulkan_selector_with_validation(
+        snapshot_dir: &Path,
+        selector: &crate::vulkan::VulkanDeviceSelector,
+        enable_validation: bool,
+    ) -> Result<Self, InferError> {
         let mut model = Self::load_with_options(snapshot_dir, false)?;
         model.mtp = None;
-        let selector = crate::vulkan::VulkanDeviceSelector::parse(device)?;
-        let engine = crate::vulkan::VulkanEngine::new(&selector, enable_validation, &model)?;
+        let engine = crate::vulkan::VulkanEngine::new(selector, enable_validation, &model)?;
         let caps = &engine.ctx.capabilities;
         let w_mib = engine.weights_vram_bytes() as f64 / (1024.0 * 1024.0);
         eprintln!(

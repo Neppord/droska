@@ -844,3 +844,62 @@ fn vulkan_qsa_indexer_topk_radix_select_parity() {
     }
     assert_eq!(ctx.validation_error_count(), 0);
 }
+
+#[test]
+fn vulkan_multi_device_selector_resolution() {
+    use crate::model::parse_vulkan_device_specs;
+
+    let mk = |index: usize, name: &str, is_discrete: bool| VulkanDeviceInfo {
+        index,
+        name: name.to_owned(),
+        is_discrete,
+        vendor_id: if is_discrete { 0x8086 } else { 0x1002 },
+        device_local_bytes: 32 * 1024 * 1024 * 1024,
+        max_storage_buffer_range: 4 * 1024 * 1024 * 1024,
+        has_cooperative_matrix: is_discrete,
+        has_shader_bfloat16: is_discrete,
+    };
+    let infos_mixed = [
+        mk(0, "RADV RAPHAEL_MENDOCINO", false),
+        mk(1, "Intel(R) Graphics (BMG G31)", true),
+        mk(2, "Intel(R) Graphics (BMG G31)", true),
+    ];
+    let infos_igpu_only = [mk(0, "RADV RAPHAEL_MENDOCINO", false)];
+
+    assert_eq!(
+        parse_vulkan_device_specs("1,2").unwrap(),
+        vec!["1".to_owned(), "2".to_owned()]
+    );
+    assert_eq!(
+        parse_vulkan_device_specs(" 0 , 0 ").unwrap(),
+        vec!["0".to_owned(), "0".to_owned()]
+    );
+    assert!(parse_vulkan_device_specs("").is_err());
+    assert!(parse_vulkan_device_specs("1,").is_err());
+    assert!(parse_vulkan_device_specs("1,,2").is_err());
+    assert!(parse_vulkan_device_specs("all,1").is_err());
+
+    assert_eq!(
+        resolve_device_selectors_from_infos(&["all".to_owned()], &infos_mixed).unwrap(),
+        vec![VulkanDeviceSelector::Index(1), VulkanDeviceSelector::Index(2)]
+    );
+    assert_eq!(
+        resolve_device_selectors_from_infos(&["all".to_owned()], &infos_igpu_only).unwrap(),
+        vec![VulkanDeviceSelector::Index(0)]
+    );
+    assert!(resolve_device_selectors_from_infos(&["all".to_owned()], &[]).is_err());
+    assert_eq!(
+        resolve_device_selectors_from_infos(&["1".to_owned(), "2".to_owned()], &infos_mixed)
+            .unwrap(),
+        vec![VulkanDeviceSelector::Index(1), VulkanDeviceSelector::Index(2)]
+    );
+    assert_eq!(
+        resolve_device_selectors_from_infos(&["0".to_owned(), "0".to_owned()], &infos_mixed)
+            .unwrap(),
+        vec![VulkanDeviceSelector::Index(0), VulkanDeviceSelector::Index(0)]
+    );
+    assert!(
+        resolve_device_selectors_from_infos(&["all".to_owned(), "1".to_owned()], &infos_mixed)
+            .is_err()
+    );
+}

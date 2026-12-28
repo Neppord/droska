@@ -14,7 +14,8 @@ mod tests;
 pub use cmd::CmdRecorder;
 pub use device::{
     CoopMatrixInt8Config, VulkanCapabilities, VulkanContext, VulkanDeviceInfo,
-    VulkanDeviceSelector, list_devices,
+    VulkanDeviceSelector, list_devices, resolve_device_selectors,
+    resolve_device_selectors_from_infos,
 };
 pub use engine::VulkanEngine;
 pub use memory::{
