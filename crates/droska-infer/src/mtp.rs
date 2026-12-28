@@ -23,11 +23,11 @@ use crate::generate::{
     SamplingConfig, TargetDist, compute_target_dist, uniform_f32,
 };
 use crate::model::{
-    BatchMoeRouting, BatchScratch, DecodeCache, HyperConnectionWeights, MoeRoutingConfig,
-    MoeWeights, QsaWeights, Qwen4Model, Scratch,
-    W8R16LoadMode, hc_inject_and_norm_batch, hc_inject_and_norm_in_place, hc_mix_batch,
-    hc_mix_only, load_hc_weights, load_linear_weight, load_moe_weights, load_qsa_weights,
-    select_top_qsa_groups, step_moe, step_moe_batch,
+    BatchMoeRouting, BatchScratch, DecodeCache, FwhtW8RcLoadMode, HyperConnectionWeights,
+    MoeRoutingConfig, MoeWeights, QsaWeights, Qwen4Model, Scratch, W8R16LoadMode,
+    hc_inject_and_norm_batch, hc_inject_and_norm_in_place, hc_mix_batch, hc_mix_only,
+    load_hc_weights, load_linear_weight, load_moe_weights, load_qsa_weights, select_top_qsa_groups,
+    step_moe, step_moe_batch,
 };
 use crate::ops::{
     apply_partial_rope_in_place, axpy_f16_f32, bf16_to_f32, compute_rope_cos_sin,
@@ -38,8 +38,8 @@ use crate::pool;
 #[cfg(target_arch = "x86_64")]
 use crate::quant::has_avx512_vnni;
 use crate::quant::{
-    FwhtRegD4Codebook, LinearWeight, W8_GROUP, decode_row_w8_g64, fwht_f32, matmat_fused_par,
-    matvec_fused_par, w8_row_bytes,
+    FwhtRegD4Codebook, LinearWeight, W8_GROUP, decode_row_fwht_w8_rc_i8, decode_row_w8_g64,
+    fwht_f32, fwht_f32_in_place, matmat_fused_par, matvec_fused_par, w8_row_bytes,
 };
 use crate::safetensors::SafetensorsStore;
 
@@ -101,8 +101,19 @@ fn decode_lm_head_row(lm_head: &LinearWeight, local_row: usize, cols: usize, dst
             let rb = w8_row_bytes(cols);
             decode_row_w8_g64(data.row_bytes(local_row, rb), cols, dst);
         }
+        LinearWeight::FwhtW8Rc {
+            storage,
+            row_scales,
+            col_scales,
+            rows,
+            cols: c,
+        } => {
+            assert_eq!(*c, cols);
+            decode_row_fwht_w8_rc_i8(storage, row_scales, col_scales, 0, *rows, cols, local_row, dst);
+            fwht_f32_in_place(dst);
+        }
         LinearWeight::FwhtW4G64 { .. } | LinearWeight::FwhtRegD4G32 { .. } => {
-            unreachable!("lm_head validated unrotated on load");
+            unreachable!("lm_head validated bf16, w8_g64, or fwht_w8_rc on load");
         }
     }
 }
@@ -255,8 +266,11 @@ impl HotDraftHead {
         let cols = config.hidden_size;
         assert!(cols > 0, "HotDraftHead requires cols > 0");
         assert!(
-            !lm_head.is_fwht(),
-            "HotDraftHead requires an unrotated lm_head"
+            !matches!(
+                lm_head,
+                LinearWeight::FwhtW4G64 { .. } | LinearWeight::FwhtRegD4G32 { .. }
+            ),
+            "HotDraftHead requires bf16, w8_g64, or fwht_w8_rc lm_head"
         );
         assert_eq!(
             lm_head.rows(),
@@ -922,15 +936,23 @@ impl MtpLayer {
         global_to_local: Option<&[u32]>,
         reg_cb: Option<&Arc<FwhtRegD4Codebook>>,
         w8_mode: W8R16LoadMode<'_>,
+        rc_mode: FwhtW8RcLoadMode<'_>,
     ) -> Result<Option<Self>, InferError> {
-        if matches!(w8_mode, W8R16LoadMode::Disabled) {
+        if matches!(w8_mode, W8R16LoadMode::Disabled)
+            && matches!(rc_mode, FwhtW8RcLoadMode::Disabled)
+        {
             return Ok(None);
         }
         let has_local_mtp = store.contains("mtp.fc_hidden.weight")
             || store.contains("mtp.fc_hidden.weight.w8_g64")
+            || store.contains("mtp.fc_hidden.weight.fwht_w8_rc")
             || matches!(
                 w8_mode,
                 W8R16LoadMode::Sidecar(s) if s.contains("mtp.fc_hidden.weight.w8_g64")
+            )
+            || matches!(
+                rc_mode,
+                FwhtW8RcLoadMode::Sidecar(s) if s.contains("mtp.fc_hidden.weight.fwht_w8_rc")
             );
         if has_local_mtp {
             let layer = Self::load_from_store(
@@ -942,6 +964,7 @@ impl MtpLayer {
                 global_to_local,
                 reg_cb,
                 w8_mode,
+                rc_mode,
             )?;
             return Ok(Some(layer));
         }
@@ -973,6 +996,7 @@ impl MtpLayer {
                     global_to_local,
                     None,
                     W8R16LoadMode::RepackInMemory,
+                    FwhtW8RcLoadMode::RepackInMemory,
                 )?;
                 return Ok(Some(layer));
             }
@@ -990,6 +1014,7 @@ impl MtpLayer {
         global_to_local: Option<&[u32]>,
         reg_cb: Option<&Arc<FwhtRegD4Codebook>>,
         w8_mode: W8R16LoadMode<'_>,
+        rc_mode: FwhtW8RcLoadMode<'_>,
     ) -> Result<Self, InferError> {
         let h = config.hidden_size;
         let hc_hidden = config.hc_count * h;
@@ -1006,6 +1031,7 @@ impl MtpLayer {
             h,
             reg_cb,
             w8_mode,
+            rc_mode,
         )?;
         let fc_hidden = load_linear_weight(
             store,
@@ -1014,6 +1040,7 @@ impl MtpLayer {
             h,
             reg_cb,
             w8_mode,
+            rc_mode,
         )?;
         if fc_embedding.is_fwht() || fc_hidden.is_fwht() {
             return Err(InferError::InvalidWeights(
@@ -1028,8 +1055,9 @@ impl MtpLayer {
             true,
             reg_cb,
             w8_mode,
+            rc_mode,
         )?;
-        let self_attn = load_qsa_weights(store, lp, config, reg_cb, w8_mode)?;
+        let self_attn = load_qsa_weights(store, lp, config, reg_cb, w8_mode, rc_mode)?;
         let mlp_hc = load_hc_weights(
             store,
             &format!("{lp}.mlp_hyper_connection"),
@@ -1037,6 +1065,7 @@ impl MtpLayer {
             true,
             reg_cb,
             w8_mode,
+            rc_mode,
         )?;
         let mlp = load_moe_weights(
             store,
@@ -1045,6 +1074,7 @@ impl MtpLayer {
             config,
             reg_cb,
             w8_mode,
+            rc_mode,
         )?;
         let final_hc = load_hc_weights(
             store,
@@ -1053,6 +1083,7 @@ impl MtpLayer {
             false,
             reg_cb,
             w8_mode,
+            rc_mode,
         )?;
         let rope_inv_freq = compute_rope_inv_freq(config.rotary_dim(), config.mtp_rope_theta);
         let draft_head =

@@ -562,6 +562,23 @@ pub fn inspect_w8_sources(
     snapshot_dir: &Path,
     filter: impl Fn(&str) -> bool,
 ) -> Result<Option<W8SourceManifest>, InferError> {
+    inspect_sources_by_suffix(snapshot_dir, filter, ".w8_g64")
+}
+
+/// Inspect a checkpoint directory for filtered `.fwht_w8_rc` tensors and collect source file
+/// fingerprints without opening or memory-mapping any weight payload data.
+pub fn inspect_fwht_w8_rc_sources(
+    snapshot_dir: &Path,
+    filter: impl Fn(&str) -> bool,
+) -> Result<Option<W8SourceManifest>, InferError> {
+    inspect_sources_by_suffix(snapshot_dir, filter, ".fwht_w8_rc")
+}
+
+fn inspect_sources_by_suffix(
+    snapshot_dir: &Path,
+    filter: impl Fn(&str) -> bool,
+    suffix: &str,
+) -> Result<Option<W8SourceManifest>, InferError> {
     let index_path = snapshot_dir.join("model.safetensors.index.json");
     if index_path.is_file() {
         let index_meta = fs::metadata(&index_path)?;
@@ -570,7 +587,7 @@ pub fn inspect_w8_sources(
         let mut w8_shards = BTreeSet::new();
         let mut w8_tensor_names = Vec::new();
         for (name, shard) in index.weight_map {
-            if filter(&name) && name.ends_with(".w8_g64") {
+            if filter(&name) && name.ends_with(suffix) {
                 w8_shards.insert(shard);
                 w8_tensor_names.push(name);
             }
@@ -612,7 +629,7 @@ pub fn inspect_w8_sources(
     let mut w8_tensor_names: Vec<String> = header
         .into_iter()
         .map(|(name, _)| name)
-        .filter(|name| name != "__metadata__" && filter(name) && name.ends_with(".w8_g64"))
+        .filter(|name| name != "__metadata__" && filter(name) && name.ends_with(suffix))
         .collect();
     if w8_tensor_names.is_empty() {
         return Ok(None);
@@ -730,7 +747,7 @@ impl SafetensorsStore {
                     needs_file = true;
                 } else {
                     needs_mmap = true;
-                    if name.ends_with(".w8_g64") {
+                    if name.ends_with(".w8_g64") || name.ends_with(".fwht_w8_rc") {
                         has_w8 = true;
                         w8_bytes = w8_bytes.saturating_add(byte_len);
                     } else if meta.dtype == "BF16"
@@ -811,7 +828,10 @@ impl SafetensorsStore {
                     #[cfg(unix)]
                     if t.name.contains("ngram_embedding") {
                         let _ = mmap.advise_range(Advice::Random, start, t.byte_len);
-                    } else if !shard_sequential && will_repack_w8 && t.name.ends_with(".w8_g64") {
+                    } else if !shard_sequential
+                        && will_repack_w8
+                        && (t.name.ends_with(".w8_g64") || t.name.ends_with(".fwht_w8_rc"))
+                    {
                         let _ = mmap.advise_range(Advice::Sequential, start, t.byte_len);
                     }
                     let _ = (start, shard_sequential);
@@ -914,6 +934,63 @@ impl SafetensorsStore {
         }
         #[cfg(target_os = "linux")]
         let file = if is_w8_repack {
+            self.shards[shard_idx].w8_file.as_ref().map(Arc::clone)
+        } else {
+            None
+        };
+        Ok(RawBytesTensor {
+            mmap,
+            #[cfg(target_os = "linux")]
+            file,
+            byte_start: entry.byte_start as usize,
+            byte_len: entry.byte_len,
+            shape: entry.shape,
+        })
+    }
+
+    /// Fetch a raw `I8` tensor and validate its exact shape and byte size.
+    pub fn i8_tensor(
+        &self,
+        name: &str,
+        expected_shape: &[usize],
+    ) -> Result<RawBytesTensor, InferError> {
+        let entry = self.entry(name)?;
+        validate_i8_entry(name, entry, expected_shape)?;
+        let (mmap, byte_start) = entry_mmap(name, entry)?;
+        Ok(RawBytesTensor {
+            mmap: Arc::clone(mmap),
+            #[cfg(target_os = "linux")]
+            file: None,
+            byte_start,
+            byte_len: entry.byte_len,
+            shape: entry.shape.clone(),
+        })
+    }
+
+    /// Consume a raw `I8` tensor from the store, applying the same shard eviction and lookahead
+    /// hints as [`Self::take_u8_tensor`] when repacking `.fwht_w8_rc` tensors on AVX-512 VNNI.
+    pub fn take_i8_tensor(
+        &mut self,
+        name: &str,
+        expected_shape: &[usize],
+    ) -> Result<RawBytesTensor, InferError> {
+        {
+            let entry = self.entry(name)?;
+            validate_i8_entry(name, entry, expected_shape)?;
+            let _ = entry_mmap(name, entry)?;
+        }
+        let entry = self.tensors.remove(name).unwrap();
+        let (mmap, shard_idx) = match entry.backing {
+            TensorBacking::Mmap { mmap, shard_idx } => (mmap, shard_idx),
+            TensorBacking::File(_) => unreachable!("validated mmap backing above"),
+        };
+        let is_rc_repack = name.ends_with(".fwht_w8_rc") && crate::quant::has_avx512_vnni();
+        if is_rc_repack {
+            self.evict_finished_w8_shards();
+            self.prefetch_w8_shards(shard_idx);
+        }
+        #[cfg(target_os = "linux")]
+        let file = if is_rc_repack {
             self.shards[shard_idx].w8_file.as_ref().map(Arc::clone)
         } else {
             None
@@ -1115,6 +1192,28 @@ fn validate_u8_entry(
     if entry.dtype != "U8" {
         return Err(InferError::InvalidWeights(format!(
             "tensor {name}: expected dtype U8, got {}",
+            entry.dtype
+        )));
+    }
+    let expected_bytes = checked_numel(name, expected_shape)?;
+    if entry.shape != expected_shape || entry.byte_len != expected_bytes {
+        return Err(InferError::ShapeMismatch(format!(
+            "tensor {name}: expected shape {expected_shape:?} (bytes {expected_bytes}), got {:?} (bytes {})",
+            entry.shape,
+            entry.byte_len
+        )));
+    }
+    Ok(())
+}
+
+fn validate_i8_entry(
+    name: &str,
+    entry: &TensorEntry,
+    expected_shape: &[usize],
+) -> Result<(), InferError> {
+    if entry.dtype != "I8" {
+        return Err(InferError::InvalidWeights(format!(
+            "tensor {name}: expected dtype I8, got {}",
             entry.dtype
         )));
     }

@@ -17,8 +17,9 @@ use memmap2::{Mmap, MmapOptions};
 
 use crate::error::InferError;
 use crate::quant::{
-    W8_BLOCK_BYTES, W8_GROUP, W8R16_ALIGNMENT, W8R16_BLOCK_BYTES, W8R16Buf,
-    pack_w8r16_groups_into, w8r16_byte_len,
+    FWHT_W8_RC_ALIGNMENT, FWHT_W8_RC_K_STEP, FwhtW8RcVnniBuf, W8_BLOCK_BYTES, W8_GROUP,
+    W8R16_ALIGNMENT, W8R16_BLOCK_BYTES, W8R16Buf, fwht_w8_rc_vnni_byte_len,
+    pack_fwht_w8_rc_groups_into, pack_w8r16_groups_into, w8r16_byte_len,
 };
 #[cfg(test)]
 use crate::safetensors::SourceShardFingerprint;
@@ -26,11 +27,16 @@ use crate::safetensors::{SafetensorsStore, W8SourceManifest};
 
 /// Sidecar filename stored inside a W8 checkpoint directory.
 pub const W8R16_SIDECAR_FILENAME: &str = "model.w8_r16";
+/// Sidecar filename stored inside a `fwht_w8_rc` checkpoint directory.
+pub const FWHT_W8_RC_SIDECAR_FILENAME: &str = "model.w8_rc";
 
 const SIDECAR_MAGIC: [u8; 8] = *b"DRSKW8R1";
 const SIDECAR_FOOTER_MAGIC: [u8; 8] = *b"W8R1END\0";
+const RC_SIDECAR_MAGIC: [u8; 8] = *b"DRSKW8RC";
+const RC_SIDECAR_FOOTER_MAGIC: [u8; 8] = *b"W8RCEND\0";
 const SIDECAR_FORMAT_VERSION: u32 = 1;
 const W8R16_LAYOUT_VERSION: u32 = 1;
+const W8RC_LAYOUT_VERSION: u32 = 1;
 const W8R16_ROW_GROUP: u32 = 32;
 const HEADER_LEN: usize = 64;
 const FOOTER_LEN: usize = 24;
@@ -191,17 +197,20 @@ fn push_string(buf: &mut Vec<u8>, s: &str) -> Result<(), InferError> {
     Ok(())
 }
 
-fn create_temp_sidecar_file(snapshot_dir: &Path) -> Result<Option<(File, PathBuf)>, InferError> {
+fn create_temp_sidecar_file(
+    snapshot_dir: &Path,
+    filename: &str,
+) -> Result<Option<(File, PathBuf)>, InferError> {
     let pid = std::process::id();
     for attempt in 0..16u32 {
         let name = if attempt == 0 {
-            format!("{W8R16_SIDECAR_FILENAME}.tmp.{pid}")
+            format!("{filename}.tmp.{pid}")
         } else {
             let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
             let mut rnd = [0u8; 4];
             let _ = getrandom::fill(&mut rnd);
             format!(
-                "{W8R16_SIDECAR_FILENAME}.tmp.{pid}.{seq}.{:08x}",
+                "{filename}.tmp.{pid}.{seq}.{:08x}",
                 u32::from_le_bytes(rnd)
             )
         };
@@ -573,7 +582,9 @@ impl W8R16Sidecar {
                 .then_with(|| a.name.cmp(&b.name))
         });
 
-        let Some((mut file, tmp_path)) = create_temp_sidecar_file(snapshot_dir)? else {
+        let Some((mut file, tmp_path)) =
+            create_temp_sidecar_file(snapshot_dir, W8R16_SIDECAR_FILENAME)?
+        else {
             return Ok(None);
         };
         let mut guard = TempFileGuard::new(tmp_path.clone());
@@ -750,6 +761,491 @@ impl W8R16Sidecar {
             }
         }
         true
+    }
+}
+
+/// Verified, memory-mapped read-only `.w8_rc` sidecar file providing zero-copy
+/// `FwhtW8RcVnniBuf` views (`32 x K` unsigned-byte VNNI strips, zero interleaved scales).
+pub struct FwhtW8RcSidecar {
+    mmap: Arc<Mmap>,
+    entries: HashMap<String, SidecarTensorEntry>,
+}
+
+impl FwhtW8RcSidecar {
+    #[inline]
+    pub fn contains(&self, name: &str) -> bool {
+        self.entries.contains_key(name)
+    }
+
+    /// Return a zero-copy `FwhtW8RcVnniBuf` view for `name`, validating its exact dimensions.
+    pub fn vnni_buf(
+        &self,
+        name: &str,
+        num_experts: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Result<FwhtW8RcVnniBuf, InferError> {
+        let entry = self.entries.get(name).ok_or_else(|| {
+            InferError::InvalidWeights(format!(
+                "missing tensor {name} in {FWHT_W8_RC_SIDECAR_FILENAME}"
+            ))
+        })?;
+        if entry.num_experts != num_experts || entry.rows != rows || entry.cols != cols {
+            return Err(InferError::ShapeMismatch(format!(
+                "sidecar tensor {name}: expected [{num_experts}, {rows}, {cols}], got [{}, {}, {}]",
+                entry.num_experts, entry.rows, entry.cols
+            )));
+        }
+        let buf = FwhtW8RcVnniBuf::from_mmap(
+            Arc::clone(&self.mmap),
+            entry.offset,
+            num_experts,
+            rows,
+            cols,
+        );
+        debug_assert_eq!(buf.byte_len(), entry.packed_len);
+        Ok(buf)
+    }
+
+    /// Open and strictly validate `<snapshot_dir>/model.w8_rc` against `manifest`.
+    pub fn open_verified(
+        snapshot_dir: &Path,
+        manifest: &W8SourceManifest,
+    ) -> Result<Option<Self>, InferError> {
+        let sidecar_path = snapshot_dir.join(FWHT_W8_RC_SIDECAR_FILENAME);
+        let Ok(mut file) = File::open(&sidecar_path) else {
+            return Ok(None);
+        };
+        let Ok(meta) = file.metadata() else {
+            return Ok(None);
+        };
+        if !meta.is_file() {
+            return Ok(None);
+        }
+        let actual_file_len = meta.len();
+        if actual_file_len < (HEADER_LEN + FOOTER_LEN) as u64 {
+            return Ok(None);
+        }
+
+        let mut hdr = [0u8; HEADER_LEN];
+        if file.read_exact(&mut hdr).is_err() {
+            return Ok(None);
+        }
+        if hdr[0..8] != RC_SIDECAR_MAGIC {
+            return Ok(None);
+        }
+        let format_version = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+        let layout_version = u32::from_le_bytes(hdr[12..16].try_into().unwrap());
+        let k_step = u32::from_le_bytes(hdr[16..20].try_into().unwrap());
+        let row_group = u32::from_le_bytes(hdr[20..24].try_into().unwrap());
+        let reserved = u32::from_le_bytes(hdr[24..28].try_into().unwrap());
+        let alignment = u32::from_le_bytes(hdr[28..32].try_into().unwrap());
+        let data_offset = u64::from_le_bytes(hdr[32..40].try_into().unwrap());
+        let total_file_len = u64::from_le_bytes(hdr[40..48].try_into().unwrap());
+        let metadata_len = u64::from_le_bytes(hdr[48..56].try_into().unwrap());
+        let header_crc64 = u64::from_le_bytes(hdr[56..64].try_into().unwrap());
+
+        if format_version != SIDECAR_FORMAT_VERSION
+            || layout_version != W8RC_LAYOUT_VERSION
+            || k_step != FWHT_W8_RC_K_STEP as u32
+            || row_group != W8R16_ROW_GROUP
+            || reserved != 0
+            || alignment != FWHT_W8_RC_ALIGNMENT as u32
+        {
+            return Ok(None);
+        }
+        if total_file_len != actual_file_len || metadata_len > MAX_METADATA_BYTES {
+            return Ok(None);
+        }
+        let Some(meta_end) = (HEADER_LEN as u64).checked_add(metadata_len) else {
+            return Ok(None);
+        };
+        let footer_offset = total_file_len - FOOTER_LEN as u64;
+        if !data_offset.is_multiple_of(DATA_START_ALIGNMENT)
+            || data_offset < meta_end
+            || data_offset > footer_offset
+        {
+            return Ok(None);
+        }
+        let Ok(meta_len_usize) = usize::try_from(metadata_len) else {
+            return Ok(None);
+        };
+        let mut metadata = vec![0u8; meta_len_usize];
+        if file.read_exact(&mut metadata).is_err() {
+            return Ok(None);
+        }
+        if crc64_xz(&[&hdr[0..56], &metadata]) != header_crc64 {
+            return Ok(None);
+        }
+        if file.seek(SeekFrom::Start(footer_offset)).is_err() {
+            return Ok(None);
+        }
+        let mut footer = [0u8; FOOTER_LEN];
+        if file.read_exact(&mut footer).is_err() {
+            return Ok(None);
+        }
+        if footer[0..8] != RC_SIDECAR_FOOTER_MAGIC {
+            return Ok(None);
+        }
+        let footer_crc = u64::from_le_bytes(footer[8..16].try_into().unwrap());
+        let footer_total_len = u64::from_le_bytes(footer[16..24].try_into().unwrap());
+        if footer_crc != header_crc64 || footer_total_len != total_file_len {
+            return Ok(None);
+        }
+
+        let mut cur = MetaCursor::new(&metadata);
+        let Some(num_shards) = cur.read_u32() else {
+            return Ok(None);
+        };
+        if num_shards as usize != manifest.source_shards.len() {
+            return Ok(None);
+        }
+        for expected in &manifest.source_shards {
+            let Some(filename) = cur.read_string() else {
+                return Ok(None);
+            };
+            let Some(len) = cur.read_u64() else {
+                return Ok(None);
+            };
+            let Some(mtime_sec) = cur.read_i64() else {
+                return Ok(None);
+            };
+            let Some(mtime_nsec) = cur.read_u32() else {
+                return Ok(None);
+            };
+            if filename != expected.filename
+                || len != expected.len
+                || mtime_sec != expected.mtime_sec
+                || mtime_nsec != expected.mtime_nsec
+            {
+                return Ok(None);
+            }
+        }
+
+        let Some(num_tensors) = cur.read_u32() else {
+            return Ok(None);
+        };
+        if num_tensors as usize != manifest.w8_tensor_names.len() {
+            return Ok(None);
+        }
+        let expected_names: HashSet<&str> = manifest
+            .w8_tensor_names
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let mut entries = HashMap::with_capacity(num_tensors as usize);
+        let mut min_next_offset = data_offset;
+        for _ in 0..num_tensors {
+            let Some(name) = cur.read_string() else {
+                return Ok(None);
+            };
+            let Some(num_experts_u64) = cur.read_u64() else {
+                return Ok(None);
+            };
+            let Some(rows_u64) = cur.read_u64() else {
+                return Ok(None);
+            };
+            let Some(cols_u64) = cur.read_u64() else {
+                return Ok(None);
+            };
+            let Some(packed_len_u64) = cur.read_u64() else {
+                return Ok(None);
+            };
+            let Some(offset_u64) = cur.read_u64() else {
+                return Ok(None);
+            };
+            let Some(entry_align) = cur.read_u32() else {
+                return Ok(None);
+            };
+            if entry_align != FWHT_W8_RC_ALIGNMENT as u32 || !expected_names.contains(name.as_str()) {
+                return Ok(None);
+            }
+            let Ok(num_experts) = usize::try_from(num_experts_u64) else {
+                return Ok(None);
+            };
+            let Ok(rows) = usize::try_from(rows_u64) else {
+                return Ok(None);
+            };
+            let Ok(cols) = usize::try_from(cols_u64) else {
+                return Ok(None);
+            };
+            let Ok(packed_len) = usize::try_from(packed_len_u64) else {
+                return Ok(None);
+            };
+            let Ok(offset) = usize::try_from(offset_u64) else {
+                return Ok(None);
+            };
+            if num_experts == 0
+                || rows == 0
+                || cols == 0
+                || !cols.is_power_of_two()
+                || !cols.is_multiple_of(FWHT_W8_RC_K_STEP)
+            {
+                return Ok(None);
+            }
+            if fwht_w8_rc_vnni_byte_len(num_experts, rows, cols) != Some(packed_len) {
+                return Ok(None);
+            }
+            if !offset_u64.is_multiple_of(FWHT_W8_RC_ALIGNMENT as u64)
+                || offset_u64 < min_next_offset
+            {
+                return Ok(None);
+            }
+            let Some(blob_end) = offset_u64.checked_add(packed_len_u64) else {
+                return Ok(None);
+            };
+            if blob_end > footer_offset {
+                return Ok(None);
+            }
+            min_next_offset = blob_end;
+            if entries
+                .insert(
+                    name,
+                    SidecarTensorEntry {
+                        num_experts,
+                        rows,
+                        cols,
+                        offset,
+                        packed_len,
+                    },
+                )
+                .is_some()
+            {
+                return Ok(None);
+            }
+        }
+        if !cur.is_eof() || entries.len() != manifest.w8_tensor_names.len() {
+            return Ok(None);
+        }
+
+        // SAFETY: Sidecar is opened read-only and published exclusively via atomic rename.
+        let mmap = unsafe { MmapOptions::new().map(&file)? };
+        if mmap.len() as u64 != total_file_len {
+            return Ok(None);
+        }
+        #[cfg(target_os = "linux")]
+        let _ = mmap.advise(Advice::HugePage);
+
+        Ok(Some(Self {
+            mmap: Arc::new(mmap),
+            entries,
+        }))
+    }
+
+    /// Stream-repack all `.fwht_w8_rc` tensors in `manifest` from `store` into an atomic
+    /// `model.w8_rc` sidecar file and mmap it read-only. Returns `Ok(None)` without mutating
+    /// `store` when `snapshot_dir` is read-only or any entry has unexpected dtype/shape.
+    pub fn try_build_from_store(
+        snapshot_dir: &Path,
+        manifest: &W8SourceManifest,
+        store: &mut SafetensorsStore,
+    ) -> Result<Option<Self>, InferError> {
+        if manifest.w8_tensor_names.is_empty() {
+            return Ok(None);
+        }
+        let mut plan = Vec::with_capacity(manifest.w8_tensor_names.len());
+        for name in &manifest.w8_tensor_names {
+            let Some(info) = store.mmap_tensor_info(name) else {
+                return Ok(None);
+            };
+            if info.dtype != "I8" {
+                return Ok(None);
+            }
+            let (num_experts, rows, cols) = match info.shape {
+                [r, c] => (1usize, *r, *c),
+                [ne, r, c] => (*ne, *r, *c),
+                _ => return Ok(None),
+            };
+            if num_experts == 0
+                || rows == 0
+                || cols == 0
+                || !cols.is_power_of_two()
+                || !cols.is_multiple_of(FWHT_W8_RC_K_STEP)
+            {
+                return Ok(None);
+            }
+            let Some(expected_raw_bytes) = num_experts
+                .checked_mul(rows)
+                .and_then(|v| v.checked_mul(cols))
+            else {
+                return Ok(None);
+            };
+            if info.byte_len != expected_raw_bytes {
+                return Ok(None);
+            }
+            let n_rg = rows.div_ceil(32);
+            let Some(total_groups) = num_experts.checked_mul(n_rg) else {
+                return Ok(None);
+            };
+            let Some(group_bytes) = cols.checked_mul(32) else {
+                return Ok(None);
+            };
+            let Some(packed_len) = fwht_w8_rc_vnni_byte_len(num_experts, rows, cols) else {
+                return Ok(None);
+            };
+            plan.push(BuildTensorPlan {
+                name: name.clone(),
+                shard_idx: info.shard_idx,
+                byte_start: info.byte_start,
+                expected_shape: info.shape.to_vec(),
+                num_experts,
+                rows,
+                cols,
+                group_bytes,
+                total_groups,
+                packed_len,
+                offset: 0,
+                next_pad: 0,
+            });
+        }
+
+        plan.sort_by(|a, b| {
+            a.shard_idx
+                .cmp(&b.shard_idx)
+                .then_with(|| a.byte_start.cmp(&b.byte_start))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+
+        let Some((mut file, tmp_path)) =
+            create_temp_sidecar_file(snapshot_dir, FWHT_W8_RC_SIDECAR_FILENAME)?
+        else {
+            return Ok(None);
+        };
+        let mut guard = TempFileGuard::new(tmp_path.clone());
+
+        let shard_table_bytes: usize = 4usize
+            + manifest
+                .source_shards
+                .iter()
+                .map(|s| 4 + s.filename.len() + 8 + 8 + 4)
+                .sum::<usize>();
+        let tensor_dir_bytes: usize = 4usize
+            + plan
+                .iter()
+                .map(|t| 4 + t.name.len() + 8 * 5 + 4)
+                .sum::<usize>();
+        let metadata_len = shard_table_bytes + tensor_dir_bytes;
+        let data_offset = align_up_u64((HEADER_LEN + metadata_len) as u64, DATA_START_ALIGNMENT)
+            .ok_or_else(|| InferError::InvalidWeights("w8_rc sidecar header overflow".into()))?;
+
+        let mut cursor = data_offset;
+        for spec in &mut plan {
+            spec.offset = cursor;
+            let blob_end = cursor
+                .checked_add(spec.packed_len as u64)
+                .ok_or_else(|| InferError::InvalidWeights("w8_rc sidecar size overflow".into()))?;
+            let aligned_end = align_up_u64(blob_end, FWHT_W8_RC_ALIGNMENT as u64)
+                .ok_or_else(|| InferError::InvalidWeights("w8_rc sidecar align overflow".into()))?;
+            spec.next_pad = (aligned_end - blob_end) as usize;
+            cursor = aligned_end;
+        }
+        let footer_offset = cursor;
+        let total_file_len = footer_offset
+            .checked_add(FOOTER_LEN as u64)
+            .ok_or_else(|| InferError::InvalidWeights("w8_rc sidecar footer overflow".into()))?;
+
+        let mut metadata = Vec::with_capacity(metadata_len);
+        let num_shards_u32 = u32::try_from(manifest.source_shards.len())
+            .map_err(|_| InferError::InvalidWeights("too many source shards for sidecar".into()))?;
+        metadata.extend_from_slice(&num_shards_u32.to_le_bytes());
+        for shard in &manifest.source_shards {
+            push_string(&mut metadata, &shard.filename)?;
+            metadata.extend_from_slice(&shard.len.to_le_bytes());
+            metadata.extend_from_slice(&shard.mtime_sec.to_le_bytes());
+            metadata.extend_from_slice(&shard.mtime_nsec.to_le_bytes());
+        }
+        let num_tensors_u32 = u32::try_from(plan.len())
+            .map_err(|_| InferError::InvalidWeights("too many w8_rc tensors for sidecar".into()))?;
+        metadata.extend_from_slice(&num_tensors_u32.to_le_bytes());
+        for spec in &plan {
+            push_string(&mut metadata, &spec.name)?;
+            metadata.extend_from_slice(&(spec.num_experts as u64).to_le_bytes());
+            metadata.extend_from_slice(&(spec.rows as u64).to_le_bytes());
+            metadata.extend_from_slice(&(spec.cols as u64).to_le_bytes());
+            metadata.extend_from_slice(&(spec.packed_len as u64).to_le_bytes());
+            metadata.extend_from_slice(&spec.offset.to_le_bytes());
+            metadata.extend_from_slice(&(FWHT_W8_RC_ALIGNMENT as u32).to_le_bytes());
+        }
+        assert_eq!(metadata.len(), metadata_len);
+
+        let mut hdr = [0u8; HEADER_LEN];
+        hdr[0..8].copy_from_slice(&RC_SIDECAR_MAGIC);
+        hdr[8..12].copy_from_slice(&SIDECAR_FORMAT_VERSION.to_le_bytes());
+        hdr[12..16].copy_from_slice(&W8RC_LAYOUT_VERSION.to_le_bytes());
+        hdr[16..20].copy_from_slice(&(FWHT_W8_RC_K_STEP as u32).to_le_bytes());
+        hdr[20..24].copy_from_slice(&W8R16_ROW_GROUP.to_le_bytes());
+        hdr[24..28].copy_from_slice(&0u32.to_le_bytes());
+        hdr[28..32].copy_from_slice(&(FWHT_W8_RC_ALIGNMENT as u32).to_le_bytes());
+        hdr[32..40].copy_from_slice(&data_offset.to_le_bytes());
+        hdr[40..48].copy_from_slice(&total_file_len.to_le_bytes());
+        hdr[48..56].copy_from_slice(&(metadata_len as u64).to_le_bytes());
+        let header_crc64 = crc64_xz(&[&hdr[0..56], &metadata]);
+        hdr[56..64].copy_from_slice(&header_crc64.to_le_bytes());
+
+        let pad_len = (data_offset as usize) - (HEADER_LEN + metadata_len);
+        let mut head_block = Vec::with_capacity(data_offset as usize);
+        head_block.extend_from_slice(&hdr);
+        head_block.extend_from_slice(&metadata);
+        head_block.resize(HEADER_LEN + metadata_len + pad_len, 0u8);
+        file.write_all(&head_block)?;
+        drop(head_block);
+        drop(metadata);
+
+        let max_tensor_bytes = plan.iter().map(|t| t.packed_len).max().unwrap_or(1);
+        let max_group_bytes = plan.iter().map(|t| t.group_bytes).max().unwrap_or(1);
+        let scratch_len = max_tensor_bytes.min(MAX_SCRATCH_BYTES).max(max_group_bytes);
+        let mut scratch = MmapOptions::new().len(scratch_len).map_anon()?;
+        let zero_pad = [0u8; FWHT_W8_RC_ALIGNMENT];
+
+        for spec in &plan {
+            let raw = store.take_i8_tensor(&spec.name, &spec.expected_shape)?;
+            raw.advise_sequential();
+            raw.advise_will_need();
+            let raw_bytes = raw.bytes();
+            let groups_per_chunk = (scratch.len() / spec.group_bytes).max(1);
+            let mut gi_start = 0usize;
+            while gi_start < spec.total_groups {
+                let gi_count = (spec.total_groups - gi_start).min(groups_per_chunk);
+                let chunk_bytes = gi_count * spec.group_bytes;
+                pack_fwht_w8_rc_groups_into(
+                    raw_bytes,
+                    spec.num_experts,
+                    spec.rows,
+                    spec.cols,
+                    gi_start,
+                    gi_count,
+                    &mut scratch[..chunk_bytes],
+                );
+                file.write_all(&scratch[..chunk_bytes])?;
+                gi_start += gi_count;
+            }
+            if spec.next_pad > 0 {
+                file.write_all(&zero_pad[..spec.next_pad])?;
+            }
+            raw.advise_dont_need();
+            drop(raw);
+        }
+        store.evict_finished_w8_shards();
+        drop(scratch);
+
+        let mut footer = [0u8; FOOTER_LEN];
+        footer[0..8].copy_from_slice(&RC_SIDECAR_FOOTER_MAGIC);
+        footer[8..16].copy_from_slice(&header_crc64.to_le_bytes());
+        footer[16..24].copy_from_slice(&total_file_len.to_le_bytes());
+        file.write_all(&footer)?;
+        file.sync_all()?;
+        drop(file);
+
+        let final_path = snapshot_dir.join(FWHT_W8_RC_SIDECAR_FILENAME);
+        fs::rename(&tmp_path, &final_path)?;
+        guard.disarm();
+
+        let sidecar = Self::open_verified(snapshot_dir, manifest)?.ok_or_else(|| {
+            InferError::InvalidWeights(format!(
+                "source shards changed while building {FWHT_W8_RC_SIDECAR_FILENAME}"
+            ))
+        })?;
+        Ok(Some(sidecar))
     }
 }
 
@@ -1621,5 +2117,102 @@ mod tests {
         reload(addr, None);
         let restored_ids = send_turn(addr);
         assert_eq!(restored_ids, base_ids);
+    }
+
+    #[test]
+    fn fwht_w8_rc_sidecar_cold_warm_corrupt_stale_and_readonly_fallback() {
+        use crate::quant::FwhtW8RcVnniBuf;
+
+        let dir = crate::test_tmp::TestTempDir::new("w8_rc_sidecar");
+        let n_exp = 2usize;
+        let rows = 37usize;
+        let cols = 128usize;
+        let mut seed = 0x55_cafe_1234_u64;
+        let mut raw_lin = vec![0u8; rows * cols];
+        let mut raw_exp = vec![0u8; n_exp * rows * cols];
+        for b in raw_lin.iter_mut().chain(raw_exp.iter_mut()) {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let v = (((seed >> 48) as i32) % 255) - 127;
+            *b = (v as i8) as u8;
+        }
+        let mut header = serde_json::Map::new();
+        header.insert(
+            "lin.fwht_w8_rc".to_owned(),
+            serde_json::json!({ "dtype": "I8", "shape": [rows, cols], "data_offsets": [0, raw_lin.len()] }),
+        );
+        header.insert(
+            "exp.fwht_w8_rc".to_owned(),
+            serde_json::json!({ "dtype": "I8", "shape": [n_exp, rows, cols], "data_offsets": [raw_lin.len(), raw_lin.len() + raw_exp.len()] }),
+        );
+        let mut hdr = serde_json::to_vec(&header).unwrap();
+        while !hdr.len().is_multiple_of(8) {
+            hdr.push(b' ');
+        }
+        let mut st_bytes = Vec::with_capacity(8 + hdr.len() + raw_lin.len() + raw_exp.len());
+        st_bytes.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
+        st_bytes.extend_from_slice(&hdr);
+        st_bytes.extend_from_slice(&raw_lin);
+        st_bytes.extend_from_slice(&raw_exp);
+        fs::write(dir.join("model.safetensors"), st_bytes).unwrap();
+
+        let manifest = crate::safetensors::inspect_fwht_w8_rc_sources(&dir, |_| true)
+            .unwrap()
+            .expect("manifest present");
+        assert_eq!(manifest.w8_tensor_names.len(), 2);
+        assert!(FwhtW8RcSidecar::open_verified(&dir, &manifest).unwrap().is_none());
+
+        // Cold build creates model.w8_rc atomically and matches in-memory `from_i8` bit-exact.
+        let mut store = SafetensorsStore::open(&dir, |_| true).unwrap();
+        let built = FwhtW8RcSidecar::try_build_from_store(&dir, &manifest, &mut store)
+            .unwrap()
+            .expect("sidecar built");
+        assert!(dir.join(FWHT_W8_RC_SIDECAR_FILENAME).is_file());
+        let exp_lin = FwhtW8RcVnniBuf::from_i8(&raw_lin, 1, rows, cols);
+        let exp_exp = FwhtW8RcVnniBuf::from_i8(&raw_exp, n_exp, rows, cols);
+        assert_eq!(built.vnni_buf("lin.fwht_w8_rc", 1, rows, cols).unwrap().bytes(), exp_lin.bytes());
+        assert_eq!(built.vnni_buf("exp.fwht_w8_rc", n_exp, rows, cols).unwrap().bytes(), exp_exp.bytes());
+
+        // Warm open succeeds zero-copy and shares the same mmap across tensors.
+        let warm = FwhtW8RcSidecar::open_verified(&dir, &manifest)
+            .unwrap()
+            .expect("warm open");
+        let w_lin = warm.vnni_buf("lin.fwht_w8_rc", 1, rows, cols).unwrap();
+        let w_exp = warm.vnni_buf("exp.fwht_w8_rc", n_exp, rows, cols).unwrap();
+        assert!(w_lin.shares_mmap(&w_exp));
+        assert_eq!(w_lin.bytes(), exp_lin.bytes());
+        assert_eq!(w_exp.bytes(), exp_exp.bytes());
+
+        // Corrupt header byte -> rejected cleanly (Ok(None)).
+        let sc_path = dir.join(FWHT_W8_RC_SIDECAR_FILENAME);
+        let mut sc_bytes = fs::read(&sc_path).unwrap();
+        let orig = sc_bytes[HEADER_LEN + 2];
+        sc_bytes[HEADER_LEN + 2] ^= 0x55;
+        fs::write(&sc_path, &sc_bytes).unwrap();
+        assert!(FwhtW8RcSidecar::open_verified(&dir, &manifest).unwrap().is_none());
+        sc_bytes[HEADER_LEN + 2] = orig;
+        fs::write(&sc_path, &sc_bytes).unwrap();
+        assert!(FwhtW8RcSidecar::open_verified(&dir, &manifest).unwrap().is_some());
+
+        // Stale shard fingerprint -> rejected cleanly.
+        let mut stale = manifest.clone();
+        stale.source_shards[0].len += 1;
+        assert!(FwhtW8RcSidecar::open_verified(&dir, &stale).unwrap().is_none());
+
+        // Read-only directory returns Ok(None) without erroring.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let ro_dir = crate::test_tmp::TestTempDir::new("w8_rc_sidecar_ro");
+            fs::copy(dir.join("model.safetensors"), ro_dir.join("model.safetensors")).unwrap();
+            let ro_manifest = crate::safetensors::inspect_fwht_w8_rc_sources(&ro_dir, |_| true)
+                .unwrap()
+                .unwrap();
+            let mut ro_store = SafetensorsStore::open(&ro_dir, |_| true).unwrap();
+            fs::set_permissions(&*ro_dir, PermissionsExt::from_mode(0o555)).unwrap();
+            let res = FwhtW8RcSidecar::try_build_from_store(&ro_dir, &ro_manifest, &mut ro_store);
+            fs::set_permissions(&*ro_dir, PermissionsExt::from_mode(0o700)).unwrap();
+            assert!(res.unwrap().is_none());
+            assert!(ro_store.contains("lin.fwht_w8_rc"));
+        }
     }
 }

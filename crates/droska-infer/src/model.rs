@@ -152,16 +152,20 @@ use crate::ops::{
 };
 use crate::quant::{
     ExpertWeight, FUSED_MOE_MAX_TOK_PER_TASK, FWHT_REG_D4_SUPER_BLOCK, FWHT_W4_GROUP,
-    FwhtRegD4Codebook, LinearWeight, QuantAct16, W8_GROUP, decode_row_w8_g64, fwht_f32,
-    fwht_f32_in_place, fwht_reg_d4_row_bytes, fwht_w4_row_bytes, hc_down_and_inject_par,
-    hc_up_fused_mix_par, matmat_bf16, matmat_experts_down_with_shared_par,
+    FWHT_W8_RC_K_STEP, FwhtRegD4Codebook, LinearWeight, QuantAct16, W8_GROUP,
+    decode_fwht_w8_rc_col_scales, decode_row_fwht_w8_rc_i8, decode_row_w8_g64, fwht_f32,
+    fwht_f32_in_place, fwht_reg_d4_row_bytes, fwht_w4_row_bytes,
+    hc_down_and_inject_par, hc_up_fused_mix_par, matmat_bf16, matmat_experts_down_with_shared_par,
     matmat_experts_indexed_par, matmat_experts_indexed_prequant_par, matmat_fused_par,
     matmat_fused_par_prequant, matmat_router_and_quantize_x_par,
     matvec_experts_down_with_shared_par, matvec_experts_topk_par, matvec_fused_par,
-    matvec_fused_par_prequant, step_moe_fused_experts_and_shared_par, w8_row_bytes,
+    matvec_fused_par_prequant, pad_fwht_w8_rc_row_scales, step_moe_fused_experts_and_shared_par,
+    w8_row_bytes,
 };
-use crate::safetensors::{Bf16Tensor, FileBf16Tensor, SafetensorsStore, inspect_w8_sources};
-use crate::w8_cache::W8R16Sidecar;
+use crate::safetensors::{
+    Bf16Tensor, FileBf16Tensor, SafetensorsStore, inspect_fwht_w8_rc_sources, inspect_w8_sources,
+};
+use crate::w8_cache::{FwhtW8RcSidecar, W8R16Sidecar};
 
 pub use droska_infer_proto::serve::MoeRoutingConfig;
 
@@ -1713,14 +1717,25 @@ pub(crate) enum W8R16LoadMode<'a> {
     Sidecar(&'a W8R16Sidecar),
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum FwhtW8RcLoadMode<'a> {
+    Disabled,
+    RepackInMemory,
+    Sidecar(&'a FwhtW8RcSidecar),
+}
+
 fn is_model_tensor(name: &str) -> bool {
     name == "lm_head.weight"
         || name == "lm_head.weight.w8_g64"
+        || name == "lm_head.weight.fwht_w8_rc"
+        || name == "lm_head.weight.fwht_w8_rc.row_scale"
+        || name == "lm_head.weight.fwht_w8_rc.col_scale"
         || name == "lm_head.kept_ids"
         || name.starts_with("model.language_model.")
         || name.starts_with("quant.")
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn load_linear_weight(
     store: &mut SafetensorsStore,
     name: &str,
@@ -1728,7 +1743,41 @@ pub(crate) fn load_linear_weight(
     cols: usize,
     reg_cb: Option<&Arc<FwhtRegD4Codebook>>,
     w8_mode: W8R16LoadMode<'_>,
+    rc_mode: FwhtW8RcLoadMode<'_>,
 ) -> Result<LinearWeight, InferError> {
+    let rc_name = format!("{name}.fwht_w8_rc");
+    let has_rc_sidecar = matches!(rc_mode, FwhtW8RcLoadMode::Sidecar(sc) if sc.contains(&rc_name));
+    if has_rc_sidecar || store.contains(&rc_name) {
+        if cols == 0 || !cols.is_power_of_two() || !cols.is_multiple_of(FWHT_W8_RC_K_STEP) {
+            return Err(InferError::ShapeMismatch(format!(
+                "tensor {rc_name}: cols={cols} must be power of 2 and multiple of {FWHT_W8_RC_K_STEP}"
+            )));
+        }
+        let rs_raw = store.bf16_tensor(&format!("{rc_name}.row_scale"), &[rows])?;
+        let cs_raw = store.bf16_tensor(&format!("{rc_name}.col_scale"), &[cols])?;
+        let row_scales = pad_fwht_w8_rc_row_scales(rs_raw.bytes(), 1, rows);
+        let col_scales = decode_fwht_w8_rc_col_scales(cs_raw.bytes(), 1, cols);
+        return match rc_mode {
+            FwhtW8RcLoadMode::Sidecar(sidecar) if sidecar.contains(&rc_name) => {
+                let buf = sidecar.vnni_buf(&rc_name, 1, rows, cols)?;
+                Ok(LinearWeight::from_fwht_w8_rc_vnni(
+                    buf, row_scales, col_scales, rows, cols,
+                ))
+            }
+            FwhtW8RcLoadMode::RepackInMemory => {
+                let data = store.take_i8_tensor(&rc_name, &[rows, cols])?;
+                Ok(LinearWeight::from_fwht_w8_rc_i8(
+                    data, row_scales, col_scales, rows, cols,
+                ))
+            }
+            _ => {
+                let data = store.i8_tensor(&rc_name, &[rows, cols])?;
+                Ok(LinearWeight::from_fwht_w8_rc_raw_i8(
+                    data, row_scales, col_scales, rows, cols,
+                ))
+            }
+        };
+    }
     let reg_name = format!("{name}.fwht_reg_d4_g32");
     if store.contains(&reg_name) {
         if !cols.is_power_of_two() || !cols.is_multiple_of(FWHT_REG_D4_SUPER_BLOCK) {
@@ -1788,6 +1837,7 @@ pub(crate) fn load_linear_weight(
     Ok(LinearWeight::Bf16(store.bf16_tensor(name, &[rows, cols])?))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_expert_weight(
     store: &mut SafetensorsStore,
     name: &str,
@@ -1796,7 +1846,56 @@ fn load_expert_weight(
     cols: usize,
     reg_cb: Option<&Arc<FwhtRegD4Codebook>>,
     w8_mode: W8R16LoadMode<'_>,
+    rc_mode: FwhtW8RcLoadMode<'_>,
 ) -> Result<ExpertWeight, InferError> {
+    let rc_name = format!("{name}.fwht_w8_rc");
+    let has_rc_sidecar = matches!(rc_mode, FwhtW8RcLoadMode::Sidecar(sc) if sc.contains(&rc_name));
+    if has_rc_sidecar || store.contains(&rc_name) {
+        if cols == 0 || !cols.is_power_of_two() || !cols.is_multiple_of(FWHT_W8_RC_K_STEP) {
+            return Err(InferError::ShapeMismatch(format!(
+                "tensor {rc_name}: cols={cols} must be power of 2 and multiple of {FWHT_W8_RC_K_STEP}"
+            )));
+        }
+        let rs_raw = store.bf16_tensor(&format!("{rc_name}.row_scale"), &[num_experts, rows])?;
+        let cs_raw = store.bf16_tensor(&format!("{rc_name}.col_scale"), &[num_experts, cols])?;
+        let row_scales = pad_fwht_w8_rc_row_scales(rs_raw.bytes(), num_experts, rows);
+        let col_scales = decode_fwht_w8_rc_col_scales(cs_raw.bytes(), num_experts, cols);
+        return match rc_mode {
+            FwhtW8RcLoadMode::Sidecar(sidecar) if sidecar.contains(&rc_name) => {
+                let buf = sidecar.vnni_buf(&rc_name, num_experts, rows, cols)?;
+                Ok(ExpertWeight::from_fwht_w8_rc_vnni(
+                    buf,
+                    row_scales,
+                    col_scales,
+                    num_experts,
+                    rows,
+                    cols,
+                ))
+            }
+            FwhtW8RcLoadMode::RepackInMemory => {
+                let data = store.take_i8_tensor(&rc_name, &[num_experts, rows, cols])?;
+                Ok(ExpertWeight::from_fwht_w8_rc_i8(
+                    data,
+                    row_scales,
+                    col_scales,
+                    num_experts,
+                    rows,
+                    cols,
+                ))
+            }
+            _ => {
+                let data = store.i8_tensor(&rc_name, &[num_experts, rows, cols])?;
+                Ok(ExpertWeight::from_fwht_w8_rc_raw_i8(
+                    data,
+                    row_scales,
+                    col_scales,
+                    num_experts,
+                    rows,
+                    cols,
+                ))
+            }
+        };
+    }
     let reg_name = format!("{name}.fwht_reg_d4_g32");
     if store.contains(&reg_name) {
         if !cols.is_power_of_two() || !cols.is_multiple_of(FWHT_REG_D4_SUPER_BLOCK) {
@@ -1871,6 +1970,7 @@ fn load_expert_weight(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn load_hc_weights(
     store: &mut SafetensorsStore,
     prefix: &str,
@@ -1878,6 +1978,7 @@ pub(crate) fn load_hc_weights(
     use_combine: bool,
     reg_cb: Option<&Arc<FwhtRegD4Codebook>>,
     w8_mode: W8R16LoadMode<'_>,
+    rc_mode: FwhtW8RcLoadMode<'_>,
 ) -> Result<HyperConnectionWeights, InferError> {
     let hc_hidden = cfg.hc_count * cfg.hidden_size;
     let hc_norm = store
@@ -1890,6 +1991,7 @@ pub(crate) fn load_hc_weights(
         hc_hidden,
         reg_cb,
         w8_mode,
+        rc_mode,
     )?;
     let up = load_linear_weight(
         store,
@@ -1898,6 +2000,7 @@ pub(crate) fn load_hc_weights(
         cfg.hc_lowrank,
         reg_cb,
         w8_mode,
+        rc_mode,
     )?;
     let inject = if use_combine {
         Some(
@@ -2011,6 +2114,7 @@ fn load_gdn_weights(
     cfg: &Qwen4Config,
     reg_cb: Option<&Arc<FwhtRegD4Codebook>>,
     w8_mode: W8R16LoadMode<'_>,
+    rc_mode: FwhtW8RcLoadMode<'_>,
 ) -> Result<GatedDeltaNetWeights, InferError> {
     let key_dim = cfg.linear_num_key_heads * cfg.linear_key_head_dim;
     let val_dim = cfg.linear_num_value_heads * cfg.linear_value_head_dim;
@@ -2034,6 +2138,7 @@ fn load_gdn_weights(
             cfg.hidden_size,
             reg_cb,
             w8_mode,
+            rc_mode,
         )?,
         in_proj_z: load_linear_weight(
             store,
@@ -2042,6 +2147,7 @@ fn load_gdn_weights(
             cfg.hidden_size,
             reg_cb,
             w8_mode,
+            rc_mode,
         )?,
         in_proj_b: LinearWeight::Bf16(store.bf16_tensor(&format!("{p}.in_proj_b.weight"), &[cfg.linear_num_value_heads, cfg.hidden_size])?),
         in_proj_a: LinearWeight::Bf16(store.bf16_tensor(&format!("{p}.in_proj_a.weight"), &[cfg.linear_num_value_heads, cfg.hidden_size])?),
@@ -2058,16 +2164,19 @@ fn load_gdn_weights(
             val_dim,
             reg_cb,
             w8_mode,
+            rc_mode,
         )?,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn load_qsa_weights(
     store: &mut SafetensorsStore,
     layer_prefix: &str,
     cfg: &Qwen4Config,
     reg_cb: Option<&Arc<FwhtRegD4Codebook>>,
     w8_mode: W8R16LoadMode<'_>,
+    rc_mode: FwhtW8RcLoadMode<'_>,
 ) -> Result<QsaWeights, InferError> {
     let p = format!("{layer_prefix}.self_attn");
     let q_out = cfg.num_attention_heads * cfg.head_dim * 2;
@@ -2076,10 +2185,10 @@ pub(crate) fn load_qsa_weights(
     let i_qk_out = (cfg.indexer_n_heads + cfg.indexer_kv_heads) * cfg.indexer_head_dim;
 
     Ok(QsaWeights {
-        q_proj: load_linear_weight(store, &format!("{p}.q_proj.weight"), q_out, cfg.hidden_size, reg_cb, w8_mode)?,
-        k_proj: load_linear_weight(store, &format!("{p}.k_proj.weight"), kv_out, cfg.hidden_size, reg_cb, w8_mode)?,
-        v_proj: load_linear_weight(store, &format!("{p}.v_proj.weight"), kv_out, cfg.hidden_size, reg_cb, w8_mode)?,
-        o_proj: load_linear_weight(store, &format!("{p}.o_proj.weight"), cfg.hidden_size, o_in, reg_cb, w8_mode)?,
+        q_proj: load_linear_weight(store, &format!("{p}.q_proj.weight"), q_out, cfg.hidden_size, reg_cb, w8_mode, rc_mode)?,
+        k_proj: load_linear_weight(store, &format!("{p}.k_proj.weight"), kv_out, cfg.hidden_size, reg_cb, w8_mode, rc_mode)?,
+        v_proj: load_linear_weight(store, &format!("{p}.v_proj.weight"), kv_out, cfg.hidden_size, reg_cb, w8_mode, rc_mode)?,
+        o_proj: load_linear_weight(store, &format!("{p}.o_proj.weight"), cfg.hidden_size, o_in, reg_cb, w8_mode, rc_mode)?,
         q_norm: store.bf16_tensor(&format!("{p}.q_norm.weight"), &[cfg.head_dim])?.to_f32_vec(),
         k_norm: store.bf16_tensor(&format!("{p}.k_norm.weight"), &[cfg.head_dim])?.to_f32_vec(),
         index_qk_proj: LinearWeight::Bf16(store.bf16_tensor(
@@ -2095,6 +2204,7 @@ pub(crate) fn load_qsa_weights(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn load_moe_weights(
     store: &mut SafetensorsStore,
     layer_prefix: &str,
@@ -2102,6 +2212,7 @@ pub(crate) fn load_moe_weights(
     cfg: &Qwen4Config,
     reg_cb: Option<&Arc<FwhtRegD4Codebook>>,
     w8_mode: W8R16LoadMode<'_>,
+    rc_mode: FwhtW8RcLoadMode<'_>,
 ) -> Result<MoeWeights, InferError> {
     let p = format!("{layer_prefix}.mlp");
     let h = cfg.hidden_size;
@@ -2124,6 +2235,7 @@ pub(crate) fn load_moe_weights(
             h,
             reg_cb,
             w8_mode,
+            rc_mode,
         )?,
         experts_down: load_expert_weight(
             store,
@@ -2133,6 +2245,7 @@ pub(crate) fn load_moe_weights(
             i_moe,
             reg_cb,
             w8_mode,
+            rc_mode,
         )?,
         shared_gate: load_linear_weight(
             store,
@@ -2141,6 +2254,7 @@ pub(crate) fn load_moe_weights(
             h,
             reg_cb,
             w8_mode,
+            rc_mode,
         )?,
         shared_up: load_linear_weight(
             store,
@@ -2149,6 +2263,7 @@ pub(crate) fn load_moe_weights(
             h,
             reg_cb,
             w8_mode,
+            rc_mode,
         )?,
         shared_down: load_linear_weight(
             store,
@@ -2157,6 +2272,7 @@ pub(crate) fn load_moe_weights(
             i_sh,
             reg_cb,
             w8_mode,
+            rc_mode,
         )?,
         shared_expert_gate: store.bf16_tensor(&format!("{p}.shared_expert_gate.weight"), &[1, h])?,
     })
@@ -2184,39 +2300,52 @@ impl Qwen4Model {
         } else {
             None
         };
-        let (mut store, w8_sidecar) = if let Some(ref manifest) = w8_manifest {
-            if let Some(sidecar) = W8R16Sidecar::open_verified(snapshot_dir, manifest)? {
-                let store = SafetensorsStore::open_with_pread(
-                    snapshot_dir,
-                    |name| want_tensor(name) && !name.ends_with(".w8_g64"),
-                    |name| name.contains(".ple.ple_embedding.ngram_embedding."),
-                    false,
-                )?;
-                (store, Some(sidecar))
-            } else {
-                let mut store = SafetensorsStore::open_with_pread(
-                    snapshot_dir,
-                    want_tensor,
-                    |name| name.contains(".ple.ple_embedding.ngram_embedding."),
-                    true,
-                )?;
-                let sidecar =
-                    W8R16Sidecar::try_build_from_store(snapshot_dir, manifest, &mut store)?;
-                (store, sidecar)
-            }
+        let rc_manifest = if use_w8_sidecar {
+            inspect_fwht_w8_rc_sources(snapshot_dir, want_tensor)?
         } else {
-            let store = SafetensorsStore::open_with_pread(
-                snapshot_dir,
-                want_tensor,
-                |name| name.contains(".ple.ple_embedding.ngram_embedding."),
-                build_w8_r16,
-            )?;
-            (store, None)
+            None
+        };
+        let warm_w8 = match w8_manifest.as_ref() {
+            Some(m) => W8R16Sidecar::open_verified(snapshot_dir, m)?,
+            None => None,
+        };
+        let warm_rc = match rc_manifest.as_ref() {
+            Some(m) => FwhtW8RcSidecar::open_verified(snapshot_dir, m)?,
+            None => None,
+        };
+        let skip_w8 = warm_w8.is_some();
+        let skip_rc = warm_rc.is_some();
+        let need_repack = build_w8_r16
+            && ((w8_manifest.is_some() && !skip_w8) || (rc_manifest.is_some() && !skip_rc));
+        let mut store = SafetensorsStore::open_with_pread(
+            snapshot_dir,
+            |name| {
+                want_tensor(name)
+                    && !(skip_w8 && name.ends_with(".w8_g64"))
+                    && !(skip_rc && name.ends_with(".fwht_w8_rc"))
+            },
+            |name| name.contains(".ple.ple_embedding.ngram_embedding."),
+            need_repack || (build_w8_r16 && w8_manifest.is_none() && rc_manifest.is_none()),
+        )?;
+        let w8_sidecar = match (warm_w8, w8_manifest.as_ref()) {
+            (Some(s), _) => Some(s),
+            (None, Some(m)) => W8R16Sidecar::try_build_from_store(snapshot_dir, m, &mut store)?,
+            (None, None) => None,
+        };
+        let rc_sidecar = match (warm_rc, rc_manifest.as_ref()) {
+            (Some(s), _) => Some(s),
+            (None, Some(m)) => FwhtW8RcSidecar::try_build_from_store(snapshot_dir, m, &mut store)?,
+            (None, None) => None,
         };
         let w8_mode = match w8_sidecar.as_ref() {
             Some(sidecar) => W8R16LoadMode::Sidecar(sidecar),
             None if build_w8_r16 => W8R16LoadMode::RepackInMemory,
             None => W8R16LoadMode::Disabled,
+        };
+        let rc_mode = match rc_sidecar.as_ref() {
+            Some(sidecar) => FwhtW8RcLoadMode::Sidecar(sidecar),
+            None if build_w8_r16 => FwhtW8RcLoadMode::RepackInMemory,
+            None => FwhtW8RcLoadMode::Disabled,
         };
 
         let reg_cb = if store.contains("quant.fwht_reg_d4_k256.c_i8") {
@@ -2243,10 +2372,14 @@ impl Qwen4Model {
             config.hidden_size,
             reg_cb.as_ref(),
             w8_mode,
+            rc_mode,
         )?;
-        if lm_head.is_fwht() {
+        if matches!(
+            lm_head,
+            LinearWeight::FwhtW4G64 { .. } | LinearWeight::FwhtRegD4G32 { .. }
+        ) {
             return Err(InferError::InvalidWeights(
-                "lm_head.weight must be unrotated (bf16 or w8_g64)".into(),
+                "lm_head.weight must be bf16, w8_g64, or fwht_w8_rc".into(),
             ));
         }
         let lm_head_index = if build_w8_r16 {
@@ -2285,6 +2418,7 @@ impl Qwen4Model {
             false,
             reg_cb.as_ref(),
             w8_mode,
+            rc_mode,
         )?;
 
         let mut ple_shard_store: Option<SafetensorsStore> = None;
@@ -2326,6 +2460,7 @@ impl Qwen4Model {
                         true,
                         reg_cb.as_ref(),
                         w8_mode,
+                        rc_mode,
                     )?),
                     LayerAttn::Linear(load_gdn_weights(
                         &mut store,
@@ -2333,6 +2468,7 @@ impl Qwen4Model {
                         &config,
                         reg_cb.as_ref(),
                         w8_mode,
+                        rc_mode,
                     )?),
                 ),
                 LayerType::FullAttention => (
@@ -2343,6 +2479,7 @@ impl Qwen4Model {
                         true,
                         reg_cb.as_ref(),
                         w8_mode,
+                        rc_mode,
                     )?),
                     LayerAttn::Full(load_qsa_weights(
                         &mut store,
@@ -2350,6 +2487,7 @@ impl Qwen4Model {
                         &config,
                         reg_cb.as_ref(),
                         w8_mode,
+                        rc_mode,
                     )?),
                 ),
                 LayerType::MlpOnly => (None, LayerAttn::None),
@@ -2361,6 +2499,7 @@ impl Qwen4Model {
                 true,
                 reg_cb.as_ref(),
                 w8_mode,
+                rc_mode,
             )?;
             let mlp = load_moe_weights(
                 &mut store,
@@ -2369,6 +2508,7 @@ impl Qwen4Model {
                 &config,
                 reg_cb.as_ref(),
                 w8_mode,
+                rc_mode,
             )?;
             layers.push(DecoderLayerWeights {
                 ple,
@@ -2388,9 +2528,11 @@ impl Qwen4Model {
             global_to_local.as_deref(),
             reg_cb.as_ref(),
             w8_mode,
+            rc_mode,
         )?;
 
-        // Release store-held shard handles and sidecar index so unreferenced shards unmap now.
+        // Release store-held shard handles and sidecar indexes so unreferenced shards unmap now.
+        drop(rc_sidecar);
         drop(w8_sidecar);
         drop(ple_shard_store);
         drop(store);
@@ -3076,14 +3218,27 @@ impl Qwen4Model {
 
     /// Project a hidden state `[hidden_size]` through `lm_head` into `out_logits` (`[lm_head_vocab_size]`).
     pub fn logits_into(&self, hidden: &[f32], out_logits: &mut [f32]) {
-        self.lm_head.matvec(hidden, out_logits);
+        if self.lm_head.is_fwht() {
+            let mut x_rot = vec![0.0_f32; hidden.len()];
+            fwht_f32(hidden, &mut x_rot);
+            self.lm_head.matvec(&x_rot, out_logits);
+        } else {
+            self.lm_head.matvec(hidden, out_logits);
+        }
     }
 
     /// Project a batch of hidden states `[n_rows, hidden_size]` through `lm_head` into `out_logits` (`[n_rows, lm_head_vocab_size]`).
     pub fn logits_batch_into(&self, hidden: &[f32], n_rows: usize, out_logits: &mut [f32]) {
-        assert_eq!(hidden.len(), n_rows * self.config.hidden_size);
+        let h = self.config.hidden_size;
+        assert_eq!(hidden.len(), n_rows * h);
         assert_eq!(out_logits.len(), n_rows * self.config.lm_head_vocab_size);
-        self.lm_head.matmat(hidden, n_rows, out_logits);
+        if self.lm_head.is_fwht() {
+            let mut x_rot = vec![0.0_f32; hidden.len()];
+            fwht_f32_batch(hidden, h, n_rows, &mut x_rot);
+            self.lm_head.matmat(&x_rot, n_rows, out_logits);
+        } else {
+            self.lm_head.matmat(hidden, n_rows, out_logits);
+        }
     }
 
     /// Return `true` if this model built an exact branch-and-bound `lm_head` top-K index.
@@ -3251,8 +3406,74 @@ impl Qwen4Model {
                     }
                 }
             }
+            LinearWeight::FwhtW8Rc {
+                storage,
+                row_scales,
+                col_scales,
+                rows,
+                cols,
+            } => {
+                if vocab_vec.len() >= 1024 {
+                    let chunk_size =
+                        (vocab_vec.len() / rayon::current_num_threads().max(1)).max(1024);
+                    let partials: Vec<Vec<f32>> = vocab_vec
+                        .par_chunks(chunk_size)
+                        .enumerate()
+                        .map(|(chunk_idx, chunk)| {
+                            let base = chunk_idx * chunk_size;
+                            let mut local = vec![0.0_f32; h];
+                            let mut row_f32 = vec![0.0_f32; h];
+                            for (offset, &coeff) in chunk.iter().enumerate() {
+                                if coeff.abs() < 1e-8 {
+                                    continue;
+                                }
+                                decode_row_fwht_w8_rc_i8(
+                                    storage,
+                                    row_scales,
+                                    col_scales,
+                                    0,
+                                    *rows,
+                                    *cols,
+                                    base + offset,
+                                    &mut row_f32,
+                                );
+                                for (dst, &val) in local.iter_mut().zip(row_f32.iter()) {
+                                    *dst += coeff * val;
+                                }
+                            }
+                            local
+                        })
+                        .collect();
+                    for partial in partials {
+                        for (dst, &val) in out_hidden.iter_mut().zip(partial.iter()) {
+                            *dst += val;
+                        }
+                    }
+                } else {
+                    let mut row_f32 = vec![0.0_f32; h];
+                    for (v, &coeff) in vocab_vec.iter().enumerate() {
+                        if coeff.abs() < 1e-8 {
+                            continue;
+                        }
+                        decode_row_fwht_w8_rc_i8(
+                            storage,
+                            row_scales,
+                            col_scales,
+                            0,
+                            *rows,
+                            *cols,
+                            v,
+                            &mut row_f32,
+                        );
+                        for (dst, &val) in out_hidden.iter_mut().zip(row_f32.iter()) {
+                            *dst += coeff * val;
+                        }
+                    }
+                }
+                fwht_f32_in_place(out_hidden);
+            }
             LinearWeight::FwhtW4G64 { .. } | LinearWeight::FwhtRegD4G32 { .. } => {
-                unreachable!("lm_head validated unrotated on load");
+                unreachable!("lm_head validated bf16, w8_g64, or fwht_w8_rc on load");
             }
         }
     }
@@ -3599,11 +3820,25 @@ impl Qwen4Model {
                     false,
                 );
             }
-            self.lm_head.matmat(
-                &b.mixed_all[..t_len * hidden],
-                t_len,
-                &mut out_logits_batch[row_off..row_off + t_len * vocab],
-            );
+            if self.lm_head.is_fwht() {
+                fwht_f32_batch(
+                    &b.mixed_all[..t_len * hidden],
+                    hidden,
+                    t_len,
+                    &mut b.mixed_rot_all[..t_len * hidden],
+                );
+                self.lm_head.matmat(
+                    &b.mixed_rot_all[..t_len * hidden],
+                    t_len,
+                    &mut out_logits_batch[row_off..row_off + t_len * vocab],
+                );
+            } else {
+                self.lm_head.matmat(
+                    &b.mixed_all[..t_len * hidden],
+                    t_len,
+                    &mut out_logits_batch[row_off..row_off + t_len * vocab],
+                );
+            }
             row_off += t_len * vocab;
         }
         if let Some(mtp) = cache.mtp.as_mut() {
@@ -4376,8 +4611,19 @@ impl Qwen4Model {
             oh.copy_from_slice(&b.mixed_all[..n_out * hidden]);
         }
         if let Some(ol) = out_logits {
-            self.lm_head
-                .matmat(&b.mixed_all[..n_out * hidden], n_out, ol);
+            if self.lm_head.is_fwht() {
+                fwht_f32_batch(
+                    &b.mixed_all[..n_out * hidden],
+                    hidden,
+                    n_out,
+                    &mut b.mixed_rot_all[..n_out * hidden],
+                );
+                self.lm_head
+                    .matmat(&b.mixed_rot_all[..n_out * hidden], n_out, ol);
+            } else {
+                self.lm_head
+                    .matmat(&b.mixed_all[..n_out * hidden], n_out, ol);
+            }
         }
     }
 }

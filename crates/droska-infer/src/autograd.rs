@@ -23,9 +23,9 @@ use crate::ops::{
 };
 use crate::pool;
 use crate::quant::{
-    ExpertWeight, LinearWeight, W8R16Buf, decode_row_fwht_reg_d4_g32, decode_row_fwht_w4_g64,
-    decode_row_w8_g64, fwht_f32_in_place, fwht_reg_d4_row_bytes, fwht_w4_row_bytes, matmat_f32,
-    w8_row_bytes,
+    ExpertWeight, FwhtW8RcStorage, LinearWeight, W8R16Buf, decode_row_fwht_reg_d4_g32,
+    decode_row_fwht_w4_g64, decode_row_fwht_w8_rc_i8, decode_row_w8_g64, fwht_f32_in_place,
+    fwht_reg_d4_row_bytes, fwht_w4_row_bytes, matmat_f32, w8_row_bytes,
 };
 use crate::safetensors::Bf16Tensor;
 use crate::train::{AdamWState, LoraLinear, MuonAllState, clip_grad_norm};
@@ -959,6 +959,15 @@ fn decode_linear_row(w: &LinearWeight, r: usize, cols: usize, row_buf: &mut [f32
             let rb = w8_row_bytes(cols);
             decode_row_w8_g64(data.row_bytes(r, rb), cols, row_buf);
         }
+        LinearWeight::FwhtW8Rc {
+            storage,
+            row_scales,
+            col_scales,
+            rows,
+            ..
+        } => {
+            decode_row_fwht_w8_rc_i8(storage, row_scales, col_scales, 0, *rows, cols, r, row_buf);
+        }
         LinearWeight::FwhtW4G64 { data, .. } => {
             let rb = fwht_w4_row_bytes(cols);
             decode_row_fwht_w4_g64(data.row_bytes(r, rb), cols, row_buf);
@@ -974,6 +983,13 @@ fn decode_linear_row(w: &LinearWeight, r: usize, cols: usize, row_buf: &mut [f32
 enum ExpertBacking<'a> {
     Bytes { bytes: &'a [u8], rb: usize },
     W8R16 { r16: &'a W8R16Buf, expert: usize },
+    FwhtW8Rc {
+        storage: &'a FwhtW8RcStorage,
+        row_scales: &'a [f32],
+        col_scales: &'a [f32],
+        expert: usize,
+        rows: usize,
+    },
 }
 
 #[inline]
@@ -986,6 +1002,13 @@ fn decode_expert_row(
 ) {
     match backing {
         ExpertBacking::W8R16 { r16, expert } => r16.decode_row(expert, r, cols, row_buf),
+        ExpertBacking::FwhtW8Rc {
+            storage,
+            row_scales,
+            col_scales,
+            expert,
+            rows,
+        } => decode_row_fwht_w8_rc_i8(storage, row_scales, col_scales, expert, rows, cols, r, row_buf),
         ExpertBacking::Bytes { bytes, rb } => {
             let row = &bytes[r * rb..(r + 1) * rb];
             match w {
@@ -996,6 +1019,9 @@ fn decode_expert_row(
                     decode_row_fwht_reg_d4_g32(row, cols, codebook, row_buf)
                 }
                 ExpertWeight::W8R16 { .. } => unreachable!("W8R16 uses ExpertBacking::W8R16"),
+                ExpertWeight::FwhtW8Rc { .. } => {
+                    unreachable!("FwhtW8Rc uses ExpertBacking::FwhtW8Rc")
+                }
             }
         }
     }
@@ -1038,6 +1064,27 @@ fn expert_backing(w: &ExpertWeight, expert: usize) -> (ExpertBacking<'_>, usize,
                 ExpertBacking::Bytes {
                     bytes: data.slice_bytes(expert * rows * rb, rows * rb),
                     rb,
+                },
+                *rows,
+                *cols,
+            )
+        }
+        ExpertWeight::FwhtW8Rc {
+            storage,
+            row_scales,
+            col_scales,
+            num_experts,
+            rows,
+            cols,
+        } => {
+            assert!(expert < *num_experts);
+            (
+                ExpertBacking::FwhtW8Rc {
+                    storage,
+                    row_scales,
+                    col_scales,
+                    expert,
+                    rows: *rows,
                 },
                 *rows,
                 *cols,
@@ -2161,6 +2208,32 @@ pub fn linear_transpose_add(w: &LinearWeight, d_out: &[f32], d_x: &mut [f32]) {
                     axpy_f32(d_x, coeff, &row_buf);
                 }
             }
+        }
+        LinearWeight::FwhtW8Rc {
+            storage,
+            row_scales,
+            col_scales,
+            ..
+        } => {
+            let mut row_buf = vec![0.0_f32; cols];
+            let mut acc = vec![0.0_f32; cols];
+            for (r, &coeff) in d_out.iter().enumerate() {
+                if coeff != 0.0 {
+                    decode_row_fwht_w8_rc_i8(
+                        storage,
+                        row_scales,
+                        col_scales,
+                        0,
+                        rows,
+                        cols,
+                        r,
+                        &mut row_buf,
+                    );
+                    axpy_f32(&mut acc, coeff, &row_buf);
+                }
+            }
+            fwht_f32_in_place(&mut acc);
+            axpy_f32(d_x, 1.0, &acc);
         }
         LinearWeight::FwhtW4G64 { data, .. } => {
             let rb = fwht_w4_row_bytes(cols);
