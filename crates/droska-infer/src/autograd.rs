@@ -10,8 +10,9 @@ use std::path::{Path, PathBuf};
 use crate::config::{GateActivation, LayerType, Qwen4Config};
 use crate::error::InferError;
 use crate::model::{
-    AttnState, DecodeCache, GatedDeltaNetWeights, HyperConnectionWeights, LayerAttn, MoeWeights,
-    PleState, PleWeights, Qwen4Model, QsaWeights, SlotForwardItem, gdn_uses_tiled_state,
+    AttnState, DecodeCache, GatedDeltaNetWeights, HyperConnectionWeights, LayerAttn,
+    MoeRoutingConfig, MoeWeights, PleState, PleWeights, Qwen4Model, QsaWeights, SlotForwardItem,
+    gdn_uses_tiled_state, route_topk_token_alpha,
 };
 use crate::opd::{OpdLossMode, OpdTarget, opd_scalar_rkl_step_into, opd_topk_hybrid_kl_step_into};
 use crate::ops::{
@@ -5066,6 +5067,7 @@ fn moe_forward_seq(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn moe_forward_seq_no_save(
     cfg: &Qwen4Config,
     moe: &MoeWeights,
@@ -5073,6 +5075,7 @@ fn moe_forward_seq_no_save(
     x_seq: &[f32],
     t_len: usize,
     smooth_w8: bool,
+    tok_routing: &[MoeRoutingConfig],
     sub_out: &mut [f32],
 ) {
     let h = cfg.hidden_size;
@@ -5080,16 +5083,19 @@ fn moe_forward_seq_no_save(
     let i_moe = cfg.moe_intermediate_size;
     let n_exp = moe.num_experts;
     let k_exp = cfg.num_experts_per_tok;
+    debug_assert_eq!(tok_routing.len(), t_len);
 
     let mut router_probs = vec![0.0_f32; t_len * n_exp];
     linear_forward_batch_f32(&moe.gate, x_seq, t_len, &mut router_probs, smooth_w8);
     lora_forward_add_batch_no_save(&lora.gate, x_seq, t_len, &mut router_probs);
 
     let mut assigns = Vec::with_capacity(t_len * k_exp);
+    let mut topk = Vec::with_capacity(k_exp);
     for t in 0..t_len {
         let rp = &mut router_probs[t * n_exp..(t + 1) * n_exp];
         softmax_in_place(rp);
-        for (exp_idx, weight) in route_topk_probs(rp, k_exp, cfg.norm_topk_prob) {
+        route_topk_token_alpha(rp, k_exp, cfg.norm_topk_prob, tok_routing[t], &mut topk);
+        for &(exp_idx, weight) in &topk {
             assigns.push(RoutedAssign {
                 tok: t,
                 exp_idx,
@@ -5396,6 +5402,7 @@ fn embed_sequence(model: &Qwen4Model, token_ids: &[u32]) -> Vec<f32> {
     h_buf
 }
 
+#[allow(clippy::too_many_arguments)]
 fn forward_layers_multi_incremental(
     model: &Qwen4Model,
     adapter: &Qwen4BackboneLora,
@@ -5403,6 +5410,7 @@ fn forward_layers_multi_incremental(
     ranges: &[(usize, usize)],
     t_total: usize,
     h_buf: &mut [f32],
+    tok_routing: &[MoeRoutingConfig],
     defer_mlps_from: Option<usize>,
 ) {
     let limit_layers = defer_mlps_from.map_or(model.layers.len(), |ls| ls + 1);
@@ -5549,6 +5557,7 @@ fn forward_layers_multi_incremental(
                 &mixed_seq,
                 t_total,
                 false,
+                tok_routing,
                 &mut sub_outs,
             );
             hc_inject_batch_in_place(h_buf, &sub_outs, &injs, t_total, cfg);
@@ -5602,6 +5611,7 @@ pub fn forward_multi_slot_with_backbone_lora_into(
     assert_eq!(out_logits.len(), n_out * vocab);
 
     let mut h_buf = vec![0.0_f32; t_total * hc_hidden];
+    let mut tok_routing = Vec::with_capacity(t_total);
     let mut emb_row = vec![0.0_f32; hidden];
     for (slot, &(start, _)) in items.iter().zip(ranges.iter()) {
         for (local_t, &tok) in slot.tokens.iter().enumerate() {
@@ -5612,6 +5622,7 @@ pub fn forward_multi_slot_with_backbone_lora_into(
                 let off = t * hc_hidden + c * hidden;
                 h_buf[off..off + hidden].copy_from_slice(&emb_row);
             }
+            tok_routing.push(slot.cache.moe_routing);
         }
     }
 
@@ -5626,6 +5637,7 @@ pub fn forward_multi_slot_with_backbone_lora_into(
         &ranges,
         t_total,
         &mut h_buf,
+        &tok_routing,
         last_stateful,
     );
 
@@ -5642,6 +5654,7 @@ pub fn forward_multi_slot_with_backbone_lora_into(
                     let (head, tail) = h_buf.split_at_mut(src_t * hc_hidden);
                     head[dst_t * hc_hidden..(dst_t + 1) * hc_hidden]
                         .copy_from_slice(&tail[..hc_hidden]);
+                    tok_routing[dst_t] = tok_routing[src_t];
                 }
                 dst_t += 1;
             }
@@ -5672,6 +5685,7 @@ pub fn forward_multi_slot_with_backbone_lora_into(
                 &mixed_seq,
                 n_out,
                 false,
+                &tok_routing[..n_out],
                 &mut sub_outs,
             );
             hc_inject_batch_in_place(&mut h_buf[..n_out * hc_hidden], &sub_outs, &injs, n_out, cfg);
@@ -5732,12 +5746,15 @@ pub fn forward_hidden_at_positions_with_backbone_lora_into(
     );
 
     let prefill = &tokens[..=max_pos];
+    let routing = cache.moe_routing;
+    let mut tok_routing = Vec::new();
     let mut chunk_start = 0usize;
     let mut pos_idx = 0usize;
     for chunk in prefill.chunks(PREFILL_CHUNK) {
         let t_len = chunk.len();
         let chunk_end = chunk_start + t_len;
         let mut h_buf = embed_sequence(model, chunk);
+        tok_routing.resize(t_len, routing);
         let mut slot_items = [SlotForwardItem {
             cache,
             tokens: chunk,
@@ -5750,6 +5767,7 @@ pub fn forward_hidden_at_positions_with_backbone_lora_into(
             &[(0, t_len)],
             t_len,
             &mut h_buf,
+            &tok_routing,
             None,
         );
 
@@ -5879,7 +5897,17 @@ fn forward_layer_no_ckpt(
         smooth_w8,
         mixed_seq,
     );
-    moe_forward_seq_no_save(cfg, &layer.mlp, &layer_lora.moe, mixed_seq, t_len, smooth_w8, sub_outs);
+    let default_routing = vec![MoeRoutingConfig::default(); t_len];
+    moe_forward_seq_no_save(
+        cfg,
+        &layer.mlp,
+        &layer_lora.moe,
+        mixed_seq,
+        t_len,
+        smooth_w8,
+        &default_routing,
+        sub_outs,
+    );
     hc_inject_batch_in_place(h_buf, sub_outs, &injs, t_len, cfg);
     ple_emb
 }

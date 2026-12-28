@@ -66,6 +66,8 @@ struct ThreadPool {
     ccd0_count: usize,
     /// Whether CCD0's L3 is strictly larger than the next cluster's (e.g. 7950X3D 96 vs 32 MiB).
     ccd0_vcache: bool,
+    ccd0_l3_bytes: usize,
+    ccd1_l3_bytes: usize,
     ordered_cpus: Vec<usize>,
     state: &'static PoolState,
 }
@@ -75,6 +77,8 @@ struct CpuTopology {
     phys_count: usize,
     ccd0_count: usize,
     ccd0_vcache: bool,
+    ccd0_l3_bytes: usize,
+    ccd1_l3_bytes: usize,
     ordered: Vec<usize>,
 }
 
@@ -172,6 +176,12 @@ fn order_cpus_by_l3_clusters(entries: &[(usize, usize, usize, usize)]) -> CpuTop
     let mut cluster_order: Vec<(usize, usize)> = cluster_l3_kb.into_iter().collect();
     cluster_order.sort_unstable_by_key(|&(cluster_id, l3_kb)| (Reverse(l3_kb), cluster_id));
     let ccd0_vcache = cluster_order.len() >= 2 && cluster_order[0].1 > cluster_order[1].1;
+    let ccd0_l3_bytes = cluster_order
+        .first()
+        .map_or(0, |&(_, kb)| kb.saturating_mul(1024));
+    let ccd1_l3_bytes = cluster_order
+        .get(1)
+        .map_or(0, |&(_, kb)| kb.saturating_mul(1024));
 
     let mut primary = Vec::new();
     let mut siblings = Vec::new();
@@ -193,6 +203,8 @@ fn order_cpus_by_l3_clusters(entries: &[(usize, usize, usize, usize)]) -> CpuTop
             phys_count: 1,
             ccd0_count: 1,
             ccd0_vcache: false,
+            ccd0_l3_bytes: 0,
+            ccd1_l3_bytes: 0,
             ordered: vec![0],
         };
     }
@@ -204,6 +216,8 @@ fn order_cpus_by_l3_clusters(entries: &[(usize, usize, usize, usize)]) -> CpuTop
         phys_count,
         ccd0_count,
         ccd0_vcache,
+        ccd0_l3_bytes,
+        ccd1_l3_bytes,
         ordered,
     }
 }
@@ -226,6 +240,8 @@ fn detect_ordered_cpus() -> CpuTopology {
             phys_count: n,
             ccd0_count: n,
             ccd0_vcache: false,
+            ccd0_l3_bytes: 0,
+            ccd1_l3_bytes: 0,
             ordered: (0..n).collect(),
         };
     }
@@ -266,6 +282,8 @@ fn detect_ordered_cpus() -> CpuTopology {
         phys_count: n,
         ccd0_count: n,
         ccd0_vcache: false,
+        ccd0_l3_bytes: 0,
+        ccd1_l3_bytes: 0,
         ordered: (0..n).collect(),
     }
 }
@@ -372,6 +390,8 @@ impl ThreadPool {
         ordered_cpus: Vec<usize>,
         ccd0_count: usize,
         ccd0_vcache: bool,
+        ccd0_l3_bytes: usize,
+        ccd1_l3_bytes: usize,
     ) -> Self {
         let num_workers = num_threads.saturating_sub(1);
         let worker_wakes: Box<[WorkerWake]> = (0..num_workers)
@@ -404,6 +424,8 @@ impl ThreadPool {
             num_threads,
             ccd0_count: ccd0_count.clamp(1, num_threads),
             ccd0_vcache,
+            ccd0_l3_bytes,
+            ccd1_l3_bytes,
             ordered_cpus,
             state,
         }
@@ -414,7 +436,14 @@ fn get_pool() -> &'static ThreadPool {
     GLOBAL_POOL.get_or_init(|| {
         let topo = detect_ordered_cpus();
         let num_threads = resolve_num_threads(topo.phys_count);
-        ThreadPool::new(num_threads, topo.ordered, topo.ccd0_count, topo.ccd0_vcache)
+        ThreadPool::new(
+            num_threads,
+            topo.ordered,
+            topo.ccd0_count,
+            topo.ccd0_vcache,
+            topo.ccd0_l3_bytes,
+            topo.ccd1_l3_bytes,
+        )
     })
 }
 
@@ -430,6 +459,18 @@ pub fn num_threads() -> usize {
 pub fn vcache_ccd0() -> bool {
     let pool = get_pool();
     pool.ccd0_vcache && pool.ccd0_count < pool.num_threads
+}
+
+/// Detected L3 cache size in bytes for the largest-L3 (CCD0) cluster, or `0` if unavailable.
+#[inline]
+pub(crate) fn ccd0_l3_bytes() -> usize {
+    get_pool().ccd0_l3_bytes
+}
+
+/// Detected L3 cache size in bytes for the secondary (CCD1) cluster, or `0` if unavailable.
+#[inline]
+pub(crate) fn ccd1_l3_bytes() -> usize {
+    get_pool().ccd1_l3_bytes
 }
 
 /// Pin the calling thread (scheduler / main thread) to logical core 0 of the pool topology.
@@ -669,7 +710,9 @@ mod tests {
     static TEST_POOL_16_LOCK: Mutex<()> = Mutex::new(());
 
     fn get_test_pool_16() -> &'static ThreadPool {
-        TEST_POOL_16.get_or_init(|| ThreadPool::new(16, Vec::new(), 8, true))
+        TEST_POOL_16.get_or_init(|| {
+            ThreadPool::new(16, Vec::new(), 8, true, 96 * 1024 * 1024, 32 * 1024 * 1024)
+        })
     }
 
     #[test]
@@ -885,6 +928,8 @@ mod tests {
         assert_eq!(topo.phys_count, 16);
         assert_eq!(topo.ccd0_count, 8);
         assert!(topo.ccd0_vcache);
+        assert_eq!(topo.ccd0_l3_bytes, 96 * 1024 * 1024);
+        assert_eq!(topo.ccd1_l3_bytes, 32 * 1024 * 1024);
         let ordered = topo.ordered;
         assert_eq!(&ordered[0..8], &[0, 1, 2, 3, 4, 5, 6, 7]);
         assert_eq!(&ordered[8..16], &[8, 9, 10, 11, 12, 13, 14, 15]);
@@ -903,6 +948,8 @@ mod tests {
         assert_eq!(topo_r.phys_count, 16);
         assert_eq!(topo_r.ccd0_count, 8);
         assert!(topo_r.ccd0_vcache);
+        assert_eq!(topo_r.ccd0_l3_bytes, 96 * 1024 * 1024);
+        assert_eq!(topo_r.ccd1_l3_bytes, 32 * 1024 * 1024);
         let ordered_r = topo_r.ordered;
         assert_eq!(&ordered_r[0..8], &[8, 9, 10, 11, 12, 13, 14, 15]);
         assert_eq!(&ordered_r[8..16], &[0, 1, 2, 3, 4, 5, 6, 7]);
@@ -918,6 +965,8 @@ mod tests {
         assert_eq!(topo_s.phys_count, 16);
         assert_eq!(topo_s.ccd0_count, 8);
         assert!(!topo_s.ccd0_vcache);
+        assert_eq!(topo_s.ccd0_l3_bytes, 32 * 1024 * 1024);
+        assert_eq!(topo_s.ccd1_l3_bytes, 32 * 1024 * 1024);
         let ordered_s = topo_s.ordered;
         assert_eq!(&ordered_s[0..8], &[0, 1, 2, 3, 4, 5, 6, 7]);
         assert_eq!(&ordered_s[8..16], &[8, 9, 10, 11, 12, 13, 14, 15]);

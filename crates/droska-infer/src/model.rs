@@ -32,28 +32,44 @@ pub(crate) fn gdn_uses_tiled_state(k_head_dim: usize, v_head_dim: usize) -> bool
 }
 
 /// Dispatch `f(slot, value_head)` over all GDN heads. On asymmetric V-Cache hosts during pure decode
-/// (`decode_only`), pins heads statically to CCDs so each head's `64 KiB` state stays resident in one
-/// L3: `S = 1` (`60 MiB < 96 MiB`) puts every head on CCD0 (`vh % ccd0_threads`), `S = 2`
-/// (`120 MiB < 96 + 32 MiB`) splits each slot `3:1` CCD0:CCD1. Otherwise uses dynamic load balancing.
+/// During pure decode (`decode_only`), pin GDN heads statically to CCDs using the load-time
+/// [`ModelDispatchProfile`] so recurrent state fits inside CCD0/CCD1 L3 caches. Otherwise use
+/// dynamic load balancing.
 fn gdn_for_each_head<F: Fn(usize, usize) + Sync>(
+    dispatch: &ModelDispatchProfile,
     n_slots: usize,
     nv: usize,
     decode_only: bool,
     f: F,
 ) {
-    if decode_only && n_slots <= 2 && pool::vcache_ccd0() {
-        let h0 = if n_slots == 1 { nv } else { nv * 3 / 4 };
-        let h1 = nv - h0;
-        let n0 = n_slots * h0;
-        pool::parallel_for_ccd_affine(n_slots * nv, n0, |i| {
-            if i < n0 {
-                f(i / h0, i % h0);
-            } else {
-                let j = i - n0;
-                f(j / h1, h0 + j % h1);
-            }
-        });
-        return;
+    if decode_only
+        && n_slots > 0
+        && dispatch.vcache_split_max_slots > 0
+        && pool::vcache_ccd0()
+    {
+        if n_slots <= dispatch.vcache_ccd0_max_slots {
+            let n0 = n_slots * nv;
+            pool::parallel_for_ccd_affine(n0, n0, |i| f(i / nv, i % nv));
+            return;
+        }
+        if n_slots <= dispatch.vcache_split_max_slots && nv > 1 {
+            let total_l3 = dispatch.vcache_ccd0_l3_bytes + dispatch.vcache_ccd1_l3_bytes;
+            let h0 = (nv * dispatch.vcache_ccd0_l3_bytes)
+                .checked_div(total_l3)
+                .unwrap_or(nv * 3 / 4)
+                .clamp(1, nv - 1);
+            let h1 = nv - h0;
+            let n0 = n_slots * h0;
+            pool::parallel_for_ccd_affine(n_slots * nv, n0, |i| {
+                if i < n0 {
+                    f(i / h0, i % h0);
+                } else {
+                    let j = i - n0;
+                    f(j / h1, h0 + j % h1);
+                }
+            });
+            return;
+        }
     }
     pool::parallel_for_dynamic(n_slots * nv, |i| f(i / nv, i % nv));
 }
@@ -135,17 +151,19 @@ use crate::ops::{
     swiglu_in_place, swiglu_slice,
 };
 use crate::quant::{
-    ExpertWeight, FWHT_REG_D4_SUPER_BLOCK, FWHT_W4_GROUP, FwhtRegD4Codebook, LinearWeight,
-    QuantAct16, W8_GROUP, decode_row_w8_g64, fwht_f32, fwht_f32_in_place, fwht_reg_d4_row_bytes,
-    fwht_w4_row_bytes, hc_down_and_inject_par, hc_up_fused_mix_par, matmat_bf16,
-    matmat_experts_down_with_shared_par, matmat_experts_indexed_par,
-    matmat_experts_indexed_prequant_par, matmat_fused_par, matmat_fused_par_prequant,
-    matmat_router_and_quantize_x_par, matvec_experts_down_with_shared_par, matvec_experts_topk_par,
-    matvec_fused_par, matvec_fused_par_prequant, step_moe_fused_experts_and_shared_par,
-    w8_row_bytes,
+    ExpertWeight, FUSED_MOE_MAX_TOK_PER_TASK, FWHT_REG_D4_SUPER_BLOCK, FWHT_W4_GROUP,
+    FwhtRegD4Codebook, LinearWeight, QuantAct16, W8_GROUP, decode_row_w8_g64, fwht_f32,
+    fwht_f32_in_place, fwht_reg_d4_row_bytes, fwht_w4_row_bytes, hc_down_and_inject_par,
+    hc_up_fused_mix_par, matmat_bf16, matmat_experts_down_with_shared_par,
+    matmat_experts_indexed_par, matmat_experts_indexed_prequant_par, matmat_fused_par,
+    matmat_fused_par_prequant, matmat_router_and_quantize_x_par,
+    matvec_experts_down_with_shared_par, matvec_experts_topk_par, matvec_fused_par,
+    matvec_fused_par_prequant, step_moe_fused_experts_and_shared_par, w8_row_bytes,
 };
 use crate::safetensors::{Bf16Tensor, FileBf16Tensor, SafetensorsStore, inspect_w8_sources};
 use crate::w8_cache::W8R16Sidecar;
+
+pub use droska_infer_proto::serve::MoeRoutingConfig;
 
 #[derive(Clone, Copy)]
 struct SendMutPtr(*mut f32);
@@ -219,8 +237,160 @@ pub(crate) struct QsaWeights {
     pub(crate) index_k_norm: Vec<f32>,
 }
 
+/// Expected number of unique active experts for `t_len` tokens with top-`k_exp` routing.
+fn expected_active_experts(num_experts: usize, k_exp: usize, t_len: usize) -> f64 {
+    if num_experts == 0 || k_exp == 0 || t_len == 0 {
+        return 0.0;
+    }
+    let e = num_experts as f64;
+    let k = k_exp.min(num_experts) as f64;
+    e * (1.0 - (1.0 - k / e).powi(t_len as i32))
+}
+
+/// Whether `fused_tasks` is well balanced enough for single-dispatch fused MoE on `num_threads`.
+pub(crate) fn is_fused_moe_balanced(fused_tasks: usize, num_threads: usize) -> bool {
+    if num_threads <= 1 {
+        return fused_tasks >= 1;
+    }
+    if fused_tasks >= 3 * num_threads {
+        return true;
+    }
+    if fused_tasks >= 2 * num_threads {
+        // Allow at most 25% wave-rounding slack.
+        return fused_tasks.div_ceil(num_threads) * num_threads * 4 <= fused_tasks * 5;
+    }
+    false
+}
+
+/// Per-layer MoE fusion policy derived from the layer's expert count and host pool size.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MoeLayerPolicy {
+    pub(crate) min_t_len_for_fused: usize,
+    pub(crate) num_threads: usize,
+}
+
+impl MoeLayerPolicy {
+    pub(crate) fn for_layer(num_experts: usize, k_exp: usize, num_threads: usize) -> Self {
+        let nt = num_threads.max(1);
+        let min_t_len_for_fused = (1..=256usize)
+            .find(|&t| {
+                let e_exp = expected_active_experts(num_experts, k_exp, t);
+                let mean_tok = (t * k_exp) as f64 / num_experts.max(1) as f64;
+                let exp_chunks_per_active = if mean_tok <= 12.0 {
+                    1.0
+                } else {
+                    (mean_tok / FUSED_MOE_MAX_TOK_PER_TASK as f64 + 0.5).max(1.0)
+                };
+                let expected_tasks = t.div_ceil(FUSED_MOE_MAX_TOK_PER_TASK)
+                    + (e_exp * exp_chunks_per_active).round() as usize;
+                is_fused_moe_balanced(expected_tasks, nt)
+            })
+            .unwrap_or(usize::MAX);
+        Self {
+            min_t_len_for_fused,
+            num_threads: nt,
+        }
+    }
+}
+
+/// Checkpoint- and topology-driven dispatch profile computed once at model load time.
+#[derive(Debug, Clone, Copy)]
+pub struct ModelDispatchProfile {
+    pub active_gdn_layers: usize,
+    pub active_qsa_layers: usize,
+    pub gdn_state_bytes_per_slot: usize,
+    pub vcache_ccd0_max_slots: usize,
+    pub vcache_split_max_slots: usize,
+    pub vcache_ccd0_l3_bytes: usize,
+    pub vcache_ccd1_l3_bytes: usize,
+    pub min_num_experts: usize,
+    pub max_num_experts: usize,
+    pub avg_num_experts: f32,
+    pub num_threads: usize,
+    pub recommended_batch_slots: usize,
+}
+
+impl ModelDispatchProfile {
+    #[allow(clippy::too_many_arguments)]
+    fn compute(
+        cfg: &Qwen4Config,
+        layer_num_experts: &[usize],
+        active_gdn_layers: usize,
+        active_qsa_layers: usize,
+        num_threads: usize,
+        vcache_ccd0: bool,
+        ccd0_l3_bytes: usize,
+        ccd1_l3_bytes: usize,
+    ) -> Self {
+        let gdn_state_bytes_per_slot = active_gdn_layers
+            * cfg.linear_num_value_heads
+            * cfg.linear_key_head_dim
+            * cfg.linear_value_head_dim
+            * 4;
+        let (vcache_ccd0_max_slots, vcache_split_max_slots) =
+            if vcache_ccd0 && gdn_state_bytes_per_slot > 0 {
+                if ccd0_l3_bytes > 0 {
+                    let ccd0_slots =
+                        ((ccd0_l3_bytes * 9 / 10) / gdn_state_bytes_per_slot).max(1);
+                    let split_slots = ((ccd0_l3_bytes + ccd1_l3_bytes)
+                        / gdn_state_bytes_per_slot)
+                        .max(ccd0_slots);
+                    (ccd0_slots, split_slots)
+                } else {
+                    (1, 2)
+                }
+            } else {
+                (0, 0)
+            };
+
+        let (min_num_experts, max_num_experts, avg_num_experts, recommended_batch_slots) =
+            if layer_num_experts.is_empty() {
+                (0, 0, 0.0, 1)
+            } else {
+                let min_e = layer_num_experts.iter().copied().min().unwrap_or(0);
+                let max_e = layer_num_experts.iter().copied().max().unwrap_or(0);
+                let sum_e: usize = layer_num_experts.iter().sum();
+                let avg_e = sum_e as f32 / layer_num_experts.len() as f32;
+                let k_exp = cfg.num_experts_per_tok;
+                let sat = (1..=128usize)
+                    .find(|&s| {
+                        let avg_frac = layer_num_experts
+                            .iter()
+                            .map(|&e| {
+                                if e == 0 {
+                                    0.0
+                                } else {
+                                    expected_active_experts(e, k_exp, s) / e as f64
+                                }
+                            })
+                            .sum::<f64>()
+                            / layer_num_experts.len() as f64;
+                        avg_frac >= 0.90
+                    })
+                    .unwrap_or(128);
+                (min_e, max_e, avg_e, sat)
+            };
+
+        Self {
+            active_gdn_layers,
+            active_qsa_layers,
+            gdn_state_bytes_per_slot,
+            vcache_ccd0_max_slots,
+            vcache_split_max_slots,
+            vcache_ccd0_l3_bytes: ccd0_l3_bytes,
+            vcache_ccd1_l3_bytes: ccd1_l3_bytes,
+            min_num_experts,
+            max_num_experts,
+            avg_num_experts,
+            num_threads: num_threads.max(1),
+            recommended_batch_slots,
+        }
+    }
+}
+
 pub(crate) struct MoeWeights {
     pub(crate) num_experts: usize,
+    pub(crate) policy: MoeLayerPolicy,
     pub(crate) gate: LinearWeight,
     pub(crate) experts_gate_up: ExpertWeight,
     pub(crate) experts_down: ExpertWeight,
@@ -257,6 +427,7 @@ pub struct Qwen4Model {
     pub(crate) global_to_local: Option<Vec<u32>>,
     pub(crate) rope_inv_freq: Vec<f32>,
     pub(crate) mtp: Option<crate::mtp::MtpLayer>,
+    dispatch: ModelDispatchProfile,
 }
 
 const PLE_SHARED_CACHE_MAX_SLOTS: usize = 65_536;
@@ -845,6 +1016,7 @@ pub struct DecodeCache {
     pub(crate) ple_states: Vec<Option<PleState>>,
     pub(crate) attn_states: Vec<AttnState>,
     pub(crate) mtp: Option<crate::mtp::MtpCache>,
+    pub(crate) moe_routing: MoeRoutingConfig,
     gdn_num_vh: usize,
     gdn_k_head_dim: usize,
     gdn_v_head_dim: usize,
@@ -998,6 +1170,10 @@ impl DecodeCache {
 
     pub fn fed_tokens(&self) -> &[u32] {
         &self.fed_tokens
+    }
+
+    pub fn moe_routing(&self) -> MoeRoutingConfig {
+        self.moe_routing
     }
 
     /// Persist full KV, GDN recurrent/conv, PLE, and `fed_tokens` state to a binary file on disk.
@@ -1934,6 +2110,11 @@ pub(crate) fn load_moe_weights(
 
     Ok(MoeWeights {
         num_experts,
+        policy: MoeLayerPolicy::for_layer(
+            num_experts,
+            cfg.num_experts_per_tok,
+            pool::num_threads(),
+        ),
         gate: LinearWeight::Bf16(store.bf16_tensor(&format!("{p}.gate.weight"), &[num_experts, h])?),
         experts_gate_up: load_expert_weight(
             store,
@@ -2215,6 +2396,24 @@ impl Qwen4Model {
         drop(store);
 
         let rope_inv_freq = compute_rope_inv_freq(config.rotary_dim(), config.rope_theta);
+        let active_gdn_layers = layers
+            .iter()
+            .filter(|l| matches!(l.attn, LayerAttn::Linear(_)))
+            .count();
+        let active_qsa_layers = layers
+            .iter()
+            .filter(|l| matches!(l.attn, LayerAttn::Full(_)))
+            .count();
+        let dispatch = ModelDispatchProfile::compute(
+            &config,
+            &config.layer_num_experts,
+            active_gdn_layers,
+            active_qsa_layers,
+            pool::num_threads(),
+            pool::vcache_ccd0(),
+            pool::ccd0_l3_bytes(),
+            pool::ccd1_l3_bytes(),
+        );
 
         Ok(Self {
             config,
@@ -2228,7 +2427,14 @@ impl Qwen4Model {
             global_to_local,
             rope_inv_freq,
             mtp,
+            dispatch,
         })
+    }
+
+    /// Return the checkpoint- and topology-driven dispatch profile computed at load time.
+    #[inline]
+    pub fn dispatch_profile(&self) -> ModelDispatchProfile {
+        self.dispatch
     }
 
     /// Return `true` if native 1-layer MTP speculative drafting weights are loaded.
@@ -2349,6 +2555,7 @@ impl Qwen4Model {
             ple_states,
             attn_states,
             mtp: self.mtp.as_ref().map(|_| crate::mtp::MtpCache::new(cfg)),
+            moe_routing: MoeRoutingConfig::default(),
             gdn_num_vh: cfg.linear_num_value_heads,
             gdn_k_head_dim: cfg.linear_key_head_dim,
             gdn_v_head_dim: cfg.linear_value_head_dim,
@@ -2412,6 +2619,25 @@ impl Qwen4Model {
             },
             spec_scratch: None,
         }
+    }
+
+    /// Allocate a fresh [`DecodeCache`] configured with a validated [`MoeRoutingConfig`].
+    pub fn new_cache_with_routing(&self, routing: MoeRoutingConfig) -> Result<DecodeCache, InferError> {
+        routing.validate(self.config.num_experts_per_tok)?;
+        let mut cache = self.new_cache();
+        cache.moe_routing = routing;
+        Ok(cache)
+    }
+
+    /// Validate and apply a runtime [`MoeRoutingConfig`] to an existing [`DecodeCache`].
+    pub fn set_cache_moe_routing(
+        &self,
+        cache: &mut DecodeCache,
+        routing: MoeRoutingConfig,
+    ) -> Result<(), InferError> {
+        routing.validate(self.config.num_experts_per_tok)?;
+        cache.moe_routing = routing;
+        Ok(())
     }
 
     /// Load a previously saved [`DecodeCache`] from disk and validate it against this model's layout.
@@ -2716,6 +2942,7 @@ impl Qwen4Model {
         let hidden = cfg.hidden_size;
         assert!((token_id as usize) < cfg.vocab_size, "token_id {token_id} out of vocab");
 
+        let routing = cache.moe_routing;
         let s = &mut cache.scratch;
         let emb_row = self.embed_tokens.row_bytes(token_id as usize, hidden);
         decode_bf16_slice(emb_row, &mut s.mixed_buf);
@@ -2756,7 +2983,7 @@ impl Qwen4Model {
                             recurrent_state,
                         },
                     ) => {
-                        step_gdn(cfg, gdn, conv_state, recurrent_state, s);
+                        step_gdn(cfg, &self.dispatch, gdn, conv_state, recurrent_state, s);
                     }
                     (LayerAttn::Full(qsa), state @ AttnState::Full { .. }) => {
                         step_qsa(cfg, &self.rope_inv_freq, qsa, cache.pos, state, s);
@@ -2791,7 +3018,7 @@ impl Qwen4Model {
                 norm_ready,
             );
 
-            step_moe(cfg, l_idx, &layer.mlp, s, hebbian.as_deref_mut());
+            step_moe(cfg, l_idx, &layer.mlp, s, hebbian.as_deref_mut(), routing);
 
             let next_norm = if l_idx + 1 < self.layers.len() {
                 let next = &self.layers[l_idx + 1];
@@ -3135,6 +3362,7 @@ impl Qwen4Model {
             );
         }
 
+        let routing = cache.moe_routing;
         let limit = last_stateful.map_or(self.layers.len(), |idx| idx + 1);
         let ranges = [(0usize, t_len)];
         let mut one_slot = [SpecSlotForwardItem {
@@ -3156,7 +3384,7 @@ impl Qwen4Model {
                 hc_mix_batch(cfg, attn_hc, t_len, b, true, norm_ready);
                 match &layer.attn {
                     LayerAttn::Linear(gdn) => {
-                        step_gdn_multi(cfg, gdn, l_idx, &mut one_slot, &ranges, t_len, b);
+                        step_gdn_multi(cfg, &self.dispatch, gdn, l_idx, &mut one_slot, &ranges, t_len, b);
                     }
                     LayerAttn::Full(qsa) => {
                         step_qsa_multi(
@@ -3186,7 +3414,7 @@ impl Qwen4Model {
 
             if run_mlp {
                 hc_mix_batch(cfg, &layer.mlp_hc, t_len, b, true, norm_ready);
-                step_moe_batch(cfg, &layer.mlp, t_len, b);
+                step_moe_batch(cfg, &layer.mlp, t_len, b, BatchMoeRouting::Uniform(routing));
                 if l_idx + 1 < limit && self.layers[l_idx + 1].ple.is_none() {
                     let next = &self.layers[l_idx + 1];
                     let nw = next
@@ -3260,6 +3488,7 @@ impl Qwen4Model {
             on_chunk_done(processed);
         }
 
+        let routing = cache.moe_routing;
         let s = &mut cache.scratch;
         s.h_buf
             .copy_from_slice(&b.h_buf[(last_t_len - 1) * hc_hidden..last_t_len * hc_hidden]);
@@ -3282,7 +3511,7 @@ impl Qwen4Model {
                 Some(&mut s.hc_inject_buf),
                 norm_ready,
             );
-            step_moe(cfg, l_idx, &layer.mlp, s, None);
+            step_moe(cfg, l_idx, &layer.mlp, s, None, routing);
             let next_nw = if l_idx + 1 < self.layers.len() {
                 &self.layers[l_idx + 1].mlp_hc.hc_norm
             } else {
@@ -3973,6 +4202,15 @@ impl Qwen4Model {
         }
 
         // Embed all tokens and compute per-slot RoPE cos/sin tables.
+        let first_routing = slots[0].cache.moe_routing;
+        let batch_routing = if slots.iter().all(|s| s.cache.moe_routing == first_routing) {
+            BatchMoeRouting::Uniform(first_routing)
+        } else {
+            for (slot, &(start, end)) in slots.iter().zip(ranges.iter()) {
+                b.moe_tok_routing[start..end].fill(slot.cache.moe_routing);
+            }
+            BatchMoeRouting::ScratchPerToken
+        };
         for (slot, &(start, _)) in slots.iter().zip(ranges.iter()) {
             let base_pos = slot.cache.pos;
             for (local_t, &tok) in slot.tokens.iter().enumerate() {
@@ -4007,7 +4245,7 @@ impl Qwen4Model {
                 hc_mix_batch(cfg, attn_hc, t_total, b, true, norm_ready);
                 match &layer.attn {
                     LayerAttn::Linear(gdn) => {
-                        step_gdn_multi(cfg, gdn, l_idx, slots, &ranges, t_total, b);
+                        step_gdn_multi(cfg, &self.dispatch, gdn, l_idx, slots, &ranges, t_total, b);
                     }
                     LayerAttn::Full(qsa) => {
                         step_qsa_multi(
@@ -4035,7 +4273,7 @@ impl Qwen4Model {
             }
             if run_mlp {
                 hc_mix_batch(cfg, &layer.mlp_hc, t_total, b, true, norm_ready);
-                step_moe_batch(cfg, &layer.mlp, t_total, b);
+                step_moe_batch(cfg, &layer.mlp, t_total, b, batch_routing);
                 if l_idx + 1 < limit && self.layers[l_idx + 1].ple.is_none() {
                     let next = &self.layers[l_idx + 1];
                     let nw = next
@@ -4070,6 +4308,7 @@ impl Qwen4Model {
 
         // Compact only tokens requesting logits before running tail MLP layers + final_hc + lm_head.
         if n_out < t_total {
+            let compact_routing = matches!(batch_routing, BatchMoeRouting::ScratchPerToken);
             let mut dst_t = 0usize;
             for (slot, &(start, _)) in slots.iter().zip(ranges.iter()) {
                 for local_t in slot.logits_start..slot.tokens.len() {
@@ -4078,6 +4317,9 @@ impl Qwen4Model {
                         let (head, tail) = b.h_buf.split_at_mut(src_t * hc_hidden);
                         head[dst_t * hc_hidden..(dst_t + 1) * hc_hidden]
                             .copy_from_slice(&tail[..hc_hidden]);
+                        if compact_routing {
+                            b.moe_tok_routing[dst_t] = b.moe_tok_routing[src_t];
+                        }
                     }
                     dst_t += 1;
                 }
@@ -4090,7 +4332,7 @@ impl Qwen4Model {
             let tail_layers = &self.layers[ls..];
             for (ti, layer) in tail_layers.iter().enumerate() {
                 hc_mix_batch(cfg, &layer.mlp_hc, n_out, b, true, tail_norm_ready);
-                step_moe_batch(cfg, &layer.mlp, n_out, b);
+                step_moe_batch(cfg, &layer.mlp, n_out, b, batch_routing);
                 let next_nw = if ti + 1 < tail_layers.len() {
                     &tail_layers[ti + 1].mlp_hc.hc_norm
                 } else {
@@ -5585,6 +5827,7 @@ fn gdn_recurrence_head_scalar(
 #[allow(clippy::too_many_arguments)]
 fn step_gdn_multi(
     cfg: &Qwen4Config,
+    dispatch: &ModelDispatchProfile,
     gdn: &GatedDeltaNetWeights,
     layer_idx: usize,
     slots: &mut [SpecSlotForwardItem<'_>],
@@ -5868,7 +6111,7 @@ fn step_gdn_multi(
     let gate_act = cfg.output_gate_act;
     let heads_out_ptr = SendMutPtr(b.gdn_heads_out_all.as_mut_ptr());
 
-    gdn_for_each_head(n_slots_w, nv, t_total == n_slots_w, |si, vh| {
+    gdn_for_each_head(dispatch, n_slots_w, nv, t_total == n_slots_w, |si, vh| {
         let (start, end, rec_ptr, commit_state) = slot_meta[si];
         // SAFETY: Each `(si, vh)` owns a disjoint `k_head_dim * v_head_dim` head slice.
         let s_mat = unsafe {
@@ -7704,6 +7947,7 @@ pub(crate) struct BatchScratch {
     moe_tok_pairs: Vec<(usize, f32)>,
     moe_tok_counts: Vec<usize>,
     moe_tok_indices: Vec<usize>,
+    moe_tok_routing: Vec<MoeRoutingConfig>,
     moe_exp_gu_all: Vec<f32>,
     moe_exp_dn_in_all: Vec<f32>,
     moe_exp_out_all: Vec<f32>,
@@ -7778,6 +8022,7 @@ impl BatchScratch {
             moe_tok_pairs: vec![(0, 0.0); max_pairs],
             moe_tok_counts: vec![0; max_t],
             moe_tok_indices: vec![0; max_pairs],
+            moe_tok_routing: vec![MoeRoutingConfig::default(); max_t],
             moe_exp_gu_all: vec![0.0; max_pairs * 2 * cfg.moe_intermediate_size],
             moe_exp_dn_in_all: vec![0.0; max_pairs * cfg.moe_intermediate_size],
             moe_exp_out_all: vec![0.0; max_pairs * h],
@@ -7929,13 +8174,81 @@ pub(crate) fn hc_inject_and_norm_batch(
     }
 }
 
-const FUSED_MOE_MIN_ACTIVE_EXPERTS: usize = 48;
+#[derive(Clone, Copy)]
+pub(crate) enum BatchMoeRouting {
+    Uniform(MoeRoutingConfig),
+    ScratchPerToken,
+}
+
+/// Token-alpha top-`k` routing (arXiv:2612.13386): selects the top `k_exp` experts descending
+/// (breaking ties by lower expert index), computes `denom = sum(top_k_probs[0..k_exp])` over all
+/// `k_exp` experts before truncation, selects `r` experts according to `routing`, and when
+/// `norm_topk_prob` is true scales only the kept `0..r` weights by `denom.recip()`.
+pub(crate) fn route_topk_token_alpha(
+    router: &[f32],
+    k_exp: usize,
+    norm_topk_prob: bool,
+    routing: MoeRoutingConfig,
+    out: &mut Vec<(usize, f32)>,
+) {
+    out.clear();
+    for (idx, &prob) in router.iter().enumerate() {
+        if out.len() < k_exp {
+            out.push((idx, prob));
+            if out.len() == k_exp {
+                out.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            }
+        } else if let Some(&last) = out.last()
+            && (prob > last.1 || (prob == last.1 && idx < last.0))
+        {
+            out[k_exp - 1] = (idx, prob);
+            out.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        }
+    }
+
+    let need_denom = norm_topk_prob || routing.expert_mass_threshold.is_some();
+    let denom = if need_denom {
+        out.iter().map(|&(_, w)| w).sum::<f32>()
+    } else {
+        0.0
+    };
+
+    if !routing.is_default() {
+        let max_r = routing.active_experts.unwrap_or(k_exp).min(out.len());
+        let r = if let Some(tau) = routing.expert_mass_threshold {
+            let min_r = routing.min_active_experts.unwrap_or(1).min(max_r);
+            let target = tau * denom;
+            let mut cum = 0.0_f32;
+            let mut chosen = max_r;
+            for (i, &(_, w)) in out[..max_r].iter().enumerate() {
+                cum += w;
+                let count = i + 1;
+                if count >= min_r && cum >= target {
+                    chosen = count;
+                    break;
+                }
+            }
+            chosen
+        } else {
+            max_r
+        };
+        out.truncate(r);
+    }
+
+    if norm_topk_prob {
+        let inv = denom.recip();
+        for &mut (_, ref mut w) in out.iter_mut() {
+            *w *= inv;
+        }
+    }
+}
 
 pub(crate) fn step_moe_batch(
     cfg: &Qwen4Config,
     moe: &MoeWeights,
     t_len: usize,
     b: &mut BatchScratch,
+    routing: BatchMoeRouting,
 ) {
     let h = cfg.hidden_size;
     let i_sh = cfg.shared_expert_intermediate_size;
@@ -7959,8 +8272,7 @@ pub(crate) fn step_moe_batch(
         && (moe.shared_gate.is_w8_r16()
             || moe.shared_up.is_w8_r16()
             || moe.experts_gate_up.is_w8_r16());
-    let may_fuse_experts = t_len * k_exp >= FUSED_MOE_MIN_ACTIVE_EXPERTS
-        && n_exp >= FUSED_MOE_MIN_ACTIVE_EXPERTS;
+    let may_fuse_experts = t_len >= moe.policy.min_t_len_for_fused;
 
     if may_fuse_experts {
         if need_x_act {
@@ -8003,31 +8315,16 @@ pub(crate) fn step_moe_batch(
         bucket.clear();
     }
     b.moe_tok_counts[..t_len].fill(0);
+    let tok_routing = &b.moe_tok_routing;
     let topk = &mut b.moe_topk_buf;
     for t in 0..t_len {
         let router = &mut router_all[t * n_exp..(t + 1) * n_exp];
         softmax_in_place(router);
-        topk.clear();
-        for (idx, &prob) in router.iter().enumerate() {
-            if topk.len() < k_exp {
-                topk.push((idx, prob));
-                if topk.len() == k_exp {
-                    topk.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-                }
-            } else if let Some(&last) = topk.last()
-                && (prob > last.1 || (prob == last.1 && idx < last.0))
-            {
-                topk[k_exp - 1] = (idx, prob);
-                topk.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            }
-        }
-        if cfg.norm_topk_prob {
-            let sum: f32 = topk.iter().map(|&(_, w)| w).sum();
-            let inv = sum.recip();
-            for &mut (_, ref mut w) in topk.iter_mut() {
-                *w *= inv;
-            }
-        }
+        let routing_t = match routing {
+            BatchMoeRouting::Uniform(r) => r,
+            BatchMoeRouting::ScratchPerToken => tok_routing[t],
+        };
+        route_topk_token_alpha(router, k_exp, cfg.norm_topk_prob, routing_t, topk);
         for &(exp_idx, weight) in topk.iter() {
             b.moe_buckets[exp_idx].push((t, weight));
         }
@@ -8052,7 +8349,12 @@ pub(crate) fn step_moe_batch(
         total_pairs += n_tok;
     }
 
-    if may_fuse_experts && specs.len() >= FUSED_MOE_MIN_ACTIVE_EXPERTS {
+    let fused_tasks = t_len.div_ceil(FUSED_MOE_MAX_TOK_PER_TASK)
+        + specs
+            .iter()
+            .map(|&(_, _, n)| n.div_ceil(FUSED_MOE_MAX_TOK_PER_TASK))
+            .sum::<usize>();
+    if may_fuse_experts && is_fused_moe_balanced(fused_tasks, moe.policy.num_threads) {
         step_moe_fused_experts_and_shared_par(
             &moe.experts_gate_up,
             &moe.experts_down,
@@ -8092,8 +8394,9 @@ pub(crate) fn step_moe_batch(
         return;
     }
 
-    // Degenerate fallback when `t_len * k_exp >= 48` activated fewer than 48 unique experts:
-    // compute deferred shared_gate/shared_up now and fall through to fine-grained row splitting.
+    // Degenerate fallback when expected active experts cleared `min_t_len_for_fused` but actual
+    // routed task count fell outside `is_fused_moe_balanced`: compute deferred shared_gate/shared_up
+    // now and fall through to fine-grained row splitting.
     if may_fuse_experts {
         if need_x_act {
             matmat_fused_par_prequant(
@@ -8449,6 +8752,7 @@ fn step_ple(
 
 fn step_gdn(
     cfg: &Qwen4Config,
+    dispatch: &ModelDispatchProfile,
     gdn: &GatedDeltaNetWeights,
     conv_state: &mut [f32],
     recurrent_state: &mut [f32],
@@ -8557,7 +8861,7 @@ fn step_gdn(
     let heads_out_ptr = SendMutPtr(s.gdn_heads_out_buf.as_mut_ptr());
     let head_stride = k_head_dim * v_head_dim;
     let rec_ptr = SendMutPtr(recurrent_state.as_mut_ptr());
-    gdn_for_each_head(1, nv, true, |_, vh| {
+    gdn_for_each_head(dispatch, 1, nv, true, |_, vh| {
         // SAFETY: Each `vh` owns disjoint `recurrent_state[vh * head_stride..]` and
         // `[vh * v_head_dim..(vh + 1) * v_head_dim)` output.
         let s_mat = unsafe {
@@ -8861,6 +9165,7 @@ pub(crate) fn step_moe(
     moe: &MoeWeights,
     s: &mut Scratch,
     hebbian: Option<&mut HebbianDownAdapter>,
+    routing: MoeRoutingConfig,
 ) {
     let x = &s.mixed_buf;
     let h = cfg.hidden_size;
@@ -8912,30 +9217,13 @@ pub(crate) fn step_moe(
     }
     softmax_in_place(router);
 
-    s.moe_topk_buf.clear();
-    for (idx, &prob) in router.iter().enumerate() {
-        if s.moe_topk_buf.len() < cfg.num_experts_per_tok {
-            s.moe_topk_buf.push((idx, prob));
-            if s.moe_topk_buf.len() == cfg.num_experts_per_tok {
-                s.moe_topk_buf
-                    .sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            }
-        } else if let Some(&last) = s.moe_topk_buf.last()
-            && (prob > last.1 || (prob == last.1 && idx < last.0))
-        {
-            s.moe_topk_buf[cfg.num_experts_per_tok - 1] = (idx, prob);
-            s.moe_topk_buf
-                .sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        }
-    }
-
-    if cfg.norm_topk_prob {
-        let sum: f32 = s.moe_topk_buf.iter().map(|&(_, w)| w).sum();
-        let inv = sum.recip();
-        for &mut (_, ref mut w) in &mut s.moe_topk_buf {
-            *w *= inv;
-        }
-    }
+    route_topk_token_alpha(
+        router,
+        cfg.num_experts_per_tok,
+        cfg.norm_topk_prob,
+        routing,
+        &mut s.moe_topk_buf,
+    );
 
     let k_active = s.moe_topk_buf.len();
     matvec_experts_topk_par(
@@ -9574,6 +9862,7 @@ mod tests {
 
         let moe_bf16 = MoeWeights {
             num_experts: n_exp,
+            policy: MoeLayerPolicy::for_layer(n_exp, k_exp, 16),
             gate: LinearWeight::Bf16(Bf16Tensor::from_bytes_for_test(
                 gate_bytes.clone(),
                 vec![n_exp, h],
@@ -9591,6 +9880,7 @@ mod tests {
 
         let moe_w8 = MoeWeights {
             num_experts: n_exp,
+            policy: MoeLayerPolicy::for_layer(n_exp, k_exp, 16),
             gate: LinearWeight::Bf16(Bf16Tensor::from_bytes_for_test(
                 gate_bytes,
                 vec![n_exp, h],
@@ -9617,16 +9907,28 @@ mod tests {
 
                 let got = if b_sz == 1 {
                     scratch.mixed_buf.copy_from_slice(&x_all);
-                    step_moe(&cfg, 0, moe, &mut scratch, None);
+                    step_moe(&cfg, 0, moe, &mut scratch, None, MoeRoutingConfig::default());
                     scratch.sub_out_buf.clone()
                 } else {
                     batch_scratch.mixed_all[..b_sz * h].copy_from_slice(&x_all);
-                    step_moe_batch(&cfg, moe, b_sz, &mut batch_scratch);
+                    step_moe_batch(
+                        &cfg,
+                        moe,
+                        b_sz,
+                        &mut batch_scratch,
+                        BatchMoeRouting::Uniform(MoeRoutingConfig::default()),
+                    );
                     if b_sz >= 32 {
+                        let fused_tasks = b_sz.div_ceil(FUSED_MOE_MAX_TOK_PER_TASK)
+                            + batch_scratch
+                                .moe_active_specs
+                                .iter()
+                                .map(|&(_, _, n)| n.div_ceil(FUSED_MOE_MAX_TOK_PER_TASK))
+                                .sum::<usize>();
                         assert!(
-                            batch_scratch.moe_active_specs.len() >= FUSED_MOE_MIN_ACTIVE_EXPERTS,
-                            "{label} B={b_sz} expected E_active >= 48, got {}",
-                            batch_scratch.moe_active_specs.len()
+                            is_fused_moe_balanced(fused_tasks, moe.policy.num_threads),
+                            "{label} B={b_sz} expected balanced fused MoE tasks, got {fused_tasks} (nt={})",
+                            moe.policy.num_threads
                         );
                         if b_sz == 64 {
                             let max_n = batch_scratch
@@ -10271,6 +10573,7 @@ mod tests {
                     tail_start_pos: 0,
                 }],
                 mtp: None,
+                moe_routing: MoeRoutingConfig::default(),
                 gdn_num_vh: cfg.linear_num_value_heads,
                 gdn_k_head_dim: cfg.linear_key_head_dim,
                 gdn_v_head_dim: cfg.linear_value_head_dim,
@@ -10959,6 +11262,7 @@ mod tests {
                     tail_start_pos: COMP_G * 16,
                 }],
                 mtp: None,
+                moe_routing: MoeRoutingConfig::default(),
                 gdn_num_vh: cfg.linear_num_value_heads,
                 gdn_k_head_dim: cfg.linear_key_head_dim,
                 gdn_v_head_dim: cfg.linear_value_head_dim,
@@ -11075,5 +11379,542 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0_f32, f32::max);
         assert!(max_d < 1e-5, "step_qsa_multi vs step_qsa at 8190..8201: max_diff={max_d}");
+    }
+
+    #[test]
+    fn dispatch_profile_scales_with_checkpoint_and_topology() {
+        let mut cfg = make_test_moe_config(256, 8, 2048, 512, 512);
+        cfg.linear_num_value_heads = 32;
+        cfg.linear_key_head_dim = 128;
+        cfg.linear_value_head_dim = 128;
+        let l3_96m = 96 * 1024 * 1024;
+        let l3_32m = 32 * 1024 * 1024;
+
+        // Full 40L Qwen4-35B-A3B: 30 GDN (60 MiB/slot), 10 QSA, E=256.
+        let full_exp = vec![256usize; 40];
+        let full = ModelDispatchProfile::compute(&cfg, &full_exp, 30, 10, 16, true, l3_96m, l3_32m);
+        assert_eq!(full.gdn_state_bytes_per_slot, 60 * 1024 * 1024);
+        assert_eq!(full.vcache_ccd0_max_slots, 1);
+        assert_eq!(full.vcache_split_max_slots, 2);
+        assert_eq!(full.min_num_experts, 256);
+        assert_eq!(full.max_num_experts, 256);
+        assert!((full.avg_num_experts - 256.0).abs() < 1e-6);
+        assert!(full.recommended_batch_slots >= 60);
+
+        // Pruned drop12_pareto64: 21 GDN (42 MiB/slot), 7 QSA, E=32..128 (avg 64).
+        let pareto64_exp = [
+            80, 64, 48, 32, 32, 32, 32, 48, 64, 32, 32, 48, 32, 64, 128, 48, 48, 32, 128, 48, 80,
+            80, 96, 80, 64, 64, 96, 48, 80, 64, 64, 48, 64, 80, 80, 80, 64, 64, 96, 96,
+        ];
+        let pruned =
+            ModelDispatchProfile::compute(&cfg, &pareto64_exp, 21, 7, 16, true, l3_96m, l3_32m);
+        assert_eq!(pruned.gdn_state_bytes_per_slot, 42 * 1024 * 1024);
+        assert_eq!(pruned.vcache_ccd0_max_slots, 2);
+        assert_eq!(pruned.vcache_split_max_slots, 3);
+        assert_eq!(pruned.min_num_experts, 32);
+        assert_eq!(pruned.max_num_experts, 128);
+        assert!((pruned.avg_num_experts - 64.0).abs() < 1e-6);
+        assert!(pruned.recommended_batch_slots < full.recommended_batch_slots);
+        assert!(pruned.recommended_batch_slots <= 32);
+
+        // Non-V-Cache topology disables CCD pinning completely.
+        let no_vc = ModelDispatchProfile::compute(&cfg, &pareto64_exp, 21, 7, 16, false, l3_32m, l3_32m);
+        assert_eq!(no_vc.vcache_ccd0_max_slots, 0);
+        assert_eq!(no_vc.vcache_split_max_slots, 0);
+    }
+
+    #[test]
+    fn moe_layer_policy_scales_with_experts_and_threads() {
+        // Wave-balance checks at 16 threads.
+        assert!(!is_fused_moe_balanced(31, 16));
+        assert!(is_fused_moe_balanced(32, 16));
+        assert!(!is_fused_moe_balanced(33, 16));
+        assert!(is_fused_moe_balanced(39, 16));
+        assert!(is_fused_moe_balanced(48, 16));
+        assert!(is_fused_moe_balanced(1, 1));
+
+        for &nt in &[8usize, 16] {
+            for &e in &[256usize, 128, 80, 64, 48, 32] {
+                let pol = MoeLayerPolicy::for_layer(e, 8, nt);
+                assert!(
+                    pol.min_t_len_for_fused >= 1 && pol.min_t_len_for_fused <= 256,
+                    "nt={nt} E={e}: unexpected min_t_len_for_fused={}",
+                    pol.min_t_len_for_fused
+                );
+                let expected_tasks = |t: usize| {
+                    let e_exp = expected_active_experts(e, 8, t);
+                    let mean_tok = (t * 8) as f64 / e as f64;
+                    let exp_chunks_per_active = if mean_tok <= 12.0 {
+                        1.0
+                    } else {
+                        (mean_tok / FUSED_MOE_MAX_TOK_PER_TASK as f64 + 0.5).max(1.0)
+                    };
+                    t.div_ceil(FUSED_MOE_MAX_TOK_PER_TASK)
+                        + (e_exp * exp_chunks_per_active).round() as usize
+                };
+                assert!(is_fused_moe_balanced(
+                    expected_tasks(pol.min_t_len_for_fused),
+                    nt
+                ));
+                if pol.min_t_len_for_fused > 1 {
+                    assert!(!is_fused_moe_balanced(
+                        expected_tasks(pol.min_t_len_for_fused - 1),
+                        nt
+                    ));
+                }
+            }
+            if nt >= 16 {
+                assert!(
+                    MoeLayerPolicy::for_layer(32, 8, nt).min_t_len_for_fused
+                        > MoeLayerPolicy::for_layer(256, 8, nt).min_t_len_for_fused
+                );
+            } else {
+                assert!(
+                    MoeLayerPolicy::for_layer(32, 8, nt).min_t_len_for_fused
+                        >= MoeLayerPolicy::for_layer(256, 8, nt).min_t_len_for_fused
+                );
+            }
+        }
+        // Smaller thread pool unlocks fused MoE earlier than 16 threads.
+        let p8 = MoeLayerPolicy::for_layer(64, 8, 8);
+        let p16 = MoeLayerPolicy::for_layer(64, 8, 16);
+        assert!(p8.min_t_len_for_fused < p16.min_t_len_for_fused);
+    }
+
+    #[test]
+    fn moe_batch_matches_reference_on_pruned_e32_and_e48_at_b9_and_b64() {
+        let mut seed = 0x51_dead_beef_0042_u64;
+        let k_exp = 8usize;
+        let h = 128usize;
+        let i_moe = 64usize;
+        let i_sh = 64usize;
+
+        for &(n_exp, batches) in &[(32usize, &[9usize, 64][..]), (48usize, &[9usize][..])] {
+            let cfg = make_test_moe_config(n_exp, k_exp, h, i_moe, i_sh);
+            let mut gate_bytes = Vec::with_capacity(n_exp * h * 2);
+            for _ in 0..n_exp * h {
+                let bits = crate::ops::f32_to_bf16(test_lcg(&mut seed) * 0.35);
+                gate_bytes.extend_from_slice(&bits.to_le_bytes());
+            }
+            let mut sh_gate_vec_bytes = Vec::with_capacity(h * 2);
+            for _ in 0..h {
+                let bits = crate::ops::f32_to_bf16(test_lcg(&mut seed) * 0.25);
+                sh_gate_vec_bytes.extend_from_slice(&bits.to_le_bytes());
+            }
+            let moe_w8 = MoeWeights {
+                num_experts: n_exp,
+                policy: MoeLayerPolicy::for_layer(n_exp, k_exp, 16),
+                gate: LinearWeight::Bf16(Bf16Tensor::from_bytes_for_test(
+                    gate_bytes,
+                    vec![n_exp, h],
+                )),
+                experts_gate_up: make_w8_experts(n_exp, 2 * i_moe, h, &mut seed, 0.0012),
+                experts_down: make_w8_experts(n_exp, h, i_moe, &mut seed, 0.0012),
+                shared_gate: make_w8_linear(i_sh, h, &mut seed, 0.0012),
+                shared_up: make_w8_linear(i_sh, h, &mut seed, 0.0012),
+                shared_down: make_w8_linear(h, i_sh, &mut seed, 0.0012),
+                shared_expert_gate: Bf16Tensor::from_bytes_for_test(sh_gate_vec_bytes, vec![1, h]),
+            };
+            let mut bs = BatchScratch::new(&cfg, 64, 16);
+            for &b_sz in batches {
+                let x_all: Vec<f32> = (0..b_sz * h).map(|_| test_lcg(&mut seed)).collect();
+                let expected = step_moe_reference_per_token(&cfg, &moe_w8, &x_all, b_sz);
+                bs.mixed_all[..b_sz * h].copy_from_slice(&x_all);
+                step_moe_batch(
+                    &cfg,
+                    &moe_w8,
+                    b_sz,
+                    &mut bs,
+                    BatchMoeRouting::Uniform(MoeRoutingConfig::default()),
+                );
+                let max_diff = expected
+                    .iter()
+                    .zip(&bs.sub_out_all[..b_sz * h])
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0_f32, f32::max);
+                assert!(
+                    max_diff < 1e-5,
+                    "pruned E={n_exp} B={b_sz} max_diff={max_diff} (expected < 1e-5)"
+                );
+            }
+        }
+    }
+
+    fn step_moe_reference_token_alpha(
+        cfg: &Qwen4Config,
+        moe: &MoeWeights,
+        x_all: &[f32],
+        t_len: usize,
+        tok_routing: &[MoeRoutingConfig],
+        renorm_over_r: bool,
+    ) -> Vec<f32> {
+        let h = cfg.hidden_size;
+        let i_sh = cfg.shared_expert_intermediate_size;
+        let i_moe = cfg.moe_intermediate_size;
+        let n_exp = moe.num_experts;
+        let k_exp = cfg.num_experts_per_tok;
+        let mut out_all = vec![0.0_f32; t_len * h];
+        let mut router = vec![0.0_f32; n_exp];
+        let mut sh_gate = vec![0.0_f32; i_sh];
+        let mut sh_up = vec![0.0_f32; i_sh];
+        let mut sh_mid = vec![0.0_f32; i_sh];
+        let mut sh_out = vec![0.0_f32; h];
+        let mut exp_gu = vec![0.0_f32; 2 * i_moe];
+        let mut exp_mid = vec![0.0_f32; i_moe];
+        let mut exp_out = vec![0.0_f32; h];
+        let mut topk: Vec<(usize, f32)> = Vec::with_capacity(k_exp);
+
+        for t in 0..t_len {
+            let x = &x_all[t * h..(t + 1) * h];
+            moe.gate.matvec(x, &mut router);
+            softmax_in_place(&mut router);
+
+            // Sort all experts descending (tie-break lower index first) and take top k_exp.
+            let mut all_exp: Vec<(usize, f32)> = router.iter().copied().enumerate().collect();
+            all_exp.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            topk.clear();
+            topk.extend_from_slice(&all_exp[..k_exp]);
+
+            let full_k_denom: f32 = topk.iter().map(|&(_, w)| w).sum();
+            let routing = tok_routing[t];
+            let max_r = routing.active_experts.unwrap_or(k_exp).min(k_exp);
+            let r = if let Some(tau) = routing.expert_mass_threshold {
+                let min_r = routing.min_active_experts.unwrap_or(1).min(max_r);
+                let mut cum = 0.0_f32;
+                let mut chosen = max_r;
+                for (i, &(_, w)) in topk[..max_r].iter().enumerate() {
+                    cum += w;
+                    if i + 1 >= min_r && cum >= tau * full_k_denom {
+                        chosen = i + 1;
+                        break;
+                    }
+                }
+                chosen
+            } else {
+                max_r
+            };
+            topk.truncate(r);
+            if cfg.norm_topk_prob {
+                let denom = if renorm_over_r {
+                    topk.iter().map(|&(_, w)| w).sum::<f32>()
+                } else {
+                    full_k_denom
+                };
+                let inv = denom.recip();
+                for &mut (_, ref mut w) in &mut topk {
+                    *w *= inv;
+                }
+            }
+
+            moe.shared_gate.matvec(x, &mut sh_gate);
+            moe.shared_up.matvec(x, &mut sh_up);
+            swiglu_slice(&sh_gate, &sh_up, &mut sh_mid);
+            moe.shared_down.matvec(&sh_mid, &mut sh_out);
+            let sh_scale = sigmoid(dot_bf16_f32(moe.shared_expert_gate.bytes(), x));
+
+            let dst = &mut out_all[t * h..(t + 1) * h];
+            for d in 0..h {
+                dst[d] = sh_out[d] * sh_scale;
+            }
+            for &(exp_idx, weight) in &topk {
+                moe.experts_gate_up.matvec_expert_seq(exp_idx, x, &mut exp_gu);
+                swiglu_slice(&exp_gu[..i_moe], &exp_gu[i_moe..], &mut exp_mid);
+                moe.experts_down.matvec_expert_seq(exp_idx, &exp_mid, &mut exp_out);
+                for d in 0..h {
+                    dst[d] += weight * exp_out[d];
+                }
+            }
+        }
+        out_all
+    }
+
+    #[test]
+    fn route_topk_token_alpha_math_and_dynamic_threshold() {
+        let mut out = Vec::new();
+        // Top-8 probs: [0.20, 0.16, 0.12, 0.10, 0.08, 0.06, 0.04, 0.04] -> sum = 0.80.
+        let probs = [0.02, 0.20, 0.04, 0.16, 0.01, 0.12, 0.06, 0.10, 0.04, 0.08];
+        let k_exp = 8usize;
+        let full_denom = 0.20 + 0.16 + 0.12 + 0.10 + 0.08 + 0.06 + 0.04 + 0.04;
+
+        // Default and explicit r == k match identically and sum to 1.0.
+        let def = MoeRoutingConfig::default();
+        route_topk_token_alpha(&probs, k_exp, true, def, &mut out);
+        let sum_def: f32 = out.iter().map(|&(_, w)| w).sum();
+        assert_eq!(out.len(), k_exp);
+        assert!((sum_def - 1.0).abs() < 1e-6);
+
+        let mut out_k = Vec::new();
+        route_topk_token_alpha(
+            &probs,
+            k_exp,
+            true,
+            MoeRoutingConfig {
+                active_experts: Some(k_exp),
+                ..def
+            },
+            &mut out_k,
+        );
+        assert_eq!(out_k, out);
+
+        // r < k divides by full-k denom, so weights sum strictly to < 1.0.
+        for r in [1usize, 2, 4] {
+            route_topk_token_alpha(
+                &probs,
+                k_exp,
+                true,
+                MoeRoutingConfig {
+                    active_experts: Some(r),
+                    ..def
+                },
+                &mut out,
+            );
+            assert_eq!(out.len(), r);
+            let exp_sum = out_k[..r].iter().map(|&(_, w)| w).sum::<f32>();
+            let got_sum = out.iter().map(|&(_, w)| w).sum::<f32>();
+            assert!((got_sum - exp_sum).abs() < 1e-6);
+            assert!(got_sum < 1.0, "token-alpha weights for r={r} must sum to < 1.0, got {got_sum}");
+            for i in 0..r {
+                assert_eq!(out[i].0, out_k[i].0);
+                assert!((out[i].1 - out_k[i].1).abs() < 1e-6);
+                assert!((out[i].1 - probs[out[i].0] / full_denom).abs() < 1e-6);
+            }
+        }
+
+        // norm_topk_prob = false preserves raw probabilities while threshold still uses full-k denom.
+        route_topk_token_alpha(
+            &probs,
+            k_exp,
+            false,
+            MoeRoutingConfig {
+                active_experts: None,
+                expert_mass_threshold: Some(0.55), // 0.55 * 0.80 = 0.44 -> 0.20 + 0.16 + 0.12 = 0.48 (r=3)
+                min_active_experts: None,
+            },
+            &mut out,
+        );
+        assert_eq!(out.len(), 3);
+        assert!((out[0].1 - 0.20).abs() < 1e-6);
+        assert!((out[1].1 - 0.16).abs() < 1e-6);
+        assert!((out[2].1 - 0.12).abs() < 1e-6);
+
+        // Dynamic threshold chooses smaller r on peaked distribution and larger r on flat distribution.
+        let peaked = [0.70, 0.05, 0.04, 0.03, 0.02, 0.02, 0.01, 0.01, 0.0, 0.0];
+        let flat = [0.10; 10];
+        let dyn_cfg = MoeRoutingConfig {
+            active_experts: Some(6),
+            expert_mass_threshold: Some(0.70),
+            min_active_experts: Some(2),
+        };
+        route_topk_token_alpha(&peaked, k_exp, true, dyn_cfg, &mut out);
+        assert_eq!(out.len(), 2, "min_active_experts floor must hold on peaked distribution");
+        let peaked_sum: f32 = out.iter().map(|&(_, w)| w).sum();
+        assert!(peaked_sum < 1.0);
+
+        route_topk_token_alpha(&flat, k_exp, true, dyn_cfg, &mut out);
+        assert_eq!(out.len(), 6, "active_experts cap must hold on flat distribution");
+        // Tie-break selects lower indices first.
+        let flat_ids: Vec<usize> = out.iter().map(|&(idx, _)| idx).collect();
+        assert_eq!(flat_ids, vec![0, 1, 2, 3, 4, 5]);
+        let flat_sum: f32 = out.iter().map(|&(_, w)| w).sum();
+        assert!((flat_sum - 0.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn moe_token_alpha_reduction_matches_full_k_denom_reference_bf16_and_w8r16() {
+        let mut seed = 0x77_abcd_1234_9999_u64;
+        let n_exp = 64usize;
+        let k_exp = 8usize;
+        let h = 128usize;
+        let i_moe = 64usize;
+        let i_sh = 64usize;
+
+        let mut gate_bytes = Vec::with_capacity(n_exp * h * 2);
+        for e in 0..n_exp {
+            for c in 0..h {
+                let mut v = test_lcg(&mut seed) * 0.35;
+                if e == 0 && c == 0 {
+                    v = 3.5;
+                }
+                gate_bytes.extend_from_slice(&crate::ops::f32_to_bf16(v).to_le_bytes());
+            }
+        }
+        let mut sh_gate_vec_bytes = Vec::with_capacity(h * 2);
+        for _ in 0..h {
+            sh_gate_vec_bytes
+                .extend_from_slice(&crate::ops::f32_to_bf16(test_lcg(&mut seed) * 0.25).to_le_bytes());
+        }
+        let moe_bf16 = MoeWeights {
+            num_experts: n_exp,
+            policy: MoeLayerPolicy::for_layer(n_exp, k_exp, 16),
+            gate: LinearWeight::Bf16(Bf16Tensor::from_bytes_for_test(
+                gate_bytes.clone(),
+                vec![n_exp, h],
+            )),
+            experts_gate_up: make_bf16_experts(n_exp, 2 * i_moe, h, &mut seed, 0.15),
+            experts_down: make_bf16_experts(n_exp, h, i_moe, &mut seed, 0.15),
+            shared_gate: make_bf16_linear(i_sh, h, &mut seed, 0.15),
+            shared_up: make_bf16_linear(i_sh, h, &mut seed, 0.15),
+            shared_down: make_bf16_linear(h, i_sh, &mut seed, 0.15),
+            shared_expert_gate: Bf16Tensor::from_bytes_for_test(
+                sh_gate_vec_bytes.clone(),
+                vec![1, h],
+            ),
+        };
+        let moe_w8 = MoeWeights {
+            num_experts: n_exp,
+            policy: MoeLayerPolicy::for_layer(n_exp, k_exp, 16),
+            gate: LinearWeight::Bf16(Bf16Tensor::from_bytes_for_test(
+                gate_bytes,
+                vec![n_exp, h],
+            )),
+            experts_gate_up: make_w8_experts(n_exp, 2 * i_moe, h, &mut seed, 0.0012),
+            experts_down: make_w8_experts(n_exp, h, i_moe, &mut seed, 0.0012),
+            shared_gate: make_w8_linear(i_sh, h, &mut seed, 0.0012),
+            shared_up: make_w8_linear(i_sh, h, &mut seed, 0.0012),
+            shared_down: make_w8_linear(h, i_sh, &mut seed, 0.0012),
+            shared_expert_gate: Bf16Tensor::from_bytes_for_test(sh_gate_vec_bytes, vec![1, h]),
+        };
+
+        let def = MoeRoutingConfig::default();
+        let full_k = MoeRoutingConfig {
+            active_experts: Some(k_exp),
+            ..def
+        };
+        let policies = [
+            full_k,
+            MoeRoutingConfig {
+                active_experts: Some(1),
+                ..def
+            },
+            MoeRoutingConfig {
+                active_experts: Some(3),
+                ..def
+            },
+            MoeRoutingConfig {
+                active_experts: Some(5),
+                ..def
+            },
+            MoeRoutingConfig {
+                active_experts: None,
+                expert_mass_threshold: Some(0.55),
+                min_active_experts: None,
+            },
+            MoeRoutingConfig {
+                active_experts: Some(6),
+                expert_mass_threshold: Some(0.60),
+                min_active_experts: Some(2),
+            },
+        ];
+
+        for norm_topk_prob in [true, false] {
+            let mut cfg = make_test_moe_config(n_exp, k_exp, h, i_moe, i_sh);
+            cfg.norm_topk_prob = norm_topk_prob;
+            let mut scratch = make_test_scratch(&cfg);
+            let mut bs = BatchScratch::new(&cfg, 64, 16);
+
+            for (label, moe) in [("BF16", &moe_bf16), ("W8R16", &moe_w8)] {
+                for &b_sz in &[1usize, 4, 32, 64] {
+                    let mut x_all: Vec<f32> = (0..b_sz * h).map(|_| test_lcg(&mut seed)).collect();
+                    for t in 0..b_sz {
+                        x_all[t * h] = if t % 2 == 0 { 1.5 } else { -0.5 };
+                    }
+
+                    // Baseline (all None) vs active_experts == Some(k) must be bit-for-bit identical.
+                    let baseline = if b_sz == 1 {
+                        scratch.mixed_buf.copy_from_slice(&x_all);
+                        step_moe(&cfg, 0, moe, &mut scratch, None, def);
+                        scratch.sub_out_buf.clone()
+                    } else {
+                        bs.mixed_all[..b_sz * h].copy_from_slice(&x_all);
+                        step_moe_batch(&cfg, moe, b_sz, &mut bs, BatchMoeRouting::Uniform(def));
+                        bs.sub_out_all[..b_sz * h].to_vec()
+                    };
+
+                    for &policy in &policies {
+                        let got = if b_sz == 1 {
+                            scratch.mixed_buf.copy_from_slice(&x_all);
+                            step_moe(&cfg, 0, moe, &mut scratch, None, policy);
+                            scratch.sub_out_buf.clone()
+                        } else {
+                            bs.mixed_all[..b_sz * h].copy_from_slice(&x_all);
+                            step_moe_batch(
+                                &cfg,
+                                moe,
+                                b_sz,
+                                &mut bs,
+                                BatchMoeRouting::Uniform(policy),
+                            );
+                            bs.sub_out_all[..b_sz * h].to_vec()
+                        };
+                        if policy == full_k {
+                            assert_eq!(got, baseline, "{label} norm={norm_topk_prob} B={b_sz} r==k must be bit-exact");
+                        }
+                        let tok_r = vec![policy; b_sz];
+                        let ref_out = step_moe_reference_token_alpha(
+                            &cfg, moe, &x_all, b_sz, &tok_r, false,
+                        );
+                        let max_diff = ref_out
+                            .iter()
+                            .zip(&got)
+                            .map(|(a, b)| (a - b).abs())
+                            .fold(0.0_f32, f32::max);
+                        assert!(
+                            max_diff < 1e-5,
+                            "{label} norm={norm_topk_prob} B={b_sz} policy={policy:?} max_diff={max_diff}"
+                        );
+                        if norm_topk_prob
+                            && policy.expert_mass_threshold.is_none()
+                            && policy.active_experts.is_some_and(|r| r < k_exp)
+                        {
+                            let wrong_ref = step_moe_reference_token_alpha(
+                                &cfg, moe, &x_all, b_sz, &tok_r, true,
+                            );
+                            let wrong_diff = wrong_ref
+                                .iter()
+                                .zip(&got)
+                                .map(|(a, b)| (a - b).abs())
+                                .fold(0.0_f32, f32::max);
+                            assert!(
+                                wrong_diff > 1e-3,
+                                "{label} B={b_sz} policy={policy:?} unexpectedly matched renormalized-over-r reference (diff={wrong_diff})"
+                            );
+                        }
+                    }
+
+                    // Heterogeneous per-token routing via ScratchPerToken.
+                    if b_sz >= 4 {
+                        let het_routing: Vec<MoeRoutingConfig> = (0..b_sz)
+                            .map(|t| policies[t % policies.len()])
+                            .collect();
+                        bs.mixed_all[..b_sz * h].copy_from_slice(&x_all);
+                        bs.moe_tok_routing[..b_sz].copy_from_slice(&het_routing);
+                        step_moe_batch(
+                            &cfg,
+                            moe,
+                            b_sz,
+                            &mut bs,
+                            BatchMoeRouting::ScratchPerToken,
+                        );
+                        let ref_het = step_moe_reference_token_alpha(
+                            &cfg,
+                            moe,
+                            &x_all,
+                            b_sz,
+                            &het_routing,
+                            false,
+                        );
+                        let max_diff = ref_het
+                            .iter()
+                            .zip(&bs.sub_out_all[..b_sz * h])
+                            .map(|(a, b)| (a - b).abs())
+                            .fold(0.0_f32, f32::max);
+                        assert!(
+                            max_diff < 1e-5,
+                            "{label} norm={norm_topk_prob} B={b_sz} heterogeneous max_diff={max_diff}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

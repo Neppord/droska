@@ -12,7 +12,7 @@ use droska_infer::merge::{MergeOutputFormat, merge_adapter_into_checkpoint};
 use droska_infer::model::Qwen4Model;
 use droska_infer::opd::{OpdLossMode, OpdTarget, ScoredOpdRollout, resolve_opd_target};
 use droska_infer::pool;
-use droska_infer::serve::run_server_with_adapter;
+use droska_infer::serve::{MoeRoutingConfig, run_server_with_options};
 use droska_infer::tokenizer::{ChatMessage, Qwen4Tokenizer, ReasoningEffort};
 use droska_infer::{DEFAULT_MODEL_REPO, resolve_hf_snapshot};
 
@@ -34,6 +34,7 @@ enum Command {
         listen: String,
         max_slots: usize,
         adapter: Option<PathBuf>,
+        moe_routing: MoeRoutingConfig,
     },
     TrainOpd(TrainOpdArgs),
     MergeAdapter {
@@ -63,7 +64,63 @@ struct CliArgs {
     reasoning_effort: ReasoningEffort,
     max_tokens: usize,
     temperature: Option<f32>,
+    moe_routing: MoeRoutingConfig,
     prompt: String,
+}
+
+fn parse_moe_routing_flag(
+    flag: &str,
+    args: &mut impl Iterator<Item = String>,
+    routing: &mut MoeRoutingConfig,
+) -> Result<bool, InferError> {
+    match flag {
+        "--active-experts" => {
+            let val = args.next().ok_or_else(|| {
+                InferError::InvalidConfig("--active-experts requires an integer".into())
+            })?;
+            let parsed: usize = val.parse().map_err(|_| {
+                InferError::InvalidConfig(format!("invalid --active-experts '{val}'"))
+            })?;
+            if parsed == 0 {
+                return Err(InferError::InvalidConfig(
+                    "--active-experts must be >= 1".into(),
+                ));
+            }
+            routing.active_experts = Some(parsed);
+            Ok(true)
+        }
+        "--expert-mass-threshold" => {
+            let val = args.next().ok_or_else(|| {
+                InferError::InvalidConfig("--expert-mass-threshold requires a float".into())
+            })?;
+            let parsed: f32 = val.parse().map_err(|_| {
+                InferError::InvalidConfig(format!("invalid --expert-mass-threshold '{val}'"))
+            })?;
+            if !parsed.is_finite() || parsed <= 0.0 || parsed > 1.0 {
+                return Err(InferError::InvalidConfig(
+                    "--expert-mass-threshold must be finite and in (0.0, 1.0]".into(),
+                ));
+            }
+            routing.expert_mass_threshold = Some(parsed);
+            Ok(true)
+        }
+        "--min-active-experts" => {
+            let val = args.next().ok_or_else(|| {
+                InferError::InvalidConfig("--min-active-experts requires an integer".into())
+            })?;
+            let parsed: usize = val.parse().map_err(|_| {
+                InferError::InvalidConfig(format!("invalid --min-active-experts '{val}'"))
+            })?;
+            if parsed == 0 {
+                return Err(InferError::InvalidConfig(
+                    "--min-active-experts must be >= 1".into(),
+                ));
+            }
+            routing.min_active_experts = Some(parsed);
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
 }
 
 fn parse_args() -> Result<Command, InferError> {
@@ -74,7 +131,11 @@ fn parse_args() -> Result<Command, InferError> {
         let mut listen = DEFAULT_LISTEN_ADDR.to_owned();
         let mut max_slots = DEFAULT_MAX_SLOTS;
         let mut adapter = None;
+        let mut moe_routing = MoeRoutingConfig::default();
         while let Some(arg) = args.next() {
+            if parse_moe_routing_flag(&arg, &mut args, &mut moe_routing)? {
+                continue;
+            }
             match arg.as_str() {
                 "--model-dir" => {
                     let val = args.next().ok_or_else(|| {
@@ -118,6 +179,7 @@ fn parse_args() -> Result<Command, InferError> {
             listen,
             max_slots,
             adapter,
+            moe_routing,
         });
     }
 
@@ -136,9 +198,13 @@ fn parse_args() -> Result<Command, InferError> {
     let mut reasoning_effort = ReasoningEffort::High;
     let mut max_tokens = DEFAULT_MAX_TOKENS;
     let mut temperature = None;
+    let mut moe_routing = MoeRoutingConfig::default();
     let mut prompt = None;
 
     while let Some(arg) = args.next() {
+        if parse_moe_routing_flag(&arg, &mut args, &mut moe_routing)? {
+            continue;
+        }
         match arg.as_str() {
             "--model-dir" => {
                 let val = args.next().ok_or_else(|| {
@@ -197,7 +263,7 @@ fn parse_args() -> Result<Command, InferError> {
 
     let prompt = prompt.ok_or_else(|| {
         InferError::InvalidConfig(
-            "usage:\n  droska-infer serve [--model-dir PATH] [--listen HOST:PORT|unix:PATH] [--max-slots N] [--adapter FILE]\n  droska-infer train-opd --model-dir PATH --rollouts FILE --out-adapter FILE [--in-adapter FILE] --mode scalar-rkl|topk-hybrid [--fkl-weight F] [--temperature F] [--rank N] [--alpha F] [--lr F] [--max-grad-norm F] [--steps N]\n  droska-infer merge-adapter --model-dir PATH --adapter FILE --out-dir PATH [--format preserve|bf16|w8]\n  droska-infer [--model-dir PATH] [--raw] [--reasoning-effort off|low|high|xhigh] [--max-tokens N] [--temperature F] <PROMPT>"
+            "usage:\n  droska-infer serve [--model-dir PATH] [--listen HOST:PORT|unix:PATH] [--max-slots N] [--adapter FILE] [--active-experts N] [--expert-mass-threshold F] [--min-active-experts N]\n  droska-infer train-opd --model-dir PATH --rollouts FILE --out-adapter FILE [--in-adapter FILE] --mode scalar-rkl|topk-hybrid [--fkl-weight F] [--temperature F] [--rank N] [--alpha F] [--lr F] [--max-grad-norm F] [--steps N]\n  droska-infer merge-adapter --model-dir PATH --adapter FILE --out-dir PATH [--format preserve|bf16|w8]\n  droska-infer [--model-dir PATH] [--raw] [--reasoning-effort off|low|high|xhigh] [--max-tokens N] [--temperature F] [--active-experts N] [--expert-mass-threshold F] [--min-active-experts N] <PROMPT>"
                 .into(),
         )
     })?;
@@ -208,6 +274,7 @@ fn parse_args() -> Result<Command, InferError> {
         reasoning_effort,
         max_tokens,
         temperature,
+        moe_routing,
         prompt,
     }))
 }
@@ -562,12 +629,19 @@ fn run() -> Result<(), InferError> {
             listen,
             max_slots,
             adapter,
+            moe_routing,
         } => {
             let model_dir = match model_dir {
                 Some(dir) => dir,
                 None => resolve_hf_snapshot(DEFAULT_MODEL_REPO)?,
             };
-            return run_server_with_adapter(&model_dir, &listen, max_slots, adapter.as_deref());
+            return run_server_with_options(
+                &model_dir,
+                &listen,
+                max_slots,
+                adapter.as_deref(),
+                moe_routing,
+            );
         }
         Command::TrainOpd(args) => return run_train_opd(args),
         Command::MergeAdapter {
@@ -610,7 +684,7 @@ fn run() -> Result<(), InferError> {
 
     let sampling = SamplingConfig::qwen4_with_temperature(cli.reasoning_effort, cli.temperature);
 
-    let mut cache = model.new_cache();
+    let mut cache = model.new_cache_with_routing(cli.moe_routing)?;
     let mut stdout = io::stdout().lock();
     let stats = generate(
         &model,

@@ -23,7 +23,8 @@ use crate::generate::{
     SamplingConfig, TargetDist, compute_target_dist, uniform_f32,
 };
 use crate::model::{
-    BatchScratch, DecodeCache, HyperConnectionWeights, MoeWeights, QsaWeights, Qwen4Model, Scratch,
+    BatchMoeRouting, BatchScratch, DecodeCache, HyperConnectionWeights, MoeRoutingConfig,
+    MoeWeights, QsaWeights, Qwen4Model, Scratch,
     W8R16LoadMode, hc_inject_and_norm_batch, hc_inject_and_norm_in_place, hc_mix_batch,
     hc_mix_only, load_hc_weights, load_linear_weight, load_moe_weights, load_qsa_weights,
     select_top_qsa_groups, step_moe, step_moe_batch,
@@ -1896,6 +1897,7 @@ pub(crate) fn mtp_forward_single(
     s: &mut Scratch,
     target_wide_h: &[f32],
     next_token: u32,
+    routing: MoeRoutingConfig,
     out_wide_h: &mut [f32],
     out_mixed: &mut [f32],
 ) {
@@ -1981,7 +1983,7 @@ pub(crate) fn mtp_forward_single(
         Some(&mut s.hc_inject_buf),
         true,
     );
-    step_moe(cfg, 0, &mtp.mlp, s, None);
+    step_moe(cfg, 0, &mtp.mlp, s, None, routing);
     hc_inject_and_norm_in_place(
         &mut s.h_buf,
         &s.sub_out_buf,
@@ -2020,6 +2022,7 @@ pub(crate) fn mtp_forward_batch(
     batch_scratch: Option<&mut BatchScratch>,
     target_wide_hs: &[f32],
     tokens: &[u32],
+    routing: MoeRoutingConfig,
     out_wide_h: &mut [f32],
     out_mixed: &mut [f32],
 ) {
@@ -2038,6 +2041,7 @@ pub(crate) fn mtp_forward_batch(
             s,
             target_wide_hs,
             tokens[0],
+            routing,
             out_wide_h,
             out_mixed,
         );
@@ -2053,6 +2057,7 @@ pub(crate) fn mtp_forward_batch(
                 s,
                 &target_wide_hs[t * hc_hidden..(t + 1) * hc_hidden],
                 tokens[t],
+                routing,
                 out_wide_h,
                 out_mixed,
             );
@@ -2117,7 +2122,7 @@ pub(crate) fn mtp_forward_batch(
     hc_inject_and_norm_batch(cfg, t_len, &mtp.mlp_hc.hc_norm, b);
 
     hc_mix_batch(cfg, &mtp.mlp_hc, t_len, b, true, true);
-    step_moe_batch(cfg, &mtp.mlp, t_len, b);
+    step_moe_batch(cfg, &mtp.mlp, t_len, b, BatchMoeRouting::Uniform(routing));
     hc_inject_and_norm_batch(cfg, t_len, &mtp.final_hc.hc_norm, b);
 
     mtp_cache.pos = base_pos + t_len;
@@ -2340,6 +2345,7 @@ pub(crate) fn draft_mtp_tokens(
     let Some(mtp) = model.mtp.as_ref() else {
         return;
     };
+    let routing = cache.moe_routing;
     let Some(mtp_cache) = cache.mtp.as_mut() else {
         return;
     };
@@ -2390,6 +2396,7 @@ pub(crate) fn draft_mtp_tokens(
         fallback_batch,
         &batch_h,
         &batch_toks,
+        routing,
         &mut step_h_out,
         &mut step_mixed_out,
     );
@@ -2432,6 +2439,7 @@ pub(crate) fn draft_mtp_tokens(
                 &mut cache.scratch,
                 &step_h_out,
                 d1.global_id,
+                routing,
                 &mut step_h2_out,
                 &mut step_mixed_out,
             );

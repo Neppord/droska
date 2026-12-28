@@ -40,7 +40,8 @@ const MAX_POOLED_SPEC_STASHES: usize = SERVE_ADAPTIVE_PLD_MAX_TG_SLOTS;
 const PREFIX_CACHE_CAPACITY: usize = 16;
 
 pub use droska_infer_proto::serve::{
-    ClientRequest, ServerEvent, TokenTeacherScore, TurnErrorKind, TurnStats, TurnTokenTrace,
+    ClientRequest, MoeRoutingConfig, ServerEvent, TokenTeacherScore, TurnErrorKind, TurnStats,
+    TurnTokenTrace,
 };
 
 enum LoadedAdapter {
@@ -142,6 +143,7 @@ enum SchedCmd {
         rng_state: u64,
         return_token_trace: bool,
         include_logprobs: bool,
+        moe_routing: MoeRoutingConfig,
         enqueued_at: Instant,
         reply: Sender<ServerEvent>,
     },
@@ -155,6 +157,7 @@ enum SchedCmd {
         token_ids: Vec<u32>,
         score_positions: Vec<usize>,
         top_k: usize,
+        moe_routing: MoeRoutingConfig,
         reply: Sender<ServerEvent>,
     },
     ReloadAdapter {
@@ -241,22 +244,26 @@ struct CachePools {
 }
 
 impl CachePools {
-    fn acquire_cache(&mut self, model: &Qwen4Model) -> DecodeCache {
-        if let Some(mut cache) = self.free_caches.pop() {
+    fn acquire_cache(&mut self, model: &Qwen4Model, moe_routing: MoeRoutingConfig) -> DecodeCache {
+        let mut cache = if let Some(mut cache) = self.free_caches.pop() {
             cache.reset(model.config.eos_token_id);
             cache
         } else {
             model.new_cache()
-        }
+        };
+        cache.moe_routing = moe_routing;
+        cache
     }
 
     fn acquire_cache_for_snapshot(
         &mut self,
         model: &Qwen4Model,
         snapshot: &PrefixSnapshot,
+        moe_routing: MoeRoutingConfig,
     ) -> DecodeCache {
         let mut cache = self.free_caches.pop().unwrap_or_else(|| model.new_cache());
         cache.restore_full_snapshot(snapshot);
+        cache.moe_routing = moe_routing;
         cache
     }
 
@@ -320,12 +327,13 @@ fn hash_tokens(tokens: &[u32]) -> u64 {
 
 struct PrefixCacheEntry {
     hash: u64,
+    routing_key: (usize, usize, Option<u32>),
     last_used: u64,
     snapshot: PrefixSnapshot,
 }
 
-/// Bounded LRU cache of full cross-slot [`PrefixSnapshot`]s keyed by `(hash, len)` with exact
-/// token-slice equality verification (zero hash-collision risk).
+/// Bounded LRU cache of full cross-slot [`PrefixSnapshot`]s keyed by `(hash, routing_key, len)`
+/// with exact token-slice equality verification (zero hash-collision risk).
 struct PrefixCache {
     capacity: usize,
     clock: u64,
@@ -350,18 +358,28 @@ impl PrefixCache {
         self.clock
     }
 
-    fn find_exact(&self, tokens: &[u32], hash: u64) -> Option<usize> {
-        self.entries
-            .iter()
-            .position(|e| e.hash == hash && e.snapshot.fed_tokens() == tokens)
+    fn find_exact(
+        &self,
+        tokens: &[u32],
+        hash: u64,
+        routing_key: (usize, usize, Option<u32>),
+    ) -> Option<usize> {
+        self.entries.iter().position(|e| {
+            e.hash == hash && e.routing_key == routing_key && e.snapshot.fed_tokens() == tokens
+        })
     }
 
-    fn peek_matched_len(&self, prompt_ids: &[u32], lookup_boundaries: &[(usize, u64)]) -> usize {
+    fn peek_matched_len(
+        &self,
+        prompt_ids: &[u32],
+        lookup_boundaries: &[(usize, u64)],
+        routing_key: (usize, usize, Option<u32>),
+    ) -> usize {
         for &(end, hash) in lookup_boundaries.iter().rev() {
             if end == 0 || end >= prompt_ids.len() {
                 continue;
             }
-            if self.find_exact(&prompt_ids[..end], hash).is_some() {
+            if self.find_exact(&prompt_ids[..end], hash, routing_key).is_some() {
                 return end;
             }
         }
@@ -372,12 +390,13 @@ impl PrefixCache {
         &mut self,
         prompt_ids: &[u32],
         lookup_boundaries: &[(usize, u64)],
+        routing_key: (usize, usize, Option<u32>),
     ) -> Option<&PrefixSnapshot> {
         for &(end, hash) in lookup_boundaries.iter().rev() {
             if end == 0 || end >= prompt_ids.len() {
                 continue;
             }
-            if let Some(idx) = self.find_exact(&prompt_ids[..end], hash) {
+            if let Some(idx) = self.find_exact(&prompt_ids[..end], hash, routing_key) {
                 let tick = self.next_tick();
                 self.entries[idx].last_used = tick;
                 return Some(&self.entries[idx].snapshot);
@@ -386,13 +405,13 @@ impl PrefixCache {
         None
     }
 
-    fn insert_from_cache(&mut self, cache: &DecodeCache) {
+    fn insert_from_cache(&mut self, cache: &DecodeCache, routing_key: (usize, usize, Option<u32>)) {
         let tokens = cache.fed_tokens();
         if tokens.is_empty() || self.capacity == 0 {
             return;
         }
         let hash = hash_tokens(tokens);
-        if let Some(idx) = self.find_exact(tokens, hash) {
+        if let Some(idx) = self.find_exact(tokens, hash, routing_key) {
             self.entries[idx].last_used = self.next_tick();
             return;
         }
@@ -402,6 +421,7 @@ impl PrefixCache {
             cache.save_full_snapshot(&mut snapshot);
             self.entries.push(PrefixCacheEntry {
                 hash,
+                routing_key,
                 last_used: tick,
                 snapshot,
             });
@@ -416,6 +436,7 @@ impl PrefixCache {
             let entry = &mut self.entries[lru_idx];
             cache.save_full_snapshot(&mut entry.snapshot);
             entry.hash = hash;
+            entry.routing_key = routing_key;
             entry.last_used = tick;
         }
     }
@@ -823,11 +844,12 @@ impl PrefillQueue {
         &self,
         slots: &[Option<Slot>],
         prefix_cache: &PrefixCache,
+        k_exp: usize,
         exclude: &[usize],
     ) -> Option<usize> {
         self.select_next_by(exclude, |sid| {
             let slot = slots[sid].as_ref()?;
-            effective_remaining_pp(slot, prefix_cache)
+            effective_remaining_pp(slot, prefix_cache, k_exp)
         })
     }
 
@@ -858,7 +880,7 @@ impl PrefillQueue {
     }
 }
 
-fn effective_remaining_pp(slot: &Slot, prefix_cache: &PrefixCache) -> Option<usize> {
+fn effective_remaining_pp(slot: &Slot, prefix_cache: &PrefixCache, k_exp: usize) -> Option<usize> {
     let SlotPhase::Prefill {
         tokens,
         offset,
@@ -870,7 +892,8 @@ fn effective_remaining_pp(slot: &Slot, prefix_cache: &PrefixCache) -> Option<usi
     };
     let rem = tokens.len() - *offset;
     if *offset == 0 && !lookup_boundaries.is_empty() {
-        let matched = prefix_cache.peek_matched_len(tokens, lookup_boundaries);
+        let routing_key = slot.cache.moe_routing().canonical_key(k_exp);
+        let matched = prefix_cache.peek_matched_len(tokens, lookup_boundaries, routing_key);
         Some(rem.saturating_sub(matched))
     } else {
         Some(rem)
@@ -988,6 +1011,7 @@ fn handle_score_sequence(
     token_ids: Vec<u32>,
     score_positions: Vec<usize>,
     top_k: usize,
+    moe_routing: MoeRoutingConfig,
 ) -> ServerEvent {
     if token_ids.is_empty() {
         return ServerEvent::Error {
@@ -1050,7 +1074,7 @@ fn handle_score_sequence(
     let vocab = model.config.lm_head_vocab_size;
     let n_scores = sorted_positions.len();
     let mut hidden_all = vec![0.0_f32; n_scores * hidden];
-    let mut cache = caches.acquire_cache(model);
+    let mut cache = caches.acquire_cache(model, moe_routing);
     if let Some(LoadedAdapter::LoraV2(adapter)) = active_adapter {
         forward_hidden_at_positions_with_backbone_lora_into(
             model,
@@ -1188,6 +1212,7 @@ fn handle_cmd(
             token_ids,
             score_positions,
             top_k,
+            moe_routing,
             reply,
         } => {
             let ev = handle_score_sequence(
@@ -1197,6 +1222,7 @@ fn handle_cmd(
                 token_ids,
                 score_positions,
                 top_k,
+                moe_routing,
             );
             let _ = reply.send(ev);
         }
@@ -1215,6 +1241,7 @@ fn handle_cmd(
             rng_state,
             return_token_trace,
             include_logprobs,
+            moe_routing,
             enqueued_at,
             reply,
         } => {
@@ -1230,17 +1257,20 @@ fn handle_cmd(
             } else {
                 Vec::new()
             };
+            let routing_key = moe_routing.canonical_key(model.config.num_experts_per_tok);
             let (cache, tokens, pending_lookup, pending_saves) =
-                if let Some(snap) = prefix_cache.lookup_longest(&prompt_ids, &lookup_boundaries) {
+                if let Some(snap) =
+                    prefix_cache.lookup_longest(&prompt_ids, &lookup_boundaries, routing_key)
+                {
                     let matched_len = snap.seq_len();
-                    let cache = caches.acquire_cache_for_snapshot(model, snap);
+                    let cache = caches.acquire_cache_for_snapshot(model, snap, moe_routing);
                     let suffix = prompt_ids[matched_len..].to_vec();
                     let saves =
                         shift_save_boundaries(&save_boundaries, matched_len, suffix.len());
                     (cache, suffix, Vec::new(), saves)
                 } else {
                     (
-                        caches.acquire_cache(model),
+                        caches.acquire_cache(model, moe_routing),
                         prompt_ids,
                         lookup_boundaries,
                         save_boundaries,
@@ -1757,6 +1787,7 @@ fn scheduler_loop(
 ) {
     let vocab = model.config.lm_head_vocab_size;
     let hidden = model.config.hidden_size;
+    let k_exp = model.config.num_experts_per_tok;
     crate::pool::pin_current_to_core0();
     let mut slots: Vec<Option<Slot>> = (0..max_slots).map(|_| None).collect();
     let mut pp_queue = PrefillQueue::default();
@@ -1992,7 +2023,7 @@ fn scheduler_loop(
         let mut scheduled_pp_ids: Vec<usize> = Vec::new();
         let mut finished_pp_ids: Vec<usize> = Vec::new();
         while rem_budget > 0 {
-            let Some(pp_sid) = pp_queue.select_next(&slots, &prefix_cache, &scheduled_pp_ids)
+            let Some(pp_sid) = pp_queue.select_next(&slots, &prefix_cache, k_exp, &scheduled_pp_ids)
             else {
                 break;
             };
@@ -2011,9 +2042,11 @@ fn scheduler_loop(
             };
             // Re-check PrefixCache lazily before chunk 0 so concurrent cold bursts hit snapshots
             // populated while this request was waiting in `pp_queue`.
+            let routing_key = slot.cache.moe_routing().canonical_key(k_exp);
             if offset == 0
                 && !lookup_boundaries.is_empty()
-                && let Some(snap) = prefix_cache.lookup_longest(&tokens, &lookup_boundaries)
+                && let Some(snap) =
+                    prefix_cache.lookup_longest(&tokens, &lookup_boundaries, routing_key)
             {
                 let matched_len = snap.seq_len();
                 slot.cache.restore_full_snapshot(snap);
@@ -2369,7 +2402,8 @@ fn scheduler_loop(
                 } => {
                     turn.pp_ms += step_ms;
                     if save_snapshot_after {
-                        prefix_cache.insert_from_cache(&slot.cache);
+                        let routing_key = slot.cache.moe_routing().canonical_key(k_exp);
+                        prefix_cache.insert_from_cache(&slot.cache, routing_key);
                         if !save_boundaries.is_empty() {
                             save_boundaries.remove(0);
                         }
@@ -2615,11 +2649,14 @@ fn encode_start_turn(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_client<R: Read, W: Write>(
     mut reader: BufReader<R>,
     mut writer: W,
     tokenizer: Arc<Qwen4Tokenizer>,
     max_slots: usize,
+    num_experts_per_tok: usize,
+    default_moe_routing: MoeRoutingConfig,
     pool: Arc<SlotPool>,
     cmd_tx: Sender<SchedCmd>,
 ) {
@@ -2674,7 +2711,30 @@ fn handle_client<R: Read, W: Write>(
                 temperature,
                 return_token_trace,
                 include_logprobs,
+                active_experts,
+                expert_mass_threshold,
+                min_active_experts,
             } => {
+                let req_routing = MoeRoutingConfig {
+                    active_experts,
+                    expert_mass_threshold,
+                    min_active_experts,
+                };
+                let moe_routing = default_moe_routing.resolve_override(req_routing);
+                if let Err(err) = moe_routing.validate(num_experts_per_tok) {
+                    if write_event(
+                        &mut writer,
+                        &mut write_buf,
+                        &ServerEvent::Error {
+                            message: err.to_string(),
+                        },
+                    )
+                    .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
                 let EncodedStartTurn {
                     effort: parsed_effort,
                     prompt_ids,
@@ -2724,6 +2784,7 @@ fn handle_client<R: Read, W: Write>(
                         rng_state,
                         return_token_trace,
                         include_logprobs,
+                        moe_routing,
                         enqueued_at,
                         reply: ev_tx,
                     })
@@ -2739,13 +2800,37 @@ fn handle_client<R: Read, W: Write>(
                 token_ids,
                 score_positions,
                 top_k,
+                active_experts,
+                expert_mass_threshold,
+                min_active_experts,
             } => {
+                let req_routing = MoeRoutingConfig {
+                    active_experts,
+                    expert_mass_threshold,
+                    min_active_experts,
+                };
+                let moe_routing = default_moe_routing.resolve_override(req_routing);
+                if let Err(err) = moe_routing.validate(num_experts_per_tok) {
+                    if write_event(
+                        &mut writer,
+                        &mut write_buf,
+                        &ServerEvent::Error {
+                            message: err.to_string(),
+                        },
+                    )
+                    .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
                 let (ev_tx, ev_rx) = mpsc::channel();
                 if cmd_tx
                     .send(SchedCmd::ScoreSequence {
                         token_ids,
                         score_positions,
                         top_k,
+                        moe_routing,
                         reply: ev_tx,
                     })
                     .is_err()
@@ -2912,7 +2997,31 @@ pub fn start_server_with_model(
     listen_addr: &str,
     max_slots: usize,
 ) -> Result<(SocketAddr, JoinHandle<()>, JoinHandle<()>), InferError> {
-    start_server_with_model_and_adapter(model, tokenizer, listen_addr, max_slots, None)
+    start_server_with_model_and_routing(
+        model,
+        tokenizer,
+        listen_addr,
+        max_slots,
+        MoeRoutingConfig::default(),
+    )
+}
+
+/// Start a continuous-batching inference server with a validated default [`MoeRoutingConfig`].
+pub fn start_server_with_model_and_routing(
+    model: Arc<Qwen4Model>,
+    tokenizer: Arc<Qwen4Tokenizer>,
+    listen_addr: &str,
+    max_slots: usize,
+    default_moe_routing: MoeRoutingConfig,
+) -> Result<(SocketAddr, JoinHandle<()>, JoinHandle<()>), InferError> {
+    start_server_with_model_and_adapter(
+        model,
+        tokenizer,
+        listen_addr,
+        max_slots,
+        None,
+        default_moe_routing,
+    )
 }
 
 fn start_server_with_model_and_adapter(
@@ -2921,8 +3030,11 @@ fn start_server_with_model_and_adapter(
     listen_addr: &str,
     max_slots: usize,
     initial_adapter: Option<LoadedAdapter>,
+    default_moe_routing: MoeRoutingConfig,
 ) -> Result<(SocketAddr, JoinHandle<()>, JoinHandle<()>), InferError> {
     validate_serve_eos_vocab(&model)?;
+    let num_experts_per_tok = model.config.num_experts_per_tok;
+    default_moe_routing.validate(num_experts_per_tok)?;
     if max_slots == 0 {
         return Err(InferError::InvalidConfig("max_slots must be >= 1".into()));
     }
@@ -2957,6 +3069,8 @@ fn start_server_with_model_and_adapter(
                     stream,
                     tok_c,
                     max_slots,
+                    num_experts_per_tok,
+                    default_moe_routing,
                     pool_c,
                     tx_c,
                 );
@@ -2976,7 +3090,33 @@ pub fn start_server_with_model_on_unix(
     socket_path: &Path,
     max_slots: usize,
 ) -> Result<(PathBuf, JoinHandle<()>, JoinHandle<()>), InferError> {
-    start_server_with_model_on_unix_and_adapter(model, tokenizer, socket_path, max_slots, None)
+    start_server_with_model_on_unix_and_routing(
+        model,
+        tokenizer,
+        socket_path,
+        max_slots,
+        MoeRoutingConfig::default(),
+    )
+}
+
+/// Start a Unix-socket continuous-batching inference server with a validated default
+/// [`MoeRoutingConfig`].
+#[cfg(unix)]
+pub fn start_server_with_model_on_unix_and_routing(
+    model: Arc<Qwen4Model>,
+    tokenizer: Arc<Qwen4Tokenizer>,
+    socket_path: &Path,
+    max_slots: usize,
+    default_moe_routing: MoeRoutingConfig,
+) -> Result<(PathBuf, JoinHandle<()>, JoinHandle<()>), InferError> {
+    start_server_with_model_on_unix_and_adapter(
+        model,
+        tokenizer,
+        socket_path,
+        max_slots,
+        None,
+        default_moe_routing,
+    )
 }
 
 #[cfg(unix)]
@@ -2986,10 +3126,13 @@ fn start_server_with_model_on_unix_and_adapter(
     socket_path: &Path,
     max_slots: usize,
     initial_adapter: Option<LoadedAdapter>,
+    default_moe_routing: MoeRoutingConfig,
 ) -> Result<(PathBuf, JoinHandle<()>, JoinHandle<()>), InferError> {
     use std::os::unix::net::UnixListener;
 
     validate_serve_eos_vocab(&model)?;
+    let num_experts_per_tok = model.config.num_experts_per_tok;
+    default_moe_routing.validate(num_experts_per_tok)?;
     if max_slots == 0 {
         return Err(InferError::InvalidConfig("max_slots must be >= 1".into()));
     }
@@ -3031,6 +3174,8 @@ fn start_server_with_model_on_unix_and_adapter(
                     stream,
                     tok_c,
                     max_slots,
+                    num_experts_per_tok,
+                    default_moe_routing,
                     pool_c,
                     tx_c,
                 );
@@ -3044,7 +3189,13 @@ fn start_server_with_model_on_unix_and_adapter(
 
 /// Load Qwen4 from `model_dir`, bind `listen_addr` (`HOST:PORT` or `unix:PATH`), print `READY listen=<addr> max_slots=<n>` on stdout, and serve forever.
 pub fn run_server(model_dir: &Path, listen_addr: &str, max_slots: usize) -> Result<(), InferError> {
-    run_server_with_adapter(model_dir, listen_addr, max_slots, None)
+    run_server_with_options(
+        model_dir,
+        listen_addr,
+        max_slots,
+        None,
+        MoeRoutingConfig::default(),
+    )
 }
 
 /// Load Qwen4 from `model_dir`, optionally validate and preload `initial_adapter` (`DRSKLR01` or
@@ -3055,9 +3206,28 @@ pub fn run_server_with_adapter(
     max_slots: usize,
     initial_adapter: Option<&Path>,
 ) -> Result<(), InferError> {
+    run_server_with_options(
+        model_dir,
+        listen_addr,
+        max_slots,
+        initial_adapter,
+        MoeRoutingConfig::default(),
+    )
+}
+
+/// Load Qwen4 from `model_dir`, validate `initial_adapter` and `default_moe_routing` before
+/// binding or printing `READY`, and serve forever.
+pub fn run_server_with_options(
+    model_dir: &Path,
+    listen_addr: &str,
+    max_slots: usize,
+    initial_adapter: Option<&Path>,
+    default_moe_routing: MoeRoutingConfig,
+) -> Result<(), InferError> {
     let load_start = Instant::now();
     let tokenizer = Arc::new(Qwen4Tokenizer::load(model_dir)?);
     let model = Arc::new(Qwen4Model::load(model_dir)?);
+    default_moe_routing.validate(model.config.num_experts_per_tok)?;
     let loaded_adapter = match initial_adapter {
         Some(path) => {
             let adapter = LoadedAdapter::load(path, &model)?;
@@ -3071,9 +3241,30 @@ pub fn run_server_with_adapter(
         None => None,
     };
     let load_s = load_start.elapsed().as_secs_f64();
+    let p = model.dispatch_profile();
+    let gdn_mib = p.gdn_state_bytes_per_slot as f64 / (1024.0 * 1024.0);
+    let routing_note = if default_moe_routing.is_default() {
+        String::new()
+    } else {
+        format!(
+            ", moe_routing={{active={:?}, mass={:?}, min={:?}}}",
+            default_moe_routing.active_experts,
+            default_moe_routing.expert_mass_threshold,
+            default_moe_routing.min_active_experts
+        )
+    };
     eprintln!(
-        "[droska-infer] loaded model from {} in {load_s:.2}s (max_slots={max_slots})",
-        model_dir.display()
+        "[droska-infer] loaded model from {} in {load_s:.2}s (max_slots={max_slots}, gdn={} [{gdn_mib:.1} MiB/slot], qsa={}, experts={}..{} avg {:.1}, vcache_s={}/{}, mtp={}, sat_s~{}{routing_note})",
+        model_dir.display(),
+        p.active_gdn_layers,
+        p.active_qsa_layers,
+        p.min_num_experts,
+        p.max_num_experts,
+        p.avg_num_experts,
+        p.vcache_ccd0_max_slots,
+        p.vcache_split_max_slots,
+        model.has_mtp(),
+        p.recommended_batch_slots
     );
 
     let (ready_listen, accept_handle, sched_handle) = if let Some(sock_str) =
@@ -3088,6 +3279,7 @@ pub fn run_server_with_adapter(
                     Path::new(sock_str),
                     max_slots,
                     loaded_adapter,
+                    default_moe_routing,
                 )?;
             (
                 format!("unix:{}", bound_path.display()),
@@ -3109,6 +3301,7 @@ pub fn run_server_with_adapter(
             listen_addr,
             max_slots,
             loaded_adapter,
+            default_moe_routing,
         )?;
         (bound_addr.to_string(), accept_handle, sched_handle)
     };
@@ -3712,6 +3905,7 @@ mod tests {
                 rng_state: 1,
                 return_token_trace: false,
                 include_logprobs: false,
+                moe_routing: MoeRoutingConfig::default(),
                 enqueued_at: Instant::now(),
                 reply: st_tx,
             })
@@ -3729,6 +3923,7 @@ mod tests {
                 token_ids: seq.clone(),
                 score_positions: vec![0],
                 top_k: 2,
+                moe_routing: MoeRoutingConfig::default(),
                 reply: sc_tx,
             })
             .unwrap();
@@ -3788,11 +3983,27 @@ mod tests {
     #[test]
     fn prefix_cache_lru_longest_match_and_hash_collision_safety() {
         let mut cache = PrefixCache::new(2);
+        let default_key = MoeRoutingConfig::default().canonical_key(4);
+        let full_k_key = MoeRoutingConfig {
+            active_experts: Some(4),
+            ..MoeRoutingConfig::default()
+        }
+        .canonical_key(4);
+        let reduced_key = MoeRoutingConfig {
+            active_experts: Some(2),
+            ..MoeRoutingConfig::default()
+        }
+        .canonical_key(4);
+        assert_eq!(default_key, full_k_key);
+        assert_ne!(default_key, reduced_key);
 
-        let make_entry = |tokens: Vec<u32>, hash: u64, tick: u64| PrefixCacheEntry {
-            hash,
-            last_used: tick,
-            snapshot: PrefixSnapshot::from_fed_tokens_for_test(tokens),
+        let make_entry = |tokens: Vec<u32>, hash: u64, tick: u64, routing_key: (usize, usize, Option<u32>)| {
+            PrefixCacheEntry {
+                hash,
+                routing_key,
+                last_used: tick,
+                snapshot: PrefixSnapshot::from_fed_tokens_for_test(tokens),
+            }
         };
 
         // Insert two prefixes sharing a root: [1, 2, 3] and [1, 2, 3, 4, 5].
@@ -3800,28 +4011,37 @@ mod tests {
         let p_long = vec![1u32, 2, 3, 4, 5];
         let h_short = hash_tokens(&p_short);
         let h_long = hash_tokens(&p_long);
-        cache.entries.push(make_entry(p_short.clone(), h_short, 1));
-        cache.entries.push(make_entry(p_long.clone(), h_long, 2));
+        cache.entries.push(make_entry(p_short.clone(), h_short, 1, default_key));
+        cache.entries.push(make_entry(p_long.clone(), h_long, 2, default_key));
         cache.clock = 2;
 
         // Longest boundary match wins over shorter boundary.
         let full = vec![1u32, 2, 3, 4, 5, 6, 7];
         let bounds = vec![(3, h_short), (5, h_long)];
-        let hit = cache.lookup_longest(&full, &bounds).expect("must hit longest");
+        let hit = cache
+            .lookup_longest(&full, &bounds, full_k_key)
+            .expect("must hit longest with equivalent canonical routing key");
         assert_eq!(hit.seq_len(), 5);
         assert_eq!(hit.fed_tokens(), p_long.as_slice());
+
+        // Distinct MoE active-expert routing config must NEVER reuse another policy's snapshot.
+        assert!(
+            cache.lookup_longest(&full, &bounds, reduced_key).is_none(),
+            "reduced active_experts must not hit default routing prefix snapshot"
+        );
+        assert_eq!(cache.peek_matched_len(&full, &bounds, reduced_key), 0);
 
         // Forced hash collision: same hash & length as p_short, different token IDs -> MUST MISS!
         let colliding = vec![9u32, 8, 7, 6];
         let forged_bounds = vec![(3, h_short)];
         assert!(
-            cache.lookup_longest(&colliding, &forged_bounds).is_none(),
+            cache.lookup_longest(&colliding, &forged_bounds, default_key).is_none(),
             "hash collision with distinct tokens must never return a false hit"
         );
 
         // Touch p_short so p_long becomes LRU, then verify min last_used identifies p_long.
         let hit_short = cache
-            .lookup_longest(&[1, 2, 3, 99], &[(3, h_short)])
+            .lookup_longest(&[1, 2, 3, 99], &[(3, h_short)], default_key)
             .expect("must hit short");
         assert_eq!(hit_short.seq_len(), 3);
         let lru_idx = cache
@@ -4127,6 +4347,7 @@ mod tests {
                 seq.clone(),
                 vec![0],
                 2,
+                MoeRoutingConfig::default(),
             );
             match &ev {
                 ServerEvent::Error { message } => {

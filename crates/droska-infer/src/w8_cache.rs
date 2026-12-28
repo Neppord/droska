@@ -1575,6 +1575,9 @@ mod tests {
                 temperature: Some(0.0),
                 return_token_trace: true,
                 include_logprobs: false,
+                active_experts: None,
+                expert_mass_threshold: None,
+                min_active_experts: None,
             };
             let line_req = serde_json::to_string(&req).unwrap() + "\n";
             stream.write_all(line_req.as_bytes()).unwrap();

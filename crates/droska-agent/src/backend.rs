@@ -1052,6 +1052,9 @@ impl ChatBackend for RemoteQwen4ChatBackend {
             temperature: self.temperature,
             return_token_trace: self.record_token_trace,
             include_logprobs: self.record_token_trace,
+            active_experts: None,
+            expert_mass_threshold: None,
+            min_active_experts: None,
         };
         self.run_turn_with_retry(req, on_chunk)
     }

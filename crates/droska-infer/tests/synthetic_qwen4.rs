@@ -2512,6 +2512,9 @@ fn synthetic_qwen4_serve_four_concurrent_clients() {
                         temperature: Some(0.0),
                         return_token_trace: false,
                         include_logprobs: false,
+                        active_experts: None,
+                        expert_mass_threshold: None,
+                        min_active_experts: None,
                     },
                 );
                 assert!(matches!(
@@ -2560,6 +2563,9 @@ fn synthetic_qwen4_serve_four_concurrent_clients() {
             temperature: Some(0.0),
             return_token_trace: false,
             include_logprobs: false,
+            active_experts: None,
+            expert_mass_threshold: None,
+            min_active_experts: None,
         },
     );
     assert!(matches!(
@@ -2630,6 +2636,9 @@ fn synthetic_qwen4_serve_pp_priority_and_queue_accounting() {
                     temperature: Some(0.0),
                     return_token_trace: false,
                     include_logprobs: false,
+                    active_experts: None,
+                    expert_mass_threshold: None,
+                    min_active_experts: None,
                 };
                 let payload = serde_json::to_string(&req).unwrap() + "\n";
                 barrier.wait();
@@ -2750,6 +2759,9 @@ fn synthetic_qwen4_serve_unix_socket_roundtrip() {
             temperature: Some(0.0),
             return_token_trace: false,
             include_logprobs: false,
+            active_experts: None,
+            expert_mass_threshold: None,
+            min_active_experts: None,
         },
     );
     assert!(matches!(
@@ -2857,6 +2869,9 @@ fn synthetic_qwen4_serve_idle_continuation_preserves_max_tokens() {
                 temperature: Some(0.0),
                 return_token_trace: false,
                 include_logprobs: false,
+                active_experts: None,
+                expert_mass_threshold: None,
+                min_active_experts: None,
             },
         ),
     );
@@ -3021,6 +3036,9 @@ fn synthetic_qwen4_serve_multiturn_history_malformed_rollback_and_eos_norm() {
                 temperature: Some(0.0),
                 return_token_trace: false,
                 include_logprobs: false,
+                active_experts: None,
+                expert_mass_threshold: None,
+                min_active_experts: None,
             },
         );
         match ev1 {
@@ -3074,6 +3092,9 @@ fn synthetic_qwen4_serve_multiturn_history_malformed_rollback_and_eos_norm() {
                 temperature: Some(0.0),
                 return_token_trace: false,
                 include_logprobs: false,
+                active_experts: None,
+                expert_mass_threshold: None,
+                min_active_experts: None,
             },
         );
         match ev1 {
@@ -3316,6 +3337,9 @@ fn synthetic_qwen4_prefix_snapshot_and_serve_prefix_cache_bit_exact() {
         temperature: Some(0.0),
         return_token_trace: false,
         include_logprobs: false,
+        active_experts: None,
+        expert_mass_threshold: None,
+        min_active_experts: None,
     };
     let enc1 = tok
         .encode_chat_with_boundaries(
@@ -3350,6 +3374,9 @@ fn synthetic_qwen4_prefix_snapshot_and_serve_prefix_cache_bit_exact() {
         temperature: Some(0.0),
         return_token_trace: false,
         include_logprobs: false,
+        active_experts: None,
+        expert_mass_threshold: None,
+        min_active_experts: None,
     };
     let enc2 = tok
         .encode_chat_with_boundaries(
@@ -3390,6 +3417,9 @@ fn synthetic_qwen4_prefix_snapshot_and_serve_prefix_cache_bit_exact() {
         temperature: Some(0.0),
         return_token_trace: false,
         include_logprobs: false,
+        active_experts: None,
+        expert_mass_threshold: None,
+        min_active_experts: None,
     };
     let mut msgs3 = vec![ChatMessage::system(long_system.clone())];
     msgs3.extend(history1.clone());
@@ -3413,6 +3443,9 @@ fn synthetic_qwen4_prefix_snapshot_and_serve_prefix_cache_bit_exact() {
         temperature: Some(0.0),
         return_token_trace: false,
         include_logprobs: false,
+        active_experts: None,
+        expert_mass_threshold: None,
+        min_active_experts: None,
     };
     let mut msgs4 = vec![ChatMessage::system(long_system.clone())];
     msgs4.extend(history1.clone());
@@ -3446,6 +3479,9 @@ fn synthetic_qwen4_prefix_snapshot_and_serve_prefix_cache_bit_exact() {
         temperature: Some(0.0),
         return_token_trace: false,
         include_logprobs: false,
+        active_experts: None,
+        expert_mass_threshold: None,
+        min_active_experts: None,
     };
     let mut msgs5 = vec![ChatMessage::system(long_system)];
     msgs5.extend(history2);
@@ -3480,6 +3516,9 @@ fn synthetic_qwen4_prefix_snapshot_and_serve_prefix_cache_bit_exact() {
             temperature: Some(0.0),
             return_token_trace: false,
             include_logprobs: false,
+            active_experts: None,
+            expert_mass_threshold: None,
+            min_active_experts: None,
         })
         .collect();
     let burst_full_lens: Vec<usize> = ["burst user one", "burst user two"]
@@ -3642,6 +3681,9 @@ fn synthetic_qwen4_serve_mixed_pp_tg_bit_exact_and_no_tg_freeze() {
         temperature: Some(0.0),
         return_token_trace: false,
         include_logprobs: false,
+        active_experts: None,
+        expert_mass_threshold: None,
+        min_active_experts: None,
     };
     // Long multi-chunk prefill (~1,400 tokens -> >= 6 chunks of 256) with a distinct system prompt.
     let req_long_pp = ClientRequest::StartTurn {
@@ -3654,6 +3696,9 @@ fn synthetic_qwen4_serve_mixed_pp_tg_bit_exact_and_no_tg_freeze() {
         temperature: Some(0.0),
         return_token_trace: false,
         include_logprobs: false,
+        active_experts: None,
+        expert_mass_threshold: None,
+        min_active_experts: None,
     };
     // Short 1-chunk prefill launched alongside the long PP to exercise SRPF + coalescing + mixed TG.
     let req_short_pp = ClientRequest::StartTurn {
@@ -3666,6 +3711,9 @@ fn synthetic_qwen4_serve_mixed_pp_tg_bit_exact_and_no_tg_freeze() {
         temperature: Some(0.0),
         return_token_trace: false,
         include_logprobs: false,
+        active_experts: None,
+        expert_mass_threshold: None,
+        min_active_experts: None,
     };
 
     let run_solo_ref = |req: &ClientRequest| -> String {
@@ -4051,6 +4099,9 @@ fn synthetic_qwen4_deferred_gdn_commit_and_adaptive_multi_order_pld() {
         temperature: Some(0.0),
         return_token_trace: true,
         include_logprobs: false,
+        active_experts: None,
+        expert_mass_threshold: None,
+        min_active_experts: None,
     };
     let mut stream = TcpStream::connect(addr).unwrap();
     stream
@@ -4304,6 +4355,9 @@ fn synthetic_qwen4_fused_lm_head_exact_topk_serve_and_generate_parity() {
             temperature: Some(temp),
             return_token_trace: true,
             include_logprobs,
+            active_experts: None,
+            expert_mass_threshold: None,
+            min_active_experts: None,
         };
         let mut stream = TcpStream::connect(addr).unwrap();
         stream.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
@@ -5248,6 +5302,9 @@ fn synthetic_qwen4_mtp_greedy_parity_d1_d2_and_serve_lifecycle() {
         temperature: Some(0.0),
         return_token_trace: true,
         include_logprobs: true,
+        active_experts: None,
+        expert_mass_threshold: None,
+        min_active_experts: None,
     };
     let (_txt, st_greedy, gids_greedy, lps_greedy) = run_req(&req_greedy);
     assert_eq!(gids_greedy, srv_ref_ids, "serve S=1 MTP greedy parity");
@@ -5271,6 +5328,9 @@ fn synthetic_qwen4_mtp_greedy_parity_d1_d2_and_serve_lifecycle() {
         temperature: Some(0.7),
         return_token_trace: true,
         include_logprobs: true,
+        active_experts: None,
+        expert_mass_threshold: None,
+        min_active_experts: None,
     };
     let (_txt_s, st_sampled, gids_sampled, lps_sampled) = run_req(&req_sampled);
     assert!(!gids_sampled.is_empty());
@@ -5290,6 +5350,9 @@ fn synthetic_qwen4_mtp_greedy_parity_d1_d2_and_serve_lifecycle() {
         temperature: Some(0.0),
         return_token_trace: true,
         include_logprobs: false,
+        active_experts: None,
+        expert_mass_threshold: None,
+        min_active_experts: None,
     };
     let (_txt_gf, st_gf, gids_gf, _) = run_req(&req_greedy_fused);
     assert_eq!(gids_gf, srv_ref_ids, "serve fused M5A + MTP greedy parity");
@@ -5305,6 +5368,9 @@ fn synthetic_qwen4_mtp_greedy_parity_d1_d2_and_serve_lifecycle() {
         temperature: Some(0.7),
         return_token_trace: true,
         include_logprobs: false,
+        active_experts: None,
+        expert_mass_threshold: None,
+        min_active_experts: None,
     };
     let (_txt_sf, st_sf, gids_sf, _) = run_req(&req_sampled_fused);
     assert!(!gids_sf.is_empty());
@@ -5346,7 +5412,541 @@ fn synthetic_qwen4_mtp_ple_base_snapshot_fallback_and_pruned_skip() {
         !pruned_model.has_mtp(),
         "pruned/compressed checkpoint must NOT load MTP from ple_base_snapshot"
     );
+}
 
+fn build_synthetic_moe_routing_checkpoint(dir: &Path, vocab: usize) {
+    let hidden = 8usize;
+    let hc_count = 2usize;
+    let hc_hidden = hc_count * hidden;
+    let hc_lowrank = 4usize;
+    let n_q = 2usize;
+    let n_kv = 1usize;
+    let hd = 4usize;
+    let i_nq = 1usize;
+    let i_kv = 1usize;
+    let i_hd = 4usize;
+    let n_exp = 8usize;
+    let k_exp = 4usize;
+    let i_moe = 4usize;
+    let i_sh = 4usize;
 
+    let eos_ids = if vocab >= 264 {
+        vec![258usize, 256usize]
+    } else {
+        vec![vocab - 2, vocab - 1]
+    };
+    let cfg = serde_json::json!({
+        "architectures": ["Qwen4MoeForConditionalGeneration"],
+        "text_config": {
+            "vocab_size": vocab,
+            "hidden_size": hidden,
+            "num_hidden_layers": 2,
+            "layer_types": ["full_attention", "mlp_only"],
+            "rms_norm_eps": 1e-6,
+            "hc_count": hc_count,
+            "hc_lowrank": hc_lowrank,
+            "ple_layer_ids": [],
+            "ple_embed_dim": 8,
+            "ple_conv_kernel_size": 4,
+            "ngram_size": 3,
+            "heads_per_ngram": 2,
+            "split_ngram_parts": 1,
+            "eos_token_id": eos_ids[0],
+            "linear_conv_kernel_dim": 4,
+            "linear_key_head_dim": 4,
+            "linear_value_head_dim": 4,
+            "linear_num_key_heads": 2,
+            "linear_num_value_heads": 4,
+            "output_gate_type": "sigmoid",
+            "num_attention_heads": n_q,
+            "num_key_value_heads": n_kv,
+            "head_dim": hd,
+            "partial_rotary_factor": 0.5,
+            "rope_parameters": { "rope_theta": 10000.0, "partial_rotary_factor": 0.5 },
+            "indexer_n_heads": i_nq,
+            "indexer_kv_heads": i_kv,
+            "indexer_head_dim": i_hd,
+            "indexer_budget": 8,
+            "indexer_compress_ratio": 4,
+            "num_experts": n_exp,
+            "num_experts_per_tok": k_exp,
+            "norm_topk_prob": true,
+            "moe_intermediate_size": i_moe,
+            "shared_expert_intermediate_size": i_sh,
+        }
+    });
+    fs::write(dir.join("config.json"), cfg.to_string()).unwrap();
+    fs::write(
+        dir.join("generation_config.json"),
+        serde_json::json!({ "eos_token_id": eos_ids }).to_string(),
+    )
+    .unwrap();
 
+    let mut tb = TensorBuilder::new();
+    let mut seed = 420u64;
+    let mut next_seed = || {
+        seed += 1;
+        seed
+    };
+
+    tb.add_bf16("model.language_model.embed_tokens.weight", vec![vocab, hidden], next_seed());
+    tb.add_bf16("lm_head.weight", vec![vocab, hidden], next_seed());
+    tb.add_bf16("model.language_model.hyper_connection_mixer.hc_norm.weight", vec![hc_hidden], next_seed());
+    tb.add_bf16("model.language_model.hyper_connection_mixer.input_mix_weight_down.weight", vec![hc_lowrank, hc_hidden], next_seed());
+    tb.add_bf16("model.language_model.hyper_connection_mixer.input_mix_weight_up.weight", vec![hc_hidden, hc_lowrank], next_seed());
+
+    for l in 0..2usize {
+        let lp = format!("model.language_model.layers.{l}");
+        if l == 0 {
+            let hc = "attn_hyper_connection";
+            tb.add_bf16(format!("{lp}.{hc}.hc_norm.weight"), vec![hc_hidden], next_seed());
+            tb.add_bf16(format!("{lp}.{hc}.input_mix_weight_down.weight"), vec![hc_lowrank, hc_hidden], next_seed());
+            tb.add_bf16(format!("{lp}.{hc}.input_mix_weight_up.weight"), vec![hc_hidden, hc_lowrank], next_seed());
+            tb.add_bf16(format!("{lp}.{hc}.block_inject_weight.weight"), vec![hc_count, hc_hidden], next_seed());
+            tb.add_bf16(format!("{lp}.self_attn.q_proj.weight"), vec![n_q * hd * 2, hidden], next_seed());
+            tb.add_bf16(format!("{lp}.self_attn.k_proj.weight"), vec![n_kv * hd, hidden], next_seed());
+            tb.add_bf16(format!("{lp}.self_attn.v_proj.weight"), vec![n_kv * hd, hidden], next_seed());
+            tb.add_bf16(format!("{lp}.self_attn.o_proj.weight"), vec![hidden, n_q * hd], next_seed());
+            tb.add_bf16(format!("{lp}.self_attn.q_norm.weight"), vec![hd], next_seed());
+            tb.add_bf16(format!("{lp}.self_attn.k_norm.weight"), vec![hd], next_seed());
+            tb.add_bf16(format!("{lp}.self_attn.indexer.index_qk_proj.weight"), vec![(i_nq + i_kv) * i_hd, hidden], next_seed());
+            tb.add_bf16(format!("{lp}.self_attn.indexer.q_layernorm.weight"), vec![i_hd], next_seed());
+            tb.add_bf16(format!("{lp}.self_attn.indexer.k_layernorm.weight"), vec![i_hd], next_seed());
+        }
+        let hc = "mlp_hyper_connection";
+        tb.add_bf16(format!("{lp}.{hc}.hc_norm.weight"), vec![hc_hidden], next_seed());
+        tb.add_bf16(format!("{lp}.{hc}.input_mix_weight_down.weight"), vec![hc_lowrank, hc_hidden], next_seed());
+        tb.add_bf16(format!("{lp}.{hc}.input_mix_weight_up.weight"), vec![hc_hidden, hc_lowrank], next_seed());
+        tb.add_bf16(format!("{lp}.{hc}.block_inject_weight.weight"), vec![hc_count, hc_hidden], next_seed());
+        tb.add_bf16(format!("{lp}.mlp.gate.weight"), vec![n_exp, hidden], next_seed());
+        tb.add_bf16(format!("{lp}.mlp.experts.gate_up_proj"), vec![n_exp, 2 * i_moe, hidden], next_seed());
+        tb.add_bf16(format!("{lp}.mlp.experts.down_proj"), vec![n_exp, hidden, i_moe], next_seed());
+        tb.add_bf16(format!("{lp}.mlp.shared_expert.gate_proj.weight"), vec![i_sh, hidden], next_seed());
+        tb.add_bf16(format!("{lp}.mlp.shared_expert.up_proj.weight"), vec![i_sh, hidden], next_seed());
+        tb.add_bf16(format!("{lp}.mlp.shared_expert.down_proj.weight"), vec![hidden, i_sh], next_seed());
+        tb.add_bf16(format!("{lp}.mlp.shared_expert_gate.weight"), vec![1, hidden], next_seed());
+    }
+    tb.write(&dir.join("model.safetensors"));
+}
+
+#[test]
+fn moe_active_experts_single_batch_and_heterogeneous_multi_slot() {
+    use droska_infer::model::{MoeRoutingConfig, SlotForwardItem};
+
+    let dir = common::TestTempDir::new("moe_active_experts_multi");
+    build_synthetic_moe_routing_checkpoint(&dir, 32);
+    let model = Qwen4Model::load(&dir).unwrap();
+    let vocab = model.config.lm_head_vocab_size;
+
+    let tokens = [2u32, 5, 9, 13, 17];
+    let def = MoeRoutingConfig::default();
+    let r_full = MoeRoutingConfig {
+        active_experts: Some(4),
+        ..def
+    };
+    let r_two = MoeRoutingConfig {
+        active_experts: Some(2),
+        ..def
+    };
+    let r_dyn = MoeRoutingConfig {
+        active_experts: None,
+        expert_mass_threshold: Some(0.6),
+        min_active_experts: Some(1),
+    };
+
+    // Validation rejects out-of-range settings.
+    assert!(
+        model
+            .new_cache_with_routing(MoeRoutingConfig {
+                active_experts: Some(5),
+                ..def
+            })
+            .is_err()
+    );
+
+    // active_experts == Some(k) produces bit-exact logits to None.
+    let mut c_def = model.new_cache_with_routing(def).unwrap();
+    let mut c_full = model.new_cache_with_routing(r_full).unwrap();
+    let mut l_def = vec![0.0_f32; tokens.len() * vocab];
+    let mut l_full = vec![0.0_f32; tokens.len() * vocab];
+    model.forward_logits_batch_into(&mut c_def, &tokens, &mut l_def);
+    model.forward_logits_batch_into(&mut c_full, &tokens, &mut l_full);
+    assert_eq!(l_def, l_full, "active_experts=Some(k) must match None bit-exact");
+
+    // active_experts == Some(2): single-token decode, batched forward, and multi-slot agree and differ from r=4.
+    let mut c_two_single = model.new_cache_with_routing(r_two).unwrap();
+    let mut l_two_single = vec![0.0_f32; tokens.len() * vocab];
+    for (i, &tok) in tokens.iter().enumerate() {
+        model.forward_logits_into(&mut c_two_single, tok, &mut l_two_single[i * vocab..(i + 1) * vocab]);
+    }
+    let mut c_two_batch = model.new_cache_with_routing(r_two).unwrap();
+    let mut l_two_batch = vec![0.0_f32; tokens.len() * vocab];
+    model.forward_logits_batch_into(&mut c_two_batch, &tokens, &mut l_two_batch);
+    let max_sb = l_two_single
+        .iter()
+        .zip(&l_two_batch)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(max_sb < 1e-4, "single vs batch mismatch for r=2: {max_sb}");
+    let diff_vs_full = l_def
+        .iter()
+        .zip(&l_two_batch)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(diff_vs_full > 1e-3, "r=2 must differ from r=4 (diff={diff_vs_full})");
+
+    // Dynamic threshold independent reference.
+    let mut c_dyn_ref = model.new_cache_with_routing(r_dyn).unwrap();
+    let mut l_dyn_ref = vec![0.0_f32; tokens.len() * vocab];
+    model.forward_logits_batch_into(&mut c_dyn_ref, &tokens, &mut l_dyn_ref);
+
+    // Heterogeneous 3-slot batch with mixed logits_start (n_out < t_total) exercises
+    // `b.moe_tok_routing` compaction before the tail `mlp_only` layer 1!
+    let mut s0 = model.new_cache_with_routing(def).unwrap();
+    let mut s1 = model.new_cache_with_routing(r_two).unwrap();
+    let mut s2 = model.new_cache_with_routing(r_dyn).unwrap();
+    let mut scratch = model.new_multi_slot_scratch(32);
+    // Slot 0 outputs last 2 rows (logits_start=3), Slot 1 outputs 0 rows (logits_start=5),
+    // Slot 2 outputs last 3 rows (logits_start=2) -> n_out = 5 < t_total = 15.
+    let mut multi_out = vec![0.0_f32; 5 * vocab];
+    let mut items = [
+        SlotForwardItem {
+            cache: &mut s0,
+            tokens: &tokens,
+            logits_start: 3,
+        },
+        SlotForwardItem {
+            cache: &mut s1,
+            tokens: &tokens,
+            logits_start: 5,
+        },
+        SlotForwardItem {
+            cache: &mut s2,
+            tokens: &tokens,
+            logits_start: 2,
+        },
+    ];
+    model.forward_multi_slot_into(&mut items, &mut scratch, &mut multi_out);
+
+    let max_s0 = multi_out[..2 * vocab]
+        .iter()
+        .zip(&l_def[3 * vocab..5 * vocab])
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    let max_s2 = multi_out[2 * vocab..5 * vocab]
+        .iter()
+        .zip(&l_dyn_ref[2 * vocab..5 * vocab])
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(max_s0 < 1e-4, "heterogeneous slot 0 (default) mismatch: {max_s0}");
+    assert!(max_s2 < 1e-4, "heterogeneous slot 2 (dynamic) mismatch: {max_s2}");
+
+    // Follow-up single-token step on slot 1 confirms its deferred state used r=2 too.
+    let mut s1_next = vec![0.0_f32; vocab];
+    model.forward_logits_into(&mut s1, 4, &mut s1_next);
+    let mut ref_s1_next = vec![0.0_f32; vocab];
+    model.forward_logits_into(&mut c_two_batch, 4, &mut ref_s1_next);
+    let max_s1 = s1_next
+        .iter()
+        .zip(&ref_s1_next)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(max_s1 < 1e-4, "heterogeneous slot 1 (r=2) state mismatch: {max_s1}");
+}
+
+#[test]
+fn serve_moe_active_experts_server_default_request_override_and_prefix_cache_isolation() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpStream;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use droska_infer::serve::{
+        ClientRequest, MoeRoutingConfig, ServerEvent, start_server_with_model_and_routing,
+    };
+
+    let dir = common::TestTempDir::new("serve_moe_active_experts");
+    build_synthetic_moe_routing_checkpoint(&dir, 264);
+    write_byte_tokenizer_files(&dir);
+    let model = Arc::new(Qwen4Model::load(&dir).unwrap());
+    let tok = Arc::new(Qwen4Tokenizer::load(&dir).unwrap());
+
+    // Invalid server default rejected before binding.
+    assert!(
+        start_server_with_model_and_routing(
+            Arc::clone(&model),
+            Arc::clone(&tok),
+            "127.0.0.1:0",
+            2,
+            MoeRoutingConfig {
+                active_experts: Some(5),
+                ..MoeRoutingConfig::default()
+            },
+        )
+        .is_err()
+    );
+
+    let srv_default = MoeRoutingConfig {
+        active_experts: Some(2),
+        expert_mass_threshold: None,
+        min_active_experts: None,
+    };
+    let (addr, _accept, _sched) = start_server_with_model_and_routing(
+        Arc::clone(&model),
+        Arc::clone(&tok),
+        "127.0.0.1:0",
+        2,
+        srv_default,
+    )
+    .unwrap();
+
+    let send_one = |stream: &mut TcpStream, reader: &mut BufReader<TcpStream>, req: &ClientRequest| -> ServerEvent {
+        let payload = serde_json::to_string(req).unwrap() + "\n";
+        stream.write_all(payload.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).unwrap();
+            assert!(n > 0, "unexpected EOF");
+            let ev: ServerEvent = serde_json::from_str(line.trim()).unwrap();
+            match ev {
+                ServerEvent::Chunk { .. } | ServerEvent::Progress { .. } => continue,
+                other => return other,
+            }
+        }
+    };
+
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+
+    let seq = vec![10u32, 20, 30, 40];
+    let score_ref = |routing: MoeRoutingConfig| -> f32 {
+        let mut c = model.new_cache_with_routing(routing).unwrap();
+        let mut logits = vec![0.0_f32; seq.len() * model.config.lm_head_vocab_size];
+        model.forward_logits_batch_into(&mut c, &seq, &mut logits);
+        let row = &logits[2 * model.config.lm_head_vocab_size..3 * model.config.lm_head_vocab_size];
+        let max_v = row.iter().fold(f64::NEG_INFINITY, |m, &v| m.max(v as f64));
+        let sum_e: f64 = row.iter().map(|&v| ((v as f64) - max_v).exp()).sum();
+        ((row[seq[3] as usize] as f64 - max_v) - sum_e.ln()) as f32
+    };
+
+    // ScoreSequence inherits server default (r=2).
+    match send_one(
+        &mut stream,
+        &mut reader,
+        &ClientRequest::ScoreSequence {
+            token_ids: seq.clone(),
+            score_positions: vec![2],
+            top_k: 0,
+            active_experts: None,
+            expert_mass_threshold: None,
+            min_active_experts: None,
+        },
+    ) {
+        ServerEvent::SequenceScores { scores, .. } => {
+            assert!((scores[0].target_logprob - score_ref(srv_default)).abs() < 1e-4);
+        }
+        other => panic!("expected SequenceScores (default r=2), got {other:?}"),
+    }
+
+    // ScoreSequence overrides server default back to full k=4.
+    let r_four = MoeRoutingConfig {
+        active_experts: Some(4),
+        ..MoeRoutingConfig::default()
+    };
+    match send_one(
+        &mut stream,
+        &mut reader,
+        &ClientRequest::ScoreSequence {
+            token_ids: seq.clone(),
+            score_positions: vec![2],
+            top_k: 0,
+            active_experts: Some(4),
+            expert_mass_threshold: None,
+            min_active_experts: None,
+        },
+    ) {
+        ServerEvent::SequenceScores { scores, .. } => {
+            assert!((scores[0].target_logprob - score_ref(r_four)).abs() < 1e-4);
+            assert!((score_ref(r_four) - score_ref(srv_default)).abs() > 1e-4);
+        }
+        other => panic!("expected SequenceScores (override r=4), got {other:?}"),
+    }
+
+    // Invalid per-request overrides return ServerEvent::Error without dropping the connection.
+    for (ae, tau, min_r) in [
+        (Some(0), None, None),
+        (Some(5), None, None),
+        (None, Some(0.0), None),
+        (None, None, Some(2)),
+    ] {
+        let ev = send_one(
+            &mut stream,
+            &mut reader,
+            &ClientRequest::StartTurn {
+                system: "sys".to_owned(),
+                history: Vec::new(),
+                user: "bad".to_owned(),
+                tools: Vec::new(),
+                effort: "off".to_owned(),
+                max_tokens: 2,
+                temperature: Some(0.0),
+                return_token_trace: false,
+                include_logprobs: false,
+                active_experts: ae,
+                expert_mass_threshold: tau,
+                min_active_experts: min_r,
+            },
+        );
+        assert!(
+            matches!(ev, ServerEvent::Error { .. }),
+            "expected Error for ({ae:?}, {tau:?}, {min_r:?}), got {ev:?}"
+        );
+    }
+
+    // PrefixCache isolation: long shared system (> 256 tok) cached under r=2 must NOT be reused for r=4.
+    let long_sys = "shared prefix system prompt segment ".repeat(12);
+    let enc = tok
+        .encode_chat_with_boundaries(
+            &[ChatMessage::system(long_sys.clone()), ChatMessage::user("alpha")],
+            &[],
+            true,
+            ReasoningEffort::Off,
+            true,
+        )
+        .unwrap();
+    assert!(enc.message_ends[0] > 256);
+
+    // 1. Inherited server default (r=2) populates prefix cache under r=2.
+    let ev_r2 = send_one(
+        &mut stream,
+        &mut reader,
+        &ClientRequest::StartTurn {
+            system: long_sys.clone(),
+            history: Vec::new(),
+            user: "alpha".to_owned(),
+            tools: Vec::new(),
+            effort: "off".to_owned(),
+            max_tokens: 4,
+            temperature: Some(0.0),
+            return_token_trace: true,
+            include_logprobs: false,
+            active_experts: None,
+            expert_mass_threshold: None,
+            min_active_experts: None,
+        },
+    );
+    let gen_r2 = match ev_r2 {
+        ServerEvent::Done { token_trace, .. } | ServerEvent::TurnError { token_trace, .. } => {
+            token_trace.unwrap().generated_ids
+        }
+        other => panic!("unexpected r=2 response: {other:?}"),
+    };
+    let mut ref_r2_cache = model.new_cache_with_routing(srv_default).unwrap();
+    let mut ref_r2_logits = vec![0.0_f32; enc.token_ids.len() * model.config.lm_head_vocab_size];
+    model.forward_logits_batch_into(&mut ref_r2_cache, &enc.token_ids, &mut ref_r2_logits);
+    let last_r2 = &ref_r2_logits[(enc.token_ids.len() - 1) * model.config.lm_head_vocab_size..];
+    let argmax_r2 = last_r2
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .unwrap()
+        .0 as u32;
+    assert_eq!(gen_r2[0], argmax_r2, "inherited r=2 first token mismatch");
+
+    // 2. Override to r=4 with identical prompt must NOT hit r=2 cache (pp_tokens == full prompt len).
+    let ev_r4 = send_one(
+        &mut stream,
+        &mut reader,
+        &ClientRequest::StartTurn {
+            system: long_sys.clone(),
+            history: Vec::new(),
+            user: "alpha".to_owned(),
+            tools: Vec::new(),
+            effort: "off".to_owned(),
+            max_tokens: 4,
+            temperature: Some(0.0),
+            return_token_trace: true,
+            include_logprobs: false,
+            active_experts: Some(4),
+            expert_mass_threshold: None,
+            min_active_experts: None,
+        },
+    );
+    let (stats_r4, gen_r4) = match ev_r4 {
+        ServerEvent::Done {
+            stats, token_trace, ..
+        }
+        | ServerEvent::TurnError {
+            stats, token_trace, ..
+        } => (stats, token_trace.unwrap().generated_ids),
+        other => panic!("unexpected r=4 response: {other:?}"),
+    };
+    assert_eq!(
+        stats_r4.pp_tokens,
+        enc.token_ids.len(),
+        "r=4 request must miss r=2 PrefixCache entry"
+    );
+    let mut ref_r4_cache = model.new_cache_with_routing(r_four).unwrap();
+    let mut ref_r4_logits = vec![0.0_f32; enc.token_ids.len() * model.config.lm_head_vocab_size];
+    model.forward_logits_batch_into(&mut ref_r4_cache, &enc.token_ids, &mut ref_r4_logits);
+    let last_r4 = &ref_r4_logits[(enc.token_ids.len() - 1) * model.config.lm_head_vocab_size..];
+    let argmax_r4 = last_r4
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .unwrap()
+        .0 as u32;
+    assert_eq!(gen_r4[0], argmax_r4, "override r=4 first token mismatch");
+
+    // 3. Dynamic threshold override also succeeds and matches cold reference.
+    let r_dyn = MoeRoutingConfig {
+        active_experts: None,
+        expert_mass_threshold: Some(0.6),
+        min_active_experts: Some(1),
+    };
+    let ev_dyn = send_one(
+        &mut stream,
+        &mut reader,
+        &ClientRequest::StartTurn {
+            system: long_sys,
+            history: Vec::new(),
+            user: "alpha".to_owned(),
+            tools: Vec::new(),
+            effort: "off".to_owned(),
+            max_tokens: 4,
+            temperature: Some(0.0),
+            return_token_trace: true,
+            include_logprobs: false,
+            active_experts: r_dyn.active_experts,
+            expert_mass_threshold: r_dyn.expert_mass_threshold,
+            min_active_experts: r_dyn.min_active_experts,
+        },
+    );
+    let (stats_dyn, gen_dyn) = match ev_dyn {
+        ServerEvent::Done {
+            stats, token_trace, ..
+        }
+        | ServerEvent::TurnError {
+            stats, token_trace, ..
+        } => (stats, token_trace.unwrap().generated_ids),
+        other => panic!("unexpected dynamic threshold response: {other:?}"),
+    };
+    assert_eq!(stats_dyn.pp_tokens, enc.token_ids.len());
+    let mut ref_dyn_cache = model.new_cache_with_routing(r_dyn).unwrap();
+    let mut ref_dyn_logits = vec![0.0_f32; enc.token_ids.len() * model.config.lm_head_vocab_size];
+    model.forward_logits_batch_into(&mut ref_dyn_cache, &enc.token_ids, &mut ref_dyn_logits);
+    let last_dyn = &ref_dyn_logits[(enc.token_ids.len() - 1) * model.config.lm_head_vocab_size..];
+    let argmax_dyn = last_dyn
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .unwrap()
+        .0 as u32;
+    assert_eq!(gen_dyn[0], argmax_dyn, "dynamic threshold first token mismatch");
+
+    let _ = stream.write_all(b"{\"type\":\"close\"}\n");
+    let _ = stream.flush();
 }

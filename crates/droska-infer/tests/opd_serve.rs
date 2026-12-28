@@ -576,6 +576,9 @@ fn multiturn_token_trace_matches_direct_model_logits() {
             temperature: Some(1.0),
             return_token_trace: false,
             include_logprobs: false,
+            active_experts: None,
+            expert_mass_threshold: None,
+            min_active_experts: None,
         },
     );
     match ev_off {
@@ -602,6 +605,9 @@ fn multiturn_token_trace_matches_direct_model_logits() {
             temperature: Some(1.0),
             return_token_trace: true,
             include_logprobs: true,
+            active_experts: None,
+            expert_mass_threshold: None,
+            min_active_experts: None,
         },
     );
     let t1 = match ev1 {
@@ -757,6 +763,9 @@ fn score_sequence_matches_direct_model_full_and_dropped_attn() {
                     token_ids: token_ids.clone(),
                     score_positions: score_positions.clone(),
                     top_k,
+                    active_experts: None,
+                    expert_mass_threshold: None,
+                    min_active_experts: None,
                 },
             );
             let ServerEvent::SequenceScores {
@@ -819,6 +828,9 @@ fn score_sequence_matches_direct_model_full_and_dropped_attn() {
                     token_ids: token_ids[..4].to_vec(),
                     score_positions: vec![3],
                     top_k: 0,
+                    active_experts: None,
+                    expert_mass_threshold: None,
+                    min_active_experts: None,
                 },
             ),
             ServerEvent::Error { .. }
@@ -833,6 +845,9 @@ fn score_sequence_matches_direct_model_full_and_dropped_attn() {
                         token_ids: vec![0, 1],
                         score_positions: vec![0],
                         top_k: 0,
+                        active_experts: None,
+                        expert_mass_threshold: None,
+                        min_active_experts: None,
                     },
                 ),
                 ServerEvent::Error { .. }
@@ -884,6 +899,9 @@ fn reload_adapter_swaps_applies_delta_and_restores_base() {
             token_ids: seq.clone(),
             score_positions: positions.clone(),
             top_k: 4,
+            active_experts: None,
+            expert_mass_threshold: None,
+            min_active_experts: None,
         },
     ) {
         ServerEvent::SequenceScores { scores, .. } => scores,
@@ -912,6 +930,9 @@ fn reload_adapter_swaps_applies_delta_and_restores_base() {
             token_ids: seq.clone(),
             score_positions: positions.clone(),
             top_k: 4,
+            active_experts: None,
+            expert_mass_threshold: None,
+            min_active_experts: None,
         },
     ) {
         ServerEvent::SequenceScores { scores, .. } => scores,
@@ -962,6 +983,9 @@ fn reload_adapter_swaps_applies_delta_and_restores_base() {
                     temperature: Some(1.0),
                     return_token_trace: true,
                     include_logprobs: true,
+                    active_experts: None,
+                    expert_mass_threshold: None,
+                    min_active_experts: None,
                 },
             );
             match ev {
@@ -1014,6 +1038,9 @@ fn reload_adapter_swaps_applies_delta_and_restores_base() {
             token_ids: seq.clone(),
             score_positions: positions.clone(),
             top_k: 4,
+            active_experts: None,
+            expert_mass_threshold: None,
+            min_active_experts: None,
         },
     ) {
         ServerEvent::SequenceScores { scores, .. } => scores,
@@ -1040,6 +1067,9 @@ fn reload_adapter_swaps_applies_delta_and_restores_base() {
             token_ids: seq,
             score_positions: positions,
             top_k: 4,
+            active_experts: None,
+            expert_mass_threshold: None,
+            min_active_experts: None,
         },
     ) {
         ServerEvent::SequenceScores { scores, .. } => scores,
@@ -1094,6 +1124,9 @@ fn reload_and_startup_load_drsklr02_matches_direct_backbone_lora_forward() {
             token_ids: seq.clone(),
             score_positions: positions.clone(),
             top_k: 4,
+            active_experts: None,
+            expert_mass_threshold: None,
+            min_active_experts: None,
         },
     ) {
         ServerEvent::SequenceScores { scores, .. } => scores,
@@ -1121,6 +1154,9 @@ fn reload_and_startup_load_drsklr02_matches_direct_backbone_lora_forward() {
             token_ids: seq.clone(),
             score_positions: positions.clone(),
             top_k: 4,
+            active_experts: None,
+            expert_mass_threshold: None,
+            min_active_experts: None,
         },
     ) {
         ServerEvent::SequenceScores { scores, .. } => scores,
@@ -1169,6 +1205,9 @@ fn reload_and_startup_load_drsklr02_matches_direct_backbone_lora_forward() {
                     temperature: Some(1.0),
                     return_token_trace: true,
                     include_logprobs: true,
+                    active_experts: None,
+                    expert_mass_threshold: None,
+                    min_active_experts: None,
                 },
             ) {
                 ServerEvent::Done { token_trace, .. } => {
@@ -1263,6 +1302,9 @@ fn reload_and_startup_load_drsklr02_matches_direct_backbone_lora_forward() {
             token_ids: seq.clone(),
             score_positions: positions.clone(),
             top_k: 4,
+            active_experts: None,
+            expert_mass_threshold: None,
+            min_active_experts: None,
         },
     ) {
         ServerEvent::SequenceScores { scores, .. } => scores,
@@ -1308,6 +1350,9 @@ fn reload_and_startup_load_drsklr02_matches_direct_backbone_lora_forward() {
             token_ids: seq,
             score_positions: positions,
             top_k: 4,
+            active_experts: None,
+            expert_mass_threshold: None,
+            min_active_experts: None,
         },
     ) {
         ServerEvent::SequenceScores { scores, .. } => scores,
@@ -1414,6 +1459,9 @@ fn turn_error_trace_eos_rollback_parity_and_stale_epoch_rejection() {
             temperature: Some(0.0),
             return_token_trace: true,
             include_logprobs: true,
+            active_experts: None,
+            expert_mass_threshold: None,
+            min_active_experts: None,
         },
     );
     match ev1 {
@@ -1473,6 +1521,9 @@ fn turn_error_trace_eos_rollback_parity_and_stale_epoch_rejection() {
             temperature: Some(0.0),
             return_token_trace: true,
             include_logprobs: true,
+            active_experts: None,
+            expert_mass_threshold: None,
+            min_active_experts: None,
         },
     );
     match ev_eos_done {
@@ -1562,6 +1613,9 @@ fn turn_error_trace_eos_rollback_parity_and_stale_epoch_rejection() {
             temperature: Some(0.0),
             return_token_trace: true,
             include_logprobs: true,
+            active_experts: None,
+            expert_mass_threshold: None,
+            min_active_experts: None,
         },
     );
     match ev_mt {
@@ -1755,6 +1809,9 @@ fn prefix_cache_and_mixed_pp_tg_with_drsklr02_match_direct_forward() {
             temperature: Some(0.0),
             return_token_trace: true,
             include_logprobs: true,
+            active_experts: None,
+            expert_mass_threshold: None,
+            min_active_experts: None,
         },
         None::<fn()>,
     );
@@ -1774,6 +1831,9 @@ fn prefix_cache_and_mixed_pp_tg_with_drsklr02_match_direct_forward() {
             temperature: Some(0.0),
             return_token_trace: true,
             include_logprobs: true,
+            active_experts: None,
+            expert_mass_threshold: None,
+            min_active_experts: None,
         },
         None::<fn()>,
     );
@@ -1874,6 +1934,9 @@ fn prefix_cache_and_mixed_pp_tg_with_drsklr02_match_direct_forward() {
                 temperature: Some(0.0),
                 return_token_trace: true,
                 include_logprobs: true,
+                active_experts: None,
+                expert_mass_threshold: None,
+                min_active_experts: None,
             },
             None::<fn()>,
         );
@@ -1895,6 +1958,9 @@ fn prefix_cache_and_mixed_pp_tg_with_drsklr02_match_direct_forward() {
                 temperature: Some(0.0),
                 return_token_trace: true,
                 include_logprobs: true,
+                active_experts: None,
+                expert_mass_threshold: None,
+                min_active_experts: None,
             },
             None::<fn()>,
         );
@@ -1917,6 +1983,9 @@ fn prefix_cache_and_mixed_pp_tg_with_drsklr02_match_direct_forward() {
             temperature: Some(0.0),
             return_token_trace: true,
             include_logprobs: true,
+            active_experts: None,
+            expert_mass_threshold: None,
+            min_active_experts: None,
         },
         Some(move || {
             b_tg.wait();
@@ -1930,5 +1999,86 @@ fn prefix_cache_and_mixed_pp_tg_with_drsklr02_match_direct_forward() {
     assert_v2_trace_exact(&model, &adapter, &exp_tg, &tr_tg, "mixed_tg");
     assert_v2_trace_exact(&model, &adapter, &exp_pp1, &tr_pp1, "mixed_pp1");
     assert_v2_trace_exact(&model, &adapter, &exp_pp2, &tr_pp2, "mixed_pp2");
+}
 
+#[test]
+fn backbone_lora_zero_parity_with_moe_active_experts_and_threshold() {
+    use droska_infer::autograd::forward_multi_slot_with_backbone_lora_into;
+    use droska_infer::model::{MoeRoutingConfig, SlotForwardItem};
+
+    let dir = common::TestTempDir::new("opd_serve_moe_routing_parity");
+    build_synth_model(&dir, 32, &[], None);
+    let model = Qwen4Model::load(&dir).unwrap();
+    let adapter = Qwen4BackboneLora::new(
+        &model,
+        BackboneLoraConfig {
+            rank: 2,
+            alpha: 4.0,
+            seed: 7,
+            include_routed_experts: false,
+        },
+    );
+    let vocab = model.config.lm_head_vocab_size;
+    let hidden = model.config.hidden_size;
+    let tokens = [3u32, 7, 11, 15, 19];
+
+    for routing in [
+        MoeRoutingConfig {
+            active_experts: Some(1),
+            expert_mass_threshold: None,
+            min_active_experts: None,
+        },
+        MoeRoutingConfig {
+            active_experts: None,
+            expert_mass_threshold: Some(0.65),
+            min_active_experts: Some(1),
+        },
+    ] {
+        // Multi-slot logits parity vs base model.
+        let mut base_c = model.new_cache_with_routing(routing).unwrap();
+        let mut lora_c = model.new_cache_with_routing(routing).unwrap();
+        let mut base_logits = vec![0.0_f32; tokens.len() * vocab];
+        let mut lora_logits = vec![0.0_f32; tokens.len() * vocab];
+        model.forward_logits_batch_into(&mut base_c, &tokens, &mut base_logits);
+        let mut items = [SlotForwardItem {
+            cache: &mut lora_c,
+            tokens: &tokens,
+            logits_start: 0,
+        }];
+        forward_multi_slot_with_backbone_lora_into(&model, &adapter, &mut items, &mut lora_logits);
+        let max_logits_diff = base_logits
+            .iter()
+            .zip(&lora_logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_logits_diff < 1e-4,
+            "zero-LoRA multi-slot parity mismatch for {routing:?}: {max_logits_diff}"
+        );
+
+        // Hidden-at-positions parity vs base model.
+        let positions = [1usize, 3, 4];
+        let mut base_hc = model.new_cache_with_routing(routing).unwrap();
+        let mut lora_hc = model.new_cache_with_routing(routing).unwrap();
+        let mut base_h = vec![0.0_f32; positions.len() * hidden];
+        let mut lora_h = vec![0.0_f32; positions.len() * hidden];
+        model.forward_hidden_at_positions_into(&mut base_hc, &tokens, &positions, &mut base_h);
+        forward_hidden_at_positions_with_backbone_lora_into(
+            &model,
+            &adapter,
+            &mut lora_hc,
+            &tokens,
+            &positions,
+            &mut lora_h,
+        );
+        let max_h_diff = base_h
+            .iter()
+            .zip(&lora_h)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_h_diff < 1e-4,
+            "zero-LoRA hidden_at_positions parity mismatch for {routing:?}: {max_h_diff}"
+        );
+    }
 }

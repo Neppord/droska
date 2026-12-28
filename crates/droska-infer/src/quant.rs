@@ -13381,11 +13381,13 @@ pub fn matmat_experts_down_with_shared_par(
     EXPERT_TASKS_TLS.with(|c| *c.borrow_mut() = tasks);
 }
 
-/// Expert-fused + shared-expert-fused MoE dispatch (`E_active >= 48`):
+pub(crate) const FUSED_MOE_MAX_TOK_PER_TASK: usize = 16;
+
+/// Expert-fused + shared-expert-fused MoE dispatch (gated by `MoeLayerPolicy` and wave balance):
 /// runs `shared_gate + shared_up + swiglu + shared_down + sh_scale` AND every active expert's
 /// `gate_up + swiglu + down` inside ONE parallel dispatch using L1/L2-resident thread-local
-/// intermediates (splitting outlier experts and shared chunks with `n_tok > 16` into balanced
-/// tasks so all cores stay load-balanced with zero intermediate DRAM thrash).
+/// intermediates (splitting outlier experts and shared chunks with `n_tok > FUSED_MOE_MAX_TOK_PER_TASK`
+/// into balanced tasks so all cores stay load-balanced with zero intermediate DRAM thrash).
 #[allow(clippy::too_many_arguments)]
 pub fn step_moe_fused_experts_and_shared_par(
     experts_gate_up: &ExpertWeight,
@@ -13403,8 +13405,6 @@ pub fn step_moe_fused_experts_and_shared_par(
     shared_expert_gate: &Bf16Tensor,
     sub_out_all: &mut [f32],
 ) {
-    const MAX_FUSED_TOK: usize = 16;
-
     let h = experts_gate_up.cols();
     let i_moe = experts_down.cols();
     let i_sh = shared_down.cols();
@@ -13465,7 +13465,7 @@ pub fn step_moe_fused_experts_and_shared_par(
     tasks.clear();
 
     // Place shared-expert chunks first so all worker cores share the 3-6 MiB shared weights in L3.
-    let n_sh_chunks = t_len.div_ceil(MAX_FUSED_TOK);
+    let n_sh_chunks = t_len.div_ceil(FUSED_MOE_MAX_TOK_PER_TASK);
     let sh_base = t_len / n_sh_chunks;
     let sh_rem = t_len % n_sh_chunks;
     let mut sh_off = 0usize;
@@ -13480,14 +13480,14 @@ pub fn step_moe_fused_experts_and_shared_par(
 
     let expert_start = tasks.len();
     for &(exp_idx, tok_off, n_tok) in specs {
-        if n_tok <= MAX_FUSED_TOK {
+        if n_tok <= FUSED_MOE_MAX_TOK_PER_TASK {
             tasks.push(FusedMoeTask::Expert {
                 exp_idx,
                 tok_off,
                 n_tok,
             });
         } else {
-            let n_chunks = n_tok.div_ceil(MAX_FUSED_TOK);
+            let n_chunks = n_tok.div_ceil(FUSED_MOE_MAX_TOK_PER_TASK);
             let base = n_tok / n_chunks;
             let rem = n_tok % n_chunks;
             let mut off = 0usize;
